@@ -174,7 +174,9 @@ class TokenType(Enum):
     #XNOR_OP = auto()        # ^!|
     # Comparison
     EQUAL = auto()          # ==
-    NOT_EQUAL = auto()      # !=
+    NOT_EQUAL = auto()      # !==
+    NOT_ASSIGN = auto()     # !=   x != y is x = !y
+    BITNOT_ASSIGN = auto()  # `!=  x `!= y is x = `!y
     LESS_THAN = auto()      # <
     LESS_EQUAL = auto()     # <=
     GREATER_THAN = auto()   # >
@@ -304,6 +306,8 @@ triple_char_tokens = {
     '{}*': TokenType.FUNCTION_POINTER,
     '(@)': TokenType.ADDRESS_CAST,
     '...': TokenType.ELLIPSIS,
+    '!==': TokenType.NOT_EQUAL,
+    '`!=': TokenType.BITNOT_ASSIGN,
 } | triple_binary_tokens
 
 double_binary_tokens = {
@@ -316,7 +320,7 @@ double_binary_tokens = {
 # Double-character tokens dictionary  
 double_char_tokens = {
     '==': TokenType.EQUAL,
-    '!=': TokenType.NOT_EQUAL,
+    '!=': TokenType.NOT_ASSIGN,
     '<=': TokenType.LESS_EQUAL,
     '>=': TokenType.GREATER_EQUAL,
     '<<': TokenType.BITSHIFT_LEFT,

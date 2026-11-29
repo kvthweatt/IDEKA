@@ -2194,9 +2194,12 @@ class CodegenVisitor:
             if isinstance(operand_val.type, ir.PointerType):
                 null = ir.Constant(operand_val.type, None)
                 return builder.icmp_unsigned('==', operand_val, null, name="is_null")
+            # Logical not (the native codegen's icmp eq v, 0): bitwise not is the backtick operator
             if module.symbol_table.is_global_scope() and isinstance(operand_val, ir.Constant):
                 if isinstance(operand_val.type, ir.IntType):
-                    return ir.Constant(operand_val.type, ~operand_val.constant)
+                    return ir.Constant(ir.IntType(1), 1 if operand_val.constant == 0 else 0)
+            if isinstance(operand_val.type, ir.IntType):
+                return builder.icmp_unsigned('==', operand_val, ir.Constant(operand_val.type, 0), name="lnot")
             return builder.not_(operand_val)
 
         elif node.operator == Operator.SUB:

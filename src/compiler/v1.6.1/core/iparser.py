@@ -85,7 +85,9 @@ _TOKEN_SYMBOL_MAP = {
     TokenType.INCREMENT:          '++',
     TokenType.DECREMENT:          '--',
     TokenType.EQUAL:              '==',
-    TokenType.NOT_EQUAL:          '!=',
+    TokenType.NOT_EQUAL:          '!==',
+    TokenType.NOT_ASSIGN:         '!=',
+    TokenType.BITNOT_ASSIGN:      '`!=',
     TokenType.LESS_EQUAL:         '<=',
     TokenType.GREATER_EQUAL:      '>=',
     TokenType.NAND_OP:            '!&',
@@ -8225,6 +8227,8 @@ class IDEKAParser:
     def _reject_cond_assign(self, tok):
         self._assign_count += 1
         if self._cond_depth > 0:
+            if self.expect(TokenType.NOT_ASSIGN):
+                self.error("Assignment is not allowed inside a condition; '!=' assigns the negation, use '!==' for not-equals")
             self.error("Assignment is not allowed inside a condition; use '==' to compare")
 
     def expression(self) -> Expression:
@@ -8243,8 +8247,13 @@ class IDEKAParser:
         tok = self.current_token
         expr = self.ternary_expression()
         
-        if self.expect(TokenType.ASSIGN):
+        if self.expect(TokenType.ASSIGN, TokenType.NOT_ASSIGN, TokenType.BITNOT_ASSIGN):
             self._reject_cond_assign(tok)
+            neg_op = None
+            if self.expect(TokenType.NOT_ASSIGN):
+                neg_op = Operator.NOT
+            elif self.expect(TokenType.BITNOT_ASSIGN):
+                neg_op = Operator.BITNOT
             self.advance()
             if self.expect(TokenType.DITTO):
                 import copy
@@ -8261,6 +8270,10 @@ class IDEKAParser:
                 value = copy.deepcopy(inner.value)
             else:
                 value = self.assignment_expression()
+
+            # x != y is x = !y, x `!= y is x = `!y
+            if neg_op is not None:
+                value = UnaryOp(neg_op, value).set_location(tok.line, tok.column)
 
             # Check if this is struct field assignment
             if isinstance(expr, MemberAccess):
