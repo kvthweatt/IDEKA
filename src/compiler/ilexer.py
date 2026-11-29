@@ -71,7 +71,6 @@ class TokenType(Enum):
     BYTE = auto()         # "        byte
     CASE = auto()         # "        case
     CATCH = auto()        # "        catch
-    COMPT = auto()        # "        compt
     CONST = auto()        # "        const
     CONSTRAINT = auto()   # "        constraint
     CONTINUE = auto()     # "        continue
@@ -92,7 +91,6 @@ class TokenType(Enum):
     EXPORT = auto()       # "        export
     EXTERN = auto()       # "        extern
     FALSE = auto()        # "        false
-    FASTNODE = auto()     # "        fastnode
     FLOAT_KW = auto()     # "        float
     FOR = auto()          # "        for
     FROM = auto()         # "        from
@@ -410,7 +408,6 @@ _TOKEN_TYPE_TO_STR: dict = {
     TokenType.BYTE:       'byte',
     TokenType.CASE:       'case',
     TokenType.CATCH:      'catch',
-    TokenType.COMPT:      'compt',
     TokenType.CONST:      'const',
     TokenType.CONSTRAINT: 'constraint',
     TokenType.CONTINUE:   'continue',
@@ -432,7 +429,6 @@ _TOKEN_TYPE_TO_STR: dict = {
     TokenType.EXPORT:     'export',
     TokenType.EXTERN:     'extern',
     TokenType.FALSE:      'false',
-    TokenType.FASTNODE:   'fastnode',
     TokenType.FLOAT_KW:   'float',
     TokenType.FOR:        'for',
     TokenType.FROM:       'from',
@@ -565,7 +561,6 @@ class IDEKALexer:
             'case': TokenType.CASE,
             'catch': TokenType.CATCH,
             'char': TokenType.CHAR,
-            'compt': TokenType.COMPT,
             'const': TokenType.CONST,
             'constraint': TokenType.CONSTRAINT,
             'continue': TokenType.CONTINUE,
@@ -589,7 +584,6 @@ class IDEKALexer:
             'export': TokenType.EXPORT,
             'extern': TokenType.EXTERN,
             'false': TokenType.FALSE,
-            'fastnode': TokenType.FASTNODE,
             'float': TokenType.FLOAT_KW,
             'from': TokenType.FROM,
             'for': TokenType.FOR,

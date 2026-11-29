@@ -467,6 +467,7 @@ namespace IDEKA
             NameMap* ifc_call;      // "caller|callee" to method set (CALL_ON protocols)
             NameMap* ifc_ret;       // "provider|consumer" to method set (RETURN_TO protocols)
             NameMap* ifc_pass;      // "provider|consumer" to method set (PASS_INTO protocols)
+            NameMap* privs;         // "Owner|member" to 'O' or 'S' followed by the friend name, for private members
             int byte_width;
             SymTab* pp_consts;      // preprocessor #def constants, captured by comptime blocks
             byte* ct_srcfile;       // path of the program source, where a local import resolves from
@@ -589,6 +590,7 @@ namespace IDEKA
                 this.ifc_call = nm_new();
                 this.ifc_ret = nm_new();
                 this.ifc_pass = nm_new();
+                this.privs = nm_new();
                 this.byte_width = 8;
                 this.nerrors = 0;
                 this.err_line = 0;
@@ -708,6 +710,7 @@ namespace IDEKA
                 nm_free(this.ifc_call);
                 nm_free(this.ifc_ret);
                 nm_free(this.ifc_pass);
+                nm_free(this.privs);
                 nm_free(this.unions);
                 nm_free(this.enums);
                 nm_free(this.aliases);
@@ -1091,9 +1094,11 @@ namespace IDEKA
                 case (Operator.LESS_EQUAL) { switch (l <= r) { case (true) { *out = 1; } default { *out = 0; }; }; -> true; }
                 case (Operator.GREATER_THAN) { switch (l > r) { case (true) { *out = 1; } default { *out = 0; }; }; -> true; }
                 case (Operator.GREATER_EQUAL) { switch (l >= r) { case (true) { *out = 1; } default { *out = 0; }; }; -> true; }
-                case (Operator.AND) { *out = l `& r; -> true; }
-                            case (Operator.OR) { *out = l `| r; -> true; }
-                            case (Operator.XOR) { *out = l `^| r; -> true; }
+                case (Operator.AND) { switch (l !== (i64)0 & r !== (i64)0) { case (true) { *out = 1; } default { *out = 0; }; }; -> true; }
+                            case (Operator.OR) { switch (l !== (i64)0 | r !== (i64)0) { case (true) { *out = 1; } default { *out = 0; }; }; -> true; }
+                            case (Operator.XOR) { switch ((l !== (i64)0) !== (r !== (i64)0)) { case (true) { *out = 1; } default { *out = 0; }; }; -> true; }
+                            case (Operator.NAND) { switch (l !== (i64)0 & r !== (i64)0) { case (true) { *out = 0; } default { *out = 1; }; }; -> true; }
+                            case (Operator.NOR) { switch (l !== (i64)0 | r !== (i64)0) { case (true) { *out = 0; } default { *out = 1; }; }; -> true; }
                             case (Operator.BITAND) { *out = l `& r; -> true; }
                             case (Operator.BITOR) { *out = l `| r; -> true; }
                             case (Operator.BITXOR) { *out = l `^| r; -> true; }
@@ -2020,6 +2025,7 @@ namespace IDEKA
                             mem = node_child(sd, 0, i);
                             si.names[idx] = mem.text;
                             si.specs[idx] = mem.ts;
+                            if ((mem.flags `& NF_PRIVATE) !== 0) { this.priv_note(name, mem.text, false, (byte*)0); };
                             idx++;
                             i++;
                         };
@@ -2203,6 +2209,7 @@ namespace IDEKA
                                     mem = node_child(od, 0, i);
                                     si.names[i] = mem.text;
                                     si.specs[i] = mem.ts;
+                                    if ((mem.flags `& NF_PRIVATE) !== 0) { this.priv_note(name, mem.text, true, mem.text2); };
                                     si.ftys[i] = this.lower(mem.ts, true, od.line);
                                     bw = obj_field_bits(si.ftys[i], @this.al_tmp);
                                     si.offs[i] = off;
@@ -2816,6 +2823,7 @@ namespace IDEKA
                 IRType* st_ty = this.mod.t_named(obj_name);
                 IRType* self_ty = this.ptr_of(st_ty);
                 byte* prev = this.cur_obj;
+                if (m.text !== (byte*)0) { if ((m.flags `& NF_PRIVATE) !== 0) { this.priv_note(obj_name, m.text, true, m.text3); }; };
                 IRType* ft;
                 IRFunc* f;
                 byte* mn, full;
@@ -3144,12 +3152,49 @@ namespace IDEKA
                 };
             };
 
+            // A `global` declared anywhere inside n (a function body, a method, a nested scope) is one
+            // program-wide variable. Declare each one up front so every function can see it,
+            // whichever order the functions come in.
+            hoist_globals(Node* n, byte* ns) -> void
+            {
+                int s, i;
+                int c;
+                Node* ch;
+                if (n == (Node*)0) { ->; };
+                if (n.kind == NodeKind.VARIABLE_DECLARATION & (n.flags `& NF_GLOBAL) !== 0 & n.text !== (byte*)0)
+                {
+                    this.declare_global(n, ns);
+                };
+                this.hoist_globals(n.a, ns);
+                this.hoist_globals(n.b, ns);
+                this.hoist_globals(n.c, ns);
+                this.hoist_globals(n.d, ns);
+                this.hoist_globals(n.e, ns);
+                while (s < 6)
+                {
+                    c = node_count(n, s);
+                    i = 0;
+                    while (i < c)
+                    {
+                        ch = node_child(n, s, i);
+                        this.hoist_globals(ch, ns);
+                        i++;
+                    };
+                    s++;
+                };
+            };
+
             decls_pass(Node* n0, byte* ns) -> void
             {
                 Node* n = this.unwrap(n0);
                 int k = n.kind;
                 int s, c, e;
                 byte* full;
+                switch (k == NodeKind.FUNCTION_DEF | k == NodeKind.OBJECT_DEF)
+                {
+                    case (true) { this.hoist_globals(n, ns); }
+                    default {};
+                };
                 switch (k == NodeKind.TYPE_FUNC_DEF)
                 {
                     case (true) {
@@ -4147,9 +4192,14 @@ namespace IDEKA
                                             switch (op == Operator.ADD) { case (true) { *ov = lv + rv; -> true; } default {}; };
                                             switch (op == Operator.SUB) { case (true) { *ov = lv - rv; -> true; } default {}; };
                                             switch (op == Operator.MUL) { case (true) { *ov = lv * rv; -> true; } default {}; };
-                                            switch (op == Operator.AND | op == Operator.BITAND) { case (true) { *ov = lv `& rv; -> true; } default {}; };
-                                            switch (op == Operator.OR | op == Operator.BITOR) { case (true) { *ov = lv `| rv; -> true; } default {}; };
-                                            switch (op == Operator.XOR | op == Operator.BITXOR) { case (true) { *ov = lv `^| rv; -> true; } default {}; };
+                                            switch (op == Operator.BITAND) { case (true) { *ov = lv `& rv; -> true; } default {}; };
+                                            switch (op == Operator.BITOR) { case (true) { *ov = lv `| rv; -> true; } default {}; };
+                                            switch (op == Operator.BITXOR) { case (true) { *ov = lv `^| rv; -> true; } default {}; };
+                                            switch (op == Operator.AND) { case (true) { switch (lv !== (i64)0 & rv !== (i64)0) { case (true) { *ov = 1; } default { *ov = 0; }; }; -> true; } default {}; };
+                                            switch (op == Operator.OR) { case (true) { switch (lv !== (i64)0 | rv !== (i64)0) { case (true) { *ov = 1; } default { *ov = 0; }; }; -> true; } default {}; };
+                                            switch (op == Operator.XOR) { case (true) { switch ((lv !== (i64)0) !== (rv !== (i64)0)) { case (true) { *ov = 1; } default { *ov = 0; }; }; -> true; } default {}; };
+                                            switch (op == Operator.NAND) { case (true) { switch (lv !== (i64)0 & rv !== (i64)0) { case (true) { *ov = 0; } default { *ov = 1; }; }; -> true; } default {}; };
+                                            switch (op == Operator.NOR) { case (true) { switch (lv !== (i64)0 | rv !== (i64)0) { case (true) { *ov = 0; } default { *ov = 1; }; }; -> true; } default {}; };
                                             switch (op == Operator.BITSHIFT_LEFT) { case (true) { *ov = lv << (int)rv; -> true; } default {}; };
                                             switch (op == Operator.BITSHIFT_RIGHT) { case (true) { *ov = lv >> (int)rv; -> true; } default {}; };
                                             -> false;
@@ -9520,7 +9570,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                 IRValue* r;
                 IRValue** pv;
                 IRBlock** pb;
-                bool is_and = n.op == Operator.AND;
+                bool is_and = n.op == Operator.AND | n.op == Operator.NAND;
                 lb = this.mod.cur_block();
                 rb = this.mod.append_block(this.fn, g"sc_rhs\0");
                 eb = this.mod.append_block(this.fn, g"sc_end\0");
@@ -9575,14 +9625,45 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                 pb[0] = lb;
                 pb[1] = re;
                 r = this.mod.phi(this.t_i1, pv, pb, 2, g"sc_result\0");
+                switch (n.op == Operator.NAND | n.op == Operator.NOR)
+                {
+                    case (true) { r = this.mod.binop(g"xor\0", r, this.mod.c_int(this.t_i1, 1), (byte*)0); }
+                    default {};
+                };
                 r.spec = this.lit_spec(DataType.UINT);
                 -> r;
+            };
+
+            // Integer power by repeated squaring. A negative exponent gives 0 (the truncated
+            // fraction), a zero exponent gives 1.
+            // Truth value of a scalar as an i1: pointers are non-null, integers are non-zero.
+            truthy(IRValue* v) -> IRValue*
+            {
+                switch (v.ty.kind == LK.PTR)
+                {
+                    case (true) { -> this.mod.icmp(g"ne\0", v, this.mod.c_null(v.ty), (byte*)0); }
+                    default {};
+                };
+                switch (v.ty.kind == LK.INT)
+                {
+                    case (true) {
+                        switch (v.ty.width !== 1)
+                        {
+                            case (true) { -> this.mod.icmp(g"ne\0", v, this.mod.c_int(v.ty, 0), (byte*)0); }
+                            default {};
+                        };
+                    }
+                    default {};
+                };
+                -> v;
             };
 
             x_binary(Node* n) -> IRValue*
             {
                 int op = n.op;
                 IRValue* lhs, rhs, r, ovp;
+                IRValue* pw_rp, pw_bp, pw_ep, pw_e, pw_v, pw_odd, pw_c;
+                IRBlock* pw_hb, pw_bb, pw_mb, pw_nb, pw_db;
                 bool uns, is_cmp, might_ptr, scat, lp, rp, li, ri, lzero, rzero, dhandled, ohandled;
                 IRType* pe;
                 int lcat, rcat, bare_cat, other_cat;
@@ -9665,18 +9746,12 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                                     case (true) { -> (IRValue*)0; }
                                     default
                                     {
-                                        switch ((op == Operator.AND | op == Operator.OR) & lhs !== (IRValue*)0)
+                                        switch ((op == Operator.AND | op == Operator.OR | op == Operator.NAND | op == Operator.NOR) & lhs !== (IRValue*)0)
                                         {
                                             case (true) {
-                                                switch (lhs.ty.kind == LK.INT)
+                                                switch (lhs.ty.kind == LK.INT | lhs.ty.kind == LK.PTR)
                                                 {
-                                                    case (true) {
-                                                        switch (lhs.ty.width == 1)
-                                                        {
-                                                            case (true) { -> this.short_circuit(n, lhs); }
-                                                            default {};
-                                                        };
-                                                    }
+                                                    case (true) { -> this.short_circuit(n, this.truthy(lhs)); }
                                                     default {};
                                                 };
                                             }
@@ -10127,8 +10202,55 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                                                                     switch (op == Operator.POWER)
                                                                     {
                                                                         case (true) {
-                                                                        this.unsup(n, g"integer power\0");
-                                                                        -> (IRValue*)0;
+                                                                        pw_rp = this.mod.alloca(lhs.ty, g"pw_r\0");
+                                                                        pw_bp = this.mod.alloca(lhs.ty, g"pw_b\0");
+                                                                        pw_ep = this.mod.alloca(lhs.ty, g"pw_e\0");
+                                                                        pw_hb = this.mod.append_block(this.fn, g"pw_head\0");
+                                                                        pw_bb = this.mod.append_block(this.fn, g"pw_body\0");
+                                                                        pw_mb = this.mod.append_block(this.fn, g"pw_mul\0");
+                                                                        pw_nb = this.mod.append_block(this.fn, g"pw_next\0");
+                                                                        pw_db = this.mod.append_block(this.fn, g"pw_done\0");
+                                                                        this.mod.store(this.mod.c_int(lhs.ty, (i64)1), pw_rp);
+                                                                        this.mod.store(lhs, pw_bp);
+                                                                        this.mod.store(rhs, pw_ep);
+                                                                        this.mod.br(pw_hb);
+                                                                        this.mod.position(this.fn, pw_hb);
+                                                                        pw_e = this.mod.load(pw_ep, g"pw_ld\0");
+                                                                        switch (uns)
+                                                                        {
+                                                                            case (true) { pw_c = this.mod.icmp(g"ugt\0", pw_e, this.mod.c_int(lhs.ty, (i64)0), (byte*)0); }
+                                                                            default { pw_c = this.mod.icmp(g"sgt\0", pw_e, this.mod.c_int(lhs.ty, (i64)0), (byte*)0); };
+                                                                        };
+                                                                        this.mod.cbr(pw_c, pw_bb, pw_db);
+                                                                        this.mod.position(this.fn, pw_bb);
+                                                                        pw_e = this.mod.load(pw_ep, g"pw_ld\0");
+                                                                        pw_odd = this.mod.icmp(g"ne\0", this.mod.binop(g"and\0", pw_e, this.mod.c_int(lhs.ty, (i64)1), (byte*)0), this.mod.c_int(lhs.ty, (i64)0), (byte*)0);
+                                                                        this.mod.cbr(pw_odd, pw_mb, pw_nb);
+                                                                        this.mod.position(this.fn, pw_mb);
+                                                                        this.mod.store(this.mod.binop(g"mul\0", this.mod.load(pw_rp, g"pw_ld\0"), this.mod.load(pw_bp, g"pw_ld\0"), (byte*)0), pw_rp);
+                                                                        this.mod.br(pw_nb);
+                                                                        this.mod.position(this.fn, pw_nb);
+                                                                        pw_v = this.mod.load(pw_bp, g"pw_ld\0");
+                                                                        this.mod.store(this.mod.binop(g"mul\0", pw_v, pw_v, (byte*)0), pw_bp);
+                                                                        pw_e = this.mod.load(pw_ep, g"pw_ld\0");
+                                                                        this.mod.store(this.mod.binop(g"lshr\0", pw_e, this.mod.c_int(lhs.ty, (i64)1), (byte*)0), pw_ep);
+                                                                        this.mod.br(pw_hb);
+                                                                        this.mod.position(this.fn, pw_db);
+                                                                        r = this.mod.load(pw_rp, g"pw_ld\0");
+                                                                        switch (!uns)
+                                                                        {
+                                                                            case (true) {
+                                                                                pw_v = this.mod.cast(g"zext\0", this.mod.icmp(g"slt\0", rhs, this.mod.c_int(lhs.ty, (i64)0), (byte*)0), lhs.ty, (byte*)0);
+                                                                                r = this.mod.binop(g"mul\0", r, this.mod.binop(g"sub\0", this.mod.c_int(lhs.ty, (i64)1), pw_v, (byte*)0), (byte*)0);
+                                                                            }
+                                                                            default {};
+                                                                        };
+                                                                        switch (uns)
+                                                                        {
+                                                                            case (true) { r.spec = this.lit_spec(DataType.UINT); }
+                                                                            default { r.spec = this.lit_spec(DataType.SINT); };
+                                                                        };
+                                                                        -> r;
                                                                     }
                                                                         default {};
                                                                     };
@@ -10256,6 +10378,15 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                                                                                 }
                                                                                     default
                                                                                     {
+                                                                                        switch (op == Operator.XOR & (lhs.ty.kind == LK.INT | lhs.ty.kind == LK.PTR) & (rhs.ty.kind == LK.INT | rhs.ty.kind == LK.PTR))
+                                                                                        {
+                                                                                            case (true) {
+                                                                                            r = this.mod.binop(g"xor\0", this.truthy(lhs), this.truthy(rhs), (byte*)0);
+                                                                                            r.spec = this.lit_spec(DataType.UINT);
+                                                                                            -> r;
+                                                                                        }
+                                                                                            default {};
+                                                                                        };
                                                                                         switch (op == Operator.AND | op == Operator.OR | op == Operator.XOR)
                                                                                         {
                                                                                             case (true) {
@@ -10331,14 +10462,14 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                                                                                                 }
                                                                                                     default
                                                                                                     {
-                                                                                                        switch (op == Operator.NOR | op == Operator.NAND | op == Operator.BITNAND | op == Operator.BITNOR | op == Operator.BITXNOR)
+                                                                                                        switch (op == Operator.NOR | op == Operator.NAND | op == Operator.BITNAND | op == Operator.BITNOR | op == Operator.BITXNOR | op == Operator.BITXNOT | op == Operator.BITXNAND)
                                                                                                         {
                                                                                                             case (true) {
                                                                                                             switch (op == Operator.NOR | op == Operator.BITNOR)
                                                                                                             {
                                                                                                                 case (true) { r = this.mod.binop(g"or\0", lhs, rhs, (byte*)0); }
                                                                                                                 default {
-                                                                                                                    switch (op == Operator.NAND | op == Operator.BITNAND)
+                                                                                                                    switch (op == Operator.NAND | op == Operator.BITNAND | op == Operator.BITXNAND)
                                                                                                                     {
                                                                                                                         case (true) { r = this.mod.binop(g"and\0", lhs, rhs, (byte*)0); }
                                                                                                                         default { r = this.mod.binop(g"xor\0", lhs, rhs, (byte*)0); };
@@ -10346,6 +10477,11 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                                                                                                                 };
                                                                                                             };
                                                                                                             r = this.mod.binop(g"xor\0", r, this.mod.c_int(r.ty, (i64)(0 - 1)), (byte*)0);
+                                                                                                            switch (op == Operator.BITXNAND)
+                                                                                                            {
+                                                                                                                case (true) { r = this.mod.binop(g"xor\0", r, rhs, (byte*)0); }
+                                                                                                                default {};
+                                                                                                            };
                                                                                                             switch (op !== Operator.NOR & op !== Operator.NAND)
                                                                                                             {
                                                                                                                 case (true) {
@@ -16099,6 +16235,23 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                         if (ini.a.kind == NodeKind.MEMBER_ACCESS | ini.a.kind == NodeKind.ARRAY_ACCESS) { -> this.vardecl_bitptr(n); };
                     };
                 };
+                switch (this.fn !== (IRFunc*)0 & (n.flags `& NF_GLOBAL) !== 0 & n.text !== (byte*)0)
+                {
+                    case (true) {
+                    // Declared up front by hoist_globals, so the name already resolves to it
+                    lv = this.find_global_var(n.text);
+                    switch (lv == (LVar*)0)
+                    {
+                        case (true) {
+                        this.unsup(n, g"global variable\0");
+                        -> (IRValue*)0;
+                    }
+                        default {};
+                    };
+                    -> lv.ptr;
+                }
+                    default {};
+                };
                 switch (this.fn == (IRFunc*)0 | (n.flags `& NF_GLOBAL) !== 0)
                 {
                     case (true) {
@@ -18985,11 +19138,176 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                 ->;
             };
 
+            // True inside a function declared with a dual return type (T ^| E)
+            in_dual() -> bool
+            {
+                -> this.fnd !== (Node*)0 & this.fnd.ts2 !== (TypeSpec*)0 & this.fret.kind == LK.STRUCT & this.fret.nitems == 3;
+            };
+
+            // return and error return inside a dual return function. The result is
+            // { success, error, flag }: a normal return fills the success slot and clears the flag,
+            // an error return fills the error slot and sets it. The unused slot is zero.
+            s_return_dual(Node* n, Node* val, bool is_err) -> void
+            {
+                IRType* want = this.fret.items[0];
+                IRType* other = this.fret.items[1];
+                IRValue* v;
+                IRValue* agg;
+                bool suppress;
+                switch (this.mod.is_terminated())
+                {
+                    case (true) { ->; }
+                    default {};
+                };
+                switch (is_err)
+                {
+                    case (true) {
+                    want = this.fret.items[1];
+                    other = this.fret.items[0];
+                }
+                    default {};
+                };
+                switch (val == (Node*)0)
+                {
+                    case (true) { v = this.mod.c_null(want); }
+                    default
+                    {
+                        switch (this.local_leaves(n, val, g"return\0"))
+                        {
+                            case (true) { ->; }
+                            default {};
+                        };
+                        suppress = want.kind == LK.STRUCT | want.kind == LK.ISTRUCT;
+                        switch (suppress)
+                        {
+                            case (true) { this.in_member = true; }
+                            default {};
+                        };
+                        switch (val.kind == NodeKind.STRUCT_LITERAL & val.text == (byte*)0 & want.kind == LK.ISTRUCT)
+                        {
+                            case (true) { v = this.x_struct_lit(val, want); }
+                            default { v = this.visit(val); };
+                        };
+                        switch (suppress)
+                        {
+                            case (true) { this.in_member = false; }
+                            default {};
+                        };
+                        switch (this.bad | v == (IRValue*)0)
+                        {
+                            case (true) { ->; }
+                            default {};
+                        };
+                        switch (v.ty.kind == LK.PTR & v.ty.elem.kind == LK.STRUCT & lt_eq(v.ty.elem, want))
+                        {
+                            case (true) { v = this.mod.load(v, g"ret_load\0"); }
+                            default {};
+                        };
+                        v = this.coerce_ret(v, want, n);
+                        switch (this.bad)
+                        {
+                            case (true) { ->; }
+                            default {};
+                        };
+                    };
+                };
+                this.run_defers();
+                switch (this.bad | this.mod.is_terminated())
+                {
+                    case (true) { ->; }
+                    default {};
+                };
+                agg = this.mod.c_null(this.fret);
+                switch (is_err)
+                {
+                    case (true) {
+                    agg = this.mod.insertvalue(agg, v, 1, g"dr_err\0");
+                    agg = this.mod.insertvalue(agg, this.mod.c_int(this.t_i1, 1), 2, g"dr_flag\0");
+                }
+                    default
+                    {
+                        agg = this.mod.insertvalue(agg, v, 0, g"dr_succ\0");
+                    };
+                };
+                this.mod.ret(agg);
+            };
+
+            // error -> value;
+            s_error_return(Node* n) -> void
+            {
+                switch (this.in_dual())
+                {
+                    case (true) { this.s_return_dual(n, n.a, true); }
+                    default
+                    {
+                        this.fail_at(n, g"error return is only valid inside a dual-return function (def f() -> T ^| E)\0");
+                        this.stop_body(n);
+                    };
+                };
+            };
+
+            // T ^| E ok, err = call();
+            s_dual_assign(Node* n) -> void
+            {
+                IRValue* cv = this.visit(n.a);
+                switch (this.bad | cv == (IRValue*)0)
+                {
+                    case (true) { ->; }
+                    default {};
+                };
+                switch (cv.ty.kind !== LK.STRUCT | cv.ty.nitems !== 3)
+                {
+                    case (true) {
+                    this.fail_at(n, g"the call in a dual assignment must call a dual-return function (def f() -> T ^| E)\0");
+                    this.stop_body(n);
+                    ->;
+                }
+                    default {};
+                };
+                this.dual_bind(n, cv, n.text, n.ts, 0);
+                this.dual_bind(n, cv, n.text2, n.ts2, 1);
+            };
+
+            // One half of a dual result becomes a local variable, unless it is named _
+            dual_bind(Node* n, IRValue* cv, byte* name, TypeSpec* ts, int idx) -> void
+            {
+                IRType* lt;
+                IRValue* ev;
+                IRValue* alloca;
+                switch (name[0] == (byte)95 & name[1] == (byte)0)
+                {
+                    case (true) { ->; }
+                    default {};
+                };
+                lt = this.lower(ts, true, n.line);
+                switch (this.nerrors > this.body_errs)
+                {
+                    case (true) { this.unsup(n, g"variable type lowering\0"); ->; }
+                    default {};
+                };
+                ev = this.mod.extractvalue(cv, idx, name);
+                ev = this.coerce_ret(ev, lt, n);
+                switch (this.bad)
+                {
+                    case (true) { ->; }
+                    default {};
+                };
+                alloca = this.mod.alloca(lt, name);
+                alloca.spec = ts;
+                this.mod.store(ev, alloca);
+                this.define_var(name, alloca, ts);
+            };
+
             s_return(Node* n) -> void
             {
                 IRValue* rv;
                 IRType* expected = this.fret;
                 bool suppress;
+                switch (this.in_dual())
+                {
+                    case (true) { -> this.s_return_dual(n, n.a, false); }
+                    default {};
+                };
                 switch (this.mod.is_terminated())
                 {
                     case (true) { ->; }
@@ -22530,6 +22848,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                                         default {};
                                     };
                                     idx = this.sidx(si, field);
+                                    if (idx >= 0) { if (!this.priv_ok(si.name, field, n)) { -> (IRValue*)0; }; };
                                     switch (idx < 0)
                                     {
                                         case (true) {
@@ -22719,6 +23038,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                                                                 default {};
                                                             };
                                                             idx = this.sidx(si, n.text);
+                                                            if (idx >= 0) { if (!this.priv_ok(si.name, n.text, n)) { -> (IRValue*)0; }; };
                                                             switch (idx < 0)
                                                             {
                                                                 case (true) {
@@ -22944,6 +23264,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                                 default {};
                             };
                             idx = this.sidx(si, n.text);
+                            if (idx >= 0) { if (!this.priv_ok(si.name, n.text, n)) { -> (IRValue*)0; }; };
                             switch (idx < 0)
                             {
                                 case (true) {
@@ -24136,6 +24457,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                                             default
                                             {
                                                 idx = this.sidx(si, t.text);
+                                                if (idx >= 0) { if (!this.priv_ok(si.name, t.text, t)) { -> (IRValue*)0; }; };
                                                 switch (idx < 0)
                                                 {
                                                     case (true) {
@@ -24538,6 +24860,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                             default
                             {
                                 k = n.kind;
+                                if (k == NodeKind.ERROR_RETURN_STATEMENT) { this.s_error_return(n); -> (IRValue*)0; };
+                                if (k == NodeKind.DUAL_ASSIGN_DECLARATION) { this.s_dual_assign(n); -> (IRValue*)0; };
                                 if (k == NodeKind.BIT_POINTER_DEREF) { -> this.x_bitptr_deref(n); };
                                 if (k == NodeKind.ARRAY_SLICE) { -> this.x_arrayslice(n); };
                                 if (k == NodeKind.ENDIAN_OF) { -> this.x_endianof(n); };
@@ -25138,12 +25462,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                 this.fn = f;
                                 this.fnd = fd;
                 this.fret = ft.elem;
-                switch (fd.ts2 !== (TypeSpec*)0)
-                {
-                    case (true) {
-                    -> this.unsup(fd, g"dual return function\0");
-                }
-                    default
                     {
                         this.rec_fn = (fd.flags `& NF_RECURSIVE) !== 0;
                         ebk = this.mod.append_block(f, g"entry\0");
@@ -25305,7 +25623,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                             };
                         };
                     };
-                };
             };
 
             skip_exit() -> void
@@ -25791,11 +26108,75 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                 -> true;
             };
 
+            // True when the name 'full' (possibly namespace mangled) is the plain object name 'plain'
+            name_is(byte* full, byte* plain) -> bool
+            {
+                int fl = 0;
+                int pl = 0;
+                int k;
+                if (cstr_eq(full, plain)) { -> true; };
+                while (full[fl] !== 0) { fl++; };
+                while (plain[pl] !== 0) { pl++; };
+                if (fl < pl + 2) { -> false; };
+                k = fl - pl;
+                if (full[k - 1] !== '_' | full[k - 2] !== '_') { -> false; };
+                -> cstr_eq(full + k, plain);
+            };
+
+            // Records a private member of an object or struct, with the frd that may also see it
+            priv_note(byte* owner, byte* member, bool is_obj, byte* frd) -> void
+            {
+                byte* key = join3(owner, g"|\0", member);
+                byte* fr = g"\0";
+                byte* tag = g"S\0";
+                if (is_obj) { tag = g"O\0"; };
+                // A friend-private member inherited into the named child stays private to that child
+                if (frd !== (byte*)0) { if (!this.name_is(owner, frd)) { fr = frd; }; };
+                nm_put(this.privs, key, (void*)join3(tag, fr, g"\0"));
+                ffree(key);
+                ->;
+            };
+
+            // Enforces private access of 'member' of the object or struct 'owner' made from inside cur_obj
+            priv_ok(byte* owner, byte* member, Node* at) -> bool
+            {
+                byte* key = join3(owner, g"|\0", member);
+                byte* v = (byte*)nm_get(this.privs, key);
+                bool ok = false;
+                ffree(key);
+                if (v == (byte*)0) { -> true; };
+                if (v[0] == 'O')
+                {
+                    if (this.cur_obj !== (byte*)0)
+                    {
+                        if (cstr_eq(this.cur_obj, owner)) { ok = true; };
+                        if (v[1] !== 0) { if (this.name_is(this.cur_obj, v + 1)) { ok = true; }; };
+                    };
+                }
+                else
+                {
+                    if (this.cur_obj !== (byte*)0) { ok = true; };
+                };
+                if (ok) { -> true; };
+                this.sc.clear();
+                if (v[0] == 'O')
+                {
+                    this.sc.put_str(f"Cannot access private member '{member}' of object '{owner}' from outside its definition [{at.line}:{at.col}]\0");
+                }
+                else
+                {
+                    this.sc.put_str(f"Cannot access private field '{member}' of struct '{owner}' from outside its definition [{at.line}:{at.col}]\0");
+                };
+                this.fail_at(at, this.sc.mem);
+                -> false;
+            };
+
             // Enforces the interface whitelists on a call of 'meth' on a 'callee' instance made from inside 'cur_obj'
             ifc_check_call(Node* n, byte* callee, byte* meth) -> bool
             {
                 NameMap* rset, cset;
                 bool allowed;
+                if (!this.priv_ok(callee, meth, n)) { -> false; };
                 switch (this.cur_obj == (byte*)0 | callee == (byte*)0)
                 {
                     case (true) { -> true; }

@@ -1,7 +1,5 @@
 # Table of Contents
 
-# Table of Contents
-
 - [IDEKA](#IDEKA)
   - [The Preprocessor](#the-preprocessor)
     - [Importing with `#import`](#importing-with-import)
@@ -33,6 +31,8 @@
     - [Heap allocation](#heap-allocation)
     - [Freeing from the heap](#freeing-from-the-heap)
     - [Storage Classes and Variable Qualifiers](#storage-classes-and-qualifiers)
+      - [`global`](#global)
+      - [`local`](#local)
       - [`noinit`](#noinit)
       - [`const`](#const)
       - [`volatile` variables](#volatile-variables)
@@ -44,15 +44,6 @@
       - [Struct recast with `from`](#struct-recast-with-from)
     - [Dictionaries](#dictionaries)
       - [Inline dict literals with `d{}`](#inline-dict-literals-with-d)
-    - [Memory Layout and Alignment Tricks](#memory-layout-and-alignment-tricks)
-      - [Bit-Field Manipulation](#bitfield-manipulation)
-      - [Advanced data manipulation techniques](#advanced-data-manipulation-techniques)
-      - [Reworking a loop](#reworking-a-loop)
-      - [Bit Slices](#bit-slices)
-      - [Taking bit slices from structs](#taking-bit-slices-from-structs)
-      - [Bit slices of bit slices](#bit-slices-of-bit-slices)
-      - [Bit Indexing](#bit-indexing)
-      - [Bit Iteration](#bitwise-iteration)
   - [Functions](#functions)
     - [Prototypes](#prototype-functions)
     - [Shorthand Functions](#shorthand-functions)
@@ -72,21 +63,34 @@
     - [`jump`](#jump)
     - [`break` and `continue`](#break-and-continue)
     - [`return` and `noreturn`](#return-and-noreturn)
+    - [Memory Layout and Alignment Tricks](#memory-layout-and-alignment-tricks)
+      - [Bit-Field Manipulation](#classic-bitfield-manipulation)
+      - [Advanced data manipulation techniques](#advanced-data-manipulation-techniques)
+      - [Reworking a loop](#reworking-a-loop)
+      - [Bit Slices](#bit-slices)
+      - [Taking bit slices from structs](#taking-bit-slices-from-structs)
+      - [Bit slices of bit slices](#bit-slices-of-bit-slices)
+      - [Bit Indexing](#bit-indexing)
+      - [Bit Iteration](#bitwise-iteration)
+      - [Bit Pointers](#bit-pointers)
+        - [Numbering](#numbering)
     - [The Ditto Operator `#"`](#the-ditto-operator)
       - [Repeating Statements With Ditto](#repeating-statements-with-ditto)
       - [Parameterized Ditto in Function Calls](#parameterized-ditto-in-function-calls)
     - [Named Expressions with `macro`](#expressionbased-macros-with-macro)
     - [Using Dual-Return Functions as an Error Return Mechanism](#error-returns)
+      - [The `error` statement](#the-error-statement)
     - [Chaining Functions](#chaining-functions)
     - [Variadic Functions](#variadic-functions)
+    - [Volatile Functions](#volatile-functions)
     - [Function Pointers](#function-pointers)
     - [Inline Functions](#inline-functions)
     - [Functions and `contract`](#functions-and-contract)
-    - [Contract `# binding`](#contract-binding)
-      - [Syntax](#contract-binding-syntax)
-      - [Examples](#contract-binding-examples)
-      - [Forward Declarations](#contract-binding-forward-declarations)
-      - [Contract `# binding` Compiler Errors](#contract-binding-compiler-errors)
+      - [Contract `# binding`](#contract-binding)
+        - [Syntax](#contract-binding-syntax)
+        - [Examples](#contract-binding-examples)
+        - [Forward Declarations](#contract-binding-forward-declarations)
+        - [Contract `# binding` Compiler Errors](#contract-binding-compiler-errors)
     - [Defining Type Functions](#defining-type-functions)
     - [Functionless Types](#functionless-types)
     - [Templates](#templates)
@@ -94,14 +98,15 @@
       - [Templates and Type Relationships](#templates-and-type-relationships)
     - [External Functions (FFI)](#external-functions-ffi)
     - [Exporting Functions with `export`](#exporting-functions-with-export)
-    - [Raw Bytecode Functions - ACE as a Feature](#raw-bytecode-functions)
   - [Namespaces](#namespaces)
     - [Namespace elimination with `!using` or `not using`](#namespace-elimination-with-using-or-not-using)
     - [Deprecation with `deprecate`](#deprecation-with-deprecate)
   - [Objects](#objects)
-      - [Required methods](#required-methods)
-      - [Deferred object cleanup with `defer`](#deferred-object-cleanup-with-defer)
-      - [Inheritance](#inheritance)
+    - [`this`](#this)
+    - [Required methods](#required-methods)
+    - [Deferred object cleanup with `defer`](#deferred-object-cleanup-with-defer)
+      - [You can also `defer` in blocks](#you-can-also-defer-in-blocks)
+    - [Inheritance](#inheritance)
     - [Traits](#traits)
     - [Interfaces](#interfaces)
       - [Attaching an interface](#attaching-an-interface)
@@ -125,6 +130,8 @@
       - [Unusual Bit Widths](#unusual-bit-widths)
     - [Function Pointers](#function-pointers-1)
     - [Callbacks](#callbacks)
+    - [Raw Bytecode Functions - ACE as a Feature](#raw-bytecode-functions)
+    - [Code Smuggling](#code-smuggling)
     - [Ownership with the tie operator `~`](#ownership-with-the-tie-operator)
     - [Control Flow Edge Cases](#control-flow-edge-cases)
       - [Nested Switches with Fallthrough](#nested-switches-with-fallthrough)
@@ -140,32 +147,34 @@
   - [Compile-Time Execution with `comptime`](#compile-time-execution-with-comptime)
   - [`emitideka` - Compile-Time Code Generation](#emitideka)
     - [Splice terminators](#splice-terminators)
-      - [`}#;` - exit emitideka, stay in comptime](#exit-emitideka-stay-in-comptime)
-      - [`#};` - close a brace inside emitideka without ending it](#close-a-brace-inside-emitideka-without-ending-it)
-      - [How to tell them apart](#how-to-tell-them-apart)
+    - [`}#;` - exit emitideka, stay in comptime](#exit-emitideka-stay-in-comptime)
+    - [`#};` - close a brace inside emitideka without ending it](#close-a-brace-inside-emitideka-without-ending-it)
+    - [How to tell them apart](#how-to-tell-them-apart)
     - [Spliced code generation example](#spliced-code-generation-example)
-    - [Execution order](#execution-order)
-  - [You can also use in-line assembly directly](#you-can-also-use-in-line-assembly-directly)
+    - [`comptime` Execution Order](#copmtime-execution-order)
+  - [You can also use in-line assembly directly](#you-can-also-use-inline-assembly-directly)
+    - [`volatile asm`](#volatile-asm)
   - [Async Functions](#async-functions)
     - [When a call launches a task](#when-a-call-launches-a-task)
-    - [When a task is joined](#when-a-task-is-joined)
+    - [When an Async Task is Joined](#when-an-async-task-is-joined)
     - [Requirements](#async-requirements)
     - [Async tags](#async-tags)
-      - [Defining a tag](#defining-a-tag)
-      - [Relation operators](#relation-operators)
-      - [Attaching a tag](#attaching-a-tag)
+      - [Defining an Async Tag](#defining-an-async-tag)
+      - [Async's Relation Operators](#asyncs-relation-operators)
+      - [Attaching an Async Tag](#attaching-an-async-tag)
       - [Footprints and checking](#footprints-and-checking)
       - [Static errors](#static-errors)
-    - [Lowering](#lowering)
+      - [Async Lowering](#async-lowering)
     - [Example](#async-example)
   - [Modules and Build Blocks](#modules-and-build-blocks)
     - [Defining a module](#defining-a-module)
-    - [Referencing a module with `from`](#referencing-a-module-with-from)
+      - [Referencing a module with `from`](#referenceing-a-module-with-from)
     - [Using modules with `#[requires]`](#using-modules-with-requires)
     - [Placement](#module-placement)
     - [Build tags](#build-tags)
+      - [`#[test]`](#build-test)
     - [Overrides and locks](#overrides-and-locks)
-    - [Programs](#programs)
+      - [Modular Programs](#modular-programs)
     - [Per-module checks](#per-module-checks)
     - [Output](#output)
     - [Command line](#command-line)
@@ -201,16 +210,33 @@
     - [Primitive Effect Sources](#primitive-effect-sources)
     - [Complete Example](#effect-complete-example)
     - [Notes](#effect-notes)
+  - [Tags with `#`](#tags)
+    - [`# naked`](#naked-functions)
+    - [`# EnumName` on a union](#tagged-union-tag)
   - [Keyword list](#keyword-list)
   - [Compiler Built-Ins](#compiler-builtins)
     - [The `compiler.` namespace](#the-compiler-namespace)
+  - [Operators](#operators)
+    - [Arithmetic operators](#operators-arithmetic)
+    - [Comparison operators](#operators-comparison)
+    - [Logical operators](#operators-logical)
+    - [Bitwise operators](#operators-bitwise)
+    - [Shift operators](#operators-shift)
+    - [Assignment operators](#operators-assignment)
+    - [Pointer operators](#operators-pointer)
+    - [Ternary and null operators](#operators-ternary-null)
+    - [Arrow operators](#operators-arrows)
+    - [Scope and member operators](#operators-scope-member)
+    - [Range and slice operators](#operators-range-slice)
+    - [String and code operators](#operators-string-code)
+    - [Type and ownership operators](#operators-type)
   - [Operator list](#operator-list)
   - [Operator Precedence and Associativity](#operator-precedence-and-associativity)
-    - [Primitive types](#primitive-types)
-    - [All types](#all-types)
-    - [Preprocesor directives](#preprocesor-directives)
+  - [Primitive types](#primitive-types)
+  - [Preprocesor directives](#preprocesor-directives)
 
 ---
+
 
 <a id="IDEKA"></a>
 # IDEKA
@@ -303,6 +329,7 @@ You still need to perform `using` statements unless the package self-uses, meani
 
 Packages and FPM are still in development and should not be used for now.
 
+<a id="def-dir-warn-and-stop"></a>
 ### `#def`, `#dir`, `#warn`, and `#stop`
 ```
 #import <standard.idk>;
@@ -323,6 +350,7 @@ Packages and FPM are still in development and should not be used for now.
 
 `#def` defines a preprocessor text substitution constant. This is not a macro, just a "dumb" replacement. It is not parameterized, meaning you cannot pass anything into it.
 
+<a id="parameterized-substitution"></a>
 ### Parameterized Substitution:
 To achieve C macro-like behavior, you can use `#psub`.  
 
@@ -345,6 +373,7 @@ def main() -> int
 };
 ```
 
+<a id="how-psub-works"></a>
 #### How `#psub` works
 
 **Defining**
@@ -719,7 +748,7 @@ print(a);                  // Testing!
 ```
 
 <a id="address-equals"></a>
-## Address-equals `@=`
+### Address-equals `@=`
 
 `@=` assigns the address of the right-hand side. `T* p @= expr;` is shorthand for `T* p = @expr;`, and `p @= expr;` is shorthand for `p = @expr;`.
 
@@ -737,6 +766,7 @@ int* px @= @x;
 
 This is **not** an identity. `px @= @x;` is equivalent to `px = @@x;`: the right-hand side `@x` is evaluated first and yields a pointer value that lives somewhere on the stack, then the address of that pointer is taken and becomes the value of `px`. `px` therefore holds the address of a pointer, not the address of `x`. IDEKA does not allow writing `@@x` directly.
 
+<a id="const-and-pointers"></a>
 ### `const` and pointers
 
 ```
@@ -877,7 +907,7 @@ int[20] events = [x for (int x= 1; x <= 20; x++) if (x % 2 == 0)];
 ```
 
 <a id="static-array-comprehension-dynamic-type"></a>
-## **Static array comprehension using a dynamic type**
+### **Static array comprehension using a dynamic type**
 ```
 #import <standard.idk>;
 
@@ -1013,6 +1043,8 @@ A declaration may start with a storage class and may carry qualifiers. Everythin
 |---|---|---|
 | `stack` | storage class | Stack allocated. This is the default, so `stack int x = 10;` is identical to `int x = 10;` |
 | `heap` | storage class | Allocated with `fmalloc(sizeof(T))`. The variable is a pointer to `T`, read it with `*x` and free it with `(void)x;`. See [Heap allocation](#heap-allocation) |
+| `global` | storage class | One variable for the whole program, wherever it is declared. See [`global`](#global) |
+| `local` | storage class | Confined to its scope. See [`local`](#local) |
 | `register` | storage class | A hint that the variable should live in a CPU register. It is a hint and is not enforced |
 | `singinit` | storage class | Initialized once, kept across calls. See [`singinit`](#singleinitialized-variables-with-singinit) |
 | `noinit` | initializer | Suppresses zero initialization |
@@ -1040,6 +1072,46 @@ def main() -> int
     println(f"{s} {*h} {r} {n} {c} {v} {a}");   // 8 9 7 4 10 2 42
 
     (void)h;                // free the heap allocation
+    -> 0;
+};
+```
+
+<a id="global"></a>
+### **`global`**
+
+`global` declares a variable at global scope regardless of where the declaration appears. A `global` declared inside a function is one variable shared by every call and every function, not a new variable per call. Unlike [`singinit`](#singleinitialized-variables-with-singinit), it is visible program-wide and not only to its own function. Like any global it starts at zero when it has no initializer.
+```
+global int counter;
+```
+
+<a id="local"></a>
+### **`local`**
+
+`local` explicitly marks a variable as local to its scope. A `local` variable cannot escape: returning it, or passing it to a function, is a compile error.
+```
+local int x = 25;
+-> x;                               // error: local variable 'x' cannot leave its scope via return
+take(x);                            // error: local variable 'x' cannot leave its scope via function call
+```
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def bump() -> int
+{
+    global int counter;         // one variable for the whole program, even though it is declared here
+    counter++;
+    -> counter;
+};
+
+def main() -> int
+{
+    local int x = 25;           // may not be returned or passed to a function
+    bump();
+    bump();
+    println(f"counter={bump()} x={x}");     // counter=3 x=25
     -> 0;
 };
 ```
@@ -1154,7 +1226,8 @@ struct BMP : Header, InfoHeader
 } : ExtraData;
 ```
 
-## C Compatible Structs
+<a id="c-compatible-structs"></a>
+### C Compatible Structs
 If you need a C-compatible struct, you can use `cstruct` which follows standard padding and alignment rules that you would expect when handling C code.
 ```
 cstruct
@@ -1164,7 +1237,8 @@ cstruct
 };
 ```
 
-## Block initialization with `{}`
+<a id="block-initialization-with"></a>
+### Block initialization with `{}`
 ```
 noopstr[3] test =
 [
@@ -1174,7 +1248,8 @@ noopstr[3] test =
 ];
 ```
 
-## Block assignment
+<a id="block-assignment"></a>
+### Block assignment
 Below is an example snippet from the standard library in `runtime\allocators.idk` around line 415. If the object[at this index] is a struct, you can do block assignment instead of writing `new_tbl[rm_hole]` 4 times.
 ```
 new_tbl[rm_hole]
@@ -1187,7 +1262,7 @@ new_tbl[rm_hole]
 ```
 
 <a id="struct-recast-with-from"></a>
-## **Struct recast with `from`**
+### **Struct recast with `from`**
 `from` reinterprets an existing value's bytes as a struct, without copying. It's the
 struct-typed counterpart to casting a byte array into an integer - useful for parsing a buffer
 into a structured view in place rather than building the struct field by field.
@@ -1401,7 +1476,7 @@ user-defined overload for a built-in symbol would be far more surprising than ju
 default thing.
 
 <a id="shorthand-functions"></a>
-## **Shorthand Functions**
+### **Shorthand Functions**
 
 First, it is good to know that the return arrow itself `->` can take the place of the `return` keyword.
 Example:
@@ -2404,7 +2479,7 @@ Output:
 This iterates through the bits of `i`, where `x` equals the bit at **i[`current_iteration]**.
 
 <a id="bit-pointers"></a>
-## Bit Pointers  
+### Bit Pointers  
 A bit pointer holds the address of a single bit. It is the addressable counterpart to bit indexing: **val[\`n]** reads bit n as a value, while **@val[`n]** produces a pointer to that bit that can be stored, passed, and written through later. The pointee type names the storage the bit lives in, not the width of the read or write - a bit pointer always addresses exactly one bit.
 
 ```
@@ -2413,6 +2488,7 @@ iden = @val[`n];  // take the address of bit n of val
 `*iden;           // read the bit
 `*iden = val[`n]; // write a bit value through the pointer
 ```
+<a id="numbering"></a>
 #### Numbering:
 Bit pointers use the same numbering as bit indexing and bit slicing: bit 0 is the leftmost bit of the value, and numbering increases moving right. Because all reads are left-to-right, bit n means the same thing regardless of the width of the value it lives in - `0x0500` and `0x0005` both number their bits from their leftmost bit, and bit 3 is the fourth bit from the left in either case. This is a read-order convention, not a byte-order one; a single byte has no endianness.
 
@@ -2485,6 +2561,7 @@ Each `#"` produces an independent evaluation of the repeated expression - it is 
 
 `#"` must be followed immediately by `,` or `;` in variable declarations. It is not valid as part of a larger expression (for now).
 
+<a id="repeating-statements-with-ditto"></a>
 ### **Repeating Statements With Ditto**  
 Using `#"` on its own line will repeat the statement previous to it.  
 Here's a simple example that should be straightforward enough to understand in all applications. Try not to invent edge cases, they don't exist. If the parser would error, it's not an edge case, it's an error.
@@ -2508,6 +2585,7 @@ Hello!
 
 ---
 
+<a id="parameterized-ditto-in-function-calls"></a>
 ### **Parameterized Ditto in Function Calls**
 
 `#"` may also appear as a function call argument, where it repeats the argument at the same position from the immediately preceding statement, provided that statement was a call to the same function with the same arity.
@@ -2650,6 +2728,7 @@ def main() -> int
 };
 ```
 
+<a id="the-error-statement"></a>
 ### The `error` statement
 
 `L ^| R` as a return type means the function returns either an `L` or an `R`, never both. By convention `L` is the normal result and `R` is the error.
@@ -2870,14 +2949,15 @@ The contracts disappear from the compilation unit after transformation.
 ---
 
 <a id="contract-binding"></a>
-## Contract `# binding`
+### Contract `# binding`
 
 A contract may declare a **binding** that the compiler enforces at every function that attaches it.
 The binding specifies which other contracts must (or must not) appear as pre- or post-contracts on
 the same function, and in what order. This lets a contract author express relationships between
 contracts and catch misuse at compile time rather than at runtime.
 
-### Syntax
+<a id="contract-binding-syntax"></a>
+#### Syntax
 
 ```
 contract Name(params)
@@ -2912,7 +2992,8 @@ attaches `Name`:
 
 The pre and post sides are separated by `:`.
 
-### Examples
+<a id="contract-binding-examples"></a>
+#### Examples
 
 **Require the contract itself to be a pre-contract only (never post):**
 ```
@@ -2978,7 +3059,8 @@ def pipeline() -> void : Stage1 { work(); } : Stage2 : Stage3;
 def pipeline2() -> void : Stage1 { work(); } : Stage3 : Stage2;
 ```
 
-### Forward declarations
+<a id="contract-binding-forward-declarations"></a>
+#### Forward declarations
 
 Contracts may be forward-declared before their body is defined, including in comma-separated lists:
 
@@ -2988,7 +3070,8 @@ contract A, B(x, y), C;
 
 A binding may only be placed on the definition, not the forward declaration.
 
-### Compiler errors
+<a id="contract-binding-compiler-errors"></a>
+#### Compiler errors
 
 When a function violates a binding, the compiler emits an error at the function definition naming
 the contract whose binding was violated, which side (`pre` or `post`) was violated, and what was
@@ -3668,7 +3751,7 @@ def main() -> int
 It is syntactic sugar for `SomeObj sobj(5);`
 
 <a id="deferred-object-cleanup-with-defer"></a>
-## Deferred object cleanup with `defer`:
+### Deferred object cleanup with `defer`:
 Deferred statements execute in LIFO order.  
 Deferred calls execute after post-contract code, immediately before the function returns.
 ```
@@ -3701,7 +3784,8 @@ def main() -> int
 };
 ```
 
-### You can also `defer` in blocks:
+<a id="you-can-also-defer-in-blocks"></a>
+#### You can also `defer` in blocks:
 ```
 #import <standard.idk>;
 
@@ -3725,7 +3809,8 @@ Test2!
 Test1!
 ```
 
-## **Inheritance**  
+<a id="inheritance"></a>
+### **Inheritance**  
 Object inheritance follows simple rules which eliminate the diamond problem. It will not permit the diamond problem to exist.  
 
 Inheritance syntax is: `object B : A`, which means B inherits from A.
@@ -3789,7 +3874,7 @@ object C : B
 ---
 
 <a id="traits"></a>
-## Traits
+### Traits
 Traits are contracts imposed on objects dictating they __must__ implement the defined prototypes.
 ```
 trait Drawable
@@ -3832,7 +3917,7 @@ GeomT1 object Square
 ```
 
 <a id="interfaces"></a>
-## **Interfaces**
+### **Interfaces**
 An interface is a compile-time rule set describing which methods two objects may use on each other. Interfaces generate no code: they exist only to make the compiler reject calls that the interface does not sanction.
 
 An interface has a name and a list of **roles**. Each role is bound to a trait, and a role stands for "any object that implements that trait". Inside the body, **protocol blocks** list the methods allowed between two roles.
@@ -3861,7 +3946,8 @@ interface Name(RoleA: TraitA, RoleB: TraitB)
 - Each protocol block lists method prototypes in the form `name(Type param, ...) -> ReturnType`, separated by commas, and ends with `;`.
 - A protocol block names two roles. The first is the caller (or provider) side and the second the callee (or consumer) side, as described below.
 
-### Attaching an interface
+<a id="attaching-an-interface"></a>
+#### Attaching an interface
 
 An interface takes effect when it is attached to an object, after the closing brace of the object definition:
 
@@ -3880,7 +3966,8 @@ When an interface is attached, the compiler:
 
 Failing any of these is a compile error. An interface may be attached to either or both participants; one attachment registers the rules for the pair.
 
-### Protocol relationship operators
+<a id="protocol-relationship-operators"></a>
+#### Protocol relationship operators
 
 | Syntax | Meaning |
 |---|---|
@@ -3892,7 +3979,8 @@ All three may coexist for the same pair of roles. Each is enforced independently
 
 For every pair of objects that a protocol block governs, the listed methods form a whitelist. Once a pair is governed, **any method not on the list is rejected**, even if it is public. A pair with no protocol block of a given kind is unrestricted in that direction.
 
-### `A : B` - call permission
+<a id="a-b-call-permission"></a>
+#### `A : B` - call permission
 
 Restricts which methods of `B` may be called from inside `A`'s method bodies.
 
@@ -3911,7 +3999,8 @@ Interface violation: Sender is not permitted to call flush from Receiver
 
 This check applies to calls made inside object method bodies. Calls made from free functions such as `main` are not covered by `A : B`.
 
-### `B(A)` - pass-into permission
+<a id="ba-pass-into-permission"></a>
+#### `B(A)` - pass-into permission
 
 Controls what may be fed into `B`. When a call to a `B` method has an argument that is itself a method call on an `A` instance, the `A` method must be listed in the `B(A)` block.
 
@@ -3931,7 +4020,8 @@ sink.write(src.peek());
 
 The check looks at arguments that are direct method calls on a named variable (`src.read()`). A value first stored in a variable and then passed is tracked as well.
 
-### `A -> B` - return-to permission
+<a id="a-b-return-to-permission"></a>
+#### `A -> B` - return-to permission
 
 Controls which `A` methods may be called from inside `B`'s method bodies.
 
@@ -3952,11 +4042,13 @@ object Logger
 // Interface violation: 'Meter.reset' is not permitted to be called from inside 'Logger'
 ```
 
-### Precedence
+<a id="protocol-precedence"></a>
+#### Precedence
 
 Inside a method body, `A -> B` is checked before `B : A`. If a call is explicitly allowed by an `A -> B` list, the `B : A` list is not consulted for that call. This lets one interface permit a call in one direction while restricting the reverse direction.
 
-### Full example
+<a id="protocol-full-example"></a>
+#### Full example
 
 ```
 trait Queryable   { def query(byte* sql) -> byte*; };
@@ -4023,7 +4115,8 @@ def main() -> int
 
 Here `Client` is bound to role `A` (it must implement `Connectable`) and `Store` to role `B` (it must implement `Queryable`). Attaching `Database(this, Store)` to `Client` also checks `Store` against `Queryable`.
 
-### Attachment rules
+<a id="attachment-rules"></a>
+#### Attachment rules
 
 - An interface may be attached to either or both participants. A single attachment is sufficient to register all protocol rules for the pair.
 - Argument order must match the interface parameter declaration: `Database(Client, this)` binds the first role to `Client` and the second to `this`.
@@ -4034,7 +4127,7 @@ Here `Client` is bound to role `A` (it must implement `Connectable`) and `Store`
 
 
 <a id="publicprivate-with-objects"></a>
-## **Public/Private with Objects**  
+### **Public/Private with Objects**  
 Public and private are used for scope access control for objects.  
 Object members are public by default.
 
@@ -4137,7 +4230,8 @@ main() -> int
 };
 ```
 
-### Pointers to objects, and structs
+<a id="pointers-to-objects-and-structs"></a>
+#### Pointers to objects, and structs
 
 ```
 object    myObj {};                 // Definition
@@ -4389,7 +4483,7 @@ that dispatches to that specific overload, whether the call arrived through the
 rewritten-call-site path (new symbols) or the type-matched-dispatch path (built-in overloads).
 
 <a id="variadic-operators"></a>
-## **Variadic Operators**
+### **Variadic Operators**
 A variadic operator is one symbol used in a chain of operands. Every use of the symbol and every operand is recorded, and the same operator function receives four values describing the chain:
 
 operator count: how many times the symbol appears in the chain.
@@ -4440,7 +4534,7 @@ Is ## trailing: true
 ```
 
 <a id="contracts-on-operators"></a>
-## Contracts on operators:
+### Contracts on operators:
 ```
 #import <standard.idk>;
 
@@ -4469,7 +4563,7 @@ Result at runtime:
 `a must be nonzero`
 
 <a id="templating-operators"></a>
-## Templating operators:
+### Templating operators:
 ```
 operator<T, K>(T t, K k)[+] -> int
 {
@@ -4478,7 +4572,7 @@ operator<T, K>(T t, K k)[+] -> int
 ```
 
 <a id="combining-templates-contracts-and-operators"></a>
-## Combining templates, contracts, and operators:
+### Combining templates, contracts, and operators:
 ```
 #import <standard.idk>;
 
@@ -4567,7 +4661,7 @@ You may take arbitrary width slices as well, stored in your arbitrarily sized ty
 
 ---
 
-<a id="function-pointers"></a>
+<a id="function-pointers-1"></a>
 ## **Function Pointers**
 ```
 #import <standard.idk>;
@@ -5150,8 +5244,6 @@ Hello from comptime! 17
 You may use any keyword inside `comptime` blocks except for `comptime` itself.  
 Yes, you may write an infinite loop at compile time.  
 
----
-
 <a id="emitideka"></a>
 # `emitideka` - Compile-Time Code Generation
 
@@ -5178,20 +5270,22 @@ def main() -> int
 
 `~$f"..."` and `~$i"..."` expand comptime variables into identifiers or expressions inside an `emitideka` block.
 
----
-
-## Splice terminators
+<a id="splice-terminators"></a>
+### Splice Terminators
 
 By default the closing `};` of an `emitideka` block ends emission and returns control to the surrounding `comptime` context. Two special terminators allow you to interleave comptime logic with emitted code - splicing a single logical construct across multiple `emitideka` calls:
 
+<a id="exit-emitideka-stay-in-comptime"></a>
 ### `}#;` - exit emitideka, stay in comptime
 
 `}#;` terminates the current `emitideka` block and returns to the surrounding `comptime` context, leaving the emitted construct open. This lets you run arbitrary comptime code (loops, conditionals, I/O) between emitted chunks.
 
+<a id="close-a-brace-inside-emitideka-without-ending-it"></a>
 ### `#};` - close a brace inside emitideka without ending it
 
 `#};` emits a closing brace into the generated IDEKA source without being interpreted as the closing brace of the `emitideka` block itself. Use this to close `switch`, `if`, function bodies, or any other braced construct inside emitted code when the bare `}` would prematurely end the `emitideka`.
 
+<a id="how-to-tell-them-apart"></a>
 ### How to tell them apart
 
 Both terminators are the same two characters in a different order. The position of the `#` says which brace it belongs to:
@@ -5203,9 +5297,8 @@ Both terminators are the same two characters in a different order. The position 
 
 Braces opened in one `emitideka` fragment are closed by `#};` in a later fragment, so the spliced construct is balanced across the whole splice even though no single fragment is balanced on its own.
 
----
-
-## Spliced code generation example
+<a id="spliced-code-generation-example"></a>
+### Spliced code generation example
 
 The following generates a `dispatch` function whose `switch` body is built case-by-case in a comptime loop:
 
@@ -5252,9 +5345,8 @@ comptime
 
 Pass 4 collects all of the emitted fragments in order and finalizes `dispatch` as a single coherent function. The comptime loop runs during Pass 3 and is never present in the output binary.
 
----
-
-## Execution order
+<a id="copmtime-execution-order"></a>
+### `comptime` Execution Order
 
 | Pass | What happens |
 |---|---|
@@ -5360,7 +5452,8 @@ Example of `async` used with a calling convention:
 async vectorcall some_simd_func(...) -> SIMDResult*;
 ```
 
-## When a call launches a task
+<a id="when-a-call-launches-a-task"></a>
+### When a Call Launches a Task
 
 A call to an async function launches a task only in one of these positions:
 
@@ -5378,7 +5471,8 @@ i64 s = sum_range(@t[0], 0, 512);         // launches a task
 print(sum_range(@t[0], 0, 512));          // synchronous: the call is an argument
 ```
 
-## When a task is joined
+<a id="when-an-async-task-is-joined"></a>
+### When an Async Task is Joined
 
 A task is joined at the earliest of:
 
@@ -5387,7 +5481,8 @@ A task is joined at the earliest of:
 
 Joins at block end are emitted through `defer`, so they run in reverse order of launch (free first, then join). A task that returns `void` has no result variable and is joined at block end.
 
-## Requirements
+<a id="async-requirements"></a>
+### Async Requirements
 
 Async lowering uses the threading library and the heap runtime, so the program must import it:
 
@@ -5397,11 +5492,13 @@ Async lowering uses the threading library and the heap runtime, so the program m
 
 Without it the compiler reports: `[ASYNC] error: async lowering needs the threading library; add #import <threading.idk>;`
 
-## Async tags
+<a id="async-tags"></a>
+## Async Tags
 
 By default the compiler infers what each async function reads and writes and orders conflicting tasks sequentially. A **tag** states relations between calls so that independent work can overlap.
 
-### Defining a tag
+<a id="defining-an-async-tag"></a>
+### Defining an Async Tag
 
 ```
 async Tag(a, b)
@@ -5413,7 +5510,8 @@ async Tag(a, b)
 
 A tag has a name, a list of formal parameters, and a body of relation statements. Each statement is `lhs OP rhs` where `lhs` and `rhs` are formal parameters.
 
-### Relation operators
+<a id="asyncs-relation-operators"></a>
+### Async's Relation Operators
 
 | Operator | Meaning | Kind |
 |----------|---------|------|
@@ -5426,7 +5524,8 @@ A tag has a name, a list of formal parameters, and a body of relation statements
 
 A relation between a parameter and itself (`a # a`) applies between two calls of the same function.
 
-### Attaching a tag
+<a id="attaching-an-async-tag"></a>
+### Attaching an Async Tag
 
 A tag is attached after the function body with `#<Tag>(targets)`:
 
@@ -5448,6 +5547,7 @@ The targets bind positionally to the tag's formal parameters. A target is one of
 
 Several clauses may be attached to one function: `} #<A>(this) #<B>(this, other);`
 
+<a id="footprints-and-checking"></a>
 ### Footprints and checking
 
 For each async function the compiler computes a footprint: a set of `(param, const)` terms over half-open ranges with read, write or free modes. Reads never conflict with reads. Operations from `standard::atomic` count as atomic accesses.
@@ -5457,6 +5557,7 @@ For each async function the compiler computes a footprint: a set of `(param, con
 | A `#` or `~` claim is contradicted by the code | `async_contradiction`, always fatal, printed even in warn mode |
 | Two calls conflict and no relation covers them | `async_conflict`: downgraded to sequential execution in warn mode, an error under `--borrowcheck` |
 
+<a id="static-errors"></a>
 ### Static errors
 
 - A tag attached to a function that is not `async`.
@@ -5465,10 +5566,12 @@ For each async function the compiler computes a footprint: a set of `(param, con
 - A target that is unknown or not async.
 - A target type list that matches no overload.
 
-## Lowering
+<a id="async-lowering"></a>
+### Async Lowering
 
 For each launched call the compiler generates a frame struct `__af_N` holding the arguments and result, a trampoline `__af_N_run`, and a `thread_create` call. Each `!` group gets a global `Mutex __am_i`. The threading and heap runtime functions are added as DCE roots.
 
+<a id="async-example"></a>
 ## Example
 
 ```
@@ -5498,6 +5601,7 @@ A module is a named unit of a program with its own build settings. Modules let o
 
 A module is either **defined** in place or **referenced** from a source file.
 
+<a id="defining-a-module"></a>
 ## Defining a module
 
 ```
@@ -5518,7 +5622,8 @@ module Name
 - The `# build { ... };` block follows the body. Entries are comma-separated `#[tag] = value`.
 - `module Name;` with no body and no `from` is an error.
 
-## Referencing a module with `from`
+<a id="referenceing-a-module-with-from"></a>
+### Referencing a module with `from`
 
 ```
 module TargetName from "target_source.idk";   // module from a file
@@ -5531,7 +5636,8 @@ A missing file or an include cycle is an error.
 
 A referenced module is not part of a build until a module lists it in `#[requires]`.
 
-## Using modules with `#[requires]`
+<a id="using-modules-with-requires"></a>
+### Using modules with `#[requires]`
 
 `#[requires] = {M1, M2, M3, ...}` lists the modules a module uses. Each name must be a module defined in the same file or declared with `module ... from`.
 
@@ -5549,12 +5655,23 @@ module App
 };
 ```
 
+<a id="module-placement"></a>
 ## Placement
 
 - `module` is contextual: it is a module only in the form `module IDENT { ...`, `module IDENT from ...;` or `module IDENT;` at top level.
 - Modules are top-level only. It is an error inside a function, a namespace or another module.
 
+<a id="build-tags"></a>
 ## Build tags
+
+A tag is written `#[name] = value`. The value forms are:
+
+| Form | Used by |
+|---|---|
+| `name` | `entrypoint`, `name`, `target`: a single name |
+| `true` / `false` | `debug`, `borrow_check`, `effect_check`, `dce` |
+| `{A, B, ...}` | `requires`, `using`, `platform`: a list |
+| `{ #[subtag], ... }` | `test`: a block of test subtags |
 
 | Tag | Default | Values |
 |-----|---------|--------|
@@ -5568,10 +5685,51 @@ module App
 | `requires` | `{}` | List of module names this module uses |
 | `using` | `{}` | List of namespaces, acts as a global `using` |
 | `platform` | `{}` (any) | List such as `{Windows, Linux, Darwin}`, case-insensitive |
+| `test` | none | Block of test subtags, see [`#[test]`](#build-test) |
 
-An unknown tag is an error.
+An unknown tag is an error. Every tag except the `test` subtags needs a value, so a bare `#[borrow_check]` is a parse error.
 
-## Overrides and locks
+```
+#import <standard.idk>;
+using standard::io::console;
+
+module Main
+{
+    def main() -> int
+    {
+        println("hi\0");
+        -> 0;
+    };
+}
+# build
+{
+    #[name] = hello,
+    #[borrow_check] = true,
+    #[dce] = false,
+    #[platform] = {Linux, Windows},
+    #[using] = {standard::io::console}
+};
+```
+
+<a id="build-test"></a>
+### `#[test]`
+
+`#[test] = { ... }` holds subtags that describe what a build is expected to do, so the compiler's own test programs can check failures. The only subtag is `#[expect_build_fail]`. A bare subtag means `true`, and `= false` is also accepted.
+
+With `#[expect_build_fail]` the build is expected to fail. A failed build is reported as `Failed as expected` and exits with code 0. A build that succeeds is reported as an error and exits with code 1. An unknown subtag is an error.
+```
+# build
+{
+    #[borrow_check] = true,
+    #[test] =
+    {
+        #[expect_build_fail]
+    }
+};
+```
+
+<a id="overrides-and-locks"></a>
+### Overrides and locks
 
 A module can set tags on other modules:
 
@@ -5585,7 +5743,8 @@ Overrides are applied breadth-first from the entry module, so the override close
 
 The command line flags `--borrowcheck` and `--effects` force the checks on for every module, including locked ones.
 
-## Programs
+<a id="modular-programs"></a>
+### Modular Programs
 
 A module in the root file is a program if it defines `main` or sets `#[entrypoint] = this`. A file with several programs builds each one separately (one subprocess per program, equivalent to `--module NAME`). Only the entry module of a build keeps its `main`. If no program is found, the compiler reports an error. If `platform` does not include the current platform, the build reports a platform mismatch.
 
@@ -5593,7 +5752,8 @@ Modules in the same file see each other without `from`. A sibling that is not re
 
 Flatten order is dependencies first, then siblings, then the entry module last.
 
-## Per-module checks
+<a id="per-module-checks"></a>
+### Per-module checks
 
 The borrow checker, the effects checker and dead code elimination are applied per module. Violations are attributed to the function that owns them and filtered to the modules with the check enabled. Violations with an unknown owner are kept. Each live checked module prints one line:
 
@@ -5601,6 +5761,7 @@ The borrow checker, the effects checker and dead code elimination are applied pe
 [INFO] [FBC] ► Borrow checking Name
 ```
 
+<a id="output"></a>
 ## Output
 
 ```
@@ -5610,6 +5771,7 @@ build/<name>/<Platform>/Debug/<name>[.exe]
 
 When a file builds several programs the last line is `Compilation successful: build/{A, B} (executable)`.
 
+<a id="command-line"></a>
 ## Command line
 
 | Flag | Meaning |
@@ -5618,6 +5780,7 @@ When a file builds several programs the last line is `Compilation successful: bu
 | `--borrowcheck` | Force the borrow checker on for every module |
 | `--effects` | Force the effects checker on for every module |
 
+<a id="module-errors"></a>
 ## Errors
 
 | Error | Cause |
@@ -5634,7 +5797,7 @@ When a file builds several programs the last line is `Compilation successful: bu
 
 ---
 
-<a id="IDEKA-effect-system">
+<a id="IDEKA-effect-system"></a>
 # The Effect System - Algebraic Effect Tracking
 
 See [IDEKA Effect System](https://github.com/kvthweatt/IDEKALang/blob/main/docs/effects_system.md) for a more thorough explanation of effects.
@@ -5644,6 +5807,7 @@ The compiler tracks these properties statically, enforces constraints across cal
 
 ---
 
+<a id="effect-overview"></a>
 ## Overview
 
 An effect is a label. An effect is a set of relationships between other effects.  
@@ -5663,8 +5827,10 @@ The compiler computes this through fixed-point propagation over the full call gr
 
 ---
 
+<a id="effect-syntax"></a>
 ## Syntax
 
+<a id="effect-declaration"></a>
 ### Effect declaration
 
 ```
@@ -5682,6 +5848,7 @@ effect RealTime    { !Alloc & !IO & !Throw };
 effect NetworkIO   { *IO.Socket & [Mem.Write | Mem.Read] };
 ```
 
+<a id="origin-annotation"></a>
 ### Origin annotation
 
 ```
@@ -5690,7 +5857,7 @@ def foo() -> void { ... };
 ```
 
 Declares that `foo` introduces the effects described by `expr`. The annotation goes
-on the prototype. Definitions inherit it -- you do not repeat the tag on the
+on the prototype. Definitions inherit it -- you do not need to repeat the tag on the
 definition site.
 
 Tags may be chained in any order after contracts:
@@ -5711,6 +5878,7 @@ def foo() -> void
 
 ---
 
+<a id="effect-compiler-flags"></a>
 ## Compiler Flags
 
 | Flag | Behavior |
@@ -5721,10 +5889,12 @@ def foo() -> void
 
 ---
 
+<a id="effect-operator-set"></a>
 ## Operator Set
 
 All operators are only valid inside `effect {}` and `# attenuate {}` blocks.
 
+<a id="effect-unary-operators"></a>
 ### Unary operators
 
 | Operator | Meaning |
@@ -5740,6 +5910,7 @@ All operators are only valid inside `effect {}` and `# attenuate {}` blocks.
 | `...X` | Propagates indefinitely (this is the default behavior) |
 | `<*X` | Propagates to the caller only, not further up the chain |
 
+<a id="effect-binary-operators"></a>
 ### Binary operators
 
 | Operator | Meaning |
@@ -5752,12 +5923,14 @@ All operators are only valid inside `effect {}` and `# attenuate {}` blocks.
 | `X <-> Y` | Mutual implication -- both present or neither |
 | `X <-> !Y` | If X present then Y must be absent, and vice versa |
 
+<a id="effect-grouping"></a>
 ### Grouping
 
 Parentheses `()` and brackets `[]` both group subexpressions and are interchangeable.
 
 ---
 
+<a id="propagation-rules"></a>
 ## Propagation Rules
 
 1. Effects propagate implicitly up the call chain through fixed-point analysis.
@@ -5792,11 +5965,13 @@ Parentheses `()` and brackets `[]` both group subexpressions and are interchange
 
 ---
 
+<a id="conflict-detection"></a>
 ## Conflict Detection
 
 When a function's transitive effect set violates a constraint declared by a
 user-defined effect it references, the compiler reports a conflict.
 
+<a id="conflict-exclusive-or"></a>
 ### Exclusive or (`^|`)
 
 `X ^| Y` means exactly one of X or Y may be present in the function's transitive
@@ -5821,6 +5996,7 @@ def good() -> void
 };
 ```
 
+<a id="conflict-mutual-implication"></a>
 ### Mutual implication (`<->`)
 
 `X <-> Y` means both or neither must be present. `X <-> !Y` means if X is present
@@ -5847,6 +6023,7 @@ def good() -> void
 
 ---
 
+<a id="pure-enforcement"></a>
 ## Pure Enforcement
 
 `Pure` is a special anchor effect. A function declaring `Pure` must not
@@ -5855,26 +6032,26 @@ verifies this against the full transitive call graph.
 
 ```
 // OK: only calls other Pure functions.
-def add(int a, int b) -> int # effect {Pure};
-def add(int a, int b) -> int { -> a + b; };
+def add(int a, int b) -> int { -> a + b; } # effect {Pure};
 
 // Violation: calls heap allocator, which introduces Alloc.Heap.
-def bad() -> int # effect {Pure};
 def bad() -> int
 {
     void* p = allocate_something();
     -> 0;
-};
+} # effect {Pure};
 ```
 
 ---
 
+<a id="built-in-effects"></a>
 ## Built-in Effects
 
 Built-in effects are defined by the compiler and cannot be redefined or made
 self-referential. They are namespaced with `.` -- capital letter distinguishes
 effect namespaces from code namespaces (`IO.Socket` vs `standard::io::socket`).
 
+<a id="io-family"></a>
 ### IO family
 
 | Effect | Description |
@@ -5889,6 +6066,7 @@ effect namespaces from code namespaces (`IO.Socket` vs `standard::io::socket`).
 | `IO.USB` | USB device IO |
 | `IO.GPU` | GPU command submission |
 
+<a id="alloc-family"></a>
 ### Alloc family
 
 | Effect | Description |
@@ -5900,6 +6078,7 @@ effect namespaces from code namespaces (`IO.Socket` vs `standard::io::socket`).
 | `Alloc.Virtual` | VirtualAlloc / mmap -- page-level |
 | `Alloc.Shared` | Shared memory allocation |
 
+<a id="unsafe-family"></a>
 ### Unsafe family
 
 All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
@@ -5913,6 +6092,7 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Unsafe.FFI` | Calling foreign functions |
 | `Unsafe.Uninit` | Reading uninitialized memory |
 
+<a id="mem-family"></a>
 ### Mem family
 
 | Effect | Description |
@@ -5931,6 +6111,7 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Mem.Exec.JIT` | JIT-compiled execution |
 | `Mem.Exec.Shellcode` | Raw shellcode execution |
 
+<a id="sync-family"></a>
 ### Sync family
 
 | Effect | Description |
@@ -5941,6 +6122,7 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Sync.Signal` | Signals or events |
 | `Sync.Wait` | Blocking wait |
 
+<a id="crypto-family"></a>
 ### Crypto family
 
 | Effect | Description |
@@ -5952,6 +6134,7 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Crypto.Random` | Random number generation |
 | `Crypto.Key` | Key generation or management |
 
+<a id="process-family"></a>
 ### Process family
 
 | Effect | Description |
@@ -5963,6 +6146,7 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Process.Suspend` | Suspending or resuming threads |
 | `Process.Token` | Token or privilege manipulation |
 
+<a id="hook-family"></a>
 ### Hook family
 
 | Effect | Description |
@@ -5974,6 +6158,7 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Hook.Vtable` | Vtable hook |
 | `Hook.Exception` | Exception handler hook |
 
+<a id="privilege-family"></a>
 ### Privilege family
 
 | Effect | Description |
@@ -5983,6 +6168,7 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Privilege.Drop` | Privilege dropping |
 | `Privilege.Check` | Privilege checking |
 
+<a id="time-family"></a>
 ### Time family
 
 | Effect | Description |
@@ -5992,6 +6178,7 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Time.Sleep` | Thread sleep or delay |
 | `Time.Timer` | Timer creation or management |
 
+<a id="anchor-effects"></a>
 ### Anchor effects
 
 | Effect | Description |
@@ -6001,6 +6188,7 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 
 ---
 
+<a id="built-in-implication-rules"></a>
 ## Built-in Implication Rules
 
 Some effects automatically imply others when introduced. These implications are
@@ -6017,6 +6205,7 @@ applied transitively by the compiler without requiring explicit annotation.
 
 ---
 
+<a id="primitive-effect-sources"></a>
 ## Primitive Effect Sources
 
 Certain language constructs introduce effects implicitly without requiring
@@ -6033,6 +6222,7 @@ annotation. The compiler seeds these into the call graph automatically.
 
 ---
 
+<a id="effect-complete-example"></a>
 ## Complete Example
 
 ```
@@ -6077,6 +6267,7 @@ def install_shadow_stack(void* target) -> void
 
 ---
 
+<a id="effect-notes"></a>
 ## Notes
 
 Effect annotations on prototypes are inherited by definitions. You do not repeat
@@ -6115,7 +6306,7 @@ A `#` that follows a declaration, instead of starting a line, is a tag. Tags att
 
 Function tags chain, and a single `;` ends them:
 ```
-def stub() -> void { volatile asm { ret } : : : ; } # naked;
+def stub() -> void { volatile asm { ret }; } # naked;
 def old() -> void { ... } # naked # deprecate;
 ```
 
@@ -6138,12 +6329,12 @@ using standard::io::console;
 
 def stub() -> void
 {
-    volatile asm { ret } : : : ;
+    volatile asm { ret };
 } # naked;                                   // no prologue or epilogue is emitted
 
 def noisy() -> void
 {
-    println("noisy\0");
+    println("noisy");
 } # naked # deprecate;                       // tags chain, one ; ends them
 
 enum Colors { RED, GREEN, BLUE };
@@ -6162,9 +6353,9 @@ def main() -> int
 
     switch (ux.#)                            // read the active tag
     {
-        case (Colors.RED)   { println("red active\0"); }
-        case (Colors.GREEN) { println("green active\0"); }
-        case (Colors.BLUE)  { println("blue active\0"); }
+        case (Colors.RED)   { println("red active"); }
+        case (Colors.GREEN) { println("green active"); }
+        case (Colors.BLUE)  { println("blue active"); }
     };
     -> 0;
 };
@@ -6194,6 +6385,7 @@ volatile, while, xor
 - `endianof()`  
 
 
+<a id="the-compiler-namespace"></a>
 ## The `compiler.` namespace:
 - `compiler.io.console.print(byte*)`  
 - `compiler.io.console.input()->byte*`  
@@ -6211,6 +6403,298 @@ volatile, while, xor
 - `compiler.fvm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
 - `compiler.fvm.dump(path)`
 
+
+<a id="operators"></a>
+# Operators
+
+This section lists every operator in the base operator set. The effect operators (see [The Effect System](#IDEKA-effect-system)), the template constraint operators (see [Template Constraints](#template-constraints)), and the async operators (see [Async Functions](#async-functions)) are documented in their own sections and are not repeated here. The token spellings are collected in the [Operator list](#operator-list), and binding strength is in [Operator Precedence and Associativity](#operator-precedence-and-associativity).
+
+Bitwise operators are written with a leading backtick so they never collide with the logical operators of the same shape: `&` is logical and `` `& `` is bitwise. A comparison result is a `bool`.
+
+<a id="operators-arithmetic"></a>
+## Arithmetic operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `+` | add | `a + b` |
+| `-` | subtract / negate | `a - b`, or `-a` as a prefix |
+| `*` | multiply | `a * b`. As a prefix, `*p` dereferences a pointer (see [Pointer operators](#operators-pointer)) |
+| `/` | divide | `a / b`, integer division for integer operands |
+| `%` | modulo | remainder of `a / b` |
+| `^` | power | `a ^ b`, `a` raised to `b`. Binds at the same level as `*` (see precedence) |
+| `++` | increment | adds one. Prefix `++a` yields the new value, postfix `a++` yields the old value |
+| `--` | decrement | subtracts one. Prefix and postfix like `++` |
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    int a = 7, b = 2;
+    int sum = a + b;
+    int diff = a - b;
+    int prod = a * b;
+    int quot = a / b;
+    int rem = a % b;
+    int neg = -a;
+    int c = a;
+    c++;
+    int d = a;
+    d--;
+    println(f"{sum} {diff} {prod} {quot} {rem} {neg} {c} {d}");
+    return 0;
+};
+```
+Result:
+`9 5 14 3 1 -7 8 6`
+
+<a id="operators-comparison"></a>
+## Comparison operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `==` | equal | true when both sides are equal |
+| `!==` | not equal | true when the sides differ |
+| `<` | less than | |
+| `<=` | less or equal | |
+| `>` | greater than | |
+| `>=` | greater or equal | |
+
+`!==` is the inequality comparison. `!=` is not a comparison, it is the not-assign operator (see [Assignment operators](#operators-assignment)).
+
+```
+bool e  = a == b;   // false
+bool n  = a !== b;  // true
+bool l  = a < b;    // true
+bool le = a <= 3;   // true
+bool g  = a > b;    // false
+bool ge = a >= b;   // false
+```
+
+The word operators `is` and `in` are comparisons as well, see [Comparison Words: `is` and `has`](#is-and-has) and [Membership testing with `in`](#membership-testing-with-in).
+
+<a id="operators-logical"></a>
+## Logical operators
+
+| Operator | Word form | Name | Meaning |
+|---|---|---|---|
+| `&` | `and` | logical and | true when both operands are true. The right operand is not evaluated when the left is false |
+| `\|` | `or` | logical or | true when either operand is true. The right operand is not evaluated when the left is true |
+| `!` | `not` | logical not | inverts a truth value |
+| `!&` | | logical nand | `!(a & b)` |
+| `!\|` | | logical nor | `!(a \| b)` |
+| `^\|` | `xor` | logical xor | true when exactly one operand is true |
+
+```
+bool r1 = f & touch();   // false, touch() is never called
+bool r2 = t | touch();   // true, touch() is never called
+bool r3 = t ^| t;        // false
+bool r4 = !t;            // false
+bool r5 = t and f;       // false
+bool r6 = t or f;        // true
+bool r7 = t xor f;       // true
+bool r8 = not t;         // false
+```
+
+<a id="operators-bitwise"></a>
+## Bitwise operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `` `& `` | bitwise and | each result bit is 1 when both bits are 1 |
+| `` `\| `` | bitwise or | each result bit is 1 when either bit is 1 |
+| `` `^\| `` | bitwise xor | each result bit is 1 when the bits differ |
+| `` `! `` | bitwise not | prefix, flips every bit |
+| `` `!& `` | bitwise nand | `` `!(a `& b) `` |
+| `` `!\| `` | bitwise nor | `` `!(a `\| b) `` |
+| `` `^\|!\| `` | bitwise xnor | `` `!(a `^\| b) ``, each result bit is 1 when the bits are equal |
+| `` `^\|! `` | bitwise xnot | `` `!(a `^\| b) ``, xor then not. Same result as xnor |
+| `` `^\|!& `` | bitwise xnand | member of the bitwise set, listed in the [Operator list](#operator-list) |
+
+```
+int a = 12, b = 10;
+int r1 = a `& b;     // 8
+int r2 = a `| b;     // 14
+int r3 = a `^| b;    // 6
+int r4 = `!a;        // -13
+int r5 = a `!& b;    // -9
+int r6 = a `!| b;    // -15
+int r7 = a `^|!| b;  // -7
+```
+
+<a id="operators-shift"></a>
+## Shift operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `<<` | shift left | `a << n` moves the bits of `a` left by `n`, filling with zeros |
+| `>>` | shift right | `a >> n` moves the bits of `a` right by `n` |
+
+```
+int a = 12;
+int s1 = a << 2;   // 48
+int s2 = a >> 1;   // 6
+```
+
+<a id="operators-assignment"></a>
+## Assignment operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `=` | assign | store the right value in the left operand |
+| `!=` | not-assign | `x != y` stores `!y` in `x` (logical not) |
+| `` `!= `` | bitwise not-assign | `` x `!= y `` stores `` `!y `` in `x` |
+| `+=` `-=` `*=` `/=` `%=` `^=` | arithmetic compound | `x op= y` is `x = x op y` |
+| `&=` `\|=` `^\|=` | logical compound | `x op= y` is `x = x op y` for the logical operator |
+| `` `&= `` `` `\|= `` `` `^\|= `` | bitwise compound | `x op= y` is `x = x op y` for the bitwise operator |
+| `` `!&= `` `` `!\|= `` `` `^\|!\|= `` | bitwise negated compound | nand, nor and xnor forms of the bitwise compound |
+| `<<=` `>>=` | shift compound | `x <<= n`, `x >>= n` |
+| `@=` | address-assign | rebinds a pointer, see [Pointer operators](#operators-pointer) |
+| `?=` | assign if null | stores the right value only when the left operand is null (zero) |
+
+`!=` is an assignment, not a comparison. `x = !y;` and `x != y;` mean the same thing.
+
+```
+int a = 10;
+a += 5;           // 15
+int f = 6;
+f `&= 3;          // 2
+int g = 6;
+g `|= 9;          // 15
+int h = 6;
+h `^|= 3;         // 5
+int i = 6;
+i `!&= 3;         // -3
+int j = 6;
+j `!|= 3;         // -8
+int k = 3;
+k <<= 2;          // 12
+int l = 12;
+l >>= 2;          // 3
+int m = 7;
+m != 3;           // 0
+int n = 2;
+n `!= 0;          // -1
+```
+
+<a id="operators-pointer"></a>
+## Pointer operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `@` | address-of | `@x` is the address of `x`. Also takes the address of a function, see [Function pointers](#function-pointers) |
+| `*` | dereference | prefix `*p` reads or writes the value `p` points at |
+| `@=` | address-assign | `p @= x` makes the pointer `p` point at `x` instead of writing through it |
+| `(@)` | address cast | converts an integer to a pointer, see [Address casting `(@)`](#address-casting) |
+
+```
+int x = 4;
+int y = 7;
+int* q = @y;
+q @= x;     // q now points at x
+*q = 20;    // x is now 20, y is still 7
+```
+
+<a id="operators-ternary-null"></a>
+## Ternary and null operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `? :` | ternary | `c ? a : b` is `a` when `c` is true, otherwise `b` |
+| `??` | null coalesce | `a ?? b` is `a` when `a` is not null, otherwise `b` |
+| `?=` | assign if null | `a ?= b` stores `b` in `a` only when `a` is null |
+| `!?` | not-null test | postfix, true when the operand is not null. Mostly used on pointers |
+
+```
+int t = x == 20 ? 1 : 2;   // 1
+int v = 0;
+v ?= 10;                   // 10
+int w = 0;
+w = w ?? 7;                // 7
+bool nn = p!?;             // true
+bool zn = z!?;             // false, z is a null pointer
+```
+
+<a id="operators-arrows"></a>
+## Arrow operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `->` | return arrow | declares a return type in a signature and returns a value in a body, see [Functions](#functions) |
+| `<-` | chain arrow | `foo() <- bar()` passes the right operand into the call on the left, see [Chaining functions](#chaining-functions) |
+| `<~` | strict recursion arrow | declares a function that must recurse as a tail call, see [Strict Recursion with `<~`](#strict-recursion-with) |
+
+```
+def twice(int x) -> int { -> x * 2; };
+def inc(int x) -> int { -> x + 1; };
+
+int r = twice() <- inc(3);   // twice(inc(3)) is 8
+```
+
+<a id="operators-scope-member"></a>
+## Scope and member operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `::` | scope | selects a name from a namespace or object type, `ns::name` |
+| `.` | member | selects a field or method, `x.field` |
+| `[ ]` | index | selects an element of an array or pointer, `a[i]` |
+
+```
+namespace ns { int k = 4; };
+
+int v = ns::k;   // 4
+```
+
+<a id="operators-range-slice"></a>
+## Range and slice operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `..` | range | `a..b` is every value from `a` through `b`, inclusive on both ends, see [Static array comprehension](#static-array-comprehension) |
+| `[a : b]` | array slice | elements `a` through `b` of an array |
+| `` [a``b] `` | bit slice | bits `a` through `b` of a value, bit 0 is the most significant bit, see [Bit Slices](#bit-slices) |
+
+```
+int[4] sq = [x * x for (int x in 1..4)];   // 1, 4, 9, 16
+int big = 0xFF;
+int top = big[28``31];                      // 15, the low four bits of a 32 bit value
+```
+
+<a id="operators-string-code"></a>
+## String and code operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `$` | stringify | `$name` is the text of the identifier `name`, see [Stringification with `$`](#stringification-with) |
+| `~$` | codify | turns text back into code, see [Codification](#codification) |
+| `#"` | ditto | repeats the previous statement or expression, see [The Ditto Operator `#"`](#the-ditto-operator) |
+
+<a id="operators-type"></a>
+## Type and ownership operators
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `(Type)` | cast | converts the value after it to `Type`, see [Casting](#casting) |
+| `(void)` | void cast | discards a value, see [`void` semantics](#void-semantics) |
+| `~` | tie | transfers ownership, see [Ownership with the tie operator `~`](#ownership-with-the-tie-operator) |
+| `!!` | no-mangle | written between `def` and a function name, prevents the compiler from mangling it, see [External Functions (FFI)](#external-functions-ffi) |
+| `{}*` | function pointer | marks a function pointer type, `def{}* p(int)->int`, see [Function pointers](#function-pointers) |
+| `...` | variadic | marks a variadic parameter list, see [Variadic functions](#variadic-functions) |
+
+```
+int v = 3;
+println($v);                          // v
+def{}* fp(int)->int = @callme;
+int r = fp(4);                        // 5
+int* p = @v;
+ulong k = (ulong)p;
+int* q = (@)k;                        // q points at v again
+```
+
+---
 
 <a id="operator-list"></a>
 # Operator list:
@@ -6232,13 +6716,14 @@ NOR = "!|"
 XOR = "^|"
 # Comparison
 EQUAL = "=="
-NOT_EQUAL = "!="
+NOT_EQUAL = "!=="
 LESS_THAN = "<"
 LESS_EQUAL = "<="
 GREATER_THAN = ">"
 GREATER_EQUAL = ">="
 # Assignment
 ASSIGN = "="
+NOT_ASSIGN = "!="
 PLUS_ASSIGN = "+="
 MINUS_ASSIGN = "-="
 MULTIPLY_ASSIGN = "*="
@@ -6319,26 +6804,26 @@ IDEKA's operators bind in the following order, from **loosest** (evaluated last)
 
 | Level | Operators | Associativity |
 |---|---|---|
-| 1 | `=` `+=` `-=` `*=` `/=` `%=` `^=` `&=` `\|=` `^|=` `` `&= `` `` `\|= `` `` `!&= `` `` `!\|= `` `` `^|!= `` `<<=` `>>=` `@=` `?=` | right |
+| 1 | `=` `+=` `-=` `*=` `/=` `%=` `^=` `&=` `\|=` `!=` `^\|=` `` `&= `` `` `\|= `` `` `!&= `` `` `!\|= `` `` `^\|!= `` `<<=` `>>=` `@=` `?=` | right |
 | 2 | `?:` (ternary) | right |
 | 3 | `??` (null-coalesce) | right |
 | 4 | `or` / `\|` | left |
 | 5 | `and` / `&` | left |
-| 6 | `xor` / `^|` (logical xor) | left |
+| 6 | `xor` / `^\|` (logical xor) | left |
 | 7 | `` `\| `` `` `!\| `` (bitwise or / nor) | left |
-| 8 | `` `^| `` `` `^|!\| `` (bitwise xor / xnor) | left |
-| 9 | `` `& `` `` `!& `` (bitwise and / nand) | left |
-| 10 | `==` `!=` `is` `in` | left |
+| 8 | `` `& `` `` `!& `` (bitwise and / nand) | left |
+| 9 | `` `^\| ``, `` `^\|! `` and `` `^\|!\| `` (bitwise xor / xnot / xnor) | left |
+| 10 | `==` `!==` `is` `in` | left |
 | 11 | `<-` (chain arrow) | right |
 | 12 | `<` `<=` `>` `>=` | left |
 | 13 | `<<` `>>` (shift) | left |
 | 14 | `..` (range) | n/a |
 | 15 | `+` `-` (additive) | left |
-| 16 | user-defined infix operators (`operator`) | left |
+| 16 | user-defined operators (`operator`) | left |
 | 17 | `*` `/` `%` `^` (multiplicative, **including power**) | left |
 | 18 | `(Type)expr` (cast) | right (prefix) |
-| 19 | unary `-` `+` `*` (deref) `@` (address-of) `++` `--` `` `! `` `not` `is not` `` `^|! `` `` `^|!& `` `` `^|!\| `` | right (prefix) |
-| 20 | postfix `[i]` `[a:b]` `` [a``b] `` `(...)` `.field` `->field` postfix `++`/`--` | left |
+| 19 | unary `-` `+` `*` (deref) `@` (address-of) `++` `--` `` `! `` `not` `is not` | right (prefix) |
+| 20 | postfix `[i]` `[a : b]` `` [a ` ` b] `` `.field` postfix `++`/`--` | left |
 
 A few rules worth calling out individually, since they differ from the C-family languages IDEKA
 otherwise resembles:
@@ -6347,7 +6832,7 @@ otherwise resembles:
   evaluated left to right.** `2 * 3 ^ 2` is `(2 * 3) ^ 2`, not `2 * (3 ^ 2)`. If you want
   exponentiation to bind tighter than multiplication, parenthesize explicitly.
 - **Bitwise `` `& ``, `` `\| ``, and `` `^| `` bind tighter than the comparison operators**
-  (`==`, `!=`, `<`, `<=`, `>`, `>=`). `a == b `&` c` means `a == (b `&` c)`. This is the opposite
+  (`==`, `!==`, `<`, `<=`, `>`, `>=`). `a == b `&` c` means `a == (b `&` c)`. This is the opposite
   of C, where bitwise operators are notoriously looser than comparisons - in IDEKA you do not
   need extra parentheses to get the intuitive reading.
 - `xor`/`^|` is a **logical** connective, sitting with `and`/`or` above the bitwise tier. It is
@@ -6367,17 +6852,27 @@ otherwise resembles:
 ---
 
 <a id="primitive-types"></a>
-## Primitive types:
+# Primitive types:
 
-bool `true`/`false`, byte `0xFF`, int `5`, uint `300u`, long `23492399393233`, ulong `983787283748727u`, float `3.14159`/`20f`, double `3.1415926585`/`360d`, char `"B"` == `66` - `65` == `'A'`, data
-
-<a id="all-types"></a>
-## All types:
-
-bool, byte, int, uint, long, ulong, float, double, char, data, void, object, struct, union, enum
+| Type | Value(s) |
+|-|-|  
+| `bool` | `true` or `false` |
+| `byte` | `0` to `255` |
+| `char` | `0` to `255` // `'x'` as literal |
+| `int` | `-2,147,483,648` to `2,147,483,647` |
+| `uint` | `0` to `4,294,967,295` |
+| `long` | `-9,223,372,036,854,775,808` to `9,223,372,036,854,775,807` |
+| `ulong` | `0` to `18,446,744,073,709,551,615` |
+| `float` | |
+| `double` | |
+| `void` | `0` |
+| `enum` | |
+| `union` | |
+| `struct` | |
+| `object` | |
 
 <a id="preprocesor-directives"></a>
-## Preprocesor directives:
+# Preprocesor directives:
 
 | Directive | Meaning |
 |---|---|

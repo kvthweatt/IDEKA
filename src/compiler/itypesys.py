@@ -4962,6 +4962,8 @@ class AssignmentTypeHandler:
             
             # Regular struct member assignment
             if hasattr(struct_type, 'names'):
+                from icodegen import _check_private_field
+                _check_private_field(struct_type, member_name, target_obj_expr, module)
                 try:
                     idx = struct_type.names.index(member_name)
                 except ValueError:
