@@ -32,6 +32,11 @@
       - [Membership testing with `in`](#membership-testing-with-in)
     - [Heap allocation](#heap-allocation)
     - [Freeing from the heap](#freeing-from-the-heap)
+    - [Storage Classes and Variable Qualifiers](#storage-classes-and-qualifiers)
+      - [`noinit`](#noinit)
+      - [`const`](#const)
+      - [`volatile` variables](#volatile-variables)
+      - [`auto`](#auto)
     - [Structs](#structs)
       - [C Compatible Structs](#c-compatible-structs)
       - [Block initialization with `{}`](#block-initialization-with)
@@ -53,6 +58,7 @@
     - [Shorthand Functions](#shorthand-functions)
     - [i-Strings and f-Strings](#istrings-and-fstrings)
     - [Logic with if/elif/else](#logic-with-ifelifelse)
+    - [Comparison Words: `is` and `has`](#is-and-has)
     - [Enumerated Lists](#enumerated-lists)
     - [Unions](#unions)
     - [Switching](#switching)
@@ -62,6 +68,10 @@
       - [Strict Recursion with `<~`](#strict-recursion-with)
       - [Escaping strict recursion with `escape`](#escaping-strict-recursion-with-escape)
     - [Single-initialized variables with `singinit`](#singleinitialized-variables-with-singinit)
+    - [`goto` and `label`](#goto-and-label)
+    - [`jump`](#jump)
+    - [`break` and `continue`](#break-and-continue)
+    - [`return` and `noreturn`](#return-and-noreturn)
     - [The Ditto Operator `#"`](#the-ditto-operator)
       - [Repeating Statements With Ditto](#repeating-statements-with-ditto)
       - [Parameterized Ditto in Function Calls](#parameterized-ditto-in-function-calls)
@@ -70,6 +80,7 @@
     - [Chaining Functions](#chaining-functions)
     - [Variadic Functions](#variadic-functions)
     - [Function Pointers](#function-pointers)
+    - [Inline Functions](#inline-functions)
     - [Functions and `contract`](#functions-and-contract)
     - [Contract `# binding`](#contract-binding)
       - [Syntax](#contract-binding-syntax)
@@ -944,6 +955,33 @@ int[2] pair = [3, 4];
 if (pair in nums) { ... };             // true - contiguous sub-sequence
 ```
 
+`not in` is the negation, and `in` is the same keyword used by `for (x in y)`:
+```
+byte* hay = "hello world\0";
+if ("xyz\0" not in hay) { ... };       // true - not found
+```
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    int a = 5;
+    if (a is 5) { println("is\0"); };                       // same as a == 5
+
+    byte* hay = "hello world\0";
+    if ("wor\0" in hay) { println("in\0"); };
+    if ("xyz\0" not in hay) { println("not in\0"); };
+
+    int[2] needle = [2, 3];
+    int[4] arr = [1, 2, 3, 4];
+    if (needle in arr) { println("sub-sequence\0"); };
+    -> 0;
+};
+```
+
 <a id="heap-allocation"></a>
 ## **Heap allocation**
 ```
@@ -963,6 +1001,98 @@ IDEKA's standard heap allocator is **incompatible** with C's `malloc` and `free`
 
 You **must** use `ffree` for anything allocated with `fmalloc`, including `heap` allocations.  
 Alternatively you may void cast.
+
+---
+
+<a id="storage-classes-and-qualifiers"></a>
+## **Storage Classes and Variable Qualifiers**
+
+A declaration may start with a storage class and may carry qualifiers. Everything is stack allocated unless a storage class says otherwise.
+
+| Keyword | Kind | Meaning |
+|---|---|---|
+| `stack` | storage class | Stack allocated. This is the default, so `stack int x = 10;` is identical to `int x = 10;` |
+| `heap` | storage class | Allocated with `fmalloc(sizeof(T))`. The variable is a pointer to `T`, read it with `*x` and free it with `(void)x;`. See [Heap allocation](#heap-allocation) |
+| `register` | storage class | A hint that the variable should live in a CPU register. It is a hint and is not enforced |
+| `singinit` | storage class | Initialized once, kept across calls. See [`singinit`](#singleinitialized-variables-with-singinit) |
+| `noinit` | initializer | Suppresses zero initialization |
+| `const` | qualifier | Cannot be assigned after its initializer |
+| `volatile` | qualifier | Every access is performed as written |
+| `auto` | type | The type is taken from the initializer |
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    stack int s = 8;        // same as: int s = 8;
+    heap int h = 9;         // h is an int* to heap memory
+    register int r = 7;     // hint: keep in a CPU register
+    int n = noinit;         // not zeroed, contents indeterminate
+    const int c = 10;       // cannot be assigned after this line
+    volatile int v = 1;     // every access is performed
+    auto a = 42;            // type comes from the initializer
+
+    n = 4;
+    v = 2;
+    println(f"{s} {*h} {r} {n} {c} {v} {a}");   // 8 9 7 4 10 2 42
+
+    (void)h;                // free the heap allocation
+    -> 0;
+};
+```
+
+<a id="noinit"></a>
+### **`noinit`**
+
+A variable declared without an initializer is zeroed. `= noinit` suppresses that: no store is emitted and the contents are indeterminate until you assign to the variable.
+```
+int x = noinit;                     // not zeroed
+x = 4;                              // now it has a value
+```
+
+`noinit` is also valid as the `else` branch of a conditional initializer, which leaves the variable uninitialized when the condition fails:
+```
+int z = y if (y > 5) else noinit;
+```
+
+<a id="const"></a>
+### **`const`**
+
+A `const` variable cannot be assigned after its initializer. Assigning to it is a compile error.
+```
+const int x = 10;
+x = 11;                             // error: assign to const
+```
+
+On pointers the position of `const` decides what is constant:
+```
+const int*  px;                     // pointer to const int: px can be repointed, *px cannot be written
+const* int* px;                     // const pointer to int: px cannot be repointed, *px can be written
+```
+
+<a id="volatile-variables"></a>
+### **`volatile` variables**
+
+A `volatile` variable is read and written exactly where the source says, so the optimizer may not remove, merge or reorder the accesses. Use it for memory-mapped hardware registers and for any value that changes outside the compiler's view.
+```
+volatile int status = 0;
+```
+
+`volatile` has two other uses: [volatile functions](#volatile-functions) and [`volatile asm`](#volatile-asm).
+
+<a id="auto"></a>
+### **`auto`**
+
+`auto` infers the variable's type from its initializer and coerces it to the smallest width type that holds the value. After that the variable has that fixed type, exactly as if you had written it out. `auto x = 5;` makes `x` a `char`.
+```
+auto a = 42;
+auto s = "Hello\0";
+```
+
+An initializer is required, since it is the only source of the type. An explicit type states your intent and is preferred whenever the width matters.
 
 ---
 
@@ -1143,6 +1273,27 @@ Dictionaries can be merged with `+`:
 dict{"":""} a { "x": "1" };
 dict{"":""} b { "y": "2" };
 dict{"":""} c = a + b;
+```
+
+Keys and values can be strings, integers, booleans, or any other non-object type. Reading is by key with `[key]`, and a `d{}` literal can be indexed on the spot:
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    dict{"":""} g { "en": "Hello", "es": "Hola" };
+    println(g["es"]);                                   // Hola
+
+    dict{int:int} sq { 1: 1, 2: 4, 3: 9 };
+    println(f"{sq[3]}");                                // 9
+
+    byte* s = d{true:"Logged In", false:"Guest"}[true];
+    println(s);                                         // Logged In
+    -> 0;
+};
 ```
 
 <a id="inline-dict-literals-with-d"></a>
@@ -1479,6 +1630,55 @@ main() -> int
 };
 ```
 
+<a id="is-and-has"></a>
+## **Comparison Words: `is` and `has`**
+
+`is` is another spelling of `==`. Use whichever reads better.
+```
+if (a is 5) { ... };                // identical to: if (a == 5) { ... };
+```
+
+`has` asks whether an object satisfies a trait. The answer is known at compile time and resolves to `true` or `false`. The left side must be an object variable or an object type name, the right side a trait name.
+```
+if (myShape has Drawable) { ... };
+if (!(rock has Drawable)) { ... };
+```
+
+```
+#import <standard.idk>;
+using standard::io::console;
+
+trait Drawable { def draw() -> void; };
+
+Drawable object Circle
+{
+    def __init() -> this { -> this; };
+    def __expr() -> Circle* { -> this; };
+    def __exit() -> void { (void)this; };
+    def draw() -> void { println("circle\0"); return void; };
+};
+
+object Rock
+{
+    def __init() -> this { -> this; };
+    def __expr() -> Rock* { -> this; };
+    def __exit() -> void { (void)this; };
+};
+
+def main() -> int
+{
+    Circle c;
+    Rock r;
+    if (c has Drawable) { println("circle has Drawable\0"); };
+    if (!(r has Drawable)) { println("rock does not\0"); };
+    -> 0;
+};
+```
+
+`in` and `not in` are covered under [Membership testing with `in`](#membership-testing-with-in).
+
+---
+
 <a id="enumerated-lists"></a>
 ## **Enumerated Lists**
 
@@ -1761,6 +1961,35 @@ def recurse2() <~ void
 
 <a id="singleinitialized-variables-with-singinit"></a>
 ### **Single-initialized variables with `singinit`**
+A `singinit` variable is declared inside a function but is not re-created on each call. It is initialized once, and the same variable, with whatever value it holds, is used by every later call. With no initializer it starts at zero.
+```
+singinit int count;                 // starts at 0, survives across calls
+singinit int n = 10;                // initializer runs once
+```
+
+Since it is not allocated again, `singinit` is the way to keep a variable inside a loop body or a hot function without the in-loop allocation warning.
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def hits() -> int
+{
+    singinit int n = 10;    // initialized once, on the first call only
+    n += 1;
+    -> n;
+};
+
+def main() -> int
+{
+    hits();
+    hits();
+    println(f"hits={hits()}");        // hits=13
+    -> 0;
+};
+```
+
 ```
 #import <standard.idk>;
 
@@ -1784,6 +2013,162 @@ def main() -> int
 {
     call(10);
     return 0;
+};
+```
+
+<a id="goto-and-label"></a>
+## **`goto` and `label`**
+
+`label name:` marks a position in a function. `goto name;` transfers execution to it.
+
+- The label is local to the function that declares it.
+- A `goto` may name a label declared later in the function (forward) or earlier (backward).
+- A `goto` to a label that does not exist is a compile error.
+- A label may be declared inside a loop body.
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    int total = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            if (j == 1) { continue; };      // next iteration of the inner loop
+            if (i == 2) { goto done; };     // leave both loops
+            total += 1;
+        };
+    };
+
+    label done:                             // forward reference is fine
+    println(f"total={total}");              // total=4
+    -> 0;
+};
+```
+
+A backward `goto` makes a loop:
+```
+int i = 0;
+label top:
+i++;
+if (i < 3) { goto top; };
+```
+
+Named `comptime` blocks can also be targets of `goto`, see [Compile-Time Execution](#compile-time-execution-with-comptime).
+
+<a id="jump"></a>
+## **`jump`**
+
+`jump expr;` sets execution to the address `expr`. It is not a call: no return address is pushed, and control does not come back to the statement after it.
+
+The operand is any expression that yields an address:
+```
+jump fp;                            // a function pointer
+jump @target;                       // the address of a function
+jump addr;                          // any integer is treated as an address
+```
+
+Jumping to an address that holds no executable memory crashes the program. Use `goto` to move to a `label` inside the current function, and `jump` when the destination is an address.
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def target() -> void
+{
+    println("reached target\0");
+    exit(0);
+};
+
+def main() -> int
+{
+    def{}* fp() -> void = @target;
+    jump fp;                    // execution continues at target, nothing returns here
+    println("never printed\0");
+    -> 0;
+};
+```
+
+And with an integer address:
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def target() -> void
+{
+    println("reached\0");
+    exit(0);
+};
+
+def main() -> int
+{
+    ulong addr = (ulong)@target;
+    jump addr;                  // any integer is treated as an address
+    -> 1;
+};
+```
+
+<a id="break-and-continue"></a>
+## **`break` and `continue`**
+
+`break;` leaves the nearest enclosing loop. `continue;` skips the rest of the current iteration and moves to the next one. Both apply to loops only. Inside a `switch` that is itself inside a loop they act on the loop, not on the `switch`. Outside of any loop, `break` is a compile error.
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    for (int j = 0; j < 10; j++)
+    {
+        if (j == 2) { continue; };          // skip 2
+        if (j == 5) { break; };             // stop the loop at 5
+        println(f"j={j}");                  // j=0 j=1 j=3 j=4
+    };
+    -> 0;
+};
+```
+
+For their behavior across nested loops see [Nested Loops with Break/Continue](#nested-loops-with-breakcontinue).
+
+<a id="return-and-noreturn"></a>
+## **`return` and `noreturn`**
+
+`return expr;` and `-> expr;` are the same statement. In a function that returns `void`, leave the expression out or use `void`:
+```
+def a() -> void { return; };
+def b() -> void { ->; };
+def c() -> void { return void; };
+```
+
+In a strictly recursive function (`<~`) every `return` re-enters the function, see [Recursion](#recursion).
+
+`noreturn;` marks a point that execution can never reach. It lowers to the backend's `unreachable` instruction, so the optimizer may assume nothing follows it. Place it after a call that never returns, an unconditional `jump`, or an infinite loop. Reaching a `noreturn` at run time is undefined behavior.
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def die() -> void
+{
+    println("fatal\0");
+    exit(1);
+    noreturn;                   // exit() never comes back, nothing follows
+};
+
+def main() -> int
+{
+    die();
+    -> 0;
 };
 ```
 
@@ -2265,6 +2650,36 @@ def main() -> int
 };
 ```
 
+### The `error` statement
+
+`L ^| R` as a return type means the function returns either an `L` or an `R`, never both. By convention `L` is the normal result and `R` is the error.
+
+- `-> value;` returns `value` as the normal result.
+- `error -> value;` returns `value` as the error, and the function exits there.
+- The caller binds both halves with `T ^| E result, err = f();` and tests which one is set with the not-null test `!?`. Exactly one of the two is set.
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def checked(int x) -> int ^| int
+{
+    if (x < 0) { error -> 7; };         // the error side
+    -> x * 2;                           // the normal side
+};
+
+def main() -> int
+{
+    int ^| int ok, err = checked(4);
+    if (err!?) { println("failed\0"); } elif (ok!?) { println(f"ok={ok}"); };    // ok=8
+
+    int ^| int ok2, err2 = checked(-1);
+    if (err2!?) { println(f"err={err2}"); };                                      // err=7
+    -> 0;
+};
+```
+
 ---
 
 <a id="chaining-functions"></a>
@@ -2377,6 +2792,28 @@ def{}* p_sub(int,int)->int = @sub;
 print(p_add(0,3)); // 3
 print(p_sub(5,2)); // 3
 ```
+
+<a id="inline-functions"></a>
+## **Inline Functions**
+
+`inline` asks the compiler to expand a function at its call sites instead of emitting a call. It goes before `def`, or before the name in the bare form. It is a request and not a guarantee, and it never changes what the function means.
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+inline def sq(int x) -> int { -> x * x; };
+inline add(int a, int b) -> int { -> a + b; };      // bare form
+
+def main() -> int
+{
+    println(f"{sq(6)} {add(2, 3)}");                // 36 5
+    -> 0;
+};
+```
+
+---
 
 <a id="functions-and-contract"></a>
 ## **Functions and `contract`**
@@ -2986,6 +3423,19 @@ String-literal based function name support to target any compiled library functi
 def "??foo@"()->void;
 ```
 
+`extern` declares something that is defined somewhere else, in another object file or a library. Only prototypes and variable declarations are allowed in an `extern` block, never bodies.
+```
+extern
+{
+    def !!getpid() -> int;
+    int some_external_int;
+};
+```
+
+- `!!` turns off name mangling, so the symbol matches the C name exactly.
+- Every `extern` function is implicitly tagged `!@Unsafe.FFI`, which cannot be attenuated and propagates to every caller. See [The Effect System](#IDEKA-effect-system).
+- `extern` and `export` are mutually exclusive.
+
 <a id="exporting-functions-with-export"></a>
 ## **Exporting Functions with `export`**
 Using `export` will cause a function to be marked as external for linkage.  
@@ -3002,6 +3452,35 @@ This is a valid library and will compile if you do:
 `idkc tests\testlib.idk --library -o mylib.dll` on Windows,
 and
 `idkc tests/testlib.idk --library -o testlib.so` on Linux.
+
+`export` is the opposite of `extern`: the function is defined here, and its symbol is made visible to the linker so other code can call it. A single function can be exported without a block:
+```
+export def !!one() -> int { -> 1; };
+```
+
+Here a program uses an `extern` function and an `export`ed one together:
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+extern
+{
+    def !!abs(int) -> int;          // libc, !! = do not mangle
+};
+
+export
+{
+    def !!add_one(int x) -> int { -> x + 1; };
+};
+
+def main() -> int
+{
+    println(f"{abs(-5)} {add_one(1)}");           // 5 2
+    -> 0;
+};
+```
 
 ---
 
@@ -3108,6 +3587,41 @@ Objects are functional with behavior and are "executable" as opposed to structs 
 
 **Object Methods**  
 `this` never needs to be a parameter as it is always local to its object.
+
+<a id="this"></a>
+### `this`
+
+Inside an object's methods, `this` is a pointer to the instance the method was called on. It is never declared as a parameter. Reach members through it with `this.member`.
+
+- `__init` returns `this` (`-> this`), which is what hands the finished object back to the declaration.
+- A method that returns `this` lets calls chain.
+- `(void)this;` in `__exit` releases the instance.
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+object Counter
+{
+    int n;
+
+    def __init() -> this { this.n = 0; -> this; };
+    def __expr() -> Counter* { -> this; };
+    def __exit() -> void { (void)this; };
+
+    bump() -> Counter* { this.n++; -> this; };      // returning this allows chaining
+    get() -> int { -> this.n; };
+};
+
+def main() -> int
+{
+    Counter c();
+    c.bump().bump().bump();
+    println(f"n={c.get()}");                          // n=3
+    -> 0;
+};
+```
 
 <a id="required-methods"></a>
 ### Required methods:
@@ -3523,6 +4037,56 @@ Here `Client` is bound to role `A` (it must implement `Connectable`) and `Store`
 ## **Public/Private with Objects**  
 Public and private are used for scope access control for objects.  
 Object members are public by default.
+
+Members are grouped in blocks. A `public { ... };` or `private { ... };` block holds any number of fields and methods, and a member cannot be marked on its own outside of a block. Both blocks may appear any number of times in one object, and the same blocks group members inside a `struct`.
+```
+object Foo
+{
+    public  { int value; };
+    private { int secret; };
+};
+```
+
+`private : ChildName { ... };` is a private block that is also visible to the named child object, see [Inheritance](#inheritance). A plain private member is visible only to the object's own methods, so calling a private method from outside the object is a compile error.
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+struct Account
+{
+    public  { int id; };
+    private { int pin; };
+};
+
+object Lock
+{
+    private { int code; };
+    public  { int opens; };
+
+    def __init() -> this { this.code = 7; this.opens = 0; -> this; };
+    def __expr() -> Lock* { -> this; };
+    def __exit() -> void { (void)this; };
+
+    private { check(int c) -> bool { -> c == this.code; }; };
+
+    try_open(int c) -> bool
+    {
+        bool ok = this.check(c);        // private methods are callable from inside
+        if (ok) { this.opens++; };
+        -> ok;
+    };
+};
+
+def main() -> int
+{
+    Lock l();
+    l.try_open(7);
+    println(f"opens={l.opens}");          // opens=1
+    -> 0;
+};
+```
 
 Here's an example of a lock object:
 ```
@@ -4734,6 +5298,48 @@ _exchange64(i64* ptr, i64 value, i64* out) -> void
 Here, the clobber list is `"r"(ptr), "r"(value), "r"(out) : "x0", "w3", "memory";`  
 Using `volatile` tags the assembly block for the compiler, saying do not touch this for any reason.
 
+<a id="volatile-asm"></a>
+### `volatile asm`
+
+An `asm` block has this shape:
+```
+asm { instructions } : outputs : inputs : clobbers;
+```
+
+- The body is AT&T syntax.
+- Operands are numbered `$0`, `$1`, ... in order, outputs first and then inputs. Write a literal dollar sign as `$$`, as in `roll $$16, %eax`.
+- Each output and input is a constraint string with the value in parentheses: `"=r"(r)` is an output in a register, `"r"(x)` an input in a register.
+- Clobbers name the registers the body overwrites, plus `"memory"` if it writes memory behind the compiler's back.
+- Any section may be empty, but the colons stay.
+
+`volatile` tells the optimizer the block has effects it cannot see. Without it, a block whose outputs are unused may be removed, merged with an identical one, or moved. With `volatile` the block is emitted exactly where it is written, every time it runs. A block with side effects only, such as a barrier or a system call, must be `volatile`.
+
+An `asm` block is tagged `Unsafe.ASM` by the effect system.
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def swap_halves(uint x) -> uint
+{
+    uint r;
+    volatile asm
+    {
+        movl $1, %eax
+        roll $$16, %eax
+        movl %eax, $0
+    } : "=r"(r) : "r"(x) : "eax", "memory";
+    -> r;
+};
+
+def main() -> int
+{
+    println(f"{swap_halves(0x00010002u)}");       // 131073 (0x00020001)
+    -> 0;
+};
+```
+
 ---
 
 <a id="async-functions"></a>
@@ -5491,6 +6097,81 @@ system proves, which feeds optimizer signals like `Pure` and `!Alloc`.
 
 ---
 
+<a id="tags"></a>
+# Tags with `#`
+
+A `#` that follows a declaration, instead of starting a line, is a tag. Tags attach compile-time information to the thing they follow.
+
+| Follows | Tag | Meaning | See |
+|---|---|---|---|
+| function body | `# deprecate` | Marks the function deprecated; calling it is reported by the compiler | [Deprecation](#deprecation-with-deprecate) |
+| function body | `# naked` | No prologue or epilogue is emitted; the body must do everything itself, including the return | below |
+| function body | `# effect { ... }` | Declares the function's effect set | [Effect System](#IDEKA-effect-system) |
+| function body | `# attenuate { ... }` | Removes effects at this function's boundary | [Effect System](#IDEKA-effect-system) |
+| function body | `# <Tag>(...)` | Uses an async tag | [Async tags](#async-tags) |
+| contract or operator | `# binding { ... }` | Contract pairing, or operator fixity | [Contract `# binding`](#contract-binding) |
+| union body | `# EnumName` | Makes the union tagged | below |
+| module body | `# build { ... }` | Build configuration made of `#[name] = value` entries | [Modules and Build Blocks](#modules-and-build-blocks) |
+
+Function tags chain, and a single `;` ends them:
+```
+def stub() -> void { volatile asm { ret } : : : ; } # naked;
+def old() -> void { ... } # naked # deprecate;
+```
+
+`#` has other meanings that are not tags: a directive at the start of a line such as `#import` ([The Preprocessor](#the-preprocessor)), the ditto operator `#"` ([The Ditto Operator](#the-ditto-operator)), and the `#` relation between async claims ([Async tag relations](#operator-list)).
+
+<a id="naked-functions"></a>
+## `# naked`
+
+A naked function is emitted without the compiler's prologue and epilogue: no stack frame is set up, no arguments are spilled, and no `ret` is added. The body is usually a `volatile asm` block that does all of it, so it is how you write interrupt entry points, context switches, trampolines and stubs.
+
+<a id="tagged-union-tag"></a>
+## `# EnumName` on a union
+
+Placing an enum's name after a union gives each member of the union one value of the enum. The union then remembers which member was written last, and `x.#` reads that value. Switching on `x.#` must cover every enum value and must not have a `default`, see [Tagged unions](#tagged-unions).
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def stub() -> void
+{
+    volatile asm { ret } : : : ;
+} # naked;                                   // no prologue or epilogue is emitted
+
+def noisy() -> void
+{
+    println("noisy\0");
+} # naked # deprecate;                       // tags chain, one ; ends them
+
+enum Colors { RED, GREEN, BLUE };
+
+union UX
+{
+    int red;
+    bool green;
+    char blue;
+} # Colors;                                  // tagged union: one tag value per member
+
+def main() -> int
+{
+    UX ux;
+    ux.red = 10;
+
+    switch (ux.#)                            // read the active tag
+    {
+        case (Colors.RED)   { println("red active\0"); }
+        case (Colors.GREEN) { println("green active\0"); }
+        case (Colors.BLUE)  { println("blue active\0"); }
+    };
+    -> 0;
+};
+```
+
+---
+
 <a id="keyword-list"></a>
 # Keyword list:
 ```
@@ -5697,4 +6378,22 @@ bool, byte, int, uint, long, ulong, float, double, char, data, void, object, str
 
 <a id="preprocesor-directives"></a>
 ## Preprocesor directives:
-`#import`, `#dir`, `#def`, `#ifdef`, `#ifndef`, `#else`, `#warn`, `#stop`
+
+| Directive | Meaning |
+|---|---|
+| `#import` | Include a file, once. `<name>` searches the library paths, `"name"` is relative |
+| `#package` | Import a package by name |
+| `#dir` | Add a path to the preprocessor's search list |
+| `#def` | Define a text substitution constant |
+| `#psub` | Define a parameterized text substitution |
+| `#ifdef NAME` | True when `NAME` is defined |
+| `#ifndef NAME` | True when `NAME` is not defined |
+| `#ifpsub NAME` | True when the `#psub` `NAME` is defined |
+| `#ifnpsub NAME` | True when the `#psub` `NAME` is not defined |
+| `#elif NAME` | Else-if branch of a conditional |
+| `#else` | Else branch of a conditional |
+| `#endif;` | Closes a conditional |
+| `#warn` | Prints a warning and continues |
+| `#stop` | Stops compilation with a message |
+
+Predefined names include `__WINDOWS__`, `__LINUX__`, `__ARCH_X86_64__`, `__ARCH_X86__` and `__ARCH_ARM64__`.
