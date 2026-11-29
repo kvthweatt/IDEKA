@@ -287,6 +287,7 @@ def _member_access_get_ptr(node, builder: ir.IRBuilder, module: ir.Module) -> ir
         obj_val = builder.load(obj_val, name="struct_ptr")
     if isinstance(obj_val.type, ir.PointerType) and MemberAccessTypeHandler.is_struct_pointer(obj_val.type):
         struct_type = obj_val.type.pointee
+        _check_private_field(struct_type, node.member, node, module)
         member_index = MemberAccessTypeHandler.get_member_index(struct_type, node.member)
         if getattr(obj_val, '_IDEKA_union_struct', False):
             n_fields = len(struct_type.elements)
@@ -339,6 +340,53 @@ def _fp_decl_get_llvm_type(func_ptr, module: ir.Module) -> ir.FunctionType:
     return ir.FunctionType(ret_type, param_types)
 
 
+def _record_private_fields(node, module, is_object):
+    """Record which fields of an object/struct are private, with the friend that may also see them."""
+    if not hasattr(module, '_private_fields'):
+        module._private_fields = {}
+    priv = {}
+    for m in node.members:
+        if not getattr(m, 'is_private', False):
+            continue
+        friend = getattr(m, 'friend_of', None)
+        # A friend-private member inherited into the named child stays private to that child
+        if friend is not None and friend == node.name:
+            friend = None
+        priv[m.name] = friend
+    if priv:
+        module._private_fields[node.name] = (is_object, priv)
+    else:
+        module._private_fields.pop(node.name, None)
+
+
+def _check_private_field(struct_type, field_name, node, module):
+    """Raise a compile error when a private field is accessed from outside its allowed scope."""
+    table = getattr(module, '_private_fields', None)
+    if not table:
+        return
+    owner = getattr(struct_type, 'name', None)
+    entry = table.get(owner)
+    if entry is None:
+        return
+    is_object, priv = entry
+    if field_name not in priv:
+        return
+    current = getattr(module, '_current_object_name', None)
+    friend = priv[field_name]
+    if is_object:
+        if current == owner or (friend is not None and current == friend):
+            return
+    else:
+        # A struct has no methods of its own, so its private fields are reachable
+        # only from inside an object's method body
+        if current is not None:
+            return
+    kind = 'object' if is_object else 'struct'
+    raise IDEKACodegenError(
+        f"Cannot access private field '{field_name}' of {kind} '{owner}' from outside its definition",
+        node, module)
+
+
 def _object_def_codegen_type_only(node, module: ir.Module):
     """Register the struct type and symbol table entry for an ObjectDef without emitting method bodies.
     Called as a pre-pass so namespace-level functions can reference object types.
@@ -387,6 +435,7 @@ def _object_def_codegen_type_only(node, module: ir.Module):
     if not hasattr(module, '_struct_member_type_specs'):
         module._struct_member_type_specs = {}
     module._struct_member_type_specs.setdefault(node.name, {m.name: m.type_spec for m in node.members})
+    _record_private_fields(node, module, True)
     if not hasattr(module, '_struct_member_type_specs'):
         module._struct_member_type_specs = {}
     module._struct_member_type_specs.setdefault(node.name, {m.name: m.type_spec for m in node.members})
@@ -1794,12 +1843,17 @@ class CodegenVisitor:
 
         # Logical & and | short-circuit: the right operand is only evaluated when the
         # left one does not already decide the result.
-        if node.operator in (Operator.AND, Operator.OR) and isinstance(lhs.type, ir.IntType) and lhs.type.width == 1:
+        if node.operator in (Operator.AND, Operator.OR, Operator.NAND, Operator.NOR) and isinstance(lhs.type, (ir.IntType, ir.PointerType)):
+            if isinstance(lhs.type, ir.PointerType):
+                lhs = builder.icmp_unsigned('!=', lhs, ir.Constant(lhs.type, None))
+            elif lhs.type.width != 1:
+                lhs = builder.icmp_unsigned('!=', lhs, ir.Constant(lhs.type, 0))
+            _sc_is_and = node.operator in (Operator.AND, Operator.NAND)
             _sc_func = builder.block.function
             _sc_lhs_block = builder.block
             _sc_rhs_block = _sc_func.append_basic_block('sc_rhs')
             _sc_end_block = _sc_func.append_basic_block('sc_end')
-            if node.operator is Operator.AND:
+            if _sc_is_and:
                 builder.cbranch(lhs, _sc_rhs_block, _sc_end_block)
             else:
                 builder.cbranch(lhs, _sc_end_block, _sc_rhs_block)
@@ -1813,9 +1867,12 @@ class CodegenVisitor:
             builder.branch(_sc_end_block)
             builder.position_at_end(_sc_end_block)
             _sc_phi = builder.phi(ir.IntType(1), name='sc_result')
-            _sc_phi.add_incoming(ir.Constant(ir.IntType(1), 0 if node.operator is Operator.AND else 1), _sc_lhs_block)
+            _sc_phi.add_incoming(ir.Constant(ir.IntType(1), 0 if _sc_is_and else 1), _sc_lhs_block)
             _sc_phi.add_incoming(_sc_rhs, _sc_rhs_end)
-            return TypeSystem.attach_type_metadata(_sc_phi, DataType.UINT)
+            _sc_res = _sc_phi
+            if node.operator in (Operator.NAND, Operator.NOR):
+                _sc_res = builder.not_(_sc_phi)
+            return TypeSystem.attach_type_metadata(_sc_res, DataType.UINT)
 
         rhs = self.visit(node.right, builder, module)
 
@@ -2124,6 +2181,15 @@ class CodegenVisitor:
             unsigned = ctx.is_unsigned(lhs) or ctx.is_unsigned(rhs)
             return TypeSystem.attach_type_metadata(result, DataType.UINT if unsigned else DataType.SINT)
 
+        if node.operator is Operator.XOR and isinstance(lhs.type, (ir.IntType, ir.PointerType)) and isinstance(rhs.type, (ir.IntType, ir.PointerType)):
+            def _truth(v):
+                if isinstance(v.type, ir.PointerType):
+                    return builder.icmp_unsigned('!=', v, ir.Constant(v.type, None))
+                if v.type.width != 1:
+                    return builder.icmp_unsigned('!=', v, ir.Constant(v.type, 0))
+                return v
+            return TypeSystem.attach_type_metadata(builder.xor(_truth(lhs), _truth(rhs)), DataType.UINT)
+
         if node.operator in (Operator.AND, Operator.OR, Operator.XOR):
             if isinstance(lhs.type, ir.IntType) and isinstance(rhs.type, ir.IntType):
                 if lhs.type.width != rhs.type.width:
@@ -2168,7 +2234,11 @@ class CodegenVisitor:
             result = builder.not_(builder.or_(lhs, rhs))
             unsigned = ctx.is_unsigned(lhs) or ctx.is_unsigned(rhs)
             return TypeSystem.attach_type_metadata(result, DataType.UINT if unsigned else DataType.SINT)
-        if node.operator is Operator.BITXNOR:
+        if node.operator is Operator.BITXNAND:
+            result = builder.xor(builder.not_(builder.and_(lhs, rhs)), rhs)
+            unsigned = ctx.is_unsigned(lhs) or ctx.is_unsigned(rhs)
+            return TypeSystem.attach_type_metadata(result, DataType.UINT if unsigned else DataType.SINT)
+        if node.operator in (Operator.BITXNOR, Operator.BITXNOT):
             result = builder.not_(builder.xor(lhs, rhs))
             unsigned = ctx.is_unsigned(lhs) or ctx.is_unsigned(rhs)
             return TypeSystem.attach_type_metadata(result, DataType.UINT if unsigned else DataType.SINT)
@@ -4210,6 +4280,7 @@ class CodegenVisitor:
             if MemberAccessTypeHandler.is_union_type(struct_type, module):
                 union_name = MemberAccessTypeHandler.get_union_name_from_type(struct_type, module)
                 return self._member_access_union(node, builder, module, obj_val, union_name)
+            _check_private_field(struct_type, node.member, node, module)
             member_index = MemberAccessTypeHandler.get_member_index(struct_type, node.member)
             # IDEKA is big-endian: field 0 = MSB = highest byte offset on a
             # little-endian host.  When the struct pointer was produced by a
@@ -4394,9 +4465,9 @@ class CodegenVisitor:
                               if hasattr(module, '_friend_methods') else None)
                     if friend is not None and current_object == friend:
                         break
-                    raise AttributeError(
-                        f"\nCannot call private method {node.method_name} on "
-                        f"object instance of {obj_type_name_key} from outside its definition ")
+                    raise IDEKACodegenError(
+                        f"Cannot call private method '{node.method_name}' of object "
+                        f"'{obj_type_name_key}' from outside its definition", node, module)
 
         args = [this_ptr]
         for i, arg_expr in enumerate(node.arguments):
@@ -5267,6 +5338,7 @@ class CodegenVisitor:
                 struct_type = pointee
                 if not hasattr(struct_type, "names") or not struct_type.names:
                     raise IDEKACodegenError(f"Struct type missing member names", node, module)
+                _check_private_field(struct_type, node.field_name, node, module)
                 try:
                     field_index = struct_type.names.index(node.field_name)
                 except ValueError:
@@ -8356,6 +8428,7 @@ class CodegenVisitor:
         #    if mem_spec.array_element_type:
         #        print(f"    element is_signed={mem_spec.array_element_type.is_signed}", file=sys.stdout)
         module._struct_member_type_specs[node.name] = member_type_specs
+        _record_private_fields(node, module, False)
 
         if node.storage_class is not None:
             module._struct_storage_classes[node.name] = node.storage_class
@@ -8381,6 +8454,7 @@ class CodegenVisitor:
         # For large structs (LLVM struct type, not packed int), assign_field_value
         # cannot handle array fields. Use GEP+memcpy/store directly here instead.
         if not isinstance(instance.type, ir.IntType) and hasattr(instance.type, 'names'):
+            _check_private_field(instance.type, node.field_name, node, module)
             try:
                 idx = instance.type.names.index(node.field_name)
             except ValueError:
@@ -8471,6 +8545,7 @@ class CodegenVisitor:
             if not hasattr(module, '_struct_member_type_specs'):
                 module._struct_member_type_specs = {}
             module._struct_member_type_specs.setdefault(node.name, {m.name: m.type_spec for m in node.members})
+            _record_private_fields(node, module, True)
             # Clear forward-decl marker now that the full definition is registered.
             if hasattr(module, '_forward_declared_objects'):
                 module._forward_declared_objects.discard(node.name)
@@ -8509,15 +8584,14 @@ class CodegenVisitor:
         private_set = set()
         for method in node.methods:
             if getattr(method, 'is_private', False):
-                # A method is private on this object only if it was defined here,
-                # not if it was inherited via the friend mechanism (friend_of == node.name).
-                # Inherited friend-private methods are accessible as normal on the child.
-                if getattr(method, 'friend_of', None) == node.name:
-                    continue
+                # An inherited friend-private method stays private to the child.
                 priv_func_name = f"{node.name}.{method.name}"
                 private_set.add(priv_func_name)
-                # Record friend association if present
+                # Record friend association if present; a method inherited as friend-private
+                # stays private to the child that inherited it
                 friend = getattr(method, 'friend_of', None)
+                if friend == node.name:
+                    friend = None
                 if friend is not None:
                     if not hasattr(module, '_friend_methods'):
                         module._friend_methods = {}

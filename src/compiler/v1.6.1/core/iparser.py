@@ -8343,15 +8343,24 @@ class IDEKAParser:
         
         return expr
     
+    def _at_not_word(self, *following) -> bool:
+        """'not and' / 'not or' as a binary operator: NOT followed by one of the given tokens."""
+        if self.current_token is None or self.current_token.type != TokenType.NOT:
+            return False
+        nxt = self.peek()
+        return nxt is not None and nxt.type in following
+
     def logical_or_expression(self) -> Expression:
         """
         logical_or_expression -> logical_and_expression ('or' logical_and_expression)*
         """
         expr = self.logical_and_expression()
         
-        while self.expect(TokenType.LOGICAL_OR, TokenType.OR):
+        while self.expect(TokenType.LOGICAL_OR, TokenType.OR, TokenType.NOR_OP) or self._at_not_word(TokenType.OR, TokenType.LOGICAL_OR):
             op_tok = self.current_token
-            operator = Operator.OR
+            operator = Operator.NOR if op_tok.type in (TokenType.NOR_OP, TokenType.NOT) else Operator.OR
+            if op_tok.type == TokenType.NOT:
+                self.advance()
             self.advance()
             right = self.logical_and_expression()
             expr = BinaryOp(expr, operator, right).set_location(op_tok.line, op_tok.column)
@@ -8365,9 +8374,11 @@ class IDEKAParser:
         """
         expr = self.logical_xor_expression()
         
-        while self.expect(TokenType.LOGICAL_AND, TokenType.AND):
+        while self.expect(TokenType.LOGICAL_AND, TokenType.AND, TokenType.NAND_OP) or self._at_not_word(TokenType.AND, TokenType.LOGICAL_AND):
             op_tok = self.current_token
-            operator = Operator.AND
+            operator = Operator.NAND if op_tok.type in (TokenType.NAND_OP, TokenType.NOT) else Operator.AND
+            if op_tok.type == TokenType.NOT:
+                self.advance()
             self.advance()
             right = self.logical_xor_expression()
             expr = BinaryOp(expr, operator, right).set_location(op_tok.line, op_tok.column)
@@ -8497,10 +8508,14 @@ class IDEKAParser:
         """
         expr = self.bitwise_and_expression()
         
-        while self.expect(TokenType.BITXOR_OP, TokenType.BITXNOR):
+        while self.expect(TokenType.BITXOR_OP, TokenType.BITXNOR, TokenType.BITXNOT, TokenType.BITXNAND):
             op_tok = self.current_token
             if self.current_token.type == TokenType.BITXOR_OP:
                 operator = Operator.BITXOR
+            elif self.current_token.type == TokenType.BITXNOT:
+                operator = Operator.BITXNOT
+            elif self.current_token.type == TokenType.BITXNAND:
+                operator = Operator.BITXNAND
             else:  # BITXNOR
                 operator = Operator.BITXNOR
             self.advance()
