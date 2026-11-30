@@ -159,7 +159,7 @@ def main() -> int
 
 ### Bit slices and bit indexing
 
-`x[a``b]` reads or writes bits `a` through `b`. `x[`i]` addresses a single bit. Bit 0 is always the most significant bit, and numbering runs straight through struct field boundaries because structs have no hidden padding. A reversed range, like `x[7``0]`, reads the bits in reverse order.
+`x[a``b]` reads or writes bits `a` through `b`. ``x[`i]`` addresses a single bit. Bit 0 is always the most significant bit, and numbering runs straight through struct field boundaries because structs have no hidden padding. A reversed range, like `x[7``0]`, reads the bits in reverse order.
 
 ```
 struct Pair { int a, b; };

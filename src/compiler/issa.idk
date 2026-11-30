@@ -7859,20 +7859,21 @@
                 -> false;
             };
 
-            s_inl_ok(IRFunc* g) -> bool
+            // Why g cannot replace its calls, or null when it can. aw is true for an inline function,
+            // which is a guarantee: the limits that only keep automatic expansion small do not apply to it.
+            s_inl_why(IRFunc* g, bool aw) -> byte*
             {
                 int i, j, nret, tot;
                 IRBlock* b;
                 SI* x;
-                bool aw = this.s_inl_attr(g, g"alwaysinline\0");
-                if (!aw & SSA_OPT_AUTOINL !== 1) { -> false; };
-                if (this.s_inl_attr(g, g"noinline\0") | this.s_inl_attr(g, g"naked\0")) { -> false; };
-                if (g.is_decl | g.ftype.vararg | g.blocks.len == 0) { -> false; };
-                if (g.ftype.elem.kind !== LK.VOID & !this.s_inl_scalar(g.ftype.elem)) { -> false; };
+                if (this.s_inl_attr(g, g"noinline\0") | this.s_inl_attr(g, g"naked\0")) { -> g"it is volatile or naked\0"; };
+                if (g.is_decl | g.blocks.len == 0) { -> g"it has no body\0"; };
+                if (g.ftype.vararg) { -> g"it is variadic\0"; };
+                if (g.ftype.elem.kind !== LK.VOID & !this.s_inl_scalar(g.ftype.elem)) { -> g"its return type is not a scalar\0"; };
                 i = 0;
                 while (i < g.nargs)
                 {
-                    if (!this.s_inl_scalar(g.ftype.items[i])) { -> false; };
+                    if (!this.s_inl_scalar(g.ftype.items[i])) { -> g"a parameter is not a scalar\0"; };
                     i++;
                 };
                 nret = 0;
@@ -7881,29 +7882,83 @@
                 while (i < g.blocks.len)
                 {
                     b = (IRBlock*)g.blocks.items[i];
-                    if (b.insts == (PtrVec*)0) { -> false; };
-                    if (b.insts.len == 0) { -> false; };
-                    if (!this.s_isterm((SI*)b.insts.items[b.insts.len - 1])) { -> false; };
+                    if (b.insts == (PtrVec*)0) { -> g"its body is incomplete\0"; };
+                    if (b.insts.len == 0) { -> g"its body is incomplete\0"; };
+                    if (!this.s_isterm((SI*)b.insts.items[b.insts.len - 1])) { -> g"its body is incomplete\0"; };
                     j = 0;
                     while (j < b.insts.len)
                     {
                         x = (SI*)b.insts.items[j];
-                        if (x.op == SO_ALLOCAN | x.op == SO_VAARG | x.op == SO_RETADDR) { -> false; };
-                        if (x.op == SO_CALL) { if (x.a == g.self) { -> false; }; };
+                        if (x.op == SO_ALLOCAN | x.op == SO_VAARG | x.op == SO_RETADDR) { -> g"its body allocates a dynamic stack area, reads variadic arguments or takes the return address\0"; };
+                        if (x.op == SO_CALL) { if (x.a == g.self) { -> g"it calls itself\0"; }; };
                         if (x.op == SO_RET | x.op == SO_RETV) { nret++; };
                         tot++;
                         j++;
                     };
                     i++;
                 };
-                if (nret == 0 | tot > 4000) { -> false; };
+                if (nret == 0) { -> g"it never returns\0"; };
                 if (!aw)
                 {
+                    if (tot > 4000) { -> g"it is too large\0"; };
                     // a small function without loops is expanded at its calls
-                    if (tot > SSA_INL_MAX | g.blocks.len > SSA_INL_BLKS) { -> false; };
-                    if (this.s_inl_loop(g)) { -> false; };
+                    if (tot > SSA_INL_MAX | g.blocks.len > SSA_INL_BLKS) { -> g"it is too large\0"; };
+                    if (this.s_inl_loop(g)) { -> g"it has a loop\0"; };
                 };
-                -> true;
+                -> (byte*)0;
+            };
+
+            s_inl_ok(IRFunc* g) -> bool
+            {
+                bool aw = this.s_inl_attr(g, g"alwaysinline\0");
+                if (!aw & SSA_OPT_AUTOINL !== 1) { -> false; };
+                -> this.s_inl_why(g, aw) == (byte*)0;
+            };
+
+            s_inl_in(PtrVec* v, void* e) -> bool
+            {
+                int i = 0;
+                while (i < v.len)
+                {
+                    if (v.items[i] == e) { -> true; };
+                    i++;
+                };
+                -> false;
+            };
+
+            // True when a call chain of cands that starts in the body of start reaches start again
+            s_inl_cyc(IRFunc* start, IRFunc* cur, PtrVec* cands, PtrVec* seen) -> bool
+            {
+                int bi, j, c;
+                IRBlock* b;
+                SI* x;
+                IRFunc* h;
+                bi = 0;
+                while (bi < cur.blocks.len)
+                {
+                    b = (IRBlock*)cur.blocks.items[bi];
+                    bi++;
+                    if (b.insts == (PtrVec*)0) { continue; };
+                    j = 0;
+                    while (j < b.insts.len)
+                    {
+                        x = (SI*)b.insts.items[j];
+                        j++;
+                        if (x.op !== SO_CALL) { continue; };
+                        c = 0;
+                        while (c < cands.len)
+                        {
+                            h = (IRFunc*)cands.items[c];
+                            c++;
+                            if (h.self !== x.a) { continue; };
+                            if (h == start) { -> true; };
+                            if (this.s_inl_in(seen, (void*)h)) { continue; };
+                            pv_push(seen, (void*)h);
+                            if (this.s_inl_cyc(start, h, cands, seen)) { -> true; };
+                        };
+                    };
+                };
+                -> false;
             };
 
             s_inl_map(IRValue* v) -> IRValue*
@@ -8113,7 +8168,7 @@
                 IRBlock* b;
                 SI* x;
                 bool hit;
-                budget = 200;
+                budget = 100000;
                 bi = 0;
                 while (bi < f.blocks.len)
                 {
@@ -8148,9 +8203,70 @@
                 ->;
             };
 
+            // A call of an inline function that is still a call after the expansion is an error:
+            // inline is a guarantee, never a hint. The first one is recorded for the driver.
+            s_inl_left() -> void
+            {
+                PtrVec* awl = pv_new();
+                IRFunc* f;
+                IRFunc* g;
+                IRBlock* b;
+                SI* x;
+                byte* why;
+                int i, bi, j, c;
+                i = 0;
+                while (i < this.funcs.len)
+                {
+                    f = (IRFunc*)this.funcs.items[i];
+                    i++;
+                    if (this.s_inl_attr(f, g"alwaysinline\0")) { pv_push(awl, (void*)f); };
+                };
+                i = 0;
+                while (i < this.funcs.len & awl.len > 0 & this.ierr_g == (byte*)0)
+                {
+                    f = (IRFunc*)this.funcs.items[i];
+                    i++;
+                    if (f.is_decl | this.a_naked(f)) { continue; };
+                    bi = 0;
+                    while (bi < f.blocks.len & this.ierr_g == (byte*)0)
+                    {
+                        b = (IRBlock*)f.blocks.items[bi];
+                        bi++;
+                        if (b.insts == (PtrVec*)0) { continue; };
+                        j = 0;
+                        while (j < b.insts.len & this.ierr_g == (byte*)0)
+                        {
+                            x = (SI*)b.insts.items[j];
+                            j++;
+                            if (x.op !== SO_CALL) { continue; };
+                            c = 0;
+                            while (c < awl.len)
+                            {
+                                g = (IRFunc*)awl.items[c];
+                                c++;
+                                if (g.self !== x.a) { continue; };
+                                why = this.s_inl_why(g, true);
+                                if (why == (byte*)0)
+                                {
+                                    if (x.n !== g.nargs) { why = g"the call does not pass the number of arguments it declares\0"; }
+                                    else { why = g"it is recursive, directly or through other inline functions\0"; };
+                                };
+                                this.ierr_f = f.name;
+                                this.ierr_g = g.name;
+                                this.ierr_w = why;
+                            };
+                        };
+                    };
+                };
+                pv_free(awl);
+                ->;
+            };
+
             s_inline_all() -> void
             {
                 PtrVec* cands = pv_new();
+                PtrVec* use;
+                PtrVec* seen;
                 IRFunc* f;
                 int i = 0;
                 while (i < this.funcs.len)
@@ -8161,15 +8277,29 @@
                 };
                 if (cands.len > 0)
                 {
+                    // an inline function that reaches itself through calls can never be fully expanded,
+                    // it stays out of the expansion and its calls are reported
+                    use = pv_new();
+                    i = 0;
+                    while (i < cands.len)
+                    {
+                        f = (IRFunc*)cands.items[i];
+                        i++;
+                        seen = pv_new();
+                        if (!this.s_inl_cyc(f, f, cands, seen)) { pv_push(use, (void*)f); };
+                        pv_free(seen);
+                    };
                     i = 0;
                     while (i < this.funcs.len)
                     {
                         f = (IRFunc*)this.funcs.items[i];
-                        if (!f.is_decl & !this.a_naked(f)) { this.s_inl_func(f, cands); };
+                        if (!f.is_decl & !this.a_naked(f)) { this.s_inl_func(f, use); };
                         i++;
                     };
+                    pv_free(use);
                 };
                 pv_free(cands);
+                this.s_inl_left();
                 ->;
             };
 

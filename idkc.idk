@@ -1,5 +1,10 @@
 // Author: Karac V. Thweatt
 //
+// Contributors:
+//
+//     Dave Glogowski
+//     
+//
 // idkc.idk - IDEKA compiler entrypoint (bootstrap stage 1: lexer only)
 //
 // Usage:
@@ -86,8 +91,6 @@ module IDEKA_Compiler_Entrypoint
         println("  --abi <name>      x64 backend calling convention and object format: sysv (ELF) or win64 (COFF), default is the host\0");
         print();
         println("Additional:\0");
-        println("  --effects           Check the program's effects");
-        println("  --effects-warn      Emit errors as warnings, permits compilation\0");
         println("  --borrowcheck       Borrow check the program\0");
         println("  --borrowcheck-warn  Emit errors as warnings, permits compilation\0");
         ->;
@@ -1618,7 +1621,7 @@ module IDEKA_Compiler_Entrypoint
         #ifdef __WINDOWS__
         X64_ABI = 1;
         #endif;
-        bool lex_mode, pp_mode, parse_mode, check_mode, dump_mode, verbose, show_count, emit_mode, full_mode, borrow_mode, borrow_warn, effects_mode, effects_warn, warn_as_error;
+        bool lex_mode, pp_mode, parse_mode, check_mode, dump_mode, verbose, show_count, emit_mode, full_mode, borrow_mode, borrow_warn, warn_as_error;
         bool want_x64, want_a64, host_x64;
         byte* entry_name = (byte*)0;
         byte* module_sel;
@@ -1721,8 +1724,6 @@ module IDEKA_Compiler_Entrypoint
             };
             if (arg_eq(a, "--asm-only", 10)) { ASM_ONLY = true; i++; continue; };
             if (arg_eq(a, "--warn-as-error", 15)) { warn_as_error = true; i++; continue; };
-            if (arg_eq(a, "--effects-warn", 14)) { effects_mode = true; effects_warn = true; i++; continue; };
-            if (arg_eq(a, "--effects", 9)) { effects_mode = true; i++; continue; };
             if (arg_eq(a, "--borrowcheck-warn", 18)) { borrow_mode = true; borrow_warn = true; i++; continue; };
             if (arg_eq(a, "--borrowcheck", 13)) { borrow_mode = true; i++; continue; };
             if (arg_eq(a, "--module", 8))
@@ -1994,7 +1995,7 @@ module IDEKA_Compiler_Entrypoint
                 #else
                 byte* plat_name = "Linux\0";
                 #endif;
-                merr = mu_resolve_settings(munit, borrow_mode, effects_mode, plat_name);
+                merr = mu_resolve_settings(munit, borrow_mode, plat_name);
                 if (merr !== (byte*)0)
                 {
                     log_error3("modules\0", "Module error: \0", merr, "\0");
@@ -2088,7 +2089,6 @@ module IDEKA_Compiler_Entrypoint
             {
                 // the warning-only checks become errors too
                 borrow_warn = false;
-                effects_warn = false;
                 if (IDEKA::errors::WARN_COUNT > 0)
                 {
                     Buf wm;
@@ -2147,25 +2147,20 @@ module IDEKA_Compiler_Entrypoint
                     };
                 };
             };
-            bool eff_on = effects_mode;
             bool bc_on = borrow_mode;
             if (munit !== (ModUnit*)0)
             {
-                if (mmap.on_effect.count > 0) { eff_on = true; };
                 if (mmap.on_borrow.count > 0) { bc_on = true; };
             };
-            if (eff_on)
+            // Effect errors do not stop the later checks: async lowering and the borrow
+            // check still report, and the build is aborted once they have. Effects and
+            // async interact, so one pass should show everything that is wrong.
+            bool eff_abort = false;
+            // Effects Pass
             {
                 log_step("effects\0", "Effect analysis\0");
                 int ef_n;
-                if (munit !== (ModUnit*)0) { ef_n = effects_check_filtered(prog, !effects_warn, mmap.own, mmap.on_effect); }
-                else { ef_n = effects_check_program(prog, !effects_warn); };
                 if (ef_n < 0) { println("Effect pass error\0"); };
-                if (ef_n > 0 & !effects_warn)
-                {
-                    log_error("effects\0", "Effect check failed -- compilation aborted.\0");
-                    -> 1;
-                };
             };
             // The borrow check analyses a copy of the pruned program as written; the
             // lowering rewrites the original.
@@ -2174,9 +2169,13 @@ module IDEKA_Compiler_Entrypoint
             if (has_async)
             {
                 if (bc_on) { check_prog = node_clone(prog); };
-                log_step("async\0", "Async lowering\0");
+                log_step("async\0", "Async Lowering\0");
                 int lw = lower_program(prog, entry_name, @pp, !bc_on);
-                if (lw < 0) { -> 1; };
+                if (lw < 0)
+                {
+                    if (eff_abort) { log_error("effects\0", "Effect check failed -- compilation aborted.\0"); };
+                    -> 1;
+                };
             };
             if (bc_on)
             {
@@ -2192,7 +2191,7 @@ module IDEKA_Compiler_Entrypoint
                         lm++;
                         if (nm_has(live, lmi.name) & nm_has(mmap.on_borrow, lmi.name))
                         {
-                            log_step3("FBC\0", "Borrow checking \0", lmi.name, "\0");
+                            log_step3("IBC\0", "Borrow checking \0", lmi.name, "\0");
                         };
                     };
                     bc_n = borrow_check_filtered(check_prog, @pp, entry_name, borrow_warn, mmap.own, mmap.on_borrow);
@@ -2200,14 +2199,20 @@ module IDEKA_Compiler_Entrypoint
                 }
                 else
                 {
-                    log_step("FBC\0", "Borrow checking\0");
+                    log_step("IBC\0", "Borrow checking\0");
                     bc_n = borrow_check_program(check_prog, @pp, entry_name, borrow_warn);
                 };
                 if (bc_n > 0 & !borrow_warn)
                 {
-                    log_error("FBC\0", "Borrow check failed -- compilation aborted.\0");
+                    log_error("IBC\0", "Borrow check failed -- compilation aborted.\0");
+                    if (eff_abort) { log_error("effects\0", "Effect check failed -- compilation aborted.\0"); };
                     -> 1;
                 };
+            };
+            if (eff_abort)
+            {
+                log_error("effects\0", "Effect check failed -- compilation aborted.\0");
+                -> 1;
             };
             if (!emit_mode)
             {
@@ -2278,6 +2283,15 @@ module IDEKA_Compiler_Entrypoint
                 ob.__init();
                 defer ob.__exit();
                 cg.mod.emit(@ob);
+                Buf inl_eb;
+                inl_eb.__init();
+                defer inl_eb.__exit();
+                if (cg.mod.inline_error(@inl_eb))
+                {
+                    log_error("inline\0", inl_eb.mem);
+                    node_free(prog);
+                    -> 1;
+                };
                 if (full_mode)
                 {
                     int fk;

@@ -194,7 +194,7 @@ def _resolve_inheritance(child_name, base_names, child_members, child_methods, p
         for m in obj.members:
             if getattr(m, 'is_private', False):
                 # Friend-private: pass through only to the named friend
-                if getattr(m, 'friend_of', None) == child_name:
+                if child_name in (getattr(m, 'friend_of', None) or '').split(','):
                     result.append((m, obj_name))
                 # Plain private: never inherited
             else:
@@ -227,7 +227,7 @@ def _resolve_inheritance(child_name, base_names, child_members, child_methods, p
             if isinstance(m, FunctionDef) and m.name not in _NEVER_INHERITED:
                 if getattr(m, 'is_private', False):
                     # Friend-private: pass through only to the named friend
-                    if getattr(m, 'friend_of', None) == child_name:
+                    if child_name in (getattr(m, 'friend_of', None) or '').split(','):
                         result.append(m)
                     # Plain private: never inherited
                 else:
@@ -5042,6 +5042,10 @@ class IDEKAParser:
                 if is_private and self.expect(TokenType.COLON):
                     self.advance()  # consume ':'
                     friend_name = self.consume(TokenType.IDENTIFIER).value
+                    # Several friends: private : A, B { ... } is kept as the list "A,B"
+                    while self.expect(TokenType.COMMA):
+                        self.advance()
+                        friend_name += ',' + self.consume(TokenType.IDENTIFIER).value
                 self.consume(TokenType.LEFT_BRACE)
                 
                 while not self.expect(TokenType.RIGHT_BRACE):

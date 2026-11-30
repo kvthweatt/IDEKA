@@ -1,0 +1,1146 @@
+// Async and effect system interaction test.
+//
+// Tests async functions together with every effect feature: origin annotations on
+// async functions, transitive propagation through async bodies and through task
+// launches, attenuation, Pure, user-defined effects, conflict detection, async tags
+// (#, ~, !, >) next to effect annotations, and every task launch position.
+//
+// Each case is marked with what the two specs imply:
+//   SHOULD PASS            no effect violation expected
+//   SHOULD FAIL (N)       N violations expected
+//   UNDEFINED              the specs do not say how async and effects interact here,
+//                          so the result of this case is for you to rule on
+//
+// Every SHOULD PASS / SHOULD FAIL line is the intent I wrote the case with, derived
+// from my reading of the two specs. It is not a statement of what the compiler does
+// and it is not a ruling. Where my reading may be wrong, the case says "Reading:" and
+// states the assumption, so each assumption can be checked against what you intend.
+// "Tests:" says what a case is there to exercise.
+//
+// Task launch positions (spec: Async Functions):
+//   statement expression, variable initializer, right hand side of an assignment
+// Anything else (argument, operand, condition) is an ordinary synchronous call.
+
+#import <standard.idk>, <atomics.idk>, <threading.idk>;
+
+using standard::io::console;
+
+// ---------------------------------------------------------------------------
+// Effect declarations
+//
+// Each is used as a caller's `# effect {Name}` in the cases listed. The right hand
+// side is copied from the effect spec examples; what each operator means is the
+// effect spec's business, these are only here to be combined with tasks.
+// ---------------------------------------------------------------------------
+
+// Used by: shadow_task_pass, shadow_task_alloc_fail.
+// Tests: a user effect that excludes Alloc (and permanently excludes Unsafe).
+effect ShadowStack { *Hook & !@Unsafe & !Alloc };
+// Declared but not used by any function below: no case covers SafeDetour.
+effect SafeDetour  { *Hook.Detour & ^Alloc };
+// Used by: own_rt_alloc_fail, own_rt_io_fail, own_rt_pass, rt_throw_fail, rt_atten_pass,
+// undef_realtime_launch.
+// Tests: one user effect that excludes three effects at once (Alloc, IO, Throw).
+effect RealTime    { !Alloc & !IO & !Throw };
+// Declared but not used by any function below: no case covers NetworkIO.
+effect NetworkIO   { *IO.Socket & [Mem.Write | Mem.Read] };
+// Used by: hook_ctx_io_fail. Tests: a user effect that excludes IO.
+effect HookContext { *Hook & !@Unsafe & !IO };
+// Used by: own_ro_fail, own_ro_pass, ro_two_tasks_fail, ro_reader_pass.
+// Tests: the mutual constraint <-> between Mem.Read and not Mem.Write.
+effect ReadOnly    { *Mem.Read <-> !Mem.Write };
+// Used by: own_xor_fail, own_xor_pass, xor_two_tasks_fail, xor_one_side_pass.
+// Tests: the exclusive or ^| between IO.Console and IO.File.
+effect ExclusiveIO { IO.Console ^| IO.File };
+// Used by: nosideio_process_fail, nosideio_priv_fail, nosideio_pass. Tests: a user effect excluding IO, Process, Privilege.
+effect NoSideIO    { !IO & !Process & !Privilege };
+
+// ---------------------------------------------------------------------------
+// Async tags
+// ---------------------------------------------------------------------------
+
+// Tests: the tag used on nearly every task below.
+// Reading: `a # a` means two concurrent calls of the same function touch memory that
+// does not overlap. The checker compares this claim against the derived footprint of
+// the function body, including everything reached through calls.
+async Disjoint(a)
+{
+    a # a;
+};
+
+// Tests: ordering between two different async functions (used by as_after_sum).
+// Reading: `b > a` means b waits for a.
+async After(a, b)
+{
+    b > a;
+};
+
+// Tests: the commute relation (used by as_commute).
+// Reading: overlapping accesses between two calls of the same function are atomic.
+async Commute(a)
+{
+    a ~ a;
+};
+
+// Tests: the mutex relation (used by as_excl).
+// Reading: two calls of the same function never run at the same time.
+async Exclusive(a)
+{
+    a ! a;
+};
+
+// Declared but not used by any function below: no case covers Apart.
+// Reading: a and b (two different functions) touch disjoint memory.
+async Apart(a, b)
+{
+    a # b;
+};
+
+// ---------------------------------------------------------------------------
+// Leaf stubs: direct effect sources, not async
+//
+// One synchronous function per primitive effect, each declared with the `*` origin
+// form so the effect starts here. Bodies do nothing except leaf_console, which calls
+// println so that the program really prints something when run.
+// Everything else in the file reaches effects by calling these.
+// ---------------------------------------------------------------------------
+
+leaf_console(byte* msg) -> void
+{
+    println(msg);
+} # effect {*IO.Console};
+
+leaf_file(byte* path) -> void { ->; } # effect {*IO.File};
+
+leaf_socket(byte* xd) -> void { ->; } # effect {*IO.Socket};
+
+leaf_heap() -> void* { -> (void*)0; } # effect {*Alloc.Heap};
+
+leaf_virtual(uint size) -> void* { -> (void*)0; } # effect {*Alloc.Virtual};
+
+leaf_ptr(void* p) -> byte { -> 0; } # effect {*Unsafe.Ptr};
+
+leaf_asm() -> long { -> 0; } # effect {*Unsafe.ASM};
+
+leaf_ffi(void* fn) -> void { ->; } # effect {*Unsafe.FFI};
+
+leaf_read_proc(void* addr) -> byte { -> 0; } # effect {*Mem.Read.Process};
+
+leaf_write_exec(void* addr, byte val) -> void { ->; } # effect {*Mem.Write.Exec};
+
+leaf_write_kernel(void* addr, byte val) -> void { ->; } # effect {*Mem.Write.Kernel};
+
+leaf_detour(void* target, void* hook) -> void { ->; } # effect {*Hook.Detour};
+
+leaf_iat(byte* mod, byte* fn, void* hook) -> void { ->; } # effect {*Hook.IAT};
+
+leaf_lock() -> void { ->; } # effect {*Sync.Lock};
+
+leaf_atomic(void* p, int val) -> void { ->; } # effect {*Sync.Atomic};
+
+leaf_hash(byte* xd, uint len) -> void { ->; } # effect {*Crypto.Hash};
+
+leaf_random(byte* buf, uint len) -> void { ->; } # effect {*Crypto.Random};
+
+leaf_spawn(byte* path) -> uint { -> 0; } # effect {*Process.Spawn};
+
+leaf_inject(uint pid, byte* dll) -> void { ->; } # effect {*Process.Inject};
+
+leaf_elevate() -> void { ->; } # effect {*Privilege.Elevate};
+
+leaf_priv_check(uint p) -> bool { -> false; } # effect {*Privilege.Check};
+
+leaf_sleep(uint ms) -> void { ->; } # effect {*Time.Sleep};
+
+leaf_pure(int a, int b) -> int { -> a + b; } # effect {Pure};
+
+leaf_throw(int x) -> int { -> x; } # effect {*Throw};
+
+// ---------------------------------------------------------------------------
+// Sync intermediates, no annotations: effects propagate through them
+//
+// Tests: an unannotated function inherits the effects of what it calls, one hop
+// (mid_io, mid_alloc) and two hops (mid_chain -> mid_io -> leaf_console).
+// ---------------------------------------------------------------------------
+
+mid_io() -> void
+{
+    leaf_console("mid\0");
+};
+
+mid_alloc() -> void*
+{
+    -> leaf_heap();
+};
+
+mid_chain() -> void
+{
+    mid_io();
+};
+
+// ---------------------------------------------------------------------------
+// ASYNC ORIGIN EFFECTS
+// Every body fills t[lo, hi) with i + 1, then touches one effect family.
+// Each is a fully formed async function with a Disjoint tag.
+//
+// How to read these:
+//   - The loop writes only t[lo, hi). Two launches with non overlapping ranges
+//     of the same array write different elements, which is the claim the
+//     #<Disjoint>(this) tag makes about concurrent launches of the function.
+//   - The one leaf call at the end is what gives the task its effect. The
+//     leaf's own effect comes from its `# effect {*Family.Sub}` annotation, and
+//     the async function declares the same effect on its prototype.
+//   - The leaf call is also code the async checker analyses. Whatever
+//     state the leaf reaches (for example a stdlib routine that reads or
+//     writes shared memory) counts toward the task's footprint, in
+//     addition to the t[] writes. A Disjoint tag is judged against that
+//     whole footprint, not only against the loop.
+//   - So two launches of the same function can be flagged by the async
+//     checker even when their t[] ranges never overlap, if the leaf call
+//     reaches shared state. as_console is the clearest case: leaf_console
+//     calls println, and the stdlib print path touches shared state.
+//   - Which result is the intended one for each task (tag accepted, tag
+//     rejected as a contradiction, or only a conflict warning) is NOT decided
+//     here. These functions exist to exercise the interaction and the
+//     expected outcome is to be set after the results are reviewed.
+// ---------------------------------------------------------------------------
+
+async as_console(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_console("as_console\0");
+} # effect {*IO.Console} #<Disjoint>(this);
+
+async as_file(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_file("f\0");
+} # effect {*IO.File} #<Disjoint>(this);
+
+async as_socket(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_socket("s\0");
+} # effect {*IO.Socket} #<Disjoint>(this);
+
+async as_heap(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    void* p = leaf_heap();
+    (void)p;
+} # effect {*Alloc.Heap} #<Disjoint>(this);
+
+async as_virtual(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    void* p = leaf_virtual(64);
+    (void)p;
+} # effect {*Alloc.Virtual} #<Disjoint>(this);
+
+async as_unsafe(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    byte b = leaf_ptr((void*)t);
+    (void)b;
+} # effect {*Unsafe.Ptr} #<Disjoint>(this);
+
+async as_mem_write(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_write_exec((void*)t, 0);
+} # effect {*Mem.Write.Exec} #<Disjoint>(this);
+
+async as_mem_read(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    byte b = leaf_read_proc((void*)t);
+    (void)b;
+} # effect {*Mem.Read.Process} #<Disjoint>(this);
+
+async as_hook(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_detour((void*)t, (void*)t);
+} # effect {*Hook.Detour} #<Disjoint>(this);
+
+async as_crypto(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_hash("x\0", 1);
+} # effect {*Crypto.Hash} #<Disjoint>(this);
+
+async as_process(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    uint pid = leaf_spawn("path\0");
+    (void)pid;
+} # effect {*Process.Spawn} #<Disjoint>(this);
+
+async as_priv(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_elevate();
+} # effect {*Privilege.Elevate} #<Disjoint>(this);
+
+async as_time(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_sleep(1);
+} # effect {*Time.Sleep} #<Disjoint>(this);
+
+// Value returning, joined at the first use of the result.
+async as_throw(i32* t, i32 lo, i32 hi) -> i64
+{
+    i64 s;
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; s = s + (i64)t[i]; i++; };
+    i32 r = leaf_throw(1);
+    (void)r;
+    return s;
+} # effect {*Throw} #<Disjoint>(this);
+
+// Pure async: only reads, only calls Pure functions.
+async as_pure_sum(i32* t, i32 lo, i32 hi) -> i64
+{
+    i64 s;
+    i32 i = lo;
+    while (i < hi) { s = s + (i64)leaf_pure(t[i], 0); i++; };
+    return s;
+} # effect {Pure};
+
+// ---------------------------------------------------------------------------
+// ASYNC TAGS NEXT TO EFFECTS
+// ---------------------------------------------------------------------------
+
+// Tests: the Exclusive (!) tag on a task whose effect is Sync.Lock.
+// Reading: a task that is already mutually exclusive and takes a lock introduces
+// Sync.Lock to its caller like any other origin effect. No violation by itself.
+async as_excl(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_lock();
+} # effect {*Sync.Lock} #<Exclusive>(this);
+
+// Tests: the Commute (~) tag on a task whose effect is Sync.Atomic.
+// Reading: same as as_excl, the tag does not remove the effect.
+async as_commute(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_atomic((void*)t, 1);
+} # effect {*Sync.Atomic} #<Commute>(this);
+
+// Tests: the After (>) tag between a Pure task and an IO.Console task.
+// as_after_sum (Pure) must wait for as_after_fill (IO.Console).
+// Reading: the ordering is only about when as_after_sum runs. as_after_sum keeps its
+// own Pure declaration, as_after_fill keeps IO.Console. Neither effect moves to the
+// other function because of the ordering.
+async as_after_fill(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_console("after_fill\0");
+} # effect {*IO.Console} #<Disjoint>(this);
+
+async as_after_sum(i32* t, i32 lo, i32 hi) -> i64
+{
+    i64 s;
+    i32 i = lo;
+    while (i < hi) { s = s + (i64)t[i]; i++; };
+    return s;
+} # effect {Pure} #<After>(this, as_after_fill);
+
+// ---------------------------------------------------------------------------
+// ASYNC ATTENUATION
+//
+// Reading: `# attenuate {X}` on an async function contains X at that function's
+// boundary, so callers and launchers do not see X. Anything not named stays visible.
+// ---------------------------------------------------------------------------
+
+// Tests: attenuating the whole IO family. Expected for callers: no IO visible.
+async at_io(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_console("at_io\0");
+} # attenuate {IO} #<Disjoint>(this);
+
+// Tests: attenuating the whole Alloc family. Expected for callers: no Alloc visible.
+async at_alloc(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    void* p = leaf_heap();
+    (void)p;
+} # attenuate {Alloc} #<Disjoint>(this);
+
+// Tests: partial attenuation. IO is contained, the declared Alloc.Heap is not.
+// Expected for callers: Alloc.Heap visible, IO not. (The body also calls leaf_console.)
+async at_partial(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_console("at_partial\0");
+    void* p = leaf_heap();
+    (void)p;
+} # effect {*Alloc.Heap} # attenuate {IO} #<Disjoint>(this);
+
+// Tests: attenuating one child of a family. IO.Socket is contained, IO.File is not.
+// Expected for callers: IO.File visible, IO.Socket not.
+async at_socket(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_socket("s\0");
+    leaf_file("f\0");
+} # effect {*IO.File} # attenuate {IO.Socket} #<Disjoint>(this);
+
+// Tests: attenuation of an effect that arrives through a call (mid_io), not one the
+// function declares. Expected for callers: no IO visible.
+async at_transitive(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    mid_io();
+} # attenuate {IO} #<Disjoint>(this);
+
+// ---------------------------------------------------------------------------
+// ASYNC FUNCTIONS WITH NO ANNOTATION: transitive effects through the body
+//
+// Tests: a task with no `# effect` still introduces whatever its body reaches, so a
+// launcher that excludes that effect is a violation (see "transitive through task
+// bodies" in the launch cases).
+// ---------------------------------------------------------------------------
+
+// No annotation. IO.Console arrives through mid_io.
+async tr_io(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    mid_io();
+} #<Disjoint>(this);
+
+// No annotation. Two hops: mid_chain -> mid_io -> leaf_console.
+async tr_chain(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    mid_chain();
+} #<Disjoint>(this);
+
+// No annotation. Alloc.Heap arrives through mid_alloc.
+async tr_alloc(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    void* p = mid_alloc();
+    (void)p;
+} #<Disjoint>(this);
+
+// Async calling async: the inner task's effects reach the outer function.
+async tr_inner(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_console("tr_inner\0");
+} # effect {*IO.Console} #<Disjoint>(this);
+
+// No annotation on the outer function.
+async tr_outer(i32* t, i32 lo, i32 hi) -> void
+{
+    tr_inner(t, lo, hi);
+} #<Disjoint>(this);
+
+// ---------------------------------------------------------------------------
+// ASYNC FUNCTIONS WITH DECLARED CONTRACTS ON THEIR OWN BODIES
+// ---------------------------------------------------------------------------
+
+// SHOULD PASS: Pure async that only reads.
+async own_pure_pass(i32* t, i32 lo, i32 hi) -> i64
+{
+    i64 s;
+    i32 i = lo;
+    while (i < hi) { s = s + (i64)t[i]; i++; };
+    return s;
+} # effect {Pure};
+
+// SHOULD FAIL (1): declares Pure but calls leaf_console.
+async own_pure_io_fail(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_console("bad\0");
+} # effect {Pure} #<Disjoint>(this);
+
+// SHOULD FAIL (1): declares Pure but allocates transitively through mid_alloc.
+async own_pure_alloc_fail(i32* t, i32 lo, i32 hi) -> void
+{
+    void* p = mid_alloc();
+    (void)p;
+} # effect {Pure} #<Disjoint>(this);
+
+// SHOULD FAIL (1): RealTime excludes Alloc, body calls leaf_heap.
+async own_rt_alloc_fail(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    void* p = leaf_heap();
+    (void)p;
+} # effect {RealTime} #<Disjoint>(this);
+
+// SHOULD FAIL (1): RealTime excludes IO, body calls mid_io transitively.
+async own_rt_io_fail(i32* t, i32 lo, i32 hi) -> void
+{
+    mid_io();
+} # effect {RealTime} #<Disjoint>(this);
+
+// SHOULD PASS: RealTime async body that is Pure.
+async own_rt_pass(i32* t, i32 lo, i32 hi) -> i64
+{
+    i64 s;
+    i32 i = lo;
+    while (i < hi) { s = s + (i64)leaf_pure(t[i], 1); i++; };
+    return s;
+} # effect {RealTime};
+
+// SHOULD FAIL (1): ExclusiveIO, body introduces both IO.Console and IO.File.
+async own_xor_fail(i32* t, i32 lo, i32 hi) -> void
+{
+    leaf_console("a\0");
+    leaf_file("b\0");
+} # effect {ExclusiveIO} #<Disjoint>(this);
+
+// SHOULD PASS: ExclusiveIO, body introduces only IO.Console.
+async own_xor_pass(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+    leaf_console("a\0");
+} # effect {ExclusiveIO} #<Disjoint>(this);
+
+// SHOULD FAIL (1): ReadOnly, body reads and writes memory.
+async own_ro_fail(i32* t, i32 lo, i32 hi) -> void
+{
+    byte b = leaf_read_proc((void*)t);
+    (void)b;
+    leaf_write_exec((void*)t, 0);
+} # effect {ReadOnly} #<Disjoint>(this);
+
+// SHOULD PASS: ReadOnly, body only reads.
+async own_ro_pass(i32* t, i32 lo, i32 hi) -> void
+{
+    byte b = leaf_read_proc((void*)t);
+    (void)b;
+} # effect {ReadOnly} #<Disjoint>(this);
+
+// ---------------------------------------------------------------------------
+// LAUNCH SITE TESTS: callers that exclude an effect launch an async function
+// that introduces it.
+// ---------------------------------------------------------------------------
+
+// ----- statement position -----
+
+// SHOULD FAIL (1): excludes IO, launches as_console in statement position.
+launch_stmt_io_fail() -> void
+{
+    i32[16] t;
+    as_console(@t[0], 0, 16);
+} # effect {!IO};
+
+// SHOULD FAIL (1): excludes Alloc, launches as_heap in statement position.
+launch_stmt_alloc_fail() -> void
+{
+    i32[16] t;
+    as_heap(@t[0], 0, 16);
+} # effect {!Alloc};
+
+// SHOULD FAIL (2): excludes IO and Alloc, launches one task of each.
+launch_stmt_multi_fail() -> void
+{
+    i32[16] a;
+    i32[16] b;
+    as_console(@a[0], 0, 16);
+    as_heap(@b[0], 0, 16);
+} # effect {!IO & !Alloc};
+
+// ----- variable initializer position -----
+
+// SHOULD FAIL (1): excludes Throw, launches as_throw in an initializer.
+launch_init_throw_fail() -> void
+{
+    i32[16] t;
+    i64 s = as_throw(@t[0], 0, 16);
+    (void)s;
+} # effect {!Throw};
+
+// ----- right hand side of an assignment -----
+
+// SHOULD FAIL (1): excludes Throw, launches as_throw on the right of an assignment.
+launch_assign_throw_fail() -> void
+{
+    i32[16] t;
+    i64 s;
+    s = as_throw(@t[0], 0, 16);
+    (void)s;
+} # effect {!Throw};
+
+// ----- synchronous positions: argument, operand, condition -----
+// These are ordinary calls. The callee's effects must still reach the caller.
+
+take_i64(i64 v) -> i64 { -> v; } # effect {Pure};
+
+// SHOULD FAIL (1): excludes Throw, as_throw is an argument so it runs synchronously.
+launch_arg_throw_fail() -> void
+{
+    i32[16] t;
+    i64 s = take_i64(as_throw(@t[0], 0, 16));
+    (void)s;
+} # effect {!Throw};
+
+// SHOULD FAIL (1): excludes Throw, as_throw is an operand of an addition.
+launch_operand_throw_fail() -> void
+{
+    i32[16] t;
+    i64 s = as_throw(@t[0], 0, 16) + (i64)1;
+    (void)s;
+} # effect {!Throw};
+
+// SHOULD FAIL (1): excludes Throw, as_throw is in an if condition.
+launch_cond_throw_fail() -> void
+{
+    i32[16] t;
+    if (as_throw(@t[0], 0, 16) > (i64)0) { ->; };
+} # effect {!Throw};
+
+// ----- attenuated tasks -----
+
+// SHOULD PASS: at_io attenuates all IO.
+launch_atten_io_pass() -> void
+{
+    i32[16] t;
+    at_io(@t[0], 0, 16);
+} # effect {!IO};
+
+// SHOULD PASS: at_alloc attenuates all Alloc.
+launch_atten_alloc_pass() -> void
+{
+    i32[16] t;
+    at_alloc(@t[0], 0, 16);
+} # effect {!Alloc};
+
+// SHOULD PASS: at_transitive attenuates IO that arrives through mid_io.
+launch_atten_trans_pass() -> void
+{
+    i32[16] t;
+    at_transitive(@t[0], 0, 16);
+} # effect {!IO};
+
+// SHOULD FAIL (1): at_partial attenuates IO but Alloc.Heap escapes.
+launch_atten_partial_fail() -> void
+{
+    i32[16] t;
+    at_partial(@t[0], 0, 16);
+} # effect {!Alloc};
+
+// SHOULD FAIL (1): at_socket attenuates IO.Socket but IO.File escapes.
+launch_atten_socket_fail() -> void
+{
+    i32[16] t;
+    at_socket(@t[0], 0, 16);
+} # effect {!IO};
+
+// ----- transitive through task bodies -----
+
+// SHOULD FAIL (1): tr_io has no annotation but its body reaches IO.Console.
+launch_trans_io_fail() -> void
+{
+    i32[16] t;
+    tr_io(@t[0], 0, 16);
+} # effect {!IO};
+
+// SHOULD FAIL (1): two hops inside the task body.
+launch_trans_chain_fail() -> void
+{
+    i32[16] t;
+    tr_chain(@t[0], 0, 16);
+} # effect {!IO};
+
+// SHOULD FAIL (1): Alloc.Heap through mid_alloc inside the task body.
+launch_trans_alloc_fail() -> void
+{
+    i32[16] t;
+    tr_alloc(@t[0], 0, 16);
+} # effect {!Alloc};
+
+// SHOULD FAIL (1): tr_outer launches tr_inner, which introduces IO.Console.
+launch_nested_fail() -> void
+{
+    i32[16] t;
+    tr_outer(@t[0], 0, 16);
+} # effect {!IO};
+
+// A sync function between the caller and the async function.
+mid_launch() -> void
+{
+    i32[16] t;
+    as_console(@t[0], 0, 16);
+};
+
+// SHOULD FAIL (1): mid_launch has no annotation, the task's IO reaches the caller.
+launch_via_mid_fail() -> void
+{
+    mid_launch();
+} # effect {!IO};
+
+// ---------------------------------------------------------------------------
+// USER-DEFINED EFFECTS AS CALLERS OF TASKS
+// ---------------------------------------------------------------------------
+
+// SHOULD PASS: ShadowStack excludes Alloc, task only hooks.
+shadow_task_pass() -> void
+{
+    i32[16] t;
+    as_hook(@t[0], 0, 16);
+} # effect {ShadowStack};
+
+// SHOULD FAIL (1): ShadowStack excludes Alloc, task allocates.
+shadow_task_alloc_fail() -> void
+{
+    i32[16] t;
+    as_hook(@t[0], 0, 16);
+    as_heap(@t[0], 0, 16);
+} # effect {ShadowStack};
+
+// SHOULD FAIL (1): HookContext excludes IO, task prints.
+hook_ctx_io_fail() -> void
+{
+    i32[16] t;
+    as_console(@t[0], 0, 16);
+} # effect {HookContext};
+
+// SHOULD FAIL (1): RealTime excludes Throw, task throws (initializer launch).
+rt_throw_fail() -> void
+{
+    i32[16] t;
+    i64 s = as_throw(@t[0], 0, 16);
+    (void)s;
+} # effect {RealTime};
+
+// SHOULD PASS: RealTime caller, attenuated task.
+rt_atten_pass() -> void
+{
+    i32[16] t;
+    at_io(@t[0], 0, 16);
+    at_alloc(@t[0], 0, 16);
+} # effect {RealTime};
+
+// SHOULD FAIL (1): NoSideIO excludes Process, task spawns.
+nosideio_process_fail() -> void
+{
+    i32[16] t;
+    as_process(@t[0], 0, 16);
+} # effect {NoSideIO};
+
+// SHOULD FAIL (1): NoSideIO excludes Privilege, task elevates.
+nosideio_priv_fail() -> void
+{
+    i32[16] t;
+    as_priv(@t[0], 0, 16);
+} # effect {NoSideIO};
+
+// SHOULD PASS: NoSideIO, task only sleeps and hashes.
+nosideio_pass() -> void
+{
+    i32[16] t;
+    i32[16] u;
+    as_time(@t[0], 0, 16);
+    as_crypto(@u[0], 0, 16);
+} # effect {NoSideIO};
+
+// ExclusiveIO caller launching two tasks, one console, one file.
+// SHOULD FAIL (1): both sides of the exclusive or arrive through task launches.
+xor_two_tasks_fail() -> void
+{
+    i32[16] a;
+    i32[16] b;
+    as_console(@a[0], 0, 16);
+    as_file(@b[0], 0, 16);
+} # effect {ExclusiveIO};
+
+// SHOULD PASS: ExclusiveIO caller launching two console tasks.
+xor_one_side_pass() -> void
+{
+    i32[16] a;
+    i32[16] b;
+    as_console(@a[0], 0, 16);
+    as_console(@b[0], 0, 16);
+} # effect {ExclusiveIO};
+
+// ReadOnly caller launching a reader and a writer.
+// SHOULD FAIL (1): Mem.Read and Mem.Write both arrive through tasks.
+ro_two_tasks_fail() -> void
+{
+    i32[16] a;
+    i32[16] b;
+    as_mem_read(@a[0], 0, 16);
+    as_mem_write(@b[0], 0, 16);
+} # effect {ReadOnly};
+
+// SHOULD PASS: ReadOnly caller launching only a reader.
+ro_reader_pass() -> void
+{
+    i32[16] a;
+    as_mem_read(@a[0], 0, 16);
+} # effect {ReadOnly};
+
+// ---------------------------------------------------------------------------
+// PURE CALLERS
+// ---------------------------------------------------------------------------
+
+// SHOULD PASS: Pure caller, Pure task, result joined at first use.
+// UNDEFINED for the task launch itself: the specs do not say whether creating
+// a task (frame allocation, thread_create) counts against Pure.
+pure_launch_pure_task() -> i64
+{
+    i32[16] t;
+    i64 s = as_pure_sum(@t[0], 0, 16);
+    return s;
+} # effect {Pure};
+
+// SHOULD FAIL (1): Pure caller launches a task that does IO.
+pure_launch_io_fail() -> void
+{
+    i32[16] t;
+    as_console(@t[0], 0, 16);
+} # effect {Pure};
+
+// SHOULD FAIL (1): Pure caller launches a task that allocates.
+pure_launch_alloc_fail() -> void
+{
+    i32[16] t;
+    as_heap(@t[0], 0, 16);
+} # effect {Pure};
+
+// SHOULD FAIL (1): Pure caller launches a task that writes memory.
+pure_launch_memwrite_fail() -> void
+{
+    i32[16] t;
+    as_mem_write(@t[0], 0, 16);
+} # effect {Pure};
+
+// SHOULD FAIL (1): Pure caller launches a task that throws.
+pure_launch_throw_fail() -> void
+{
+    i32[16] t;
+    i64 s = as_throw(@t[0], 0, 16);
+    (void)s;
+} # effect {Pure};
+
+// A task with no effects at all, used by the UNDEFINED cases below.
+async quiet(i32* t, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { t[i] = i + 1; i++; };
+} #<Disjoint>(this);
+
+// ---------------------------------------------------------------------------
+// UNDEFINED: interactions the specs do not describe
+// ---------------------------------------------------------------------------
+
+// UNDEFINED: RealTime caller launches a Pure task with no annotations other than
+// Pure. Does the launch itself introduce Alloc (frame struct), Sync or Process
+// (thread_create), or nothing?
+undef_realtime_launch() -> void
+{
+    i32[16] t;
+    i64 s = as_pure_sum(@t[0], 0, 16);
+    (void)s;
+} # effect {RealTime};
+
+// UNDEFINED: a caller that excludes Sync launches a task with a '!' mutex group.
+// The lowering creates a global Mutex for the group.
+undef_nosync_excl() -> void
+{
+    i32[16] t;
+    as_excl(@t[0], 0, 16);
+} # effect {!Sync};
+
+// UNDEFINED: a caller that excludes Sync launches a task with a '~' commute group.
+undef_nosync_commute() -> void
+{
+    i32[16] t;
+    as_commute(@t[0], 0, 16);
+} # effect {!Sync};
+
+// UNDEFINED: a caller that excludes Process launches any task (thread creation).
+undef_noprocess_launch() -> void
+{
+    i32[16] t;
+    at_io(@t[0], 0, 16);
+} # effect {!Process};
+
+// UNDEFINED: a caller that excludes Alloc launches a task that has no allocation
+// of its own. Task frames are heap allocated by the lowering.
+undef_noalloc_launch() -> void
+{
+    i32[16] t;
+    quiet(@t[0], 0, 16);
+} # effect {!Alloc};
+
+// UNDEFINED: a Pure function launches a void task with no effects at all.
+undef_pure_quiet() -> void
+{
+    i32[16] t;
+    quiet(@t[0], 0, 16);
+} # effect {Pure};
+
+// UNDEFINED: the join at block end runs through defer. Does the deferred join
+// carry the task's effects to the block's owner, or only the launch?
+undef_join_at_end() -> void
+{
+    i32[16] t;
+    {
+        quiet(@t[0], 0, 16);
+    };
+} # effect {!IO};
+
+// UNDEFINED: a task launched in a loop. One violation per launch site or per
+// iteration?
+undef_loop_launch() -> void
+{
+    i32[64] t;
+    i32 k;
+    while (k < 4)
+    {
+        as_console(@t[k * 16], 0, 16);
+        k++;
+    };
+} # effect {!IO};
+
+// UNDEFINED: a task launched inside a conditional branch.
+undef_branch_launch(bool b) -> void
+{
+    i32[16] t;
+    if (b) { as_console(@t[0], 0, 16); };
+} # effect {!IO};
+
+// UNDEFINED: a task whose result is never used. Join happens at block end.
+undef_unused_result() -> void
+{
+    i32[16] t;
+    i64 s = as_throw(@t[0], 0, 16);
+} # effect {!Throw};
+
+// UNDEFINED: two launches of the same async function, one attenuated by a wrapper.
+undef_two_calls() -> void
+{
+    i32[16] a;
+    i32[16] b;
+    at_io(@a[0], 0, 16);
+    as_console(@b[0], 0, 16);
+} # effect {!IO};
+
+// UNDEFINED: a task that spawns a task that is attenuated, caller excludes IO.
+async at_outer(i32* t, i32 lo, i32 hi) -> void
+{
+    at_io(t, lo, hi);
+} #<Disjoint>(this);
+
+undef_nested_atten() -> void
+{
+    i32[16] t;
+    at_outer(@t[0], 0, 16);
+} # effect {!IO};
+
+// ---------------------------------------------------------------------------
+// MAIN: unrestricted. Launches every task family and verifies the results.
+// Void tasks join at the end of their enclosing block, so each group is wrapped
+// in a bare block and the results are checked after the block closes.
+// ---------------------------------------------------------------------------
+
+check_fill(i32* t, i32 n) -> i32
+{
+    i32 i;
+    while (i < n)
+    {
+        if (t[i] !== i + 1) { -> 1; };
+        i++;
+    };
+    -> 0;
+};
+
+main() -> int
+{
+    i32 bad;
+
+    i32[64] a_console;
+    i32[64] a_file;
+    i32[64] a_socket;
+    i32[64] a_heap;
+    i32[64] a_virtual;
+    i32[64] a_unsafe;
+    i32[64] a_memw;
+    i32[64] a_memr;
+    i32[64] a_hook;
+    i32[64] a_crypto;
+    i32[64] a_proc;
+    i32[64] a_priv;
+    i32[64] a_time;
+
+    // One task per effect family. Each covers its whole array, so the
+    // two halves are launched as two disjoint calls of the same function.
+    {
+        as_console(@a_console[0], 0, 32);
+        as_console(@a_console[0], 32, 64);
+        as_file(@a_file[0], 0, 32);
+        as_file(@a_file[0], 32, 64);
+        as_socket(@a_socket[0], 0, 32);
+        as_socket(@a_socket[0], 32, 64);
+        as_heap(@a_heap[0], 0, 32);
+        as_heap(@a_heap[0], 32, 64);
+        as_virtual(@a_virtual[0], 0, 32);
+        as_virtual(@a_virtual[0], 32, 64);
+        as_unsafe(@a_unsafe[0], 0, 32);
+        as_unsafe(@a_unsafe[0], 32, 64);
+        as_mem_write(@a_memw[0], 0, 32);
+        as_mem_write(@a_memw[0], 32, 64);
+        as_mem_read(@a_memr[0], 0, 32);
+        as_mem_read(@a_memr[0], 32, 64);
+        as_hook(@a_hook[0], 0, 32);
+        as_hook(@a_hook[0], 32, 64);
+        as_crypto(@a_crypto[0], 0, 32);
+        as_crypto(@a_crypto[0], 32, 64);
+        as_process(@a_proc[0], 0, 32);
+        as_process(@a_proc[0], 32, 64);
+        as_priv(@a_priv[0], 0, 32);
+        as_priv(@a_priv[0], 32, 64);
+        as_time(@a_time[0], 0, 32);
+        as_time(@a_time[0], 32, 64);
+    };
+
+    bad = bad + check_fill(@a_console[0], 64);
+    bad = bad + check_fill(@a_file[0], 64);
+    bad = bad + check_fill(@a_socket[0], 64);
+    bad = bad + check_fill(@a_heap[0], 64);
+    bad = bad + check_fill(@a_virtual[0], 64);
+    bad = bad + check_fill(@a_unsafe[0], 64);
+    bad = bad + check_fill(@a_memw[0], 64);
+    bad = bad + check_fill(@a_memr[0], 64);
+    bad = bad + check_fill(@a_hook[0], 64);
+    bad = bad + check_fill(@a_crypto[0], 64);
+    bad = bad + check_fill(@a_proc[0], 64);
+    bad = bad + check_fill(@a_priv[0], 64);
+    bad = bad + check_fill(@a_time[0], 64);
+
+    // Value returning task, joined at the first use of the result.
+    // sum of 1..64 is 2080.
+    i32[64] a_throw;
+    i64 st = as_throw(@a_throw[0], 0, 64);
+    if (st !== (i64)2080) { bad = bad + 1; };
+
+    // Pure sum over a filled array: 2080 + 64 * 0 = 2080.
+    i64 sp = as_pure_sum(@a_throw[0], 0, 64);
+    if (sp !== (i64)2080) { bad = bad + 1; };
+
+    // Ordering tag: as_after_sum waits for as_after_fill.
+    i32[64] a_order;
+    as_after_fill(@a_order[0], 0, 64);
+    i64 so = as_after_sum(@a_order[0], 0, 64);
+    if (so !== (i64)2080) { bad = bad + 1; };
+
+    // '!' mutual exclusion and '~' commute groups.
+    i32[64] a_excl;
+    i32[64] a_comm;
+    {
+        as_excl(@a_excl[0], 0, 32);
+        as_excl(@a_excl[0], 32, 64);
+        as_commute(@a_comm[0], 0, 32);
+        as_commute(@a_comm[0], 32, 64);
+    };
+    bad = bad + check_fill(@a_excl[0], 64);
+    bad = bad + check_fill(@a_comm[0], 64);
+
+    // Attenuated and transitive tasks.
+    i32[64] a_at1;
+    i32[64] a_at2;
+    i32[64] a_at3;
+    i32[64] a_at4;
+    i32[64] a_at5;
+    i32[64] a_tr1;
+    i32[64] a_tr2;
+    i32[64] a_tr3;
+    i32[64] a_tr4;
+    {
+        at_io(@a_at1[0], 0, 64);
+        at_alloc(@a_at2[0], 0, 64);
+        at_partial(@a_at3[0], 0, 64);
+        at_socket(@a_at4[0], 0, 64);
+        at_transitive(@a_at5[0], 0, 64);
+        tr_io(@a_tr1[0], 0, 64);
+        tr_chain(@a_tr2[0], 0, 64);
+        tr_alloc(@a_tr3[0], 0, 64);
+        tr_outer(@a_tr4[0], 0, 64);
+    };
+    bad = bad + check_fill(@a_at1[0], 64);
+    bad = bad + check_fill(@a_at2[0], 64);
+    bad = bad + check_fill(@a_at3[0], 64);
+    bad = bad + check_fill(@a_at4[0], 64);
+    bad = bad + check_fill(@a_at5[0], 64);
+    bad = bad + check_fill(@a_tr1[0], 64);
+    bad = bad + check_fill(@a_tr2[0], 64);
+    bad = bad + check_fill(@a_tr3[0], 64);
+    bad = bad + check_fill(@a_tr4[0], 64);
+
+    // Tasks whose own contracts pass.
+    i32[64] a_own1;
+    i32[64] a_own2;
+    {
+        own_xor_pass(@a_own1[0], 0, 64);
+        own_ro_pass(@a_own2[0], 0, 64);
+    };
+    bad = bad + check_fill(@a_own1[0], 64);
+
+    i64 sr = own_rt_pass(@a_throw[0], 0, 64);
+    if (sr !== (i64)2144) { bad = bad + 1; };
+
+    i64 sq = own_pure_pass(@a_throw[0], 0, 64);
+    if (sq !== (i64)2080) { bad = bad + 1; };
+
+    // Launch position checks: the same call as an argument runs synchronously.
+    i32[64] a_arg;
+    i64 sa = take_i64(as_throw(@a_arg[0], 0, 64));
+    if (sa !== (i64)2080) { bad = bad + 1; };
+
+    // Callers from the launch site tests that are SHOULD PASS.
+    launch_atten_io_pass();
+    launch_atten_alloc_pass();
+    launch_atten_trans_pass();
+    rt_atten_pass();
+    shadow_task_pass();
+    nosideio_pass();
+    xor_one_side_pass();
+    ro_reader_pass();
+
+    if (bad !== 0)
+    {
+        println("async effects test FAILED\0");
+        return 1;
+    };
+
+    println("async effects test passed\0");
+    return 0;
+};
