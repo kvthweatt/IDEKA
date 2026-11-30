@@ -37,6 +37,7 @@ import tempfile
 import shutil
 import re
 import time
+import platform
 from pathlib import Path
 from typing import Optional
 
@@ -50,14 +51,99 @@ if IS_WIN:
     import winreg
     import ctypes
 
-try:
-    import tkinter as tk
-    from tkinter import ttk, messagebox, filedialog
-except ImportError:
-    hint = {"Linux": " (Debian/Ubuntu: sudo apt install python3-tk, Fedora: sudo dnf install python3-tkinter)",
-            "macOS": " (Homebrew: brew install python-tk)"}.get(PLATFORM_NAME, "")
-    print("ERROR: tkinter is not available. Please install Python with tkinter support." + hint)
+
+# ---------------------------------------------------------------------------
+# tkinter self-install
+# ---------------------------------------------------------------------------
+
+def _tk_fail(msg: str):
+    print("ERROR: " + msg)
     sys.exit(1)
+
+def _have_tk() -> bool:
+    try:
+        import tkinter  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+def _confirm(prompt: str) -> bool:
+    if os.environ.get("IDEKA_AUTO_YES") == "1" or not sys.stdin.isatty():
+        return True
+    return input(prompt + " [Y/n] ").strip().lower() in ("", "y", "yes")
+
+def _run(cmd) -> bool:
+    print("  $ " + " ".join(cmd))
+    return subprocess.call(cmd) == 0
+
+def _install_tk_linux() -> bool:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        sudo = []
+    elif shutil.which("sudo") and sys.stdin.isatty():
+        sudo = ["sudo"]
+    elif shutil.which("pkexec"):
+        sudo = ["pkexec"]
+    else:
+        return False
+    plans = [
+        ("apt-get", [["apt-get", "update"], ["apt-get", "install", "-y", "python3-tk"]]),
+        ("dnf",     [["dnf", "install", "-y", "python3-tkinter"]]),
+        ("yum",     [["yum", "install", "-y", "python3-tkinter"]]),
+        ("pacman",  [["pacman", "-S", "--noconfirm", "tk"]]),
+        ("zypper",  [["zypper", "--non-interactive", "install", "python3-tk"]]),
+    ]
+    for tool, steps in plans:
+        if shutil.which(tool):
+            return all(_run(sudo + s) for s in steps)
+    return False
+
+def _install_tk_macos() -> bool:
+    brew = shutil.which("brew")
+    if not brew:
+        return False
+    ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return _run([brew, "install", f"python-tk@{ver}"]) or _run([brew, "install", "python-tk"])
+
+def _install_tk_windows() -> bool:
+    v = platform.python_version()
+    arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else \
+           ("amd64" if sys.maxsize > 2**32 else None)
+    url = f"https://www.python.org/ftp/python/{v}/python-{v}" + (f"-{arch}" if arch else "") + ".exe"
+    tmp = Path(tempfile.gettempdir()) / Path(url).name
+    try:
+        print(f"  Downloading {url}")
+        urllib.request.urlretrieve(url, tmp)
+    except Exception as e:
+        print(f"  Download failed: {e}")
+        return False
+    return _run([str(tmp), "/passive", "Include_tcltk=1"])
+
+def ensure_tkinter():
+    if _have_tk():
+        return
+    if os.environ.get("IDEKA_TK_BOOTSTRAPPED") == "1":
+        _tk_fail("tkinter is still unavailable after the install attempt. Install it manually.")
+    print(f"tkinter is missing on {PLATFORM_NAME}.")
+    if not _confirm("Try to install it automatically?"):
+        _tk_fail("tkinter is required.")
+    ok = (_install_tk_windows() if IS_WIN
+          else _install_tk_macos() if IS_MAC
+          else _install_tk_linux())
+    if not ok:
+        hint = {
+            "Linux": " (Debian/Ubuntu: sudo apt install python3-tk, Fedora: sudo dnf install python3-tkinter, Arch: sudo pacman -S tk)",
+            "macOS": " (Homebrew: brew install python-tk, or use the python.org installer)",
+            "Windows": " (re-run the Python installer, choose Modify, and tick 'tcl/tk and IDLE')",
+        }[PLATFORM_NAME]
+        _tk_fail("Automatic install failed." + hint)
+    print("Restarting ...")
+    env = dict(os.environ, IDEKA_TK_BOOTSTRAPPED="1")
+    sys.exit(subprocess.call([sys.executable] + sys.argv, env=env))
+
+ensure_tkinter()
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
 
 # ---------------------------------------------------------------------------
 # Constants

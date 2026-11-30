@@ -1703,6 +1703,21 @@ class IDEKAParser:
             import copy
             tok = self.current_token
             self.advance()  # consume DITTO
+            if self.expect(TokenType.ASSIGN):
+                # #" = value; repeats the previous assignment's target with a new value
+                prev = self._last_stmt
+                if prev is None:
+                    self.error("Ditto in assignment target: no preceding statement to repeat")
+                inner = prev.expression if isinstance(prev, ExpressionStatement) else prev
+                if not isinstance(inner, Assignment):
+                    self.error("Ditto in assignment target: preceding statement is not an assignment")
+                target = copy.deepcopy(inner.target)
+                self.advance()  # consume '='
+                value = self.assignment_expression()
+                self.consume(TokenType.SEMICOLON)
+                stmt = ExpressionStatement(Assignment(target, value).set_location(tok.line, tok.column)).set_location(tok.line, tok.column)
+                self._last_stmt = stmt
+                return stmt
             self.consume(TokenType.SEMICOLON)
             if self._last_stmt is None:
                 self.error("Ditto operator '#\"' used as a statement before any preceding statement to repeat")

@@ -801,7 +801,7 @@ class TypeResolver:
         return TypeResolver.resolve_with_namespace(module, typename, current_namespace, TypeResolver.lookup_type)
     
     @staticmethod
-    def _resolve_from_overloads(overloads: list, arg_vals: Optional[List[ir.Value]]) -> Optional[ir.Function]:
+    def _resolve_from_overloads(overloads: list, arg_vals: Optional[List[ir.Value]], exact_only: bool = False) -> Optional[ir.Function]:
         """
         Select the best matching function from a list of overload entries.
         Tries to match on param count first, then on exact LLVM types, then on
@@ -873,6 +873,8 @@ class TypeResolver:
                 if types_match:
                     return func
 
+            if exact_only:
+                return None
             return matching_count  # first param-count match, or None
 
         # No arg_vals — return first overload
@@ -965,7 +967,18 @@ class TypeResolver:
                 if len(overloads) == 1:
                     return overloads[0]['function']
         
-        # Step 5: Try namespace-qualified overloads from using namespaces
+        # Step 5: Try namespace-qualified overloads from using namespaces.
+        # An exact type match in any using namespace wins over the first
+        # parameter-count match of an earlier one (print(byte*) must not resolve
+        # to strings::print(string) just because that namespace is listed first).
+        if arg_vals is not None and hasattr(module, '_using_namespaces') and hasattr(module, '_function_overloads'):
+            for ns in module._using_namespaces:
+                qualified_name = TypeResolver.mangle_namespace_name(ns, func_name)
+                if qualified_name in module._function_overloads:
+                    result = TypeResolver._resolve_from_overloads(
+                        module._function_overloads[qualified_name], arg_vals, exact_only=True)
+                    if result is not None:
+                        return result
         if hasattr(module, '_using_namespaces'):
             for ns in module._using_namespaces:
                 qualified_name = TypeResolver.mangle_namespace_name(ns, func_name)

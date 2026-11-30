@@ -194,7 +194,7 @@ def _resolve_inheritance(child_name, base_names, child_members, child_methods, p
         for m in obj.members:
             if getattr(m, 'is_private', False):
                 # Friend-private: pass through only to the named friend
-                if getattr(m, 'friend_of', None) == child_name:
+                if child_name in (getattr(m, 'friend_of', None) or '').split(','):
                     result.append((m, obj_name))
                 # Plain private: never inherited
             else:
@@ -227,7 +227,7 @@ def _resolve_inheritance(child_name, base_names, child_members, child_methods, p
             if isinstance(m, FunctionDef) and m.name not in _NEVER_INHERITED:
                 if getattr(m, 'is_private', False):
                     # Friend-private: pass through only to the named friend
-                    if getattr(m, 'friend_of', None) == child_name:
+                    if child_name in (getattr(m, 'friend_of', None) or '').split(','):
                         result.append(m)
                     # Plain private: never inherited
                 else:
@@ -1703,6 +1703,21 @@ class IDEKAParser:
             import copy
             tok = self.current_token
             self.advance()  # consume DITTO
+            if self.expect(TokenType.ASSIGN):
+                # #" = value; repeats the previous assignment's target with a new value
+                prev = self._last_stmt
+                if prev is None:
+                    self.error("Ditto in assignment target: no preceding statement to repeat")
+                inner = prev.expression if isinstance(prev, ExpressionStatement) else prev
+                if not isinstance(inner, Assignment):
+                    self.error("Ditto in assignment target: preceding statement is not an assignment")
+                target = copy.deepcopy(inner.target)
+                self.advance()  # consume '='
+                value = self.assignment_expression()
+                self.consume(TokenType.SEMICOLON)
+                stmt = ExpressionStatement(Assignment(target, value).set_location(tok.line, tok.column)).set_location(tok.line, tok.column)
+                self._last_stmt = stmt
+                return stmt
             self.consume(TokenType.SEMICOLON)
             if self._last_stmt is None:
                 self.error("Ditto operator '#\"' used as a statement before any preceding statement to repeat")
@@ -5042,6 +5057,10 @@ class IDEKAParser:
                 if is_private and self.expect(TokenType.COLON):
                     self.advance()  # consume ':'
                     friend_name = self.consume(TokenType.IDENTIFIER).value
+                    # Several friends: private : A, B { ... } is kept as the list "A,B"
+                    while self.expect(TokenType.COMMA):
+                        self.advance()
+                        friend_name += ',' + self.consume(TokenType.IDENTIFIER).value
                 self.consume(TokenType.LEFT_BRACE)
                 
                 while not self.expect(TokenType.RIGHT_BRACE):

@@ -349,9 +349,6 @@ def _record_private_fields(node, module, is_object):
         if not getattr(m, 'is_private', False):
             continue
         friend = getattr(m, 'friend_of', None)
-        # A friend-private member inherited into the named child stays private to that child
-        if friend is not None and friend == node.name:
-            friend = None
         priv[m.name] = friend
     if priv:
         module._private_fields[node.name] = (is_object, priv)
@@ -374,7 +371,7 @@ def _check_private_field(struct_type, field_name, node, module):
     current = getattr(module, '_current_object_name', None)
     friend = priv[field_name]
     if is_object:
-        if current == owner or (friend is not None and current == friend):
+        if current == owner or (friend is not None and current in friend.split(',')):
             return
     else:
         # A struct has no methods of its own, so its private fields are reachable
@@ -4463,7 +4460,7 @@ class CodegenVisitor:
                     # Allow access from the declared friend
                     friend = (module._friend_methods.get(method_func_name)
                               if hasattr(module, '_friend_methods') else None)
-                    if friend is not None and current_object == friend:
+                    if friend is not None and current_object in friend.split(','):
                         break
                     raise IDEKACodegenError(
                         f"Cannot call private method '{node.method_name}' of object "
@@ -8590,8 +8587,6 @@ class CodegenVisitor:
                 # Record friend association if present; a method inherited as friend-private
                 # stays private to the child that inherited it
                 friend = getattr(method, 'friend_of', None)
-                if friend == node.name:
-                    friend = None
                 if friend is not None:
                     if not hasattr(module, '_friend_methods'):
                         module._friend_methods = {}

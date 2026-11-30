@@ -275,7 +275,6 @@ The language is still evolving, but its priorities are deliberate: make the mach
 - Which effects may escape.
 - Which asynchronous operations can overlap.
 - What constraints must hold during compile-time specialization.
-- That a function is branchless.
 
 These may not all seem special until you see how IDEKA achieves them.
 
@@ -2647,6 +2646,25 @@ Result:
 Hello!
 Hello!
 ```
+
+---
+
+### **Repeating An Assignment Target With Ditto**
+
+`#" = value;` at the start of a statement repeats the target of the previous assignment statement and assigns a new value to it. The target is copied and evaluated again, so side effects such as `nl++` happen each time.
+
+```
+libs[nl++] = "legacy_stdio_definitions.lib\0";
+#" = "kernel32.lib\0";
+#" = "ucrt.lib\0";
+```
+Is identical to:
+```
+libs[nl++] = "legacy_stdio_definitions.lib\0";
+libs[nl++] = "kernel32.lib\0";
+libs[nl++] = "ucrt.lib\0";
+```
+The previous statement must be an assignment, or it is a compiler error. This form is only valid at the start of a statement.
 
 ---
 
@@ -6466,6 +6484,34 @@ annotation. The compiler seeds these into the call graph automatically.
 
 The statement effects are introduced on the function that contains the statement. The last two rows are introduced on the caller. See [Effects given to callers](#effects-given-to-callers).
 
+
+### Branchless guarantee
+
+A function that excludes `Control.Branch` is branchless itself, not only in the functions it calls. The guarantee is checked twice, on the source and on the machine code.
+
+**Source.** Any construct written directly in the function that introduces `Control.Branch` is an effect error: `if`, `elif`, `else`, the `if` expression, the ternary `?:`, the null coalesce `??`, and the logical `&`, `|`, `!&`, `!|`. The function has to say what it means without them, with arithmetic and the bitwise operators `` `& ``, `` `| ``, `` `^| ``. This holds even where the compiler could have lowered the construct without a jump.
+
+```
+[effect error] exclusion
+  Function foo excludes effect Control.Branch but contains a logical & which introduces it
+  function foo declared effect !Control.Branch
+```
+
+**Machine code.** The backend compiles such a function as one straight run of code. Any condition the compiler itself introduces becomes a conditional move or a flag operation, and every return becomes a select of the value its path produced. After register allocation the backend checks the emitted instructions, on x64 and on ARM64, and the function is a compile error if a conditional jump is left. This is possible when the code that runs on only one side of a condition is safe to run on both: integer and pointer arithmetic, comparisons, casts and address computation. It is not possible for:
+
+- a loop whose trip count is not a constant, since its exit is a conditional jump
+- a call, a store, or a load that only runs on one side of a condition, since running it on both sides changes behavior or can fault
+- floating point values chosen by a condition
+
+The error names the function and the block that needs the jump:
+
+```
+x64 backend: unsupported in lp: the function excludes Control.Branch but the code needs a conditional jump (block vr.head), a loop needs a constant trip count to be written out, and data dependent control flow has no branchless form
+```
+
+#### Loops
+
+A counted loop whose start, step and bound are constants is written out once per trip, so `for (int i = 0; i < 8; i++)` and `while (i < 5)` with a constant start are allowed in such a function, nested or not. The limit is 1024 trips and 16384 instructions of unrolled code; a loop past either limit is a compile error. A loop with a runtime bound, or a `break` or `return` under a condition, is a compile error. A loop with no condition at all (`do`, `for (;;)`, `while (1)`) is a single unconditional jump back and is allowed; it never exits.
 ---
 
 <a id="effect-complete-example"></a>
