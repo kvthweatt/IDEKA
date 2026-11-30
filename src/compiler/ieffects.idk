@@ -337,6 +337,7 @@ namespace IDEKA
             er_hier(r, g"Time\0", g"Time.RealTime Time.Sleep Time.Timer\0");
             ss_add(r.builtins, g"Pure\0");
             ss_add(r.builtins, g"Throw\0");
+            ss_add(r.builtins, g"Deferral\0");
             pv = ef_split(g"Unsafe Unsafe.Ptr Unsafe.Cast Unsafe.ASM Unsafe.FFI Unsafe.Uninit\0");
             i = 0;
             while (i < pv.len)
@@ -936,6 +937,9 @@ namespace IDEKA
             bool strict;
             OMap* transitive;      // function name -> string set
             OMap* calls;           // function name -> string set (call graph)
+            OMap* asyncs;          // full names of async functions: a call to one is a task launch
+            OMap* basync;          // bare names of async functions
+            OMap* bsync;           // bare names of functions that are not async
             OMap* bare;            // bare or full name -> PtrVec* of effect sets
             PtrVec* xl;            // xor constraints: left, right, source (byte*) in triples
             PtrVec* ml;            // mutual constraints: left, right, negated flag, source in quads
@@ -948,14 +952,22 @@ namespace IDEKA
             if (s == (Node*)0) { return s; };
             if (s.kind == NodeKind.FUNCTION_DEF_STATEMENT) { return s.a; };
             if (s.kind == NodeKind.NAMESPACE_DEF_STATEMENT) { return s.a; };
+            if (s.kind == NodeKind.OBJECT_DEF_STATEMENT) { return s.a; };
             return s;
         };
 
         // Flat list of FunctionDef, InterfaceDef and EffectDef nodes in the order the Python
         // passes visit them: a namespace's functions first, then its nested namespaces.
-        def ef_walk_item(PtrVec* out, Node* s0) -> void
+        // ns is the enclosing namespace path joined with __, null at file scope. The methods of an
+        // object are listed as functions named Object.method, the key the type pass records on
+        // a method call.
+        def ef_walk_item(PtrVec* out, Node* s0, byte* ns) -> void
         {
             Node* s = ef_unwrap(s0);
+            Node* m;
+            byte* ns2;
+            byte* objkey;
+            byte* mk;
             int c, i;
             if (s == (Node*)0) { return; };
             if (s.kind == NodeKind.FUNCTION_DEF | s.kind == NodeKind.INTERFACE_DEF | s.kind == NodeKind.EFFECT_DEF)
@@ -963,13 +975,36 @@ namespace IDEKA
                 pv_push(out, (void*)s);
                 return;
             };
+            if (s.kind == NodeKind.OBJECT_DEF)
+            {
+                if (s.text == (byte*)0) { return; };
+                if (ns == (byte*)0) { objkey = ts_dup(s.text); }
+                else { objkey = join3(ns, g"__\0", s.text); };
+                c = bc_count(s, 1);
+                i = 0;
+                while (i < c)
+                {
+                    m = ef_unwrap(node_child(s, 1, i));
+                    i++;
+                    if (m == (Node*)0) { continue; };
+                    if (m.kind !== NodeKind.FUNCTION_DEF) { continue; };
+                    if (m.text == (byte*)0) { continue; };
+                    mk = join3(objkey, g".\0", m.text);
+                    m.text = mk;
+                    pv_push(out, (void*)m);
+                };
+                ffree(objkey);
+                return;
+            };
             if (s.kind == NodeKind.NAMESPACE_DEF)
             {
+                if (ns == (byte*)0) { ns2 = s.text; }
+                else { ns2 = join3(ns, g"__\0", s.text); };
                 c = bc_count(s, 0);
                 i = 0;
                 while (i < c)
                 {
-                    ef_walk_item(out, node_child(s, 0, i));
+                    ef_walk_item(out, node_child(s, 0, i), ns2);
                     i++;
                 };
                 if (s.b !== (Node*)0)
@@ -978,7 +1013,7 @@ namespace IDEKA
                     i = 0;
                     while (i < c)
                     {
-                        ef_walk_item(out, node_child(s.b, 0, i));
+                        ef_walk_item(out, node_child(s.b, 0, i), ns2);
                         i++;
                     };
                 };
@@ -989,9 +1024,30 @@ namespace IDEKA
         // All FUNCTION_CALL nodes below n, pre order
         def ef_collect_calls(Node* n, PtrVec* out) -> void
         {
+            Node* dc;
             int s, c, i;
             if (n == (Node*)0) { return; };
             if (n.kind == NodeKind.FUNCTION_CALL) { pv_push(out, (void*)n); };
+            if (n.kind == NodeKind.VARIABLE_DECLARATION)
+            {
+                // the type pass records Object.__exit on a local object value: the destructor
+                // runs at the end of the scope as a call made at the declaration
+                if (n.text2 !== (byte*)0)
+                {
+                    dc = node_new(NodeKind.FUNCTION_CALL, n.line, n.col);
+                    dc.text = n.text2;
+                    pv_push(out, (void*)dc);
+                };
+            };
+            if (n.kind == NodeKind.METHOD_CALL)
+            {
+                // the type pass records Object.method on a resolved call
+                if (n.text2 !== (byte*)0)
+                {
+                    n.text = n.text2;
+                    pv_push(out, (void*)n);
+                };
+            };
             ef_collect_calls(n.a, out);
             ef_collect_calls(n.b, out);
             ef_collect_calls(n.c, out);
@@ -1030,6 +1086,31 @@ namespace IDEKA
                 while (i < c)
                 {
                     if (ef_has_asm(node_child(n, s, i))) { return true; };
+                    i++;
+                };
+                s++;
+            };
+            return false;
+        };
+
+        def ef_has_defer(Node* n) -> bool
+        {
+            int s, c, i;
+            if (n == (Node*)0) { return false; };
+            if (n.kind == NodeKind.DEFER_STATEMENT) { return true; };
+            if (ef_has_defer(n.a)) { return true; };
+            if (ef_has_defer(n.b)) { return true; };
+            if (ef_has_defer(n.c)) { return true; };
+            if (ef_has_defer(n.d)) { return true; };
+            if (ef_has_defer(n.e)) { return true; };
+            s = 0;
+            while (s < 6)
+            {
+                c = bc_count(n, s);
+                i = 0;
+                while (i < c)
+                {
+                    if (ef_has_defer(node_child(n, s, i))) { return true; };
                     i++;
                 };
                 s++;
@@ -1350,10 +1431,38 @@ namespace IDEKA
             return (byte*)0;
         };
 
+        // True when a call to this name is a task launch
+        def ep_is_launch(EPass* p, byte* name) -> bool
+        {
+            byte* bare;
+            bool r;
+            if (ss_has(p.asyncs, name)) { return true; };
+            bare = ef_rsplit_last(name);
+            r = ss_has(p.basync, bare) & !ss_has(p.bsync, bare);
+            ffree(bare);
+            return r;
+        };
+
+        // The effects of a task launch: the frame is allocated on the heap (Alloc.Heap), the
+        // thread is created (Process.Spawn), the task is joined (Sync.Wait) and the join and
+        // free are deferred (Deferral). The static ancestors are included.
+        def ep_launch_set(EReg* r) -> OMap*
+        {
+            OMap* l = ss_new();
+            ss_add(l, g"Alloc.Heap\0");
+            ss_add(l, g"Process.Spawn\0");
+            ss_add(l, g"Sync.Wait\0");
+            ss_add(l, g"Deferral\0");
+            er_add_parents(r, l, g"Alloc.Heap\0");
+            er_add_parents(r, l, g"Process.Spawn\0");
+            er_add_parents(r, l, g"Sync.Wait\0");
+            return l;
+        };
+
         def ep_check_caller(EPass* p, Node* f) -> void
         {
             EReg* r = p.reg;
-            OMap* excluded, reported, visible, callee_att, ct, matching, ms, req, dir;
+            OMap* excluded, reported, visible, callee_att, ct, matching, ms, req, dir, ls, la;
             PtrVec* calls, own;
             Node* call;
             Node* ud;
@@ -1416,6 +1525,14 @@ namespace IDEKA
                         ep_fill_visible(r, visible, dir, callee_att);
                         om_free(dir);
                     };
+                };
+                if (ep_is_launch(p, call.text))
+                {
+                    ls = ep_launch_set(r);
+                    la = ss_new();
+                    ep_fill_visible(r, visible, ls, la);
+                    om_free(ls);
+                    om_free(la);
                 };
                 matching = ss_new();
                 i = 0;
@@ -1898,6 +2015,9 @@ namespace IDEKA
                 i++;
             };
             om_free(p.transitive);
+            om_free(p.asyncs);
+            om_free(p.basync);
+            om_free(p.bsync);
             i = 0;
             while (i < p.calls.vs.len)
             {
@@ -1938,7 +2058,7 @@ namespace IDEKA
             defer pv_free(items);
             defer om_free(proto_e);
             defer om_free(proto_a);
-            OMap* es, cset, all_funcs, t, att, ce, ad;
+            OMap* es, cset, all_funcs, t, att, ce, ad, ls;
             Node* it, ann, prot, meth;
             EEntry* e;
             byte* nm, bare;
@@ -1949,6 +2069,9 @@ namespace IDEKA
             p.strict = strict;
             p.transitive = om_new();
             p.calls = om_new();
+            p.asyncs = ss_new();
+            p.basync = ss_new();
+            p.bsync = ss_new();
             p.bare = om_new();
             p.xl = pv_new();
             p.ml = pv_new();
@@ -1960,7 +2083,7 @@ namespace IDEKA
             i = 0;
             while (i < c)
             {
-                ef_walk_item(items, node_child(prog, 0, i));
+                ef_walk_item(items, node_child(prog, 0, i), (byte*)0);
                 i++;
             };
 
@@ -2059,6 +2182,52 @@ namespace IDEKA
                             };
                         };
                     };
+                };
+            };
+
+            // Pass 2c: a defer statement implies Deferral
+            i = 0;
+            while (i < items.len)
+            {
+                it = (Node*)items.items[i];
+                i++;
+                if (it.kind == NodeKind.FUNCTION_DEF)
+                {
+                    if (!bc_is_proto(it))
+                    {
+                        if (it.a !== (Node*)0)
+                        {
+                            if (ef_has_defer(it.a))
+                            {
+                                es = (OMap*)om_get(r.fe, it.text);
+                                if (es == (OMap*)0) { es = es_new(); };
+                                e = ee_new(g"Deferral\0", true);
+                                e.req = true;
+                                es_add(es, e);
+                                om_put(r.fe, it.text, (void*)es);
+                            };
+                        };
+                    };
+                };
+            };
+
+            // Pass 2d: collect the async functions. A call to one is a task launch. A call by a
+            // bare name is a launch only when no function that is not async shares the name.
+            i = 0;
+            while (i < items.len)
+            {
+                it = (Node*)items.items[i];
+                i++;
+                if (it.kind == NodeKind.FUNCTION_DEF)
+                {
+                    bare = ef_rsplit_last(it.text);
+                    if ((it.flags `& NF_ASYNC) !== 0)
+                    {
+                        ss_add(p.asyncs, it.text);
+                        ss_add(p.basync, bare);
+                    }
+                    else { ss_add(p.bsync, bare); };
+                    ffree(bare);
                 };
             };
 
@@ -2161,6 +2330,12 @@ namespace IDEKA
                                 ce = ep_direct(@p, ss_key(cset, j));
                                 ep_merge_visible(r, t, ce, att);
                                 om_free(ce);
+                            };
+                            if (ep_is_launch(@p, ss_key(cset, j)))
+                            {
+                                ls = ep_launch_set(r);
+                                ep_merge_visible(r, t, ls, att);
+                                om_free(ls);
                             };
                             j++;
                         };
