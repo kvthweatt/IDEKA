@@ -5832,7 +5832,7 @@ When a file builds several programs the last line is `Compilation successful: bu
 <a id="IDEKA-effect-system"></a>
 # The Effect System - Algebraic Effect Tracking
 
-See [IDEKA Effect System](https://github.com/kvthweatt/IDEKALang/blob/main/docs/effects_system.md) for a more thorough explanation of effects.
+See [IDEKA Effect System](https://github.com/kvthweatt/IDEKALang/blob/main/docs/effect_system.md) for a more thorough explanation of effects.
 
 Effects are compile-time properties of computation. They describe what a function does beyond its return value - whether it allocates, touches IO, modifies memory, hooks into running code, or any other observable behavior.  
 The compiler tracks these properties statically, enforces constraints across call chains, and erases them entirely before codegen and has zero runtime cost.
