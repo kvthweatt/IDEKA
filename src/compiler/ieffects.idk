@@ -146,6 +146,26 @@ namespace IDEKA
             return;
         };
 
+        // Adds an owned key: a key already present is released, the set keeps the pointer
+        def ss_add_own(OMap* s, byte* k) -> void
+        {
+            if (om_has(s, k)) { ffree(k); return; };
+            om_put(s, k, (void*)1);
+            return;
+        };
+
+        def ss_free_keys(OMap* s) -> void
+        {
+            int i = 0;
+            while (i < s.ks.len)
+            {
+                ffree((byte*)s.ks.items[i]);
+                i++;
+            };
+            om_free(s);
+            return;
+        };
+
         def ss_has(OMap* s, byte* k) -> bool -> om_has(s, k);
 
         def ss_len(OMap* s) -> int -> s.ks.len;
@@ -1468,6 +1488,55 @@ namespace IDEKA
             return (byte*)0;
         };
 
+        // Index of a name in the parameter list of a tag definition, -1 when absent
+        def ef_tag_param(Node* tag, byte* name) -> int
+        {
+            int c = bc_count(tag, 0);
+            int i = 0;
+            while (i < c)
+            {
+                if (cstr_eq(node_child(tag, 0, i).text, name)) { return i; };
+                i++;
+            };
+            return -1;
+        };
+
+        // The function a target of a tag use names: 'this' is the owner, a name is another
+        // method of the same object when the owner is a method and that method exists
+        def ef_target_key(OMap* fnames, byte* owner, byte* tname) -> byte*
+        {
+            int i = bc_len(owner) - 1;
+            byte* k;
+            if (cstr_eq(tname, g"this\0")) { return ts_dup(owner); };
+            while (i >= 0)
+            {
+                if (owner[i] == '.')
+                {
+                    owner[i] = 0;
+                    k = join3(owner, g".\0", tname);
+                    owner[i] = '.';
+                    if (om_has(fnames, k)) { return k; };
+                    ffree(k);
+                    break;
+                };
+                i--;
+            };
+            return ts_dup(tname);
+        };
+
+        // Marks the function with an effect, creating its entry when it has none
+        def ef_add_direct(EReg* r, byte* fname, byte* eff) -> void
+        {
+            OMap* es = (OMap*)om_get(r.fe, fname);
+            EEntry* e;
+            if (es == (OMap*)0) { es = es_new(); };
+            e = ee_new(eff, true);
+            e.req = true;
+            es_add(es, e);
+            om_put(r.fe, fname, (void*)es);
+            return;
+        };
+
         // True when this name is an async function
         def ep_is_async(EPass* p, byte* name) -> bool
         {
@@ -2053,7 +2122,7 @@ namespace IDEKA
             };
             om_free(p.transitive);
             om_free(p.asyncs);
-            om_free(p.basync);
+            ss_free_keys(p.basync);
             i = 0;
             while (i < p.lcalls.vs.len)
             {
@@ -2061,7 +2130,7 @@ namespace IDEKA
                 i++;
             };
             om_free(p.lcalls);
-            om_free(p.bsync);
+            ss_free_keys(p.bsync);
             i = 0;
             while (i < p.calls.vs.len)
             {
@@ -2269,12 +2338,96 @@ namespace IDEKA
                     if ((it.flags `& NF_ASYNC) !== 0)
                     {
                         ss_add(p.asyncs, it.text);
-                        ss_add(p.basync, bare);
+                        ss_add_own(p.basync, bare);
                     }
-                    else { ss_add(p.bsync, bare); };
-                    ffree(bare);
+                    else { ss_add_own(p.bsync, bare); };
                 };
             };
+
+            // Pass 2e: a function in a '!' group holds the group mutex while it runs, which
+            // introduces Sync.Lock. The group is the functions bound to the two sides of a '!'.
+            OMap* tagdefs = om_new();
+            OMap* fnames = om_new();
+            OMap* lockers = ss_new();
+            Node* td, rel, use, tg, lf;
+            byte* lk;
+            int ri, oi, ui, ti, pa, pb, nr, no, nu;
+            c = bc_count(prog, 0);
+            i = 0;
+            while (i < c)
+            {
+                td = node_child(prog, 0, i);
+                i++;
+                if (td == (Node*)0) { continue; };
+                if (td.kind == NodeKind.ASYNC_TAG_DEF) { om_put(tagdefs, td.text, (void*)td); };
+            };
+            i = 0;
+            while (i < items.len)
+            {
+                it = (Node*)items.items[i];
+                i++;
+                if (it.kind == NodeKind.FUNCTION_DEF) { om_put(fnames, it.text, (void*)it); };
+            };
+            i = 0;
+            while (i < items.len)
+            {
+                it = (Node*)items.items[i];
+                i++;
+                if (it.kind !== NodeKind.FUNCTION_DEF) { continue; };
+                nu = bc_count(it, 1);
+                ui = 0;
+                while (ui < nu)
+                {
+                    use = node_child(it, 1, ui);
+                    ui++;
+                    if (use == (Node*)0) { continue; };
+                    td = (Node*)om_get(tagdefs, use.text);
+                    if (td == (Node*)0) { continue; };
+                    nr = bc_count(td, 1);
+                    ri = 0;
+                    while (ri < nr)
+                    {
+                        rel = node_child(td, 1, ri);
+                        ri++;
+                        no = bc_count(rel, 1);
+                        oi = 0;
+                        while (oi < no)
+                        {
+                            if (cstr_eq(node_child(rel, 1, oi).text, g"!\0"))
+                            {
+                                pa = ef_tag_param(td, node_child(rel, 0, oi).text);
+                                pb = ef_tag_param(td, node_child(rel, 0, oi + 1).text);
+                                ti = 0;
+                                while (ti < 2)
+                                {
+                                    if (ti == 0) { j = pa; } else { j = pb; };
+                                    if (j >= 0)
+                                    {
+                                        if (j < bc_count(use, 0))
+                                        {
+                                            tg = node_child(use, 0, j);
+                                            lk = ef_target_key(fnames, it.text, tg.text);
+                                            ss_add_own(lockers, lk);
+                                        };
+                                    };
+                                    ti++;
+                                };
+                            };
+                            oi++;
+                        };
+                    };
+                };
+            };
+            i = 0;
+            while (i < lockers.ks.len)
+            {
+                lf = (Node*)om_get(fnames, ss_key(lockers, i));
+                if (lf !== (Node*)0) { ef_add_direct(r, lf.text, g"Sync.Lock\0"); };
+                i++;
+            };
+            om_free(tagdefs);
+            om_free(fnames);
+            ss_free_keys(lockers);
 
             // Bare name index: calls resolved through 'using' use the bare name
             i = 0;
