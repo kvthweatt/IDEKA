@@ -940,6 +940,7 @@ namespace IDEKA
             OMap* asyncs;          // full names of async functions: a call to one is a task launch
             OMap* basync;          // bare names of async functions
             OMap* bsync;           // bare names of functions that are not async
+            OMap* lcalls;          // function name -> string set of the async functions it calls in a launching position
             OMap* bare;            // bare or full name -> PtrVec* of effect sets
             PtrVec* xl;            // xor constraints: left, right, source (byte*) in triples
             PtrVec* ml;            // mutual constraints: left, right, negated flag, source in quads
@@ -1021,11 +1022,47 @@ namespace IDEKA
             return;
         };
 
+        // The calls a statement launches: a statement expression, a declaration initializer, the
+        // value of an assignment to a name. Any other position is a synchronous call.
+        def ef_mark_launch(Node* c) -> void
+        {
+            if (c == (Node*)0) { return; };
+            if (c.kind == NodeKind.FUNCTION_CALL | c.kind == NodeKind.METHOD_CALL) { c.flags = c.flags `| NF_LAUNCH_POS; };
+            return;
+        };
+
+        def ef_mark_assign(Node* a) -> void
+        {
+            if (a == (Node*)0) { return; };
+            if (a.kind !== NodeKind.ASSIGNMENT) { return; };
+            if (a.a == (Node*)0) { return; };
+            if (a.a.kind == NodeKind.IDENTIFIER) { ef_mark_launch(a.b); };
+            return;
+        };
+
+        def ef_mark_launches(Node* n) -> void
+        {
+            if (n == (Node*)0) { return; };
+            if (n.kind == NodeKind.EXPRESSION_STATEMENT)
+            {
+                ef_mark_launch(n.a);
+                ef_mark_assign(n.a);
+            };
+            if (n.kind == NodeKind.VARIABLE_DECLARATION)
+            {
+                if (n.ts == (TypeSpec*)0) { ef_mark_launch(n.a); }
+                elif ((n.ts.flags `& TS_ARRAY) == 0) { ef_mark_launch(n.a); };
+            };
+            if (n.kind == NodeKind.ASSIGNMENT) { ef_mark_assign(n); };
+            return;
+        };
+
         // All FUNCTION_CALL nodes below n, pre order
         def ef_collect_calls(Node* n, PtrVec* out) -> void
         {
             Node* dc;
             int s, c, i;
+            ef_mark_launches(n);
             if (n == (Node*)0) { return; };
             if (n.kind == NodeKind.FUNCTION_CALL) { pv_push(out, (void*)n); };
             if (n.kind == NodeKind.VARIABLE_DECLARATION)
@@ -1431,8 +1468,8 @@ namespace IDEKA
             return (byte*)0;
         };
 
-        // True when a call to this name is a task launch
-        def ep_is_launch(EPass* p, byte* name) -> bool
+        // True when this name is an async function
+        def ep_is_async(EPass* p, byte* name) -> bool
         {
             byte* bare;
             bool r;
@@ -1526,7 +1563,7 @@ namespace IDEKA
                         om_free(dir);
                     };
                 };
-                if (ep_is_launch(p, call.text))
+                if ((call.flags `& NF_LAUNCH_POS) !== 0 & ep_is_async(p, call.text))
                 {
                     ls = ep_launch_set(r);
                     la = ss_new();
@@ -2017,6 +2054,13 @@ namespace IDEKA
             om_free(p.transitive);
             om_free(p.asyncs);
             om_free(p.basync);
+            i = 0;
+            while (i < p.lcalls.vs.len)
+            {
+                om_free((OMap*)p.lcalls.vs.items[i]);
+                i++;
+            };
+            om_free(p.lcalls);
             om_free(p.bsync);
             i = 0;
             while (i < p.calls.vs.len)
@@ -2058,7 +2102,7 @@ namespace IDEKA
             defer pv_free(items);
             defer om_free(proto_e);
             defer om_free(proto_a);
-            OMap* es, cset, all_funcs, t, att, ce, ad, ls;
+            OMap* es, cset, all_funcs, t, att, ce, ad, ls, lset;
             Node* it, ann, prot, meth;
             EEntry* e;
             byte* nm, bare;
@@ -2072,6 +2116,7 @@ namespace IDEKA
             p.asyncs = ss_new();
             p.basync = ss_new();
             p.bsync = ss_new();
+            p.lcalls = om_new();
             p.bare = om_new();
             p.xl = pv_new();
             p.ml = pv_new();
@@ -2271,10 +2316,20 @@ namespace IDEKA
                                 cset = ss_new();
                                 om_put(p.calls, it.text, (void*)cset);
                             };
+                            lset = (OMap*)om_get(p.lcalls, it.text);
+                            if (lset == (OMap*)0)
+                            {
+                                lset = ss_new();
+                                om_put(p.lcalls, it.text, (void*)lset);
+                            };
                             j = 0;
                             while (j < calls.len)
                             {
                                 ss_add(cset, ((Node*)calls.items[j]).text);
+                                if ((((Node*)calls.items[j]).flags `& NF_LAUNCH_POS) !== 0)
+                                {
+                                    if (ep_is_async(@p, ((Node*)calls.items[j]).text)) { ss_add(lset, ((Node*)calls.items[j]).text); };
+                                };
                                 j++;
                             };
                             pv_free(calls);
@@ -2331,7 +2386,7 @@ namespace IDEKA
                                 ep_merge_visible(r, t, ce, att);
                                 om_free(ce);
                             };
-                            if (ep_is_launch(@p, ss_key(cset, j)))
+                            if (ss_has((OMap*)om_get(p.lcalls, nm), ss_key(cset, j)))
                             {
                                 ls = ep_launch_set(r);
                                 ep_merge_visible(r, t, ls, att);
