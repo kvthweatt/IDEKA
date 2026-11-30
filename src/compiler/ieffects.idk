@@ -637,7 +637,7 @@ namespace IDEKA
 
         def ev_kind_name(int kind) -> byte*
         {
-            if (kind == 0) { return g"exclusion\0"; };
+            if (kind == 0 | kind == 5) { return g"exclusion\0"; };
             if (kind == 1) { return g"boundary\0"; };
             if (kind == 4) { return g"interface violation\0"; };
             if (kind == 2) { return g"attenuation\0"; };
@@ -683,6 +683,20 @@ namespace IDEKA
         // str(v) of the Python violation class
         def ev_str_buf(Buf* o, bool color, EVio* v) -> void
         {
+            if (v.kind == 5)
+            {
+                o.put_str(g"Effect violation at \0");
+                if (v.line !== 0) { ef_loc(o, color, v.line, v.col); }
+                else { o.put_str(g"?\0"); };
+                o.put_str(g": '\0");
+                ef_name(o, color, v.s1);
+                o.put_str(g"' excludes effect '\0");
+                ef_name(o, color, v.s3);
+                o.put_str(g"' but contains \0");
+                o.put_str(v.s2);
+                o.put_str(g" which introduces it\0");
+                return;
+            };
             if (v.kind == 4)
             {
                 o.put_str(g"Interface violation: '\0");
@@ -739,6 +753,17 @@ namespace IDEKA
         // _violation_message(v)
         def ev_msg_buf(Buf* o, bool color, EVio* v) -> void
         {
+            if (v.kind == 5)
+            {
+                o.put_str(g"Function \0");
+                ef_name(o, color, v.s1);
+                o.put_str(g" excludes effect \0");
+                ef_name(o, color, v.s3);
+                o.put_str(g" but contains \0");
+                o.put_str(v.s2);
+                o.put_str(g" which introduces it\0");
+                return;
+            };
             if (v.kind == 4)
             {
                 o.put_str(g"Function \0");
@@ -846,13 +871,21 @@ namespace IDEKA
                 if (strict)
                 {
                     o.put_str(g"  \0");
-                    if ((v.kind == 0 | v.kind == 4) & v.line !== 0)
+                    if ((v.kind == 0 | v.kind == 4 | v.kind == 5) & v.line !== 0)
                     {
                         ef_loc(@o, color, v.line, v.col);
                         o.put_str(g"  \0");
                     };
                     ev_msg_buf(@o, color, v);
                     o.put(10);
+                    if (v.kind == 5)
+                    {
+                        o.put_str(g"  function \0");
+                        ef_name(@o, color, v.s1);
+                        o.put_str(g" declared effect !\0");
+                        ef_name(@o, color, v.s3);
+                        o.put(10);
+                    };
                     if (v.kind == 0)
                     {
                         o.put_str(g"  caller \0");
@@ -943,7 +976,7 @@ namespace IDEKA
             while (i < vs.len)
             {
                 v = (EVio*)vs.items[i];
-                if (v.kind == 0) { cnt0 = cnt0 + v.cnt; };
+                if (v.kind == 0 | v.kind == 5) { cnt0 = cnt0 + v.cnt; };
                 if (v.kind == 1) { cnt1 = cnt1 + v.cnt; };
                 if (v.kind == 2) { cnt2 = cnt2 + v.cnt; };
                 if (v.kind == 3) { cnt3 = cnt3 + v.cnt; };
@@ -2639,6 +2672,81 @@ namespace IDEKA
         // Runs the whole pass. Returns the number of violations, or -1 when the pass
         // itself failed (the Python pass reports "Effect pass error" and goes on).
         // Violations in a function (kinds 0 and 1) are reported only when its module is in 'on'
+        // The Control.Branch constructs written directly in n, with the words that name each one
+        def ef_branch_nodes(Node* n, PtrVec* out) -> void
+        {
+            int k, s, c, i;
+            if (n == (Node*)0) { return; };
+            k = n.kind;
+            if (k == NodeKind.IF_STATEMENT | k == NodeKind.IF_EXPRESSION | k == NodeKind.TERNARY_OP | k == NodeKind.TERNARY_ASSIGN | k == NodeKind.NULL_COALESCE)
+            {
+                pv_push(out, (void*)n);
+            };
+            if (k == NodeKind.BINARY_OP)
+            {
+                if (n.op == Operator.AND | n.op == Operator.OR | n.op == Operator.NAND | n.op == Operator.NOR) { pv_push(out, (void*)n); };
+            };
+            ef_branch_nodes(n.a, out);
+            ef_branch_nodes(n.b, out);
+            ef_branch_nodes(n.c, out);
+            ef_branch_nodes(n.d, out);
+            ef_branch_nodes(n.e, out);
+            s = 0;
+            while (s < 6)
+            {
+                c = bc_count(n, s);
+                i = 0;
+                while (i < c) { ef_branch_nodes(node_child(n, s, i), out); i++; };
+                s++;
+            };
+            return;
+        };
+
+        def ef_branch_name(Node* n) -> byte*
+        {
+            int k = n.kind;
+            if (k == NodeKind.IF_STATEMENT) { return g"an if statement\0"; };
+            if (k == NodeKind.IF_EXPRESSION) { return g"an if expression\0"; };
+            if (k == NodeKind.TERNARY_OP) { return g"a ternary ?:\0"; };
+            if (k == NodeKind.TERNARY_ASSIGN) { return g"a ternary assignment\0"; };
+            if (k == NodeKind.NULL_COALESCE) { return g"a null coalesce ??\0"; };
+            if (n.op == Operator.AND) { return g"a logical &\0"; };
+            if (n.op == Operator.OR) { return g"a logical |\0"; };
+            if (n.op == Operator.NAND) { return g"a logical !&\0"; };
+            return g"a logical !|\0";
+        };
+
+        // A function that excludes Control.Branch must not contain a construct that introduces it itself
+        def ep_check_own_branch(EPass* p, Node* f) -> void
+        {
+            OMap* ex;
+            PtrVec* found;
+            Node* b;
+            int i = 0;
+            bool hit = false;
+            if (bc_is_proto(f)) { return; };
+            if (f.a == (Node*)0) { return; };
+            ex = ep_excluded(p, f.text);
+            while (i < ex.ks.len)
+            {
+                if (cstr_eq(ss_key(ex, i), g"Control.Branch\0") | cstr_eq(ss_key(ex, i), g"Control\0")) { hit = true; };
+                i++;
+            };
+            om_free(ex);
+            if (!hit) { return; };
+            found = pv_new();
+            ef_branch_nodes(f.a, found);
+            i = 0;
+            while (i < found.len)
+            {
+                b = (Node*)found.items[i];
+                ep_report(p, ev_new(5, f.text, ef_branch_name(b), g"Control.Branch\0", b.line, b.col));
+                i++;
+            };
+            pv_free(found);
+            return;
+        };
+
         // Clone nodes of the functions that exclude Control.Branch, in the order the pass found them
         PtrVec* ef_nb_nodes;
 
@@ -3233,7 +3341,7 @@ namespace IDEKA
             {
                 it = (Node*)items.items[i];
                 i++;
-                if (it.kind == NodeKind.FUNCTION_DEF) { ep_check_caller(@p, it); ep_note_nobranch(@p, it); };
+                if (it.kind == NodeKind.FUNCTION_DEF) { ep_check_caller(@p, it); ep_check_own_branch(@p, it); ep_note_nobranch(@p, it); };
             };
 
             // Pass 7: Pure
@@ -3305,7 +3413,7 @@ namespace IDEKA
                 {
                     ev = (EVio*)p.vios.items[vi];
                     vi++;
-                    if (ev.kind == 0 | ev.kind == 1)
+                    if (ev.kind == 0 | ev.kind == 1 | ev.kind == 5)
                     {
                         if (!bc_owner_on(owners, on, ev.s1))
                         {
