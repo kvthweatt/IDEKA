@@ -1,0 +1,357 @@
+// Author: Karac V. Thweatt
+//
+// ipedantic.idk - IDEKA --pedantic checks
+//
+// Style rules that are always straightforward to fix. With --pedantic every finding is an
+// error and compilation stops. Each finding shows the offending line and a rewrite to try.
+//
+// Rules:
+//   - !(a | b) negates a result: two operations. a !| b is one (NOR).
+//   - !(a & b) negates a result: two operations. a !& b is one (NAND).
+//
+// Code that comes lo the standard library is not checked.
+
+#ifndef IDEKA_AST
+#import g"iast.idk";
+#endif;
+
+#ifndef IDEKA_TYPES
+#import g"itypesys.idk";
+#endif;
+
+#ifndef IDEKA_ERRORS
+#import g"ierrors.idk";
+#endif;
+
+#ifndef IDEKA_BORROW
+#import g"iborrow.idk";
+#endif;
+
+#ifndef IDEKA_UNUSED
+#import g"iunused.idk";
+#endif;
+
+#ifndef IDEKA_PEDANTIC
+#def IDEKA_PEDANTIC 1;
+
+using IDEKA::ast;
+using IDEKA::preprocessor;
+using IDEKA::types;
+using IDEKA::borrow;
+
+namespace IDEKA
+{
+    namespace pedantic
+    {
+        struct PdState
+        {
+            byte* src;
+            int n;
+            int* lmap;
+            int lmapn;
+            byte** lfiles;
+            bool color;
+            PtrVec* found;     // Node* of the offending negations
+        };
+
+        def pd_is_space(int c) -> bool
+        {
+            -> c == 32 | c == 9;
+        };
+
+        // Offset of the ')' that closes the '(' at open, searching up to end. -1 when it is not found.
+        // String and character literals are skipped.
+        def pd_match_close(byte* src, int open, int end) -> int
+        {
+            int i = open;
+            int depth = 0;
+            int c, q;
+            while (i < end)
+            {
+                c = (int)src[i];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    i++;
+                    while (i < end & (int)src[i] !== q)
+                    {
+                        if ((int)src[i] == 92) { i++; };
+                        i++;
+                    };
+                }
+                elif (c == 40) { depth++; }
+                elif (c == 41)
+                {
+                    depth--;
+                    if (depth == 0) { -> i; };
+                };
+                i++;
+            };
+            -> 0 - 1;
+        };
+
+        // Offset of the last logical operator ch (38 for &, 124 for |) at nesting depth 0 in [lo, to).
+        // A bitwise, negated or power form of the character does not count: the character before it
+        // is not ` ! ^ | & and the one after it is not | & =.
+        def pd_find_split(byte* src, int lo, int to, int ch) -> int
+        {
+            int i = lo;
+            int depth = 0;
+            int found = 0 - 1;
+            int c, q, pv, nx;
+            while (i < to)
+            {
+                c = (int)src[i];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    i++;
+                    while (i < to & (int)src[i] !== q)
+                    {
+                        if ((int)src[i] == 92) { i++; };
+                        i++;
+                    };
+                }
+                elif (c == 40 | c == 91 | c == 123) { depth++; }
+                elif (c == 41 | c == 93 | c == 125) { depth--; }
+                elif (c == ch & depth == 0)
+                {
+                    pv = 0;
+                    nx = 0;
+                    if (i > lo) { pv = (int)src[i - 1]; };
+                    if (i + 1 < to) { nx = (int)src[i + 1]; };
+                    if (pv !== 96 & pv !== 33 & pv !== 94 & pv !== 124 & pv !== 38 & nx !== 124 & nx !== 38 & nx !== 61)
+                    {
+                        found = i;
+                    };
+                };
+                i++;
+            };
+            -> found;
+        };
+
+        // True when [lo, to) has no space at nesting depth 0, so it can sit next to an operator as written
+        def pd_is_simple(byte* src, int lo, int to) -> bool
+        {
+            int i = lo;
+            int depth = 0;
+            int c;
+            while (i < to)
+            {
+                c = (int)src[i];
+                if (c == 40 | c == 91 | c == 123) { depth++; }
+                elif (c == 41 | c == 93 | c == 125) { depth--; }
+                elif (pd_is_space(c) & depth == 0) { -> false; };
+                i++;
+            };
+            -> true;
+        };
+
+        // Appends [lo, to) trimmed, in parentheses unless it is simple
+        def pd_put_operand(Buf* o, byte* src, int lo, int to) -> void
+        {
+            bool simple;
+            while (lo < to & pd_is_space((int)src[lo])) { lo++; };
+            while (to > lo & pd_is_space((int)src[to - 1])) { to--; };
+            simple = pd_is_simple(src, lo, to);
+            if (!simple) { o.put(40); };
+            o.put_n(src + lo, to - lo);
+            if (!simple) { o.put(41); };
+            ->;
+        };
+
+        // Builds the line with the negation at [p, close] replaced by the single operator form.
+        // Returns false when the negation cannot be located on its line.
+        def pd_build_fix(Buf* o, byte* src, int ls, int le, int p, int opch, Buf* expr) -> bool
+        {
+            int q = p + 1;
+            int close, split, k, a, z;
+            int prevc = 0;
+            int nextc = 0;
+            bool bare;
+            byte* opname;
+            if ((int)src[p] !== 33) { -> false; };
+            while (q < le & pd_is_space((int)src[q])) { q++; };
+            if (q >= le) { -> false; };
+            if ((int)src[q] !== 40) { -> false; };
+            close = pd_match_close(src, q, le);
+            if (close < 0) { -> false; };
+            split = pd_find_split(src, q + 1, close, opch);
+            if (split < 0) { -> false; };
+            a = q + 1;
+            z = close;
+            // the replacement expression
+            pd_put_operand(expr, src, a, split);
+            if (opch == 124) { expr.put_str(" !| \0"); } else { expr.put_str(" !& \0"); };
+            pd_put_operand(expr, src, split + 1, z);
+            // the neighbours decide whether it needs parentheses of its own
+            k = p - 1;
+            while (k >= ls & pd_is_space((int)src[k])) { k--; };
+            if (k >= ls) { prevc = (int)src[k]; };
+            k = close + 1;
+            while (k < le & pd_is_space((int)src[k])) { k++; };
+            if (k < le) { nextc = (int)src[k]; };
+            bare = (prevc == 0 | prevc == 40 | prevc == 44 | prevc == 61) & (nextc == 0 | nextc == 41 | nextc == 44 | nextc == 59);
+            o.put_n(src + ls, p - ls);
+            if (!bare) { o.put(40); };
+            o.put_n(expr.mem, expr.len);
+            if (!bare) { o.put(41); };
+            o.put_n(src + close + 1, le - close - 1);
+            -> true;
+        };
+
+        def pd_collect(PdState* st, Node* n) -> void
+        {
+            int k, s, c, i;
+            Node* inner;
+            if (n == (Node*)0) { return; };
+            k = n.kind;
+            if (k == NodeKind.UNARY_OP & n.op == Operator.NOT)
+            {
+                inner = n.a;
+                if (inner !== (Node*)0)
+                {
+                    if (inner.kind == NodeKind.BINARY_OP)
+                    {
+                        if (inner.op == Operator.AND | inner.op == Operator.OR) { pv_push(st.found, (void*)n); };
+                    };
+                };
+            };
+            pd_collect(st, n.a);
+            pd_collect(st, n.b);
+            pd_collect(st, n.c);
+            pd_collect(st, n.d);
+            pd_collect(st, n.e);
+            s = 0;
+            while (s < 6)
+            {
+                c = bc_count(n, s);
+                i = 0;
+                while (i < c) { pd_collect(st, node_child(n, s, i)); i++; };
+                s++;
+            };
+            return;
+        };
+
+        // Checks the program and prints every finding. Returns the number of findings.
+        def pedantic_check_program(Node* prog, byte* src, int n, int* lmap, int lmapn, byte** lfiles, bool color) -> int
+        {
+            PdState st;
+            PtrVec* keys = pv_new();
+            Node* u;
+            Buf mb, wb, kb, fix, ex;
+            int i, j, ls, le, p, opch, cnt, ll;
+            bool dup, ok;
+            byte* fl;
+            st.src = src;
+            st.n = n;
+            st.lmap = lmap;
+            st.lmapn = lmapn;
+            st.lfiles = lfiles;
+            st.color = color;
+            st.found = pv_new();
+            pd_collect(@st, prog);
+            // report in source order, equal positions keep their discovery order
+            i = 1;
+            while (i < st.found.len)
+            {
+                u = (Node*)st.found.items[i];
+                j = i - 1;
+                while (j >= 0)
+                {
+                    Node* w = (Node*)st.found.items[j];
+                    if (w.line > u.line | (w.line == u.line & w.col > u.col))
+                    {
+                        st.found.items[j + 1] = st.found.items[j];
+                        j--;
+                    }
+                    else { break; };
+                };
+                st.found.items[j + 1] = (void*)u;
+                i++;
+            };
+            kb.__init();
+            defer kb.__exit();
+            i = 0;
+            while (i < st.found.len)
+            {
+                u = (Node*)st.found.items[i];
+                i++;
+                fl = (byte*)0;
+                ll = u.line;
+                if (lfiles !== (byte**)0 & u.line >= 1 & u.line <= lmapn) { fl = lfiles[u.line - 1]; };
+                if (lmap !== (int*)0 & u.line >= 1 & u.line <= lmapn) { ll = lmap[u.line - 1]; };
+                if (IDEKA::unused::fu_is_stdlib(fl)) { continue; };
+                // the same source position can be reached more than once (instantiated templates)
+                kb.clear();
+                if (fl !== (byte*)0) { kb.put_str(fl); };
+                kb.put_str("|\0");
+                kb.put_int(ll);
+                kb.put_str("|\0");
+                kb.put_int(u.col);
+                dup = false;
+                j = 0;
+                while (j < keys.len)
+                {
+                    if (cstr_eq((byte*)keys.items[j], kb.mem)) { dup = true; };
+                    j++;
+                };
+                if (dup) { continue; };
+                pv_push(keys, (void*)ts_dup(kb.mem));
+                if (u.a.op == Operator.OR) { opch = 124; } else { opch = 38; };
+                mb.__init();
+                wb.__init();
+                fix.__init();
+                ex.__init();
+                if (opch == 124)
+                {
+                    mb.put_str("Pedantic: !(a | b) negates a result, it is two operations. a !| b is one (NOR)\0");
+                }
+                else
+                {
+                    mb.put_str("Pedantic: !(a & b) negates a result, it is two operations. a !& b is one (NAND)\0");
+                };
+                IDEKA::errors::render(@wb, color, IDEKA::errors::SEV_ERROR, mb.mem, u.line, u.col, src, n, lmap, lmapn, lfiles, -1, 0, 0, 0, (byte*)0);
+                ok = false;
+                if (IDEKA::errors::line_bounds(src, n, u.line, @ls, @le))
+                {
+                    p = ls + u.col - 1;
+                    if (p >= ls & p < le) { ok = pd_build_fix(@fix, src, ls, le, p, opch, @ex); };
+                };
+                if (ok)
+                {
+                    wb.put(10);
+                    if (color) { IDEKA::errors::diag_sgr(@wb, "92\0"); };
+                    wb.put_n(fix.mem, fix.len);
+                    wb.put_str("  // try this\0");
+                    if (color) { IDEKA::errors::diag_sgr(@wb, "0\0"); };
+                }
+                else
+                {
+                    wb.put(10);
+                    if (color) { IDEKA::errors::diag_sgr(@wb, "92\0"); };
+                    if (opch == 124) { wb.put_str("  try this: replace !(a | b) with (a !| b)\0"); }
+                    else { wb.put_str("  try this: replace !(a & b) with (a !& b)\0"); };
+                    if (color) { IDEKA::errors::diag_sgr(@wb, "0\0"); };
+                };
+                println(wb.mem);
+                mb.__exit();
+                wb.__exit();
+                fix.__exit();
+                ex.__exit();
+                cnt++;
+            };
+            i = 0;
+            while (i < keys.len)
+            {
+                ffree((byte*)keys.items[i]);
+                i++;
+            };
+            pv_free(keys);
+            pv_free(st.found);
+            -> cnt;
+        };
+    };
+};
+
+#endif;
