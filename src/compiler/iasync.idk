@@ -119,6 +119,7 @@ namespace IDEKA
         {
             if (n.kind == NodeKind.FUNCTION_DEF_STATEMENT) { return n.a; };
             if (n.kind == NodeKind.STRUCT_DEF_STATEMENT) { return n.a; };
+            if (n.kind == NodeKind.OBJECT_DEF_STATEMENT) { return n.a; };
             return n;
         };
 
@@ -224,7 +225,7 @@ namespace IDEKA
         {
             int s, c, i;
             if (n == (Node*)0) { return; };
-            if (n.kind == NodeKind.FUNCTION_CALL) { pv_push(out, (void*)n); };
+            if (n.kind == NodeKind.FUNCTION_CALL | n.kind == NodeKind.METHOD_CALL) { pv_push(out, (void*)n); };
             if (n.a !== (Node*)0) { if (!al_is_block(n.a)) { al_shallow_calls(n.a, out); }; };
             if (n.b !== (Node*)0) { if (!al_is_block(n.b)) { al_shallow_calls(n.b, out); }; };
             if (n.c !== (Node*)0) { if (!al_is_block(n.c)) { al_shallow_calls(n.c, out); }; };
@@ -466,8 +467,8 @@ namespace IDEKA
             {
                 AlFrame* fr = (AlFrame*)om_get(this.frames, key);
                 Node* fd, prog, sdef, tramp, st_, m, fn_;
-                int np, i, n, c;
-                bool has_ret;
+                int np, i, n, c, first;
+                bool has_ret, is_m;
                 bool ok = true;
                 byte* sname, tname;
                 if (fr !== (AlFrame*)0) { return fr; };
@@ -492,11 +493,15 @@ namespace IDEKA
                 this.tb.put_str(g"_run(void* p) -> void*\n{\n    __af_\0");
                 this.tb.put_str(f"{n}* fr = (__af_{n}*)p;\n    \0");
                 if (has_ret) { this.tb.put_str(g"fr.r = \0"); };
-                this.tb.put_str(f"{callee_name}(\0");
+                is_m = nm_has(this.cg.lifted, key);
+                if (is_m) { this.tb.put_str(f"fr.a0.{callee_name}(\0"); }
+                else { this.tb.put_str(f"{callee_name}(\0"); };
                 i = 0;
+                first = 0;
+                if (is_m) { i = 1; first = 1; };
                 while (i < np)
                 {
-                    if (i > 0) { this.tb.put_str(g", \0"); };
+                    if (i > first) { this.tb.put_str(g", \0"); };
                     this.tb.put_str(f"fr.a{i}\0");
                     i++;
                 };
@@ -551,7 +556,14 @@ namespace IDEKA
                         m.ts = typespec_copy(fd.ts);
                     };
                 };
-                if (!this.insert_after_decl(callee_name, sdef, tramp)) { this.failed = true; return (AlFrame*)0; };
+                if (is_m)
+                {
+                    if (!this.insert_after_object((byte*)nm_get(this.cg.method_obj, key), sdef, tramp)) { this.failed = true; return (AlFrame*)0; };
+                }
+                else
+                {
+                    if (!this.insert_after_decl(callee_name, sdef, tramp)) { this.failed = true; return (AlFrame*)0; };
+                };
                 fr = (AlFrame*)fmalloc((u64)((sizeof(AlFrame) + 7) / 8));
                 fr
                 {
@@ -561,6 +573,42 @@ namespace IDEKA
                 };
                 om_put(this.frames, key, (void*)fr);
                 return fr;
+            };
+
+            // the frame of an async method goes right after its object
+            insert_after_object(byte* oname, Node* a, Node* b) -> bool
+            {
+                int c = node_count(this.program, 0);
+                int i, j;
+                Node* f;
+                NodeVec* v;
+                while (i < c)
+                {
+                    f = al_unwrap(node_child(this.program, 0, i));
+                    if (f.kind == NodeKind.OBJECT_DEF)
+                    {
+                        if (cstr_eq(f.text, oname))
+                        {
+                            node_push(this.program, 0, a);
+                            node_push(this.program, 0, b);
+                            v = this.program.l0;
+                            j = v.len - 1;
+                            while (j > i + 2)
+                            {
+                                v.items[j] = v.items[j - 2];
+                                j--;
+                            };
+                            v.items[i + 1] = a;
+                            v.items[i + 2] = b;
+                            return true;
+                        };
+                    };
+                    i++;
+                };
+                print(g"[ASYNC] internal error: object '\0");
+                print(oname);
+                println(g"' not found\0");
+                return false;
             };
 
             insert_after_decl(byte* fname, Node* a, Node* b) -> bool
@@ -607,10 +655,10 @@ namespace IDEKA
                 if (s.kind == NodeKind.EXPRESSION_STATEMENT)
                 {
                     e = s.a;
-                    if (e.kind == NodeKind.FUNCTION_CALL) { *kind = 1; return e; };
+                    if (e.kind == NodeKind.FUNCTION_CALL | e.kind == NodeKind.METHOD_CALL) { *kind = 1; return e; };
                     if (e.kind == NodeKind.ASSIGNMENT)
                     {
-                        if (e.a.kind == NodeKind.IDENTIFIER & e.b.kind == NodeKind.FUNCTION_CALL)
+                        if (e.a.kind == NodeKind.IDENTIFIER & (e.b.kind == NodeKind.FUNCTION_CALL | e.b.kind == NodeKind.METHOD_CALL))
                         {
                             *kind = 3;
                             return e.b;
@@ -621,7 +669,7 @@ namespace IDEKA
                 {
                     if (s.a !== (Node*)0)
                     {
-                        if (s.a.kind == NodeKind.FUNCTION_CALL)
+                        if (s.a.kind == NodeKind.FUNCTION_CALL | s.a.kind == NodeKind.METHOD_CALL)
                         {
                             if (s.ts == (TypeSpec*)0) { *kind = 2; return s.a; };
                             if ((s.ts.flags `& TS_ARRAY) == 0) { *kind = 2; return s.a; };
@@ -630,7 +678,7 @@ namespace IDEKA
                 };
                 if (s.kind == NodeKind.ASSIGNMENT)
                 {
-                    if (s.a.kind == NodeKind.IDENTIFIER & s.b.kind == NodeKind.FUNCTION_CALL)
+                    if (s.a.kind == NodeKind.IDENTIFIER & (s.b.kind == NodeKind.FUNCTION_CALL | s.b.kind == NodeKind.METHOD_CALL))
                     {
                         *kind = 3;
                         return s.b;
@@ -643,12 +691,23 @@ namespace IDEKA
             {
                 byte* key;
                 Node* fd;
+                int extra;
                 if (!this.is_ok(call)) { return (byte*)0; };
                 if (call.text == (byte*)0) { return (byte*)0; };
                 key = (byte*)om_get(this.life.async_target, lf_addr_key((void*)call));
                 if (key == (byte*)0) { return (byte*)0; };
                 if (!nm_has(this.life.summaries, key)) { return (byte*)0; };
-                if (!cstr_eq(key, call.text)) { return (byte*)0; };
+                if (call.kind == NodeKind.METHOD_CALL)
+                {
+                    if (!nm_has(this.cg.lifted, key)) { return (byte*)0; };
+                    if (call.a == (Node*)0) { return (byte*)0; };
+                    if (call.a.kind !== NodeKind.IDENTIFIER) { return (byte*)0; };
+                    extra = 1;
+                }
+                else
+                {
+                    if (!cstr_eq(key, call.text)) { return (byte*)0; };
+                };
                 fd = (Node*)nm_get(this.cg.funcs, key);
                 if (fd == (Node*)0) { return (byte*)0; };
                 if ((fd.flags `& NF_VARIADIC) !== 0) { return (byte*)0; };
@@ -657,7 +716,7 @@ namespace IDEKA
                     if (fd.text2[0] !== 0) { return (byte*)0; };
                 };
                 if (fd.ts2 !== (TypeSpec*)0) { return (byte*)0; };
-                if (node_count(call, 0) !== node_count(fd, 0)) { return (byte*)0; };
+                if (node_count(call, 0) + extra !== node_count(fd, 0)) { return (byte*)0; };
                 return key;
             };
 
@@ -794,10 +853,12 @@ namespace IDEKA
                 AlTask* task;
                 PtrVec* body, fs;
                 byte* fv, rv;
-                Node* tgt, st_, asg, defer_;
+                Node* tgt, st_, asg, defer_, amp;
                 int n = node_count(call, 0);
-                int i;
+                int i, off;
+                bool is_m = call.kind == NodeKind.METHOD_CALL;
                 if (fr == (AlFrame*)0) { return (AlTask*)0; };
+                if (is_m) { n++; off = 1; };
                 this.counter++;
                 this.tb.clear();
                 this.tb.put_str(f"__at{this.counter}\0");
@@ -837,7 +898,20 @@ namespace IDEKA
                     st_ = (Node*)body.items[2 + i];
                     asg = st_;
                     if (st_.kind == NodeKind.EXPRESSION_STATEMENT) { asg = st_.a; };
-                    asg.b = node_child(call, 0, i);
+                    if (is_m & i == 0)
+                    {
+                        asg.b = call.a;
+                        if (om_has(this.life.async_recv_addr, lf_addr_key((void*)call)))
+                        {
+                            amp = node_new(NodeKind.ADDRESS_OF, call.line, call.col);
+                            amp.a = call.a;
+                            asg.b = amp;
+                        };
+                    }
+                    else
+                    {
+                        asg.b = node_child(call, 0, i - off);
+                    };
                     i++;
                 };
                 defer_ = (Node*)body.items[body.len - 1];

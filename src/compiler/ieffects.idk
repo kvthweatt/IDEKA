@@ -345,11 +345,16 @@ namespace IDEKA
             er_hier(r, g"IO\0", g"IO.Console IO.File IO.Socket IO.Pipe IO.Device IO.Serial IO.USB IO.GPU\0");
             er_hier(r, g"Alloc\0", g"Alloc.Heap Alloc.Pool Alloc.Stack Alloc.Virtual Alloc.Shared\0");
             er_hier(r, g"Unsafe\0", g"Unsafe.Ptr Unsafe.Cast Unsafe.ASM Unsafe.FFI Unsafe.Uninit\0");
-            er_hier(r, g"Mem\0", g"Mem.Read Mem.Write Mem.Exec\0");
+            er_hier(r, g"Mem\0", g"Mem.Read Mem.Write Mem.Exec Mem.Volatile\0");
             er_hier(r, g"Mem.Read\0", g"Mem.Read.Process Mem.Read.Kernel Mem.Read.Mapped\0");
             er_hier(r, g"Mem.Write\0", g"Mem.Write.Process Mem.Write.Kernel Mem.Write.Exec Mem.Write.Mapped\0");
             er_hier(r, g"Mem.Exec\0", g"Mem.Exec.JIT Mem.Exec.Shellcode\0");
-            er_hier(r, g"Sync\0", g"Sync.Lock Sync.Atomic Sync.Signal Sync.Wait\0");
+            er_hier(r, g"Sync\0", g"Sync.Lock Sync.Atomic Sync.Signal Sync.Wait Sync.Disjoint\0");
+            er_hier(r, g"Sync.Disjoint\0", g"Sync.Disjoint.Partition\0");
+            er_hier(r, g"Control\0", g"Control.Jump Control.Branch Control.Loop Control.JumpTable Control.Diverge\0");
+            er_hier(r, g"Control.Loop\0", g"Control.Loop.For Control.Loop.While Control.Loop.Switch\0");
+            er_hier(r, g"State\0", g"State.Global\0");
+            er_hier(r, g"State.Global\0", g"State.Global.Read State.Global.Write\0");
             er_hier(r, g"Crypto\0", g"Crypto.Hash Crypto.Encrypt Crypto.Decrypt Crypto.Random Crypto.Key\0");
             er_hier(r, g"Process\0", g"Process.Spawn Process.Kill Process.Inject Process.Suspend Process.Token\0");
             er_hier(r, g"Hook\0", g"Hook.Detour Hook.IAT Hook.SSDT Hook.Vtable Hook.Exception\0");
@@ -358,6 +363,9 @@ namespace IDEKA
             ss_add(r.builtins, g"Pure\0");
             ss_add(r.builtins, g"Throw\0");
             ss_add(r.builtins, g"Deferral\0");
+            ss_add(r.builtins, g"Assertion\0");
+            ss_add(r.builtins, g"Inline\0");
+            ss_add(r.builtins, g"Deprecated\0");
             pv = ef_split(g"Unsafe Unsafe.Ptr Unsafe.Cast Unsafe.ASM Unsafe.FFI Unsafe.Uninit\0");
             i = 0;
             while (i < pv.len)
@@ -961,6 +969,9 @@ namespace IDEKA
             OMap* basync;          // bare names of async functions
             OMap* bsync;           // bare names of functions that are not async
             OMap* lcalls;          // function name -> string set of the async functions it calls in a launching position
+            OMap* cfx;             // function name -> string set of effects every caller of it gains (inline, deprecated)
+            OMap* bcfx;            // bare name -> the same set, for calls resolved through using
+            OMap* bplain;          // bare names of functions that gain nothing for their callers
             OMap* bare;            // bare or full name -> PtrVec* of effect sets
             PtrVec* xl;            // xor constraints: left, right, source (byte*) in triples
             PtrVec* ml;            // mutual constraints: left, right, negated flag, source in quads
@@ -1173,6 +1184,211 @@ namespace IDEKA
                 s++;
             };
             return false;
+        };
+
+        // ----- keyword effects: what the statements of a function body introduce -----
+
+        // names declared in a body: variables, loop variables, catch names
+        def ef_kw_locals(Node* n, OMap* lc) -> void
+        {
+            int s, c, i;
+            Node* v;
+            if (n == (Node*)0) { return; };
+            if (n.kind == NodeKind.VARIABLE_DECLARATION)
+            {
+                if ((n.flags `& NF_GLOBAL) == 0) { if (n.text !== (byte*)0) { ss_add(lc, n.text); }; };
+            };
+            if (n.kind == NodeKind.CATCH_CLAUSE | n.kind == NodeKind.ARRAY_COMPREHENSION | n.kind == NodeKind.PARAMETER)
+            {
+                if (n.text !== (byte*)0) { ss_add(lc, n.text); };
+            };
+            if (n.kind == NodeKind.DUAL_ASSIGN_DECLARATION)
+            {
+                if (n.text !== (byte*)0) { ss_add(lc, n.text); };
+                if (n.text2 !== (byte*)0) { ss_add(lc, n.text2); };
+            };
+            if (n.kind == NodeKind.FOR_IN_LOOP)
+            {
+                c = bc_count(n, 0);
+                i = 0;
+                while (i < c)
+                {
+                    v = node_child(n, 0, i);
+                    i++;
+                    if (v !== (Node*)0) { if (v.text !== (byte*)0) { ss_add(lc, v.text); }; };
+                };
+            };
+            ef_kw_locals(n.a, lc);
+            ef_kw_locals(n.b, lc);
+            ef_kw_locals(n.c, lc);
+            ef_kw_locals(n.d, lc);
+            ef_kw_locals(n.e, lc);
+            s = 0;
+            while (s < 6)
+            {
+                c = bc_count(n, s);
+                i = 0;
+                while (i < c)
+                {
+                    ef_kw_locals(node_child(n, s, i), lc);
+                    i++;
+                };
+                s++;
+            };
+            return;
+        };
+
+        // global variable names: top level declarations and namespace variables
+        def ef_kw_globals(Node* s0, OMap* gl) -> void
+        {
+            Node* s = ef_unwrap(s0);
+            int c, i;
+            if (s == (Node*)0) { return; };
+            if (s.kind == NodeKind.VARIABLE_DECLARATION)
+            {
+                if (s.text !== (byte*)0) { ss_add(gl, s.text); };
+                return;
+            };
+            if (s.kind == NodeKind.NAMESPACE_DEF)
+            {
+                c = bc_count(s, 0);
+                i = 0;
+                while (i < c) { ef_kw_globals(node_child(s, 0, i), gl); i++; };
+                if (s.a !== (Node*)0)
+                {
+                    c = bc_count(s.a, 0);
+                    i = 0;
+                    while (i < c) { ef_kw_globals(node_child(s.a, 0, i), gl); i++; };
+                };
+                if (s.b !== (Node*)0)
+                {
+                    c = bc_count(s.b, 0);
+                    i = 0;
+                    while (i < c) { ef_kw_globals(node_child(s.b, 0, i), gl); i++; };
+                };
+            };
+            return;
+        };
+
+        // the variable a target writes into: through members, elements and slices, not through pointers
+        def ef_kw_root(Node* n) -> Node*
+        {
+            Node* x = n;
+            while (x !== (Node*)0)
+            {
+                if (x.kind == NodeKind.MEMBER_ACCESS | x.kind == NodeKind.ARRAY_ACCESS | x.kind == NodeKind.ARRAY_SLICE
+                    | x.kind == NodeKind.BIT_SLICE | x.kind == NodeKind.BIT_INDEX_ACCESS) { x = x.a; }
+                else { break; };
+            };
+            return x;
+        };
+
+        def ef_kw_global(Node* x, OMap* gl, OMap* lc) -> bool
+        {
+            if (x == (Node*)0) { return false; };
+            if (x.kind !== NodeKind.IDENTIFIER) { return false; };
+            if (x.text == (byte*)0) { return false; };
+            if (!ss_has(gl, x.text)) { return false; };
+            return !ss_has(lc, x.text);
+        };
+
+        // The effects the statements of a body introduce by themselves. skip is a target root that
+        // is written but not read.
+        def ef_kw_scan(Node* n, OMap* out, OMap* gl, OMap* lc, Node* skip) -> void
+        {
+            int k, s, c, i;
+            Node* rt;
+            Node* sk2;
+            if (n == (Node*)0) { return; };
+            k = n.kind;
+            if (k == NodeKind.IF_STATEMENT | k == NodeKind.IF_EXPRESSION | k == NodeKind.TERNARY_OP | k == NodeKind.TERNARY_ASSIGN)
+            {
+                ss_add(out, g"Control.Branch\0");
+            };
+            if (k == NodeKind.WHILE_LOOP | k == NodeKind.DO_LOOP | k == NodeKind.DO_WHILE_LOOP) { ss_add(out, g"Control.Loop.While\0"); };
+            if (k == NodeKind.FOR_LOOP) { ss_add(out, g"Control.Loop.For\0"); };
+            if (k == NodeKind.FOR_IN_LOOP)
+            {
+                if ((n.flags `& NF_SWITCH_LOOP) !== 0) { ss_add(out, g"Control.Loop.Switch\0"); }
+                else { ss_add(out, g"Control.Loop.For\0"); };
+            };
+            if (k == NodeKind.GOTO_STATEMENT | k == NodeKind.JUMP_STATEMENT) { ss_add(out, g"Control.Jump\0"); };
+            if (k == NodeKind.SWITCH_STATEMENT) { ss_add(out, g"Control.JumpTable\0"); };
+            if (k == NodeKind.NORETURN_STATEMENT) { ss_add(out, g"Control.Diverge\0"); };
+            if (k == NodeKind.ASSERT_STATEMENT) { ss_add(out, g"Assertion\0"); };
+            if (k == NodeKind.INLINE_ASM)
+            {
+                if ((n.flags `& NF_VOLATILE) !== 0) { ss_add(out, g"Mem.Volatile\0"); };
+            };
+            if (k == NodeKind.IDENTIFIER)
+            {
+                if (n !== skip)
+                {
+                    if (ef_kw_global(n, gl, lc)) { ss_add(out, g"State.Global.Read\0"); };
+                };
+                return;
+            };
+            if (k == NodeKind.ASSIGNMENT | k == NodeKind.COMPOUND_ASSIGNMENT | k == NodeKind.TERNARY_ASSIGN
+                | k == NodeKind.RANGE_ASSIGNMENT | k == NodeKind.STRUCT_FIELD_ASSIGN)
+            {
+                rt = ef_kw_root(n.a);
+                sk2 = skip;
+                if (ef_kw_global(rt, gl, lc))
+                {
+                    ss_add(out, g"State.Global.Write\0");
+                    if (k !== NodeKind.COMPOUND_ASSIGNMENT) { sk2 = rt; };
+                };
+                ef_kw_scan(n.a, out, gl, lc, sk2);
+                ef_kw_scan(n.b, out, gl, lc, skip);
+                ef_kw_scan(n.c, out, gl, lc, skip);
+                ef_kw_scan(n.d, out, gl, lc, skip);
+                return;
+            };
+            if (k == NodeKind.UNARY_OP)
+            {
+                if (n.op == Operator.INCREMENT | n.op == Operator.DECREMENT)
+                {
+                    if (ef_kw_global(ef_kw_root(n.a), gl, lc)) { ss_add(out, g"State.Global.Write\0"); };
+                };
+            };
+            if (k == NodeKind.ADDRESS_OF)
+            {
+                if (ef_kw_global(ef_kw_root(n.a), gl, lc)) { ss_add(out, g"State.Global.Write\0"); };
+            };
+            ef_kw_scan(n.a, out, gl, lc, skip);
+            ef_kw_scan(n.b, out, gl, lc, skip);
+            ef_kw_scan(n.c, out, gl, lc, skip);
+            ef_kw_scan(n.d, out, gl, lc, skip);
+            ef_kw_scan(n.e, out, gl, lc, skip);
+            s = 0;
+            while (s < 6)
+            {
+                c = bc_count(n, s);
+                i = 0;
+                while (i < c)
+                {
+                    ef_kw_scan(node_child(n, s, i), out, gl, lc, skip);
+                    i++;
+                };
+                s++;
+            };
+            return;
+        };
+
+        // effects every caller of a function gains: the function is inline or deprecated
+        def ep_cfx_of(EPass* p, byte* name) -> OMap*
+        {
+            OMap* s = (OMap*)om_get(p.cfx, name);
+            byte* bare;
+            if (s !== (OMap*)0) { return s; };
+            bare = ef_rsplit_last(name);
+            s = (OMap*)om_get(p.bcfx, bare);
+            if (s !== (OMap*)0)
+            {
+                if (ss_has(p.bplain, bare)) { s = (OMap*)0; };
+            };
+            ffree(bare);
+            return s;
         };
 
         // _direct_introduced: effects of the function's own annotation, with user effect
@@ -1568,7 +1784,7 @@ namespace IDEKA
         def ep_check_caller(EPass* p, Node* f) -> void
         {
             EReg* r = p.reg;
-            OMap* excluded, reported, visible, callee_att, ct, matching, ms, req, dir, ls, la;
+            OMap* excluded, reported, visible, callee_att, ct, matching, ms, req, dir, ls, la, cx;
             PtrVec* calls, own;
             Node* call;
             Node* ud;
@@ -1631,6 +1847,13 @@ namespace IDEKA
                         ep_fill_visible(r, visible, dir, callee_att);
                         om_free(dir);
                     };
+                };
+                cx = ep_cfx_of(p, call.text);
+                if (cx !== (OMap*)0)
+                {
+                    la = ss_new();
+                    ep_fill_visible(r, visible, cx, la);
+                    om_free(la);
                 };
                 if ((call.flags `& NF_LAUNCH_POS) !== 0 & ep_is_async(p, call.text))
                 {
@@ -2130,6 +2353,21 @@ namespace IDEKA
                 i++;
             };
             om_free(p.lcalls);
+            i = 0;
+            while (i < p.cfx.vs.len)
+            {
+                om_free((OMap*)p.cfx.vs.items[i]);
+                i++;
+            };
+            om_free(p.cfx);
+            i = 0;
+            while (i < p.bcfx.ks.len)
+            {
+                ffree((byte*)p.bcfx.ks.items[i]);
+                i++;
+            };
+            om_free(p.bcfx);
+            ss_free_keys(p.bplain);
             ss_free_keys(p.bsync);
             i = 0;
             while (i < p.calls.vs.len)
@@ -2171,7 +2409,7 @@ namespace IDEKA
             defer pv_free(items);
             defer om_free(proto_e);
             defer om_free(proto_a);
-            OMap* es, cset, all_funcs, t, att, ce, ad, ls, lset;
+            OMap* es, cset, all_funcs, t, att, ce, ad, ls, lset, cx;
             Node* it, ann, prot, meth;
             EEntry* e;
             byte* nm, bare;
@@ -2186,6 +2424,9 @@ namespace IDEKA
             p.basync = ss_new();
             p.bsync = ss_new();
             p.lcalls = om_new();
+            p.cfx = om_new();
+            p.bcfx = om_new();
+            p.bplain = ss_new();
             p.bare = om_new();
             p.xl = pv_new();
             p.ml = pv_new();
@@ -2344,13 +2585,21 @@ namespace IDEKA
                 };
             };
 
-            // Pass 2e: a function in a '!' group holds the group mutex while it runs, which
-            // introduces Sync.Lock. The group is the functions bound to the two sides of a '!'.
+            // Pass 2e: async relations introduce Sync effects on the functions they bind.
+            //   '!' : both sides hold the group mutex while they run: Sync.Lock
+            //   '~' : both sides may interleave through atomic access: Sync.Atomic
+            //   '>' : the left side waits for the right side to finish: Sync.Wait
+            //   '#' : both sides work on disjoint data, no synchronization needed: Sync.Disjoint.Partition
             OMap* tagdefs = om_new();
             OMap* fnames = om_new();
             OMap* lockers = ss_new();
+            OMap* atomics = ss_new();
+            OMap* waiters = ss_new();
+            OMap* parts = ss_new();
+            OMap* tset;
+            bool rel_sides;
             Node* td, rel, use, tg, lf;
-            byte* lk;
+            byte* lk, opx;
             int ri, oi, ui, ti, pa, pb, nr, no, nu;
             c = bc_count(prog, 0);
             i = 0;
@@ -2393,13 +2642,21 @@ namespace IDEKA
                         oi = 0;
                         while (oi < no)
                         {
-                            if (cstr_eq(node_child(rel, 1, oi).text, g"!\0"))
+                            opx = node_child(rel, 1, oi).text;
+                            tset = (OMap*)0;
+                            rel_sides = true;
+                            if (cstr_eq(opx, g"!\0")) { tset = lockers; };
+                            if (cstr_eq(opx, g"~\0")) { tset = atomics; };
+                            if (cstr_eq(opx, g">\0")) { tset = waiters; rel_sides = false; };
+                            if (cstr_eq(opx, g"#\0")) { tset = parts; };
+                            if (tset !== (OMap*)0)
                             {
                                 pa = ef_tag_param(td, node_child(rel, 0, oi).text);
                                 pb = ef_tag_param(td, node_child(rel, 0, oi + 1).text);
                                 ti = 0;
                                 while (ti < 2)
                                 {
+                                    if (ti == 1 & !rel_sides) { break; };
                                     if (ti == 0) { j = pa; } else { j = pb; };
                                     if (j >= 0)
                                     {
@@ -2407,7 +2664,7 @@ namespace IDEKA
                                         {
                                             tg = node_child(use, 0, j);
                                             lk = ef_target_key(fnames, it.text, tg.text);
-                                            ss_add_own(lockers, lk);
+                                            ss_add_own(tset, lk);
                                         };
                                     };
                                     ti++;
@@ -2425,9 +2682,95 @@ namespace IDEKA
                 if (lf !== (Node*)0) { ef_add_direct(r, lf.text, g"Sync.Lock\0"); };
                 i++;
             };
+            i = 0;
+            while (i < atomics.ks.len)
+            {
+                lf = (Node*)om_get(fnames, ss_key(atomics, i));
+                if (lf !== (Node*)0) { ef_add_direct(r, lf.text, g"Sync.Atomic\0"); };
+                i++;
+            };
+            i = 0;
+            while (i < waiters.ks.len)
+            {
+                lf = (Node*)om_get(fnames, ss_key(waiters, i));
+                if (lf !== (Node*)0) { ef_add_direct(r, lf.text, g"Sync.Wait\0"); };
+                i++;
+            };
+            i = 0;
+            while (i < parts.ks.len)
+            {
+                lf = (Node*)om_get(fnames, ss_key(parts, i));
+                if (lf !== (Node*)0) { ef_add_direct(r, lf.text, g"Sync.Disjoint.Partition\0"); };
+                i++;
+            };
             om_free(tagdefs);
             om_free(fnames);
+            ss_free_keys(parts);
             ss_free_keys(lockers);
+            ss_free_keys(atomics);
+            ss_free_keys(waiters);
+
+            // Pass 2f: keywords introduce effects. Statements of a body introduce theirs on the
+            // function itself. An inline or deprecated function gives its effect to its callers.
+            OMap* gl = ss_new();
+            OMap* kw;
+            OMap* lc;
+            OMap* cs;
+            int kj;
+            Node* kp;
+            c = bc_count(prog, 0);
+            i = 0;
+            while (i < c)
+            {
+                ef_kw_globals(node_child(prog, 0, i), gl);
+                i++;
+            };
+            i = 0;
+            while (i < items.len)
+            {
+                it = (Node*)items.items[i];
+                i++;
+                if (it.kind !== NodeKind.FUNCTION_DEF) { continue; };
+                if (bc_is_proto(it)) { continue; };
+                bare = ef_rsplit_last(it.text);
+                cs = ss_new();
+                if ((it.flags `& NF_INLINE) !== 0) { ss_add(cs, g"Inline\0"); };
+                if ((it.flags `& NF_DEPRECATED) !== 0) { ss_add(cs, g"Deprecated\0"); };
+                if (ss_len(cs) > 0)
+                {
+                    om_put(p.cfx, it.text, (void*)cs);
+                    if (!om_has(p.bcfx, bare)) { om_put(p.bcfx, bare, (void*)cs); }
+                    else { ffree(bare); };
+                }
+                else
+                {
+                    om_free(cs);
+                    ss_add_own(p.bplain, bare);
+                };
+                if (it.a !== (Node*)0)
+                {
+                    kw = ss_new();
+                    lc = ss_new();
+                    kj = 0;
+                    while (kj < bc_count(it, 0))
+                    {
+                        kp = node_child(it, 0, kj);
+                        kj++;
+                        if (kp !== (Node*)0) { if (kp.text !== (byte*)0) { ss_add(lc, kp.text); }; };
+                    };
+                    ef_kw_locals(it.a, lc);
+                    ef_kw_scan(it.a, kw, gl, lc, (Node*)0);
+                    kj = 0;
+                    while (kj < kw.ks.len)
+                    {
+                        ef_add_direct(r, it.text, ss_key(kw, kj));
+                        kj++;
+                    };
+                    om_free(kw);
+                    om_free(lc);
+                };
+            };
+            om_free(gl);
 
             // Bare name index: calls resolved through 'using' use the bare name
             i = 0;
@@ -2539,6 +2882,8 @@ namespace IDEKA
                                 ep_merge_visible(r, t, ce, att);
                                 om_free(ce);
                             };
+                            cx = ep_cfx_of(@p, ss_key(cset, j));
+                            if (cx !== (OMap*)0) { ep_merge_visible(r, t, cx, att); };
                             if (ss_has((OMap*)om_get(p.lcalls, nm), ss_key(cset, j)))
                             {
                                 ls = ep_launch_set(r);

@@ -157,12 +157,14 @@
     - [When a call launches a task](#when-a-call-launches-a-task)
     - [When an Async Task is Joined](#when-an-async-task-is-joined)
     - [Requirements](#async-requirements)
+    - [Async methods](#async-methods)
     - [Async tags](#async-tags)
       - [Defining an Async Tag](#defining-an-async-tag)
       - [Async's Relation Operators](#asyncs-relation-operators)
       - [Attaching an Async Tag](#attaching-an-async-tag)
       - [Footprints and checking](#footprints-and-checking)
       - [Static errors](#static-errors)
+      - [Async and effects](#async-and-effects)
       - [Async Lowering](#async-lowering)
     - [Example](#async-example)
   - [Modules and Build Blocks](#modules-and-build-blocks)
@@ -199,6 +201,8 @@
       - [Unsafe family](#unsafe-family)
       - [Mem family](#mem-family)
       - [Sync family](#sync-family)
+      - [Control family](#control-family)
+      - [State family](#state-family)
       - [Crypto family](#crypto-family)
       - [Process family](#process-family)
       - [Hook family](#hook-family)
@@ -5524,6 +5528,39 @@ Async lowering uses the threading library and the heap runtime, so the program m
 
 Without it the compiler reports: `[ASYNC] error: async lowering needs the threading library; add #import <threading.idk>;`
 
+<a id="async-methods"></a>
+### Async Methods
+
+A method of an object can be `async`. It is written inside the object body without `def`, and its tag is attached after the body with `this` naming the method itself:
+
+```
+object Pool
+{
+    i32 base;
+    def __init(i32 b) -> this { this.base = b; return this; };
+    def __exit() -> void { return; };
+    def __expr() -> i32 { return this.base; };
+
+    async fill(i32* t, i32 lo, i32 hi) -> void
+    {
+        i32 i = lo;
+        while (i < hi) { t[i] = i + this.base; i++; };
+    } #<Disjoint>(this);
+};
+
+def main() -> int
+{
+    Pool p(10);
+    i32[8] t;
+    p.fill(@t[0], 0, 8);        // launches a task; the receiver is passed to it by address
+    return 0;
+};
+```
+
+A method call launches a task in the same positions as a function call (see [When a Call Launches a Task](#when-a-call-launches-a-task)). The receiver is the first argument of the task. For the borrow checker the method is a function whose first parameter is `this`.
+
+A method call is lowered to a thread when the object is declared at the top level and the receiver is a plain variable or `this`. Any other receiver (a member access, an array element) or an object inside a namespace keeps the call synchronous.
+
 <a id="async-tags"></a>
 ## Async Tags
 
@@ -5555,6 +5592,8 @@ A tag has a name, a list of formal parameters, and a body of relation statements
 `#` and `~` are claims about the code. The compiler verifies them and rejects a contradicted claim. `!` is enforced: each `!` group gets a global `Mutex` that the task holds while it runs. `>` is an ordering edge between two calls.
 
 A relation between a parameter and itself (`a # a`) applies between two calls of the same function.
+
+Every relation operator introduces an effect on the functions it binds. See [Async and effects](#async-and-effects).
 
 <a id="attaching-an-async-tag"></a>
 ### Attaching an Async Tag
@@ -5598,10 +5637,50 @@ For each async function the compiler computes a footprint: a set of `(param, con
 - A target that is unknown or not async.
 - A target type list that matches no overload.
 
+<a id="async-and-effects"></a>
+### Async and effects
+
+Async work introduces effects, so it can be tracked and excluded like any other effect. See [The Effect System](#IDEKA-effect-system).
+
+**Launching a task.** A call to an async function in a launching position introduces all of:
+
+| Effect | Because |
+|--------|---------|
+| `Alloc.Heap` | the frame is allocated with `fmalloc` |
+| `Process.Spawn` | the task is a thread |
+| `Sync.Wait` | the task is joined |
+| `Deferral` | the join and the free are emitted as `defer` |
+
+A call to the same function in a position that does not launch (an argument, an operand, a condition) is synchronous and introduces only the function's own effects. The launch effects apply to methods in the same way.
+
+`# attenuate` on a task contains the effects of the task's body. It does not hide the launch effects from the function that launches it.
+
+**Relations.** Each relation operator introduces an effect on the functions it binds:
+
+| Operator | Effect | Functions that get it |
+|----------|--------|-----------------------|
+| `a # b` | `Sync.Disjoint.Partition` | both sides |
+| `a ~ b` | `Sync.Atomic` | both sides |
+| `a ! b` | `Sync.Lock` | both sides |
+| `b > a` | `Sync.Wait` | the waiting side (`b`) |
+
+A function bound to a relation by a tag therefore carries the effect to its callers. A caller that excludes the effect, such as `# effect {!Sync}`, is reported when it calls such a function.
+
+```
+async Disjoint(a) { a # a; };
+
+async fill(i32* t, i32 lo, i32 hi) -> void { ... } #<Disjoint>(this);   // introduces Sync.Disjoint.Partition
+
+def rt_step(i32* t) -> void
+{
+    fill(t, 0, 8);          // Sync.Disjoint.Partition, plus the launch effects
+} # effect {!Sync};         // reported
+```
+
 <a id="async-lowering"></a>
 ### Async Lowering
 
-For each launched call the compiler generates a frame struct `__af_N` holding the arguments and result, a trampoline `__af_N_run`, and a `thread_create` call. Each `!` group gets a global `Mutex __am_i`. The threading and heap runtime functions are added as DCE roots.
+For each launched call the compiler generates a frame struct `__af_N` holding the arguments and result, a trampoline `__af_N_run`, and a `thread_create` call. For a method call the receiver is the first member of the frame and the trampoline calls the method on it. Each `!` group gets a global `Mutex __am_i`. The threading and heap runtime functions are added as DCE roots.
 
 <a id="async-example"></a>
 ## Example
@@ -6142,6 +6221,7 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Mem.Exec` | Executing memory directly |
 | `Mem.Exec.JIT` | JIT-compiled execution |
 | `Mem.Exec.Shellcode` | Raw shellcode execution |
+| `Mem.Volatile` | A [`volatile asm`](#volatile-asm) block |
 
 <a id="sync-family"></a>
 ### Sync family
@@ -6153,6 +6233,43 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Sync.Atomic` | Atomic operations |
 | `Sync.Signal` | Signals or events |
 | `Sync.Wait` | Blocking wait |
+| `Sync.Disjoint` | Work on disjoint data, no synchronization needed |
+| `Sync.Disjoint.Partition` | Disjoint partitions of data: the `#` async relation |
+
+The async relation operators and task launches introduce these effects. See [Async and effects](#async-and-effects).
+
+<a id="control-family"></a>
+### Control family
+
+Control effects describe how a function's control flow is built. `!Control` states a function with no branches, no loops and no jumps.
+
+| Effect | Description |
+|--------|-------------|
+| `Control` | Any control flow construct |
+| `Control.Branch` | `if`, `elif`, `else`, `if` expressions and the ternary `?:` |
+| `Control.Loop` | Any loop |
+| `Control.Loop.For` | `for (init; cond; update)` and `for (x in y)` |
+| `Control.Loop.While` | `while`, `do` and `do`-`while` |
+| `Control.Loop.Switch` | A switch loop, `for switch (x in y)` |
+| `Control.JumpTable` | `switch`. Every `switch` generates a jump table |
+| `Control.Jump` | `goto` and `jump` |
+| `Control.Diverge` | `noreturn` |
+
+A switch loop introduces `Control.Loop.Switch` and `Control.JumpTable`, the second because the loop is built from a `switch`.
+
+<a id="state-family"></a>
+### State family
+
+| Effect | Description |
+|--------|-------------|
+| `State` | Any program state |
+| `State.Global` | Any access to a global variable |
+| `State.Global.Read` | Reading a global variable |
+| `State.Global.Write` | Writing a global variable |
+
+Writing a global means assigning to it or to a member or element of it, a compound assignment, `++` or `--`, and taking its address with `@`. A compound assignment is also a read. A dereference of a global pointer reads the pointer; what it points at is not tracked. A local variable or parameter with the same name as a global hides it.
+
+`!State.Global.Write` states a function that never changes global state, however deep the call chain.
 
 <a id="crypto-family"></a>
 ### Crypto family
@@ -6217,6 +6334,12 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 |--------|-------------|
 | `Pure` | No side effects -- implies `!IO & !Alloc & !Mem.Write & !Throw` |
 | `Throw` | Can raise exceptions |
+| `Deferral` | Defers work to scope exit: `defer` statements, and the join and free of an async launch |
+| `Assertion` | Can abort on a failed [`assert`](#assertion-with-assert) |
+| `Inline` | Calls an `inline` function. See [Effects given to callers](#effects-given-to-callers) |
+| `Deprecated` | Calls a function tagged `# deprecate`. See [Effects given to callers](#effects-given-to-callers) |
+
+`Deferral` is flat: it has no children. It propagates through the call graph like any other effect, so `# effect {!Deferral}` states a function in which no call leaves deferred work behind.
 
 ---
 
@@ -6251,6 +6374,24 @@ annotation. The compiler seeds these into the call graph automatically.
 | `throw` statement | `Throw` |
 | Unsafe cast | `Unsafe.Cast` |
 | FFI call | `Unsafe.FFI` |
+| `volatile asm` block | `Mem.Volatile`, in addition to `Unsafe.ASM` |
+| `defer` statement | `Deferral` |
+| `assert` statement | `Assertion` |
+| `if`, `elif`, `else`, `if` expression, `?:` | `Control.Branch` |
+| `for (;;)`, `for (x in y)` | `Control.Loop.For` |
+| `while`, `do`, `do`-`while` | `Control.Loop.While` |
+| `for switch (x in y)` | `Control.Loop.Switch` and `Control.JumpTable` |
+| `switch` | `Control.JumpTable` |
+| `goto`, `jump` | `Control.Jump` |
+| `noreturn` | `Control.Diverge` |
+| Reading a global variable | `State.Global.Read` |
+| Writing a global variable | `State.Global.Write` |
+| Async task launch | `Alloc.Heap`, `Process.Spawn`, `Sync.Wait`, `Deferral` |
+| Async relation (`#`, `~`, `!`, `>`) | `Sync.Disjoint.Partition`, `Sync.Atomic`, `Sync.Lock`, `Sync.Wait` |
+| Call to an `inline` function | `Inline` |
+| Call to a function tagged `# deprecate` | `Deprecated` |
+
+The statement effects are introduced on the function that contains the statement. The last two rows are introduced on the caller. See [Effects given to callers](#effects-given-to-callers).
 
 ---
 
@@ -6313,6 +6454,13 @@ The `>` priority operator inside an effect definition resolves conflicts at
 boundaries deterministically. Without it, two conflicting effects at a boundary
 produce a conflict diagnostic. With it, the compiler applies the declared ordering
 and proceeds.
+
+<a id="effects-given-to-callers"></a>
+**Effects given to callers.** `Inline` and `Deprecated` are introduced on the caller of the function, not on the function itself. An `inline` function is inlined into its caller, so the caller carries `Inline`; `inline foo() ... # effect {!Inline}` is allowed, and states that `foo` calls no inline function. `# effect {!Inline}` on a function therefore prevents inline functions from being inlined into it. In the same way `!Deprecated` bans calls to deprecated functions.
+
+**Methods, constructors and destructors.** A method is tracked as `Object.method`. Calling a method introduces its effects. Declaring a local object value introduces the effects of its constructor, and the effects of its `__exit` at the end of its scope. An inherited method resolves to the object that declares it.
+
+Known limits: a call through a function pointer is not visible to the effect pass; a virtual call uses the static type of the receiver; overloaded methods share one effect set; an array of objects and a global or nested object do not introduce destructor effects.
 
 The effect system is purely compile-time. Nothing is emitted. Effects disappear
 before codegen. The binary is affected only indirectly -- through what the effect

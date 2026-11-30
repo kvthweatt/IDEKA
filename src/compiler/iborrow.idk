@@ -1210,6 +1210,8 @@ namespace IDEKA
             NameMap* spawn_count;       // name to int*
             NameMap* async_names;       // function keys declared async
             NameMap* async_tags;        // tag name to ASYNC_TAG_DEF
+            NameMap* method_obj;        // method key to the name of its object (byte*)
+            NameMap* lifted;            // async method key to its lifted FUNCTION_DEF (explicit this)
             PtrVec* async_uses;         // AUse* clauses
             Buf kb;
 
@@ -1223,6 +1225,8 @@ namespace IDEKA
                 this.spawn_count = nm_new();
                 this.async_names = nm_new();
                 this.async_tags = nm_new();
+                this.method_obj = nm_new();
+                this.lifted = nm_new();
                 this.async_uses = pv_new();
                 this.kb.__init();
                 -> this;
@@ -1240,6 +1244,8 @@ namespace IDEKA
                 nm_free(this.spawn_count);
                 nm_free(this.async_names);
                 nm_free(this.async_tags);
+                nm_free(this.method_obj);
+                nm_free(this.lifted);
                 -> this.kb.__exit();
             };
 
@@ -1535,10 +1541,42 @@ namespace IDEKA
                 };
             };
 
+            // An async method as a function whose first parameter is the receiver. The body
+            // and the tag uses are shared with the method, so the lowering rewrites the method itself.
+            lift_method(Node* obj, Node* m) -> Node*
+            {
+                Node* f = node_new(NodeKind.FUNCTION_DEF, m.line, m.col);
+                Node* p = node_new(NodeKind.PARAMETER, m.line, m.col);
+                TypeSpec* pt = typespec_new();
+                int c = node_count(m, 0);
+                int i;
+                if (f == (Node*)0 | p == (Node*)0 | pt == (TypeSpec*)0) { -> (Node*)0; };
+                pt.base_type = DataType.OBJECT;
+                pt.pointer_depth = 1;
+                pt.custom_typename = ts_dup(obj.text);
+                p.text = ts_dup(g"this\0");
+                p.ts = pt;
+                f.text = m.text;
+                f.text2 = m.text2;
+                f.text3 = m.text3;
+                f.flags = m.flags;
+                f.ts = m.ts;
+                f.ts2 = m.ts2;
+                f.a = m.a;
+                f.l1 = m.l1;
+                node_push(f, 0, p);
+                while (i < c)
+                {
+                    node_push(f, 0, node_child(m, 0, i));
+                    i++;
+                };
+                -> f;
+            };
+
             collect_object(Node* obj, byte* prefix) -> void
             {
                 int c, i;
-                Node* m;
+                Node* m, lf_node;
                 byte* mangled, inner;
                 switch (obj == (Node*)0)
                 {
@@ -1563,7 +1601,22 @@ namespace IDEKA
                                         {
                                             case (true) {
                                             mangled = this.join_prefix(this.join_prefix(prefix, obj.text), m.text);
-                                            this.add_func(mangled, m);
+                                            nm_put(this.method_obj, mangled, (void*)obj.text);
+                                            lf_node = (Node*)0;
+                                            if ((m.flags `& NF_ASYNC) !== 0 & (prefix == (byte*)0 | (prefix !== (byte*)0 & prefix[0] == 0)))
+                                            {
+                                                lf_node = this.lift_method(obj, m);
+                                            };
+                                            if (lf_node !== (Node*)0)
+                                            {
+                                                nm_put(this.lifted, mangled, (void*)lf_node);
+                                                this.add_func(mangled, lf_node);
+                                                this.note_async(lf_node, mangled);
+                                            }
+                                            else
+                                            {
+                                                this.add_func(mangled, m);
+                                            };
                                         }
                                             default {};
                                         };
@@ -4348,6 +4401,7 @@ namespace IDEKA
             OMap* loop_end, ptr_vars;
             OMap* deriv;        // name to OMap* of names
             OMap* wr_params;    // index text
+            OMap* vtypes;       // variable name to declared type name (byte*)
             int seq;
         };
 
@@ -4952,6 +5006,7 @@ namespace IDEKA
                 .ptr_vars = om_new();
                 .deriv = om_new();
                 .wr_params = om_new();
+                .vtypes = om_new();
                 .seq = 0;
             };
             return a;
@@ -5142,6 +5197,7 @@ namespace IDEKA
             bool warn_mode;
             OMap* fp;               // footprint of the function being walked
             Node* async_node;       // call expression that would be a launch
+            OMap* async_recv_addr;  // method call node key to 1 when its receiver is passed by address
             LTask* last_task;
             OMap* ivars;            // counting loop variable to LRng*
             bool no_access;
@@ -5172,6 +5228,7 @@ namespace IDEKA
                 this.async_seq = om_new();
                 this.async_waits = om_new();
                 this.async_target = om_new();
+                this.async_recv_addr = om_new();
                 this.xb.__init();
                 this.mb.__init();
                 this.violations = pv_new();
@@ -6484,6 +6541,13 @@ namespace IDEKA
                             reg = lf_stack(name, p.text, g"fn\0");
                             lf_loc_put(this.locals, p.text, 0, reg);
                             if (bc_is_pointer_type(p.ts)) { om_put(this.al.ptr_vars, p.text, (void*)1); };
+                            if (p.ts !== (TypeSpec*)0)
+                            {
+                                if (p.ts.custom_typename !== (byte*)0)
+                                {
+                                    if (p.ts.custom_typename[0] !== 0) { om_put(this.al.vtypes, p.text, (void*)p.ts.custom_typename); };
+                                };
+                            };
                             om_put(this.al.first, p.text, (void*)bx_new(-1));
                             if (this.may_carry_pointer(p.ts))
                             {
@@ -6893,6 +6957,13 @@ namespace IDEKA
                 om_put(st.env, node.text, (void*)lf_rs_new());
                 om_del(st.terms, node.text);
                 if (bc_is_pointer_type(ts) & !is_arr) { om_put(this.al.ptr_vars, node.text, (void*)1); };
+                if (ts !== (TypeSpec*)0 & !is_arr)
+                {
+                    if (ts.custom_typename !== (byte*)0)
+                    {
+                        if (ts.custom_typename[0] !== 0) { om_put(this.al.vtypes, node.text, (void*)ts.custom_typename); };
+                    };
+                };
                 // heap T x: x is a T* into a fresh allocation (codegen _vardecl_heap)
                 if (ts !== (TypeSpec*)0 & (node.flags `& NF_GLOBAL) == 0)
                 {
@@ -8562,12 +8633,89 @@ namespace IDEKA
                 -> this.call_resolved(e, resolved, summ, arg_regs, st);
             };
 
-            method(Node* e, LState* st) -> PtrVec*
+            // the key of the async method a call names, when its receiver is a variable of known type
+            method_key(Node* e) -> byte*
             {
-                PtrVec* obj = this.eval(e.a, st);
+                byte* tn;
+                byte* k;
+                Node* r = e.a;
+                if (e.text == (byte*)0 | r == (Node*)0) { -> (byte*)0; };
+                if (r.kind !== NodeKind.IDENTIFIER) { -> (byte*)0; };
+                if (r.text == (byte*)0) { -> (byte*)0; };
+                if (cstr_eq(r.text, g"this\0"))
+                {
+                    tn = (byte*)nm_get(this.cg.method_obj, this.fn);
+                }
+                else
+                {
+                    tn = (byte*)om_get(this.al.vtypes, r.text);
+                };
+                if (tn == (byte*)0) { -> (byte*)0; };
+                k = join3(tn, g"__\0", e.text);
+                if (nm_has(this.cg.lifted, k)) { -> k; };
+                -> (byte*)0;
+            };
+
+            // an async method call: a call to the lifted function with the receiver as argument 0
+            async_method(Node* e, byte* key, LState* st) -> PtrVec*
+            {
+                Node* r = e.a;
+                Node* amp;
+                Node* arg;
+                NodeVec* syn = nv_new();
+                NodeVec* saved = e.l0;
+                PtrVec* regs = pv_new();
+                PtrVec* res;
+                LSumm* summ;
                 int n = bc_count(e, 0);
                 int i;
-                PtrVec* regs = pv_new();
+                bool by_addr = !cstr_eq(r.text, g"this\0") & !om_has(this.al.ptr_vars, r.text);
+                if (by_addr)
+                {
+                    amp = node_new(NodeKind.ADDRESS_OF, e.line, e.col);
+                    amp.a = r;
+                    arg = amp;
+                }
+                else
+                {
+                    amp = (Node*)0;
+                    arg = r;
+                };
+                nv_push(syn, arg);
+                i = 0;
+                while (i < n)
+                {
+                    nv_push(syn, node_child(e, 0, i));
+                    i++;
+                };
+                e.l0 = syn;
+                i = 0;
+                while (i < syn.len)
+                {
+                    pv_push(regs, (void*)this.eval(syn.items[i], st));
+                    i++;
+                };
+                summ = this.summary(key);
+                this.check_call_alias(e, regs, summ.wr, st);
+                if (by_addr) { om_put(this.async_recv_addr, lf_addr_key((void*)e), (void*)1); };
+                res = this.call_resolved(e, key, summ, regs, st);
+                e.l0 = saved;
+                if (amp !== (Node*)0) { amp.a = (Node*)0; ffree((byte*)amp); };
+                ffree((byte*)syn.items);
+                ffree((byte*)syn);
+                -> res;
+            };
+
+            method(Node* e, LState* st) -> PtrVec*
+            {
+                PtrVec* obj;
+                int n = bc_count(e, 0);
+                int i;
+                PtrVec* regs;
+                byte* mkey = this.method_key(e);
+                if (mkey !== (byte*)0) { -> this.async_method(e, mkey, st); };
+                obj = this.eval(e.a, st);
+                regs = pv_new();
                 while (i < n)
                 {
                     pv_push(regs, (void*)this.eval(node_child(e, 0, i), st));
