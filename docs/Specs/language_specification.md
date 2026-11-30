@@ -275,6 +275,7 @@ The language is still evolving, but its priorities are deliberate: make the mach
 - Which effects may escape.
 - Which asynchronous operations can overlap.
 - What constraints must hold during compile-time specialization.
+- That a function is branchless.
 
 These may not all seem special until you see how IDEKA achieves them.
 
@@ -4137,8 +4138,17 @@ Failing any of these is a compile error. An interface may be attached to either 
 | `A : B { methods }` | Code inside `A` may call these methods on a `B` instance |
 | `B(A) { methods }` | The return value of these `A` methods may be passed as an argument into `B` |
 | `A -> B { methods }` | These `A` methods may be called from inside a `B` method body |
+| `A <: B { methods }` | `A` may call these `B` methods when they read `B` data |
+| `A >: B { methods }` | `A` may call these `B` methods when they write `B` data |
+| `A @ B { methods }` | `A` may take a pointer to `B` data only through these `B` methods |
+| `A !@ B { methods }` | `A` may not take a pointer to `B` data, except through these `B` methods |
+| `A +~ B { methods }` | `A` may take ownership of `B` data only through these `B` methods |
+| `A !~ B { methods }` | `A` may not take ownership of `B` data, except through these `B` methods |
+| `A :+ B { methods }` | `A` may construct `B` instances only through these constructors |
+| `A :- B { methods }` | `A` may destruct `B` instances only through these destructors |
+| `A :*: B { methods }` | Every use of these `B` methods by `A` must be atomic |
 
-All three may coexist for the same pair of roles. Each is enforced independently.
+All of them may coexist for the same pair of roles. Each is enforced independently. The first three are described below; the capability operators (everything from `<:` down) are described under [Capability operators](#protocol-capability-operators).
 
 For every pair of objects that a protocol block governs, the listed methods form a whitelist. Once a pair is governed, **any method not on the list is rejected**, even if it is public. A pair with no protocol block of a given kind is unrestricted in that direction.
 
@@ -4204,6 +4214,67 @@ object Logger
 };
 // Interface violation: 'Meter.reset' is not permitted to be called from inside 'Logger'
 ```
+
+<a id="protocol-capability-operators"></a>
+#### Capability operators
+
+The capability operators describe what `A` does to the data of `B` when it calls a method of `B`. They use the same `{ methods }` signature lists as the other protocol blocks. Like the others they apply to calls made inside `A`'s method bodies, and once a capability is governed for a pair of objects (any block for that capability exists), a `B` method that does that thing and is not listed is rejected.
+
+What a call does is derived from the method it calls, not from the call site:
+
+| Capability | A call of a `B` method counts when |
+|---|---|
+| `<:` read | the method body reads a member of `this` |
+| `>:` write | the method body assigns to, or increments, a member of `this` |
+| `@` / `!@` pointer | the method returns a pointer (`pointer_depth > 0`) |
+| `+~` / `!~` steal | the method returns a tied result (`-> ~T`), consuming its receiver |
+| `:+` construct | `A` declares a local or temporary `B` with a constructor, or calls `__init` |
+| `:-` destruct | `A` declares a local `B` (it is destructed at the end of its scope), or calls `__exit` |
+
+`@this.x` is a pointer take, not a read. A method that both reads and writes must satisfy every governed capability it has.
+
+The negative forms are whitelists of exemptions: `A !@ B { grab() -> int* }` forbids pointer-returning `B` methods except `grab`.
+
+```
+interface Access(A: Reader, B: Holder)
+{
+    A <: B  { value() -> int };
+    A >: B  { set(int v) -> void };
+    A @ B   { addr() -> int* };
+    A :+ B  { __init() -> this };
+};
+
+// Interface violation: User is not permitted to write Box through other
+```
+
+<a id="protocol-atomic"></a>
+##### `A :*: B` - atomicity
+
+Every `B` method listed in an atomic block must introduce [`Sync.Atomic`](#effects) when `A` calls it. This is checked by the effect pass, because it depends on the callee's effects:
+
+```
+interface Shared(A: Reader, B: Holder)
+{
+    A :*: B { inc() -> void };
+};
+
+// [effect error] interface violation
+//   Function User.bad must use Box.plain atomically (interface :*:) but it does not introduce Sync.Atomic
+```
+
+<a id="protocol-combined-operators"></a>
+##### Combining operators
+
+Capability operators combine into one block. The operator is a run of the symbols `:` `<` `>` `*` `+` `-` `@` `!@` `+~` `!~`, and each symbol switches on one capability: `<` read, `>` write, `*` atomic, `+` construct, `-` destruct, `@` pointer, `!@` no pointer, `+~` steal, `!~` no steal. Colons are separators and may overlap, so `:*:` and `<:` share their colons. The symbols may be run together or spaced out:
+
+```
+A <:*:+- B   { methods };        // read, atomic, construct, destruct
+A <: :*: :- :+ !~ B { methods }; // the same idea, spaced out
+```
+
+A symbol may appear once per operator, `@` and `!@` cannot be combined, and neither can `+~` and `!~`. A bare `:` is the call operator and `->` the return operator; neither combines with the others. A greedy match applies, so `+~` always reads as steal; write `:+` and `~` apart if both are meant.
+
+Limits: read and write are derived from the direct accesses in the method body, not from methods it calls, and the capability checks cover calls (and constructor or destructor sites) inside object method bodies only.
 
 <a id="protocol-precedence"></a>
 #### Precedence
@@ -6246,7 +6317,7 @@ Control effects describe how a function's control flow is built. `!Control` stat
 | Effect | Description |
 |--------|-------------|
 | `Control` | Any control flow construct |
-| `Control.Branch` | `if`, `elif`, `else`, `if` expressions and the ternary `?:` |
+| `Control.Branch` | `if`, `elif`, `else`, `if` expressions, the ternary `?:`, the null coalesce `??`, and the short-circuiting logical `&`, `|`, `!&`, `!|` |
 | `Control.Branch.Indirection` | A call through a function pointer |
 | `Control.Loop` | Any loop |
 | `Control.Loop.For` | `for (init; cond; update)` and `for (x in y)` |
@@ -6378,7 +6449,7 @@ annotation. The compiler seeds these into the call graph automatically.
 | `volatile asm` block | `Mem.Volatile`, in addition to `Unsafe.ASM` |
 | `defer` statement | `Deferral` |
 | `assert` statement | `Assertion` |
-| `if`, `elif`, `else`, `if` expression, `?:` | `Control.Branch` |
+| `if`, `elif`, `else`, `if` expression, `?:`, `??`, logical `&` `|` `!&` `!|` | `Control.Branch` |
 | Call through a function pointer | `Control.Branch.Indirection` |
 | `for (;;)`, `for (x in y)` | `Control.Loop.For` |
 | `while`, `do`, `do`-`while` | `Control.Loop.While` |

@@ -2184,7 +2184,7 @@
                     if (!this.s_spec_ok(x)) { -> 0 - 1; };
                     j++;
                 };
-                if (a.insts.len - 1 > 3) { -> 0 - 1; };
+                if (a.insts.len - 1 > 3 & !this.cf.nobranch) { -> 0 - 1; };
                 -> a.insts.len - 1;
             };
 
@@ -2249,6 +2249,9 @@
                 IRValue* vb;
                 bool dia, trit, trif, ok;
                 int* mark;
+                int maxarm = 4;
+                int maxphi = 4;
+                if (this.cf.nobranch) { maxarm = 64; maxphi = 16; };
                 while (again & rounds < 16)
                 {
                     again = false;
@@ -2322,7 +2325,7 @@
                                         if (trif) { ea = gp.ib; eb = fb; };
                                         if (ea !== gp.ib) { k = this.s_arm_ok(ea, mb); if (k < 0) { ok = false; } else { na = na + k; }; };
                                         if (eb !== gp.ib) { k = this.s_arm_ok(eb, mb); if (k < 0) { ok = false; } else { na = na + k; }; };
-                                        if (na > 4) { ok = false; };
+                                        if (na > maxarm) { ok = false; };
                                     };
                                     // every phi of the merge block must be a scalar with a value from each side
                                     nphi = 0;
@@ -2342,7 +2345,7 @@
                                             nphi++;
                                             j++;
                                         };
-                                        if (nphi > 4) { ok = false; };
+                                        if (nphi > maxphi) { ok = false; };
                                     };
                                     if (ok)
                                     {
@@ -2407,6 +2410,274 @@
                 -> any;
             };
 
+
+            // A function that excludes Control.Branch has no loop it can keep: the loops that run a constant number
+            // of times are written out and the conditions that guard small computations become selects, until the
+            // function has no cycle left, so that s_nb_lin can turn it into one run of code.
+            s_nb_prep() -> bool
+            {
+                bool ok = true;
+                bool ch = true;
+                int rounds = 0;
+                while (ok & ch & rounds < 64)
+                {
+                    ch = false;
+                    rounds++;
+                    if (SSA_OPT_IFCONV == 1)
+                    {
+                        if (this.s_ifconv()) { ch = true; ok = this.s_after(true, true); };
+                    };
+                    if (ok & SSA_OPT_UNROLL == 1)
+                    {
+                        if (this.s_unroll()) { ch = true; ok = this.s_after(true, true); };
+                    };
+                };
+                -> ok;
+            };
+
+            // Condition under which the edge from block a to block b is taken, null when it always is.
+            // pc holds the condition each block runs under by reverse post order index.
+            s_nb_edge(GB* a, GB* b, IRValue** pc, SI** tm) -> IRValue*
+            {
+                SI* t = tm[a.rpo];
+                IRValue* pa = pc[a.rpo];
+                IRValue* cnd;
+                IRValue* use;
+                bool on_true;
+                if (t.op !== SO_CBR) { -> pa; };
+                if (t.t == t.f) { -> pa; };
+                cnd = this.s_res(t.a);
+                on_true = b.ib == t.t;
+                if (t.k == 1) { on_true = !on_true; };
+                use = cnd;
+                if (!on_true) { use = this.s_ubin(SB_XOR, cnd, this.s_kint(cnd.ty, (u64)1)); };
+                if (pa == (IRValue*)0) { -> use; };
+                -> this.s_ubin(SB_AND, pa, use);
+            };
+
+            // Condition under which block b runs: the edges into it joined, null when it always runs
+            s_nb_runs(GB* b, IRValue** pc, SI** tm) -> IRValue*
+            {
+                IRValue* acc = (IRValue*)0;
+                IRValue* ec;
+                bool have = false;
+                int j = 0;
+                int q;
+                bool dup;
+                GB* pg;
+                while (j < b.preds.len)
+                {
+                    pg = (GB*)b.preds.items[j];
+                    dup = false;
+                    q = 0;
+                    while (q < j) { if (b.preds.items[q] == b.preds.items[j]) { dup = true; }; q++; };
+                    j++;
+                    if (dup) { continue; };
+                    ec = this.s_nb_edge(pg, b, pc, tm);
+                    if (ec == (IRValue*)0) { -> (IRValue*)0; };
+                    if (!have) { acc = ec; have = true; }
+                    else { acc = this.s_ubin(SB_OR, acc, ec); };
+                };
+                -> acc;
+            };
+
+            // A function that excludes Control.Branch becomes one straight run of code: every block is moved
+            // into the first one, each phi becomes a select keyed by the condition of its edge, and the returns
+            // become one return of a select. Only an acyclic function qualifies whose blocks, except those that
+            // run on every path, compute values that are safe to compute without their condition. Any other
+            // function is left as it is, and the check after selection reports the jumps that remain.
+            s_nb_lin() -> bool
+            {
+                GF* g = this.sf;
+                int nb = g.nb;
+                int i, j, k, nret;
+                int* uncond;
+                int* ri;
+                GB* gb;
+                GB* sg;
+                SI* t;
+                SI* x;
+                SI* sl;
+                SI** rets;
+                SI** tm;
+                IRValue** pc;
+                IRValue* acc;
+                IRValue* ec;
+                IRValue* r;
+                IRValue* rv;
+                IRType* bt = (IRType*)0;
+                IRBlock* eb;
+                bool ok = true;
+                bool cut;
+                if (nb < 2) { -> false; };
+                uncond = this.s_iz(nb + 1);
+                ri = this.s_iz(nb + 1);
+                rets = (SI**)fmalloc((u64)(8 * (nb + 1)));
+                tm = (SI**)fmalloc((u64)(8 * (nb + 1)));
+                pc = (IRValue**)fmalloc((u64)(8 * (nb + 1)));
+                nret = 0;
+                // the shape: forward edges only, blocks end in a jump, a branch or a scalar return
+                i = 0;
+                while (i < nb & ok)
+                {
+                    gb = g.rpo[i];
+                    t = this.s_term(gb.ib);
+                    tm[i] = t;
+                    if (t == (SI*)0) { ok = false; }
+                    elif (t.op == SO_RET)
+                    {
+                        rv = this.s_res(t.a);
+                        if (!this.s_scalar(rv.ty) | this.s_isfp(rv.ty)) { ok = false; };
+                        rets[nret] = t;
+                        ri[nret] = i;
+                        nret++;
+                    }
+                    elif (t.op == SO_RETV) { rets[nret] = t; ri[nret] = i; nret++; }
+                    elif (t.op == SO_CBR) { bt = this.s_res(t.a).ty; }
+                    elif (t.op !== SO_BR) { ok = false; };
+                    j = 0;
+                    while (ok & j < gb.succs.len)
+                    {
+                        sg = (GB*)gb.succs.items[j];
+                        if (sg.rpo <= gb.rpo) { ok = false; };
+                        j++;
+                    };
+                    i++;
+                };
+                if (!ok | nret == 0 | bt == (IRType*)0)
+                {
+                    ffree((byte*)rets); ffree((byte*)tm); ffree((byte*)pc); this.s_ifree(uncond); this.s_ifree(ri);
+                    -> false;
+                };
+                // a block runs on every path when no edge jumps over it and no return comes before it
+                i = 0;
+                while (i < nb)
+                {
+                    cut = true;
+                    k = 0;
+                    while (k < i & cut)
+                    {
+                        gb = g.rpo[k];
+                        t = tm[k];
+                        if (t.op == SO_RET | t.op == SO_RETV) { cut = false; };
+                        j = 0;
+                        while (j < gb.succs.len)
+                        {
+                            sg = (GB*)gb.succs.items[j];
+                            if (sg.rpo > i) { cut = false; };
+                            j++;
+                        };
+                        k++;
+                    };
+                    if (cut) { uncond[i] = 1; };
+                    i++;
+                };
+                // a block that does not always run may only compute values that are safe without their condition
+                i = 1;
+                while (i < nb & ok)
+                {
+                    gb = g.rpo[i];
+                    j = 0;
+                    while (ok & j < gb.ib.insts.len - 1)
+                    {
+                        x = (SI*)gb.ib.insts.items[j];
+                        if (x.op == SO_PHI)
+                        {
+                            if (!this.s_scalar(x.ty) | this.s_isfp(x.ty)) { ok = false; };
+                        }
+                        elif (uncond[i] == 0)
+                        {
+                            if (!this.s_spec_ok(x)) { ok = false; };
+                        };
+                        j++;
+                    };
+                    i++;
+                };
+                if (!ok)
+                {
+                    ffree((byte*)rets); ffree((byte*)tm); ffree((byte*)pc); this.s_ifree(uncond); this.s_ifree(ri);
+                    -> false;
+                };
+                // move everything into the entry block, in reverse post order
+                eb = ((GB*)g.rpo[0]).ib;
+                eb.insts.len = eb.insts.len - 1;
+                this.cb = eb;
+                pc[0] = (IRValue*)0;
+                i = 1;
+                while (i < nb)
+                {
+                    gb = g.rpo[i];
+                    if (uncond[i] == 1) { pc[i] = (IRValue*)0; }
+                    else { pc[i] = this.s_nb_runs(gb, pc, tm); };
+                    j = 0;
+                    while (j < gb.ib.insts.len - 1)
+                    {
+                        x = (SI*)gb.ib.insts.items[j];
+                        if (x.op == SO_PHI)
+                        {
+                            acc = x.args[0];
+                            sl = (SI*)0;
+                            k = 1;
+                            while (k < x.n)
+                            {
+                                ec = this.s_nb_edge((GB*)this.s_gb(x.blks[k]), gb, pc, tm);
+                                if (ec == (IRValue*)0) { acc = x.args[k]; sl = (SI*)0; }
+                                else
+                                {
+                                    r = this.new_value(x.ty, g"%nb\0");
+                                    this.s_r_select(ec, x.args[k], acc, r);
+                                    sl = (SI*)eb.insts.items[eb.insts.len - 1];
+                                    acc = r;
+                                };
+                                k++;
+                            };
+                            if (sl !== (SI*)0)
+                            {
+                                // the last select defines the phi's own value
+                                sl.res = x.res;
+                                x.res.di = (void*)sl;
+                            }
+                            else
+                            {
+                                // a lone value is a select of equal arms, which folds to a copy
+                                this.s_r_select(this.s_kint(bt, (u64)1), acc, acc, x.res);
+                            };
+                        }
+                        else { this.s_push(x); };
+                        j++;
+                    };
+                    gb.ib.insts.len = 0;
+                    i++;
+                };
+                // one return of whichever value the path that ran returned
+                t = rets[0];
+                if (t.op == SO_RET)
+                {
+                    acc = this.s_res(rets[0].a);
+                    k = 1;
+                    while (k < nret)
+                    {
+                        ec = pc[ri[k]];
+                        rv = this.s_res(rets[k].a);
+                        if (ec == (IRValue*)0) { acc = rv; }
+                        else
+                        {
+                            r = this.new_value(acc.ty, g"%nb\0");
+                            this.s_r_select(ec, rv, acc, r);
+                            acc = r;
+                        };
+                        k++;
+                    };
+                    t.a = acc;
+                };
+                this.s_push(t);
+                ffree((byte*)rets);
+                ffree((byte*)tm);
+                ffree((byte*)pc);
+                this.s_ifree(uncond);
+                this.s_ifree(ri);
+                -> true;
+            };
 
             // Number of operands equal to v in the whole function
             s_nuse(IRValue* v) -> int
@@ -4277,6 +4548,10 @@
                 int np, nb, i, j, k, t, w, ip, il, trip, pred;
                 u64 c0, step, ivv, bnd, lhs, rhs;
                 bool ivleft, cont;
+                int maxtrip = 16;
+                int maxsz = 160;
+                // a function that excludes Control.Branch has no other way to run a loop, so its limits are wide
+                if (this.cf.nobranch) { maxtrip = 1024; maxsz = 16384; };
                 if (hb.preds.len !== 2) { -> false; };
                 if (hb.ib.insts == (PtrVec*)0) { -> false; };
                 nb = hb.ib.insts.len;
@@ -4357,7 +4632,7 @@
                 // how many times the body runs
                 ivv = c0;
                 trip = 0;
-                while (trip <= 16)
+                while (trip <= maxtrip)
                 {
                     lhs = ivv;
                     rhs = bnd;
@@ -4366,7 +4641,7 @@
                     trip++;
                     ivv = this.a_mask(ivv + step, w);
                 };
-                if (trip < 1 | trip > 16) { -> false; };
+                if (trip < 1 | trip > maxtrip) { -> false; };
                 // the body: no phis, no allocations, ends in the jump back
                 nb = bb.ib.insts.len;
                 pt = (SI*)bb.ib.insts.items[nb - 1];
@@ -4375,11 +4650,16 @@
                 while (j < nb - 1)
                 {
                     x = (SI*)bb.ib.insts.items[j];
+                    // a stack slot nothing reads any more (the index of a loop inside this one) is dropped
+                    if (x.op == SO_ALLOCA & x.res !== (IRValue*)0)
+                    {
+                        if (this.s_nuse(this.s_res(x.res)) == 0) { x.op = 0; };
+                    };
                     if (x.op == SO_PHI | x.op == SO_ALLOCA | x.op == SO_ALLOCAN | x.op == SO_VAARG) { -> false; };
                     if (this.s_isterm(x)) { -> false; };
                     j++;
                 };
-                if (trip * (nb - 1) > 160) { -> false; };
+                if (trip * (nb - 1) > maxsz) { -> false; };
                 pt = (SI*)pr.ib.insts.items[pr.ib.insts.len - 1];
                 if (pt.op !== SO_BR | pt.t !== hb.ib) { -> false; };
                 // write the copies at the end of the block in front of the loop

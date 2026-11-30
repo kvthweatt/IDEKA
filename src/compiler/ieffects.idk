@@ -639,6 +639,7 @@ namespace IDEKA
         {
             if (kind == 0) { return g"exclusion\0"; };
             if (kind == 1) { return g"boundary\0"; };
+            if (kind == 4) { return g"interface violation\0"; };
             if (kind == 2) { return g"attenuation\0"; };
             return g"conflict\0";
         };
@@ -682,6 +683,15 @@ namespace IDEKA
         // str(v) of the Python violation class
         def ev_str_buf(Buf* o, bool color, EVio* v) -> void
         {
+            if (v.kind == 4)
+            {
+                o.put_str(g"Interface violation: '\0");
+                ef_name(o, color, v.s1);
+                o.put_str(g"' uses '\0");
+                ef_name(o, color, v.s2);
+                o.put_str(g"' without Sync.Atomic\0");
+                return;
+            };
             if (v.kind == 0)
             {
                 o.put_str(g"Effect violation at \0");
@@ -729,6 +739,16 @@ namespace IDEKA
         // _violation_message(v)
         def ev_msg_buf(Buf* o, bool color, EVio* v) -> void
         {
+            if (v.kind == 4)
+            {
+                o.put_str(g"Function \0");
+                ef_name(o, color, v.s1);
+                o.put_str(g" must use \0");
+                ef_name(o, color, v.s2);
+                o.put_str(g" atomically (interface :*:) but it does not introduce \0");
+                ef_name(o, color, v.s3);
+                return;
+            };
             if (v.kind == 0)
             {
                 o.put_str(g"Function \0");
@@ -826,7 +846,7 @@ namespace IDEKA
                 if (strict)
                 {
                     o.put_str(g"  \0");
-                    if (v.kind == 0 & v.line !== 0)
+                    if ((v.kind == 0 | v.kind == 4) & v.line !== 0)
                     {
                         ef_loc(@o, color, v.line, v.col);
                         o.put_str(g"  \0");
@@ -904,6 +924,7 @@ namespace IDEKA
             int cnt1 = 0;
             int cnt2 = 0;
             int cnt3 = 0;
+            int cnt4 = 0;
             int i = 0;
             bool first = true;
             bool color = IDEKA::errors::DIAG_COLOR_ON;
@@ -926,6 +947,7 @@ namespace IDEKA
                 if (v.kind == 1) { cnt1 = cnt1 + v.cnt; };
                 if (v.kind == 2) { cnt2 = cnt2 + v.cnt; };
                 if (v.kind == 3) { cnt3 = cnt3 + v.cnt; };
+                if (v.kind == 4) { cnt4 = cnt4 + v.cnt; };
                 i++;
             };
             ef_sgr(@o, color, g"1\0");
@@ -955,6 +977,12 @@ namespace IDEKA
                 {
                     if (!first) { o.put_str(g", \0"); };
                     ef_count(@o, color, g"exclusion: \0", cnt0);
+                    first = false;
+                };
+                if (cnt4 > 0)
+                {
+                    if (!first) { o.put_str(g", \0"); };
+                    ef_count(@o, color, g"interface violation: \0", cnt4);
                 };
             }
             else { ef_count(@o, color, g"warning: \0", n); };
@@ -1648,6 +1676,183 @@ namespace IDEKA
         def ep_report(EPass* p, EVio* v) -> void
         {
             pv_push(p.vios, (void*)v);
+            return;
+        };
+
+        // True when name is key + "." + something
+        def ef_is_method_of(byte* name, byte* key) -> bool
+        {
+            int kl = 0;
+            int k = 0;
+            while (key[kl] !== 0) { kl++; };
+            while (k < kl)
+            {
+                if (name[k] !== key[k]) { return false; };
+                k++;
+            };
+            return name[kl] == 46;
+        };
+
+        // Objects with their enclosing namespace key, depth first like ef_walk_item
+        def ef_find_objs(Node* s0, byte* ns, PtrVec* objs, PtrVec* keys) -> void
+        {
+            Node* s = ef_unwrap(s0);
+            byte* ns2;
+            int c, i;
+            if (s == (Node*)0) { return; };
+            if (s.kind == NodeKind.OBJECT_DEF)
+            {
+                if (s.text == (byte*)0) { return; };
+                pv_push(objs, (void*)s);
+                if (ns == (byte*)0) { pv_push(keys, (void*)ts_dup(s.text)); }
+                else { pv_push(keys, (void*)join3(ns, g"__\0", s.text)); };
+                return;
+            };
+            if (s.kind == NodeKind.NAMESPACE_DEF)
+            {
+                if (ns == (byte*)0) { ns2 = s.text; }
+                else { ns2 = join3(ns, g"__\0", s.text); };
+                c = bc_count(s, 0);
+                i = 0;
+                while (i < c) { ef_find_objs(node_child(s, 0, i), ns2, objs, keys); i++; };
+                if (s.b !== (Node*)0)
+                {
+                    c = bc_count(s.b, 0);
+                    i = 0;
+                    while (i < c) { ef_find_objs(node_child(s.b, 0, i), ns2, objs, keys); i++; };
+                };
+            };
+            return;
+        };
+
+        // key of the object with plain name nm, or null
+        def ef_obj_key(PtrVec* objs, PtrVec* keys, byte* nm) -> byte*
+        {
+            int i = 0;
+            while (i < objs.len)
+            {
+                if (cstr_eq(((Node*)objs.items[i]).text, nm)) { return (byte*)keys.items[i]; };
+                i++;
+            };
+            return (byte*)0;
+        };
+
+        // True when name is key + "." + a method listed in prot
+        def ef_listed_method(Node* prot, byte* name, byte* key) -> bool
+        {
+            int kl = 0;
+            int c, k;
+            while (key[kl] !== 0) { kl++; };
+            k = 0;
+            while (k < kl)
+            {
+                if (name[k] !== key[k]) { return false; };
+                k++;
+            };
+            if (name[kl] !== 46) { return false; };
+            c = bc_count(prot, 0);
+            k = 0;
+            while (k < c)
+            {
+                if (cstr_eq(node_child(prot, 0, k).text, name + kl + 1)) { return true; };
+                k++;
+            };
+            return false;
+        };
+
+        // Interface protocols with the atomic capability (:*:): the listed methods of the callee object,
+        // called from a method of the caller object, must introduce Sync.Atomic
+        def ep_check_atomic(EPass* p, Node* prog, PtrVec* items) -> void
+        {
+            PtrVec* objs = pv_new();
+            PtrVec* keys = pv_new();
+            PtrVec* calls;
+            Node* od;
+            Node* at;
+            Node* idef;
+            Node* pr;
+            Node* prm;
+            Node* f;
+            Node* call;
+            byte* caller;
+            byte* callee;
+            byte* arg;
+            byte* ckey;
+            byte* bkey;
+            OMap* t;
+            int i, k, p0, j, q, n, fi, ci;
+            i = 0;
+            while (i < bc_count(prog, 0)) { ef_find_objs(node_child(prog, 0, i), (byte*)0, objs, keys); i++; };
+            i = 0;
+            while (i < objs.len)
+            {
+                od = (Node*)objs.items[i];
+                i++;
+                if (od.e == (Node*)0) { continue; };
+                k = 0;
+                while (k < bc_count(od.e, 0))
+                {
+                    at = node_child(od.e, 0, k);
+                    k++;
+                    idef = (Node*)0;
+                    j = 0;
+                    while (j < items.len)
+                    {
+                        f = (Node*)items.items[j];
+                        j++;
+                        if (f.kind == NodeKind.INTERFACE_DEF) { if (cstr_eq(f.text, at.text)) { idef = f; }; };
+                    };
+                    if (idef == (Node*)0) { continue; };
+                    if (bc_count(at, 0) !== bc_count(idef, 0)) { continue; };
+                    p0 = 0;
+                    while (p0 < bc_count(idef, 1))
+                    {
+                        pr = node_child(idef, 1, p0);
+                        p0++;
+                        if (pr.op !== ProtocolKind.CAPS) { continue; };
+                        if (((int)pr.ival `& IFC_ATOMIC) == 0) { continue; };
+                        caller = (byte*)0;
+                        callee = (byte*)0;
+                        j = 0;
+                        while (j < bc_count(idef, 0))
+                        {
+                            prm = node_child(idef, 0, j);
+                            arg = node_child(at, 0, j).text;
+                            if (cstr_eq(arg, g"this\0")) { arg = od.text; };
+                            if (cstr_eq(prm.text, pr.text)) { caller = arg; };
+                            if (cstr_eq(prm.text, pr.text2)) { callee = arg; };
+                            j++;
+                        };
+                        if (caller == (byte*)0 | callee == (byte*)0) { continue; };
+                        ckey = ef_obj_key(objs, keys, caller);
+                        bkey = ef_obj_key(objs, keys, callee);
+                        if (ckey == (byte*)0 | bkey == (byte*)0) { continue; };
+                        fi = 0;
+                        while (fi < items.len)
+                        {
+                            f = (Node*)items.items[fi];
+                            fi++;
+                            if (f.kind !== NodeKind.FUNCTION_DEF) { continue; };
+                            if (f.a == (Node*)0) { continue; };
+                            if (!ef_is_method_of(f.text, ckey)) { continue; };
+                            calls = pv_new();
+                            ef_collect_calls(f.a, calls);
+                            ci = 0;
+                            while (ci < calls.len)
+                            {
+                                call = (Node*)calls.items[ci];
+                                ci++;
+                                if (call.text == (byte*)0) { continue; };
+                                if (!ef_listed_method(pr, call.text, bkey)) { continue; };
+                                t = ep_trans_of(p, call.text);
+                                if (t !== (OMap*)0) { if (ss_has(t, g"Sync.Atomic\0")) { continue; }; };
+                                ep_report(p, ev_new(4, f.text, call.text, g"Sync.Atomic\0", call.line, call.col));
+                            };
+                            pv_free(calls);
+                        };
+                    };
+                };
+            };
             return;
         };
 
@@ -2434,6 +2639,80 @@ namespace IDEKA
         // Runs the whole pass. Returns the number of violations, or -1 when the pass
         // itself failed (the Python pass reports "Effect pass error" and goes on).
         // Violations in a function (kinds 0 and 1) are reported only when its module is in 'on'
+        // Clone nodes of the functions that exclude Control.Branch, in the order the pass found them
+        PtrVec* ef_nb_nodes;
+
+        // A function whose exclusions include Control.Branch or Control: the backend must emit no conditional jump for it
+        def ep_note_nobranch(EPass* p, Node* f) -> void
+        {
+            OMap* ex;
+            int i = 0;
+            bool hit = false;
+            if (bc_is_proto(f)) { return; };
+            if (f.a == (Node*)0) { return; };
+            ex = ep_excluded(p, f.text);
+            while (i < ex.ks.len)
+            {
+                if (cstr_eq(ss_key(ex, i), g"Control.Branch\0") | cstr_eq(ss_key(ex, i), g"Control\0")) { hit = true; };
+                i++;
+            };
+            om_free(ex);
+            if (!hit) { return; };
+            if (ef_nb_nodes == (PtrVec*)0) { ef_nb_nodes = pv_new(); };
+            pv_push(ef_nb_nodes, (void*)f);
+            return;
+        };
+
+        // True when f, a node of the analysed copy, was found to exclude Control.Branch
+        def ef_nb_has(Node* f) -> bool
+        {
+            int i = 0;
+            if (ef_nb_nodes == (PtrVec*)0) { return false; };
+            while (i < ef_nb_nodes.len)
+            {
+                if ((Node*)ef_nb_nodes.items[i] == f) { return true; };
+                i++;
+            };
+            return false;
+        };
+
+        // Flags the function definitions of prog that the effect pass found to exclude Control.Branch. The pass
+        // analysed c, a copy of prog, so the two trees are walked together and a function is flagged when its twin
+        // in the copy was noted. Matching by position would confuse functions of different files.
+        def effects_apply_nobranch(Node* n, Node* c) -> void
+        {
+            int s, k, i;
+            if (n == (Node*)0 | c == (Node*)0) { return; };
+            if (ef_nb_nodes == (PtrVec*)0) { return; };
+            if (n.kind !== c.kind) { return; };
+            if (n.kind == NodeKind.FUNCTION_DEF)
+            {
+                if (ef_nb_has(c)) { n.flags = n.flags `| NF_NOBRANCH; };
+            };
+            effects_apply_nobranch(n.a, c.a);
+            effects_apply_nobranch(n.b, c.b);
+            effects_apply_nobranch(n.c, c.c);
+            effects_apply_nobranch(n.d, c.d);
+            effects_apply_nobranch(n.e, c.e);
+            s = 0;
+            while (s < 6)
+            {
+                k = bc_count(n, s);
+                if (k !== bc_count(c, s)) { k = 0; };
+                i = 0;
+                while (i < k) { effects_apply_nobranch(node_child(n, s, i), node_child(c, s, i)); i++; };
+                s++;
+            };
+            return;
+        };
+
+        // Forgets the nodes noted by the last pass (they belong to a clone that is about to be freed)
+        def effects_forget_nobranch() -> void
+        {
+            if (ef_nb_nodes !== (PtrVec*)0) { pv_free(ef_nb_nodes); ef_nb_nodes = (PtrVec*)0; };
+            return;
+        };
+
         def effects_check_filtered(Node* prog, bool strict, BcOwners* owners, NameMap* on) -> int
         {
             EReg* r = er_new();
@@ -2954,7 +3233,7 @@ namespace IDEKA
             {
                 it = (Node*)items.items[i];
                 i++;
-                if (it.kind == NodeKind.FUNCTION_DEF) { ep_check_caller(@p, it); };
+                if (it.kind == NodeKind.FUNCTION_DEF) { ep_check_caller(@p, it); ep_note_nobranch(@p, it); };
             };
 
             // Pass 7: Pure
@@ -2981,6 +3260,9 @@ namespace IDEKA
                 i++;
                 if (it.kind == NodeKind.FUNCTION_DEF) { ep_check_conflicts(@p, it); };
             };
+
+            // Pass 8b: atomic interface protocols
+            ep_check_atomic(@p, prog, items);
 
             // Pass 9: interface boundaries
             i = 0;
