@@ -6138,7 +6138,7 @@ def good() -> void
 ## Pure Enforcement
 
 `Pure` is a special anchor effect. A function declaring `Pure` must not
-transitively introduce any of: `IO`, `Alloc`, `Mem.Write`, `Throw`. The compiler
+transitively introduce any of: `IO`, `Alloc`, `Mem.Write`, `Throw`, `State.Global.Write`. The compiler
 verifies this against the full transitive call graph.
 
 ```
@@ -6247,6 +6247,7 @@ Control effects describe how a function's control flow is built. `!Control` stat
 |--------|-------------|
 | `Control` | Any control flow construct |
 | `Control.Branch` | `if`, `elif`, `else`, `if` expressions and the ternary `?:` |
+| `Control.Branch.Indirection` | A call through a function pointer |
 | `Control.Loop` | Any loop |
 | `Control.Loop.For` | `for (init; cond; update)` and `for (x in y)` |
 | `Control.Loop.While` | `while`, `do` and `do`-`while` |
@@ -6332,7 +6333,7 @@ Writing a global means assigning to it or to a member or element of it, a compou
 
 | Effect | Description |
 |--------|-------------|
-| `Pure` | No side effects -- implies `!IO & !Alloc & !Mem.Write & !Throw` |
+| `Pure` | No side effects -- implies `!IO & !Alloc & !Mem.Write & !Throw & !State.Global.Write` |
 | `Throw` | Can raise exceptions |
 | `Deferral` | Defers work to scope exit: `defer` statements, and the join and free of an async launch |
 | `Assertion` | Can abort on a failed [`assert`](#assertion-with-assert) |
@@ -6378,6 +6379,7 @@ annotation. The compiler seeds these into the call graph automatically.
 | `defer` statement | `Deferral` |
 | `assert` statement | `Assertion` |
 | `if`, `elif`, `else`, `if` expression, `?:` | `Control.Branch` |
+| Call through a function pointer | `Control.Branch.Indirection` |
 | `for (;;)`, `for (x in y)` | `Control.Loop.For` |
 | `while`, `do`, `do`-`while` | `Control.Loop.While` |
 | `for switch (x in y)` | `Control.Loop.Switch` and `Control.JumpTable` |
@@ -6460,7 +6462,7 @@ and proceeds.
 
 **Methods, constructors and destructors.** A method is tracked as `Object.method`. Calling a method introduces its effects. Declaring a local object value introduces the effects of its constructor, and the effects of its `__exit` at the end of its scope. An inherited method resolves to the object that declares it.
 
-Known limits: a call through a function pointer is not visible to the effect pass; a virtual call uses the static type of the receiver; overloaded methods share one effect set; an array of objects and a global or nested object do not introduce destructor effects.
+Known limits: a function pointer is recognized by its `def{}*` declaration, which is how a pointer stored in a struct or object member is called; overloaded methods share one effect set; an array of objects and a global or nested object do not introduce destructor effects.
 
 The effect system is purely compile-time. Nothing is emitted. Effects disappear
 before codegen. The binary is affected only indirectly -- through what the effect
