@@ -23,6 +23,9 @@
       - [Advanced pointer manipulation](#advanced-pointer-manipulation)
         - [Taking address of literals](#taking-address-of-literals)
         - [Pointer to integer conversions](#pointer-to-integer-conversions)
+      - [Type System Edge Cases](#type-system-edge-cases)
+      - [`void` Semantics](#void-semantics)
+    - [Ownership with the tie operator `~`](#ownership-with-the-tie-operator)
     - [Arrays](#arrays)
       - [Pointers to arrays](#pointers-to-arrays)
       - [Static array comprehension](#static-array-comprehension)
@@ -84,6 +87,7 @@
     - [Variadic Functions](#variadic-functions)
     - [Volatile Functions](#volatile-functions)
     - [Function Pointers](#function-pointers)
+    - [Callbacks](#callbacks)
     - [Inline Functions](#inline-functions)
     - [Functions and `contract`](#functions-and-contract)
       - [Contract `# binding`](#contract-binding)
@@ -103,8 +107,8 @@
     - [Deprecation with `deprecate`](#deprecation-with-deprecate)
   - [Objects](#objects)
     - [`this`](#this)
-    - [Required methods](#required-methods)
-    - [Deferred object cleanup with `defer`](#deferred-object-cleanup-with-defer)
+    - [Required Methods](#required-methods)
+    - [Deferred Object Cleanup with `defer`](#deferred-object-cleanup-with-defer)
       - [You can also `defer` in blocks](#you-can-also-defer-in-blocks)
     - [Inheritance](#inheritance)
     - [Traits](#traits)
@@ -118,29 +122,24 @@
       - [Full example](#protocol-full-example)
       - [Attachment rules](#attachment-rules)
     - [Public/Private with Objects](#publicprivate-with-objects)
-      - [Pointers to objects, and structs](#pointers-to-objects-and-structs)
-    - [Error handling with `try`/`throw`/`catch`](#error-handling-with-trythrowcatch)
-    - [Assertion with `assert()`](#assertion-with-assert)
-    - [Custom Operators and Overloading](#custom-operators-and-overloading)
+    - [Pointers to objects, and structs](#pointers-to-objects-and-structs)
+  - [Error handling with `try`/`throw`/`catch`](#error-handling-with-trythrowcatch)
+  - [Assertion with `assert()`](#assertion-with-assert)
+  - [Custom Operators and Overloading](#custom-operators-and-overloading)
       - [Variadic Operators](#variadic-operators)
       - [`contract` on custom operators](#contracts-on-operators)
       - [Templating Operators](#templating-operators)
       - [Combining Templates, Contracts, and Operators](#combining-templates-contracts-and-operators)
-    - [Advanced Data Type Features](#advanced-data-type-features)
-      - [Unusual Bit Widths](#unusual-bit-widths)
-    - [Function Pointers](#function-pointers-1)
-    - [Callbacks](#callbacks)
-    - [Raw Bytecode Functions - ACE as a Feature](#raw-bytecode-functions)
-    - [Code Smuggling](#code-smuggling)
-    - [Ownership with the tie operator `~`](#ownership-with-the-tie-operator)
-    - [Control Flow Edge Cases](#control-flow-edge-cases)
-      - [Nested Switches with Fallthrough](#nested-switches-with-fallthrough)
-      - [Complex Try/Catch with Multiple Types](#complex-trycatch-with-multiple-types)
-      - [Nested Loops with Break/Continue](#nested-loops-with-breakcontinue)
-      - [Simple Packet Parser](#simple-packet-parser)
-      - [Fixed-Point Math](#fixedpoint-math)
-    - [Type System Edge Cases](#type-system-edge-cases)
-      - [`void` semantics](#void-semantics)
+  - [Advanced Data Type Features](#advanced-data-type-features)
+    - [Unusual Bit Widths](#unusual-bit-widths)
+  - [Raw Bytecode Functions - ACE as a Feature](#raw-bytecode-functions)
+  - [Code Smuggling](#code-smuggling)
+  - [Control Flow Edge Cases](#control-flow-edge-cases)
+  - [Nested Switches with Fallthrough](#nested-switches-with-fallthrough)
+  - [Complex Try/Catch with Multiple Types](#complex-trycatch-with-multiple-types)
+  - [Nested Loops with Break/Continue](#nested-loops-with-breakcontinue)
+  - [Simple Packet Parser](#simple-packet-parser)
+  - [Fixed-Point Math](#fixedpoint-math)
   - [Calling Conventions](#calling-conventions)
   - [Stringification with `$`](#stringification-with)
   - [Codification with `~$`](#codification)
@@ -855,6 +854,79 @@ def main() -> int
 };
 ```
 
+<a id="type-system-edge-cases"></a>
+## **Type System Edge Cases**
+
+<a id="void-semantics"></a>
+### `void` semantics
+```
+// Void as a value
+void x = void;      // Cannot have void type, only void pointer
+void* px = @0;      // Null void pointer. Allocates a 0 and takes its address
+                    // Based on default pointer width (64)
+
+if (px is void)
+{
+    print("px is null");
+};
+
+// Conditional void assignment
+void y = condition ? void : some_value;
+
+// Void in arrays (creates holes)
+int[] sparse = [1, 2, void, 4, void, 6];
+if (sparse[2] == void)
+{
+    sparse[2] = 3;  // Fill the hole
+};
+
+// Function returning void pointer
+def get_nullable() -> int*
+{
+    if (error_condition)
+    {
+        return (int*)void;  // Return null
+    };
+    return @some_value;
+};
+```
+
+---
+
+<a id="ownership-with-the-tie-operator"></a>
+## **Ownership with the tie operator `~`**
+
+Ownership only occurs if you use `~` to tell the compiler to perform a very simple set of rules:
+- A tied value requires it to be untied on-use
+- A tied value can only move to a tied type
+- One-time use, old reference invalidated on use
+
+A function returning a tied type cannot return to a variable of non-tied type.  
+Similarly, you cannot pass a non-tied variable to a tied parameter.
+
+```
+#import <standard.idk>;
+
+def foo(~int z) -> void  // accepts a tied parameter
+{
+    return;
+};
+
+def main() -> int
+{
+    ~int x;
+    int  y;  // Non-tied var
+
+    foo(~x); // Untie from main, tie to foo()
+
+    foo(~x); // Compile error, use after untie
+
+    foo(y);  // Compile error, foo expects tied param
+
+    return 0;
+};
+```
+
 ---
 
 <a id="arrays"></a>
@@ -1554,204 +1626,6 @@ def main() -> int
 Result:
 `Hello World!`
 
-<a id="logic-with-ifelifelse"></a>
-## **Logic with if/elif/else**
-```
-if (condition1)
-{
-    doThis();
-}
-elif (condition2)      // You can also use `else if`
-{
-    doThat();
-}
-else if (condition 3)  // Equivalent to `elif`
-{
-    doAnythingElse();
-}
-else
-{
-    doThings();
-};
-```
-
-You can also do `if` expressions:
-```
-int x = 0;
-int y = x if (x > 5) else noinit;
-```
-
-You can also use `if` expressions in the following manner:
-```
-#import <standard.idk>;
-
-using standard::io::console;
-
-foo() -> int
-{
-    return 10;
-};
-
-main() -> int
-{
-    int* px @= 5;  // Take value of the integer literal 5 on the stack at runtime.
-
-    print(foo()) if (px); // if (pointer) is a validity check, true if pointer not null
-
-    -> 0;
-};
-```
-You may also use groups of statements in a block before an if:
-```
-#import <standard.idk>;
-
-using standard::io::console;
-
-foo() -> int
-{
-    print("Hello");
-};
-bar() -> void
-{
-    print(" World!");
-};
-
-main() -> int
-{
-    { foo(); bar(); } if (true);
-
-    -> 0;
-};
-```
-
-Ternary logic with the standard ternary `?:`:
-```
-#import <standard.idk>;
-
-using standard::io::console;
-
-main() -> int
-{
-    int x = 0,
-        y = 5;
-
-    int z = x < y ? y : 0; // if x < y then y else 0
-
-    if (z is 5)
-    {
-        print("Success!");
-    };
-    -> 0;
-};
-```
-
-Ternary assignment `?=` (if LHS is null):
-```
-#import <standard.idk>;
-
-using standard::io::console;
-
-main() -> int
-{
-    int x = 10,
-        y;
-
-    x ?= 50; // x = 50 if x == 0
-    y ?= x;  // y =  x if y == 0
-
-    if (x == y) { println("Success!"); };
-
-    -> 0;
-};
-```
-
-Null coalesce `??` operator (result is RHS if LHS is null):
-```
-#import <standard.idk>;
-
-using standard::io::console;
-
-main() -> int
-{
-    int x = 0,
-        y = 5;
-
-    int z = y ?? 20; // result 20 if y is null
-
-    if (z is 5)
-    {
-        print("Success!");
-    };
-    -> 0;
-};
-```
-
-Not null `!?` operator (boolean unary postfix - is LHS not null):
-```
-#import <standard.idk>;
-
-using standard::io::console;
-
-main() -> int
-{
-    int* px;
-    int* py @= px;
-
-    if (px!?) { println("px may be live!"); };
-
-    if (py!?) { println("py is definitely live!"); };
-
-    -> 0;
-};
-```
-
-<a id="is-and-has"></a>
-## **Comparison Words: `is` and `has`**
-
-`is` is another spelling of `==`. Use whichever reads better.
-```
-if (a is 5) { ... };                // identical to: if (a == 5) { ... };
-```
-
-`has` asks whether an object satisfies a trait. The answer is known at compile time and resolves to `true` or `false`. The left side must be an object variable or an object type name, the right side a trait name.
-```
-if (myShape has Drawable) { ... };
-if (!(rock has Drawable)) { ... };
-```
-
-```
-#import <standard.idk>;
-using standard::io::console;
-
-trait Drawable { def draw() -> void; };
-
-Drawable object Circle
-{
-    def __init() -> this { -> this; };
-    def __expr() -> Circle* { -> this; };
-    def __exit() -> void { (void)this; };
-    def draw() -> void { println("circle\0"); return void; };
-};
-
-object Rock
-{
-    def __init() -> this { -> this; };
-    def __expr() -> Rock* { -> this; };
-    def __exit() -> void { (void)this; };
-};
-
-def main() -> int
-{
-    Circle c;
-    Rock r;
-    if (c has Drawable) { println("circle has Drawable\0"); };
-    if (!(r has Drawable)) { println("rock does not\0"); };
-    -> 0;
-};
-```
-
-`in` and `not in` are covered under [Membership testing with `in`](#membership-testing-with-in).
-
 ---
 
 <a id="enumerated-lists"></a>
@@ -1921,26 +1795,182 @@ def main() -> int
 
 ---
 
+<a id="Control Flow"></a>
+# Control Flow
+
+<a id="logic-with-ifelifelse"></a>
+## **Logic with if/elif/else**
+```
+if (condition1)
+{
+    doThis();
+}
+elif (condition2)      // You can also use `else if`
+{
+    doThat();
+}
+else if (condition 3)  // Equivalent to `elif`
+{
+    doAnythingElse();
+}
+else
+{
+    doThings();
+};
+```
+
+You can also do `if` expressions:
+```
+int x = 0;
+int y = x if (x > 5) else noinit;
+```
+
+You can also use `if` expressions in the following manner:
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+foo() -> int
+{
+    return 10;
+};
+
+main() -> int
+{
+    int* px @= 5;  // Take value of the integer literal 5 on the stack at runtime.
+
+    print(foo()) if (px); // if (pointer) is a validity check, true if pointer not null
+
+    -> 0;
+};
+```
+You may also use groups of statements in a block before an if:
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+foo() -> int
+{
+    print("Hello");
+};
+bar() -> void
+{
+    print(" World!");
+};
+
+main() -> int
+{
+    { foo(); bar(); } if (true);
+
+    -> 0;
+};
+```
+
+Ternary logic with the standard ternary `?:`:
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+main() -> int
+{
+    int x = 0,
+        y = 5;
+
+    int z = x < y ? y : 0; // if x < y then y else 0
+
+    if (z is 5)
+    {
+        print("Success!");
+    };
+    -> 0;
+};
+```
+
+Ternary assignment `?=` (if LHS is null):
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+main() -> int
+{
+    int x = 10,
+        y;
+
+    x ?= 50; // x = 50 if x == 0
+    y ?= x;  // y =  x if y == 0
+
+    if (x == y) { println("Success!"); };
+
+    -> 0;
+};
+```
+
+Null coalesce `??` operator (result is RHS if LHS is null):
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+main() -> int
+{
+    int x = 0,
+        y = 5;
+
+    int z = y ?? 20; // result 20 if y is null
+
+    if (z is 5)
+    {
+        print("Success!");
+    };
+    -> 0;
+};
+```
+
+Not null `!?` operator (boolean unary postfix - is LHS not null):
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+main() -> int
+{
+    int* px;
+    int* py @= px;
+
+    if (px!?) { println("px may be live!"); };
+
+    if (py!?) { println("py is definitely live!"); };
+
+    -> 0;
+};
+```
+
 <a id="loops"></a>
 ## **Loops**
 
-IDEKA supports 2 styles of for loops:
+### For Loops
 ```
 for (x in y)                     // Array iteration
 {
     // ... code ...
 };
+```
 
+```
 for (int c = 0; c < 10; c++)     // init ; cond ; expr
 {
     // ... code ...
 };
 ```
 
-A `for`-ever loop:
+### A "forever" `for` loop:  
 `for (;;) {};`
 
-A `do` loop:
+### `do` loops:
 ```
 do
 {
@@ -1948,32 +1978,62 @@ do
 };
 ```
 
-You can also do comprehension on `while` conditions:
+### `do`-`while` loops:
 ```
 do
 {
     y[i--] = void;     // Nulled out of array
 }
 while (x in y & i > 0);
+```
 
+### `while` loops
+```
 while (condition)
 {
     // ... code ...
 };
 ```
 
-An infinite `while` loop:
+### Infinite `while` loops:
 ```
 while (true)
 {
     // ...
 };
-// or
+
 while (1)
 {
     // ...
 };
 ```
+
+### `switch` loops:
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+byte*[] words = ["Hello", "World"];
+
+main() -> int
+{
+    switch (x in words)
+    {
+        case ("Hello")
+        {
+            println("Is this thing on?");
+        }
+        case ("World")
+        {
+            println("No man is an island.");
+        }
+        default {};
+    };
+    -> 0;
+};
+```
+
 
 <a id="recursion"></a>
 ### Recursion:
@@ -2872,10 +2932,62 @@ print(p_add(0,3)); // 3
 print(p_sub(5,2)); // 3
 ```
 
+Example:
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def foo(int x) -> int
+{
+    print("Inside foo!\n");
+    return 0;   
+};
+
+
+def main() -> int
+{
+    def{}* pfoo(int)->int = @foo;
+    print("Function pointer created.\n");
+    print();
+
+    pfoo(0); // Compiler auto dereferences
+
+    return 0;
+};
+```
+
+<a id="callbacks"></a>
+## **Callbacks**
+One of a few ways you can set up callbacks:
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def foo() -> void
+{
+    println("In foo()!");
+};
+
+def callback(long x) -> int
+{
+    def{}* cb()->void = x;
+    cb();
+    return 0;
+};
+
+def main() -> int
+{
+    callback(long(@foo));
+    return 0;
+};
+```
+
 <a id="inline-functions"></a>
 ## **Inline Functions**
 
-`inline` asks the compiler to expand a function at its call sites instead of emitting a call. It goes before `def`, or before the name in the bare form. It is a request and not a guarantee, and it never changes what the function means.
+`inline` asks the compiler to expand a function at its call sites instead of emitting a call. It goes before `def`, or before the name in the bare form. It is a guarantee, and it never changes what the function means.
 
 ```
 #import <standard.idk>;
@@ -3916,6 +4028,53 @@ GeomT1 object Square
 };
 ```
 
+<a id="is-and-has"></a>
+## **Comparison Words: `is` and `has`**
+
+`is` is another spelling of `==`. Use whichever reads better.
+```
+if (a is 5) { ... };                // identical to: if (a == 5) { ... };
+```
+
+`has` asks whether an object satisfies a trait. The answer is known at compile time and resolves to `true` or `false`. The left side must be an object variable or an object type name, the right side a trait name.
+```
+if (myShape has Drawable) { ... };
+if (!(rock has Drawable)) { ... };
+```
+
+```
+#import <standard.idk>;
+using standard::io::console;
+
+trait Drawable { def draw() -> void; };
+
+Drawable object Circle
+{
+    def __init() -> this { -> this; };
+    def __expr() -> Circle* { -> this; };
+    def __exit() -> void { (void)this; };
+    def draw() -> void { println("circle\0"); return void; };
+};
+
+object Rock
+{
+    def __init() -> this { -> this; };
+    def __expr() -> Rock* { -> this; };
+    def __exit() -> void { (void)this; };
+};
+
+def main() -> int
+{
+    Circle c;
+    Rock r;
+    if (c has Drawable) { println("circle has Drawable\0"); };
+    if (!(r has Drawable)) { println("rock does not\0"); };
+    -> 0;
+};
+```
+
+`in` and `not in` are covered under [Membership testing with `in`](#membership-testing-with-in).
+
 <a id="interfaces"></a>
 ### **Interfaces**
 An interface is a compile-time rule set describing which methods two objects may use on each other. Interfaces generate no code: they exist only to make the compiler reject calls that the interface does not sanction.
@@ -4347,7 +4506,7 @@ def main() -> int
 ---
 
 <a id="custom-operators-and-overloading"></a>
-## **Custom operators and overloading**
+# **Custom Pperators and Overloading**
 
 IDEKA allows you to define many types of operators.  
 | Form | Definition | Usage |
@@ -4661,60 +4820,6 @@ You may take arbitrary width slices as well, stored in your arbitrarily sized ty
 
 ---
 
-<a id="function-pointers-1"></a>
-## **Function Pointers**
-```
-#import <standard.idk>;
-
-using standard::io::console;
-
-def foo(int x) -> int
-{
-    print("Inside foo!\n");
-    return 0;   
-};
-
-
-def main() -> int
-{
-    def{}* pfoo(int)->int = @foo;
-    print("Function pointer created.\n");
-    print();
-
-    pfoo(0); // Compiler auto dereferences
-
-    return 0;
-};
-```
-
-
-<a id="callbacks"></a>
-## **Callbacks**
-One of a few ways you can set up callbacks:
-```
-#import <standard.idk>;
-
-using standard::io::console;
-
-def foo() -> void
-{
-    println("In foo()!");
-};
-
-def callback(long x) -> int
-{
-    def{}* cb()->void = x;
-    cb();
-    return 0;
-};
-
-def main() -> int
-{
-    callback(long(@foo));
-    return 0;
-};
-```
-
 <a id="raw-bytecode-functions"></a>
 ## **Raw Bytecode Functions - ACE as a Feature**
 Arbitrary Code Execution or ACE is normally a scary topic, and for good reason.
@@ -4770,42 +4875,6 @@ def main() -> int
 ```
 
 Here, the real machine bytes are stored somewhere else, and disassemblers will interpret the real function as a null sub containing no instructions.
-
----
-
-<a id="ownership-with-the-tie-operator"></a>
-## **Ownership with the tie operator `~`**
-
-Ownership only occurs if you use `~` to tell the compiler to perform a very simple set of rules:
-- A tied value requires it to be untied on-use
-- A tied value can only move to a tied type
-- One-time use, old reference invalidated on use
-
-A function returning a tied type cannot return to a variable of non-tied type.  
-Similarly, you cannot pass a non-tied variable to a tied parameter.
-
-```
-#import <standard.idk>;
-
-def foo(~int z) -> void  // accepts a tied parameter
-{
-    return;
-};
-
-def main() -> int
-{
-    ~int x;
-    int  y;  // Non-tied var
-
-    foo(~x); // Untie from main, tie to foo()
-
-    foo(~x); // Compile error, use after untie
-
-    foo(y);  // Compile error, foo expects tied param
-
-    return 0;
-};
-```
 
 ---
 
@@ -5025,45 +5094,6 @@ fixed16_16 a = to_fixed(3.14159),
            b = to_fixed(2.0);
 fixed16_16 result = fixed_mul(a, b);
 print(from_fixed(result));  // approx 6.28318
-```
-
----
-
-<a id="type-system-edge-cases"></a>
-## **Type System Edge Cases**
-
-<a id="void-semantics"></a>
-### `void` semantics
-```
-// Void as a value
-void x = void;      // Cannot have void type, only void pointer
-void* px = @0;      // Null void pointer. Allocates a 0 and takes its address
-                    // Based on default pointer width (64)
-
-if (px is void)
-{
-    print("px is null");
-};
-
-// Conditional void assignment
-void y = condition ? void : some_value;
-
-// Void in arrays (creates holes)
-int[] sparse = [1, 2, void, 4, void, 6];
-if (sparse[2] == void)
-{
-    sparse[2] = 3;  // Fill the hole
-};
-
-// Function returning void pointer
-def get_nullable() -> int*
-{
-    if (error_condition)
-    {
-        return (int*)void;  // Return null
-    };
-    return @some_value;
-};
 ```
 
 ---
@@ -5438,6 +5468,8 @@ def main() -> int
 # Async Functions
 
 An `async` function is declared with `async` before the calling convention position. Async is colorless: the function is called like any other function, and the compiler decides when a call becomes a concurrent task. There is no `await` keyword and no future type in the source. The future is implicit.
+
+The validation of async tagging is performed by the borrow checker. To validate your async code, use `--borrowcheck` at the command line when compiling. You can always use `--borrowcheck-warn` instead to continue ensuring overall compilation still succeeds.
 
 ```
 async fill(i32* table, i32 lo, i32 hi) -> void
