@@ -39,7 +39,7 @@ But now think about it - When you're excited and asking a question:
 
 **"Really, buy 1 get 3 free!?"**
 
-You're asking a question specifically hoping its true.  
+You're asking a question specifically expecting its true.  
 Using `!?` is identical to `!= 0`, so you can do `if (pointer != 0)`
 
 ---
