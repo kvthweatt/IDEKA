@@ -216,22 +216,127 @@ namespace IDEKA
         struct OMap
         {
             PtrVec* ks, vs;
+            int* hx;      // open addressing index into ks (slot holds position + 1), built on demand for big maps
+            int hcap;
+        };
+
+        // A map is one allocation: the OMap, both vector headers and OM_CAP inline slots per vector.
+        // The vectors move to the heap only when they outgrow the inline slots (see om_push).
+        const int OM_CAP = 4;
+
+        def om_inline_ks(OMap* m) -> void**
+        {
+            return (void**)((byte*)m + ((sizeof(OMap) + 2 * sizeof(PtrVec)) / 8));
+        };
+
+        def om_inline_vs(OMap* m) -> void**
+        {
+            return (void**)((byte*)m + ((sizeof(OMap) + 2 * sizeof(PtrVec)) / 8) + OM_CAP * 8);
         };
 
         def om_new() -> OMap*
         {
-            OMap* m = (OMap*)fmalloc((u64)((sizeof(OMap) + 7) / 8));
-            m.ks = pv_new();
-            m.vs = pv_new();
+            OMap* m = (OMap*)fmalloc((u64)((sizeof(OMap) + 2 * sizeof(PtrVec)) / 8 + 2 * OM_CAP * 8));
+            m.ks = (PtrVec*)((byte*)m + sizeof(OMap) / 8);
+            m.vs = (PtrVec*)((byte*)m + sizeof(OMap) / 8 + sizeof(PtrVec) / 8);
+            m.ks.items = om_inline_ks(m);
+            m.vs.items = om_inline_vs(m);
+            m.ks.len = 0;
+            m.vs.len = 0;
+            m.ks.cap = OM_CAP;
+            m.vs.cap = OM_CAP;
+            m.hx = (int*)0;
+            m.hcap = 0;
             return m;
+        };
+
+        def om_grow(PtrVec* v, void** inl) -> void
+        {
+            int nc = v.cap * 2;
+            int i;
+            void** np;
+            if (v.items == inl)
+            {
+                np = (void**)fmalloc((u64)nc * 8);
+                while (i < v.len) { np[i] = v.items[i]; i++; };
+                v.items = np;
+            }
+            else
+            {
+                v.items = (void**)frealloc((u64)v.items, (size_t)((u64)nc * 8));
+            };
+            v.cap = nc;
+            return;
+        };
+
+        const int OM_IDX_MIN = 12;
+
+        def om_hash(byte* s) -> u64
+        {
+            u64 h = 0xCBF29CE484222325;
+            int i = 0;
+            while (s[i] !== 0)
+            {
+                h = (h `^| (u64)s[i]) * 0x100000001B3;
+                i++;
+            };
+            return h `^| (h >> 29);
+        };
+
+        def om_hx_drop(OMap* m) -> void
+        {
+            if (m.hx !== (int*)0) { ffree((byte*)m.hx); };
+            m.hx = (int*)0;
+            m.hcap = 0;
+            return;
+        };
+
+        def om_hx_add(OMap* m, int at) -> void
+        {
+            u64 pos = om_hash((byte*)m.ks.items[at]) `& (u64)(m.hcap - 1);
+            while (m.hx[pos] !== 0) { pos = (pos + 1) `& (u64)(m.hcap - 1); };
+            m.hx[pos] = at + 1;
+            return;
+        };
+
+        def om_hx_build(OMap* m) -> void
+        {
+            int cap = 64;
+            int i;
+            om_hx_drop(m);
+            while (cap < m.ks.len * 3) { cap = cap * 2; };
+            m.hx = (int*)fmalloc((u64)cap * 4);
+            m.hcap = cap;
+            while (i < cap) { m.hx[i] = 0; i++; };
+            i = 0;
+            while (i < m.ks.len) { om_hx_add(m, i); i++; };
+            return;
+        };
+
+        // append a key and value
+        def om_push(OMap* m, void* key, void* v) -> void
+        {
+            if (m.ks.len >= m.ks.cap) { om_grow(m.ks, om_inline_ks(m)); };
+            if (m.vs.len >= m.vs.cap) { om_grow(m.vs, om_inline_vs(m)); };
+            m.ks.items[m.ks.len] = key;
+            m.vs.items[m.vs.len] = v;
+            m.ks.len++;
+            m.vs.len++;
+            if (m.hx !== (int*)0)
+            {
+                if (m.ks.len * 2 > m.hcap) { om_hx_drop(m); }
+                else { om_hx_add(m, m.ks.len - 1); };
+            };
+            return;
         };
 
         // Frees the map. The keys and values belong to the caller.
         def om_free(OMap* m) -> void
         {
             if (m == (OMap*)0) { return; };
-            pv_free(m.ks);
-            pv_free(m.vs);
+            if (m.ks.items !== om_inline_ks(m)) { ffree((byte*)m.ks.items); };
+            if (m.vs.items !== om_inline_vs(m)) { ffree((byte*)m.vs.items); };
+            om_hx_drop(m);
             ffree((byte*)m);
             return;
         };
@@ -239,6 +344,23 @@ namespace IDEKA
         def om_find(OMap* m, byte* key) -> int
         {
             int i = 0;
+            u64 pos;
+            int e;
+            byte* k;
+            if (m.ks.len >= OM_IDX_MIN)
+            {
+                if (m.hx == (int*)0) { om_hx_build(m); };
+                pos = om_hash(key) `& (u64)(m.hcap - 1);
+                while (m.hx[pos] !== 0)
+                {
+                    e = m.hx[pos] - 1;
+                    k = (byte*)m.ks.items[e];
+                    if (k == key) { return e; };
+                    if (cstr_eq(k, key)) { return e; };
+                    pos = (pos + 1) `& (u64)(m.hcap - 1);
+                };
+                return -1;
+            };
             while (i < m.ks.len)
             {
                 if (cstr_eq((byte*)m.ks.items[i], key)) { return i; };
@@ -276,8 +398,7 @@ namespace IDEKA
                 m.vs.items[i] = v;
                 return;
             };
-            pv_push(m.ks, (void*)key);
-            pv_push(m.vs, v);
+            om_push(m, (void*)key, v);
             return;
         };
 
@@ -292,6 +413,7 @@ namespace IDEKA
             };
             m.ks.len--;
             m.vs.len--;
+            om_hx_drop(m);
             return;
         };
 
@@ -306,6 +428,7 @@ namespace IDEKA
         {
             m.ks.len = 0;
             m.vs.len = 0;
+            om_hx_drop(m);
             return;
         };
 
@@ -315,8 +438,7 @@ namespace IDEKA
             int i = 0;
             while (i < m.ks.len)
             {
-                pv_push(r.ks, m.ks.items[i]);
-                pv_push(r.vs, m.vs.items[i]);
+                om_push(r, m.ks.items[i], m.vs.items[i]);
                 i++;
             };
             return r;
@@ -4948,8 +5070,7 @@ namespace IDEKA
                 }
                 else
                 {
-                    pv_push(dst.ks, (void*)k);
-                    pv_push(dst.vs, src.vs.items[i]);
+                    om_push(dst, (void*)k, src.vs.items[i]);
                     h = dst.ks.len;
                 };
                 i++;
@@ -4976,8 +5097,7 @@ namespace IDEKA
                 }
                 else
                 {
-                    pv_push(out.ks, (void*)k);
-                    pv_push(out.vs, b.vs.items[i]);
+                    om_push(out, (void*)k, b.vs.items[i]);
                     h = out.ks.len;
                 };
                 i++;
@@ -5006,8 +5126,7 @@ namespace IDEKA
                 }
                 else
                 {
-                    pv_push(out.ks, (void*)k);
-                    pv_push(out.vs, b.vs.items[i]);
+                    om_push(out, (void*)k, b.vs.items[i]);
                     h = out.ks.len;
                 };
                 i++;
@@ -5029,11 +5148,11 @@ namespace IDEKA
                 j = om_find_h(b, k, h);
                 if (j >= 0)
                 {
-                    if ((i64)a.vs.items[i] == 1 & (i64)b.vs.items[j] == 1) { pv_push(o.ks, (void*)k); pv_push(o.vs, (void*)1); }
-                    else { pv_push(o.ks, (void*)k); pv_push(o.vs, (void*)2); };
+                    if ((i64)a.vs.items[i] == 1 & (i64)b.vs.items[j] == 1) { om_push(o, (void*)k, (void*)1); }
+                    else { om_push(o, (void*)k, (void*)2); };
                     h = j + 1;
                 }
-                else { pv_push(o.ks, (void*)k); pv_push(o.vs, (void*)2); };
+                else { om_push(o, (void*)k, (void*)2); };
                 i++;
             };
             i = 0;
@@ -7392,8 +7511,10 @@ namespace IDEKA
 
             store_cells(PtrVec* cells, PtrVec* v, LState* st, bool check, Node* node) -> void
             {
-                int i;
-                byte* c;
+                int i, j;
+                byte* c, r;
+                bool own;
+                PtrVec* one;
                 if (v.len == 0) { ->; };
                 if (check) { this.escape_check(cells, v, st, node); };
                 while (i < cells.len)
@@ -7409,7 +7530,26 @@ namespace IDEKA
                     };
                     i++;
                 };
-                -> this.mark_esc(v, st);
+                // a pointer stored back into its own allocation stays owned by it, so it is not handed off
+                i = 0;
+                while (i < v.len)
+                {
+                    r = (byte*)v.items[i];
+                    own = false;
+                    j = 0;
+                    while (j < cells.len)
+                    {
+                        if (cstr_eq(lf_root((byte*)cells.items[j]), r)) { own = true; };
+                        j++;
+                    };
+                    if (!own)
+                    {
+                        one = lf_rs_one(r);
+                        this.mark_esc(one, st);
+                    };
+                    i++;
+                };
+                ->;
             };
 
             mark_esc(PtrVec* v, LState* st) -> void
