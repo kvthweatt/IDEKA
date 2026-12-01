@@ -95,7 +95,7 @@ module IDEKA_Compiler_Entrypoint
         println("Additional:\0");
         println("  --borrowcheck       Borrow check the program\0");
         println("  --borrowcheck-warn  Emit errors as warnings, permits compilation\0");
-        println("  --pedantic-rwx      --pedantic, then offers to rewrite what it can (originals kept as *.idk.bak) and recompile\0");
+        println("  --pedantic-rwx [N|-N]  --pedantic, then offers to rewrite what it can (originals kept as *.idk.bak) and recompile; N shows the first N messages, -N the last N\0");
         println("  --pedantic          Every warning is an error, the borrow checker is on, plus style checks: !(a | b) should be a !| b, !(a & b) should be a !& b\0");
         ->;
     };
@@ -1643,48 +1643,41 @@ module IDEKA_Compiler_Entrypoint
         -> true;
     };
 
-    // The compiler's own command line, with --pedantic-rwx replaced by --pedantic
-    pedantic_recompile(int argc, byte** argv) -> int
+    // Reads the answer to a prompt. Y is yes, n is no and, when allowed, a is audit. Anything else,
+    // an empty line and a lowercase y included, asks again so a yes is always deliberate.
+    ask_choice(byte* prompt, bool allow_audit) -> int
     {
-        Buf cmd;
-        int k = 0;
-        int rc;
-        cmd.__init();
-        defer cmd.__exit();
-        while (k < argc)
+        char[256] line;
+        int n, k, first;
+        while (true)
         {
-            if (k > 0) { cmd.put(32); };
-            cmd.put(34);
-            if (arg_eq(argv[k], "--pedantic-rwx\0", 14)) { cmd.put_str("--pedantic\0"); }
-            else { cmd.put_str(argv[k]); };
-            cmd.put(34);
-            k++;
+            print(prompt);
+            n = input(line, 255);
+            first = 0;
+            k = 0;
+            while (k < n & k < 255)
+            {
+                if (first == 0 & (int)line[k] !== 32 & (int)line[k] !== 9 & (int)line[k] !== 13 & (int)line[k] !== 10) { first = (int)line[k]; };
+                k++;
+            };
+            if (first == 89) { -> 1; };
+            if (first == 110 | first == 78) { -> 2; };
+            if (allow_audit & (first == 97 | first == 65)) { -> 3; };
         };
-        cmd.put(0);
-        rc = run_cmd(cmd.mem);
-        if (rc !== 0) { -> 1; };
-        -> 0;
+        -> 2;
     };
 
-    // --pedantic-rwx: offers to rewrite every location the pedantic check found and can rewrite.
-    // Each target file is written as *_pedantic.idk, the original is renamed to *.idk.bak, and the
-    // rewritten file takes the original name. The program is compiled again as --pedantic and the
-    // rewrite is kept or undone by the answer.
-    pedantic_rwx(PtrVec* rw, byte* main_path, int argc, byte** argv) -> int
+    // The files the records belong to and what each one becomes. Returns the number of rewrites applied.
+    pd_dry_run(PtrVec* rw, PtrVec* files, PtrVec* outs) -> int
     {
-        PtrVec* files = pv_new();
-        PtrVec* outs = pv_new();
         PtrVec* uniq = pv_new();
         PtrVec* recs;
-        PtrVec* pnames = pv_new();
-        PtrVec* bnames = pv_new();
         IDEKA::unused::RwRec* r;
         Buf* ob;
         byte* text;
         byte* nm;
-        int tlen, i, j, applied, total, rc;
+        int tlen, i, j, applied, total;
         bool seen;
-        Buf m;
         // the distinct files
         i = 0;
         while (i < rw.len)
@@ -1733,6 +1726,98 @@ module IDEKA_Compiler_Entrypoint
                 total = total + applied;
             };
         };
+        pv_free(uniq);
+        -> total;
+    };
+
+    // True when the record alone can be rewritten
+    pd_can_rewrite(IDEKA::unused::RwRec* r) -> bool
+    {
+        PtrVec* one = pv_new();
+        Buf ob;
+        byte* text;
+        int tlen = 0;
+        int applied = 0;
+        text = read_source(r.file, @tlen);
+        if (text == (byte*)0) { pv_free(one); -> false; };
+        pv_push(one, (void*)r);
+        ob.__init();
+        applied = IDEKA::pedantic::pedantic_rewrite_file(text, tlen, one, @ob);
+        ob.__exit();
+        ffree(text);
+        pv_free(one);
+        -> applied > 0;
+    };
+
+    // Number in the form N or -N, for --pedantic-rwx
+    parse_limit(byte* s, int* out) -> bool
+    {
+        int k = 0;
+        int v = 0;
+        bool neg = false;
+        if (s == (byte*)0) { -> false; };
+        if (s[0] == '-') { neg = true; k = 1; };
+        if (s[k] == 0) { -> false; };
+        while (s[k] !== 0)
+        {
+            if (s[k] < '0' | s[k] > '9') { -> false; };
+            v = v * 10 + ((int)s[k] - 48);
+            k++;
+        };
+        if (neg) { v = 0 - v; };
+        out[0] = v;
+        -> true;
+    };
+
+    // The compiler's own command line, with --pedantic-rwx replaced by --pedantic
+    pedantic_recompile(int argc, byte** argv) -> int
+    {
+        Buf cmd;
+        int k = 0;
+        int rc;
+        cmd.__init();
+        defer cmd.__exit();
+        int lim;
+        while (k < argc)
+        {
+            if (k > 0) { cmd.put(32); };
+            cmd.put(34);
+            if (arg_eq(argv[k], "--pedantic-rwx\0", 14))
+            {
+                cmd.put_str("--pedantic\0");
+                // the N or -N that may follow it is not passed on
+                if (k + 1 < argc) { if (parse_limit(argv[k + 1], @lim)) { k++; }; };
+            }
+            else { cmd.put_str(argv[k]); };
+            cmd.put(34);
+            k++;
+        };
+        cmd.put(0);
+        rc = run_cmd(cmd.mem);
+        if (rc !== 0) { -> 1; };
+        -> 0;
+    };
+
+    // --pedantic-rwx: offers to rewrite every location the pedantic check found and can rewrite.
+    // Each target file is written as *_pedantic.idk, the original is renamed to *.idk.bak, and the
+    // rewritten file takes the original name. The program is compiled again as --pedantic and the
+    // rewrite is kept or undone by the answer.
+    pedantic_rwx(PtrVec* rw, byte* main_path, int argc, byte** argv) -> int
+    {
+        PtrVec* files = pv_new();
+        PtrVec* outs = pv_new();
+        PtrVec* uniq = pv_new();
+        PtrVec* recs;
+        PtrVec* pnames = pv_new();
+        PtrVec* bnames = pv_new();
+        IDEKA::unused::RwRec* r;
+        Buf* ob;
+        byte* text;
+        byte* nm;
+        int tlen, i, j, applied, total, rc, choice;
+        bool seen;
+        Buf m;
+        total = pd_dry_run(rw, files, outs);
         if (total == 0)
         {
             log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
@@ -1744,12 +1829,64 @@ module IDEKA_Compiler_Entrypoint
         m.put_int(total);
         m.put_str(" location(s) in \0");
         m.put_int(files.len);
-        m.put_str(" file(s) can be rewritten. Rewrite them? [y/N] \0");
+        m.put_str(" file(s) can be rewritten.\0");
         m.put(0);
-        if (!ask_yes(m.mem, false))
+        println(m.mem);
+        choice = ask_choice("Rewrite them? (Yes, No, Audit) [Y/n/a] \0", true);
+        if (choice == 2)
         {
             log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
             -> 1;
+        };
+        if (choice == 3)
+        {
+            // one by one, in the order the messages were shown
+            PtrVec* sorted = pv_new();
+            PtrVec* chosen = pv_new();
+            IDEKA::unused::RwRec* ra;
+            IDEKA::unused::RwRec* rb;
+            i = 0;
+            while (i < rw.len) { pv_push(sorted, rw.items[i]); i++; };
+            i = 1;
+            while (i < sorted.len)
+            {
+                ra = (IDEKA::unused::RwRec*)sorted.items[i];
+                j = i - 1;
+                while (j >= 0)
+                {
+                    rb = (IDEKA::unused::RwRec*)sorted.items[j];
+                    if (rb.msg > ra.msg) { sorted.items[j + 1] = sorted.items[j]; j--; }
+                    else { break; };
+                };
+                sorted.items[j + 1] = (void*)ra;
+                i++;
+            };
+            i = 0;
+            while (i < sorted.len)
+            {
+                ra = (IDEKA::unused::RwRec*)sorted.items[i];
+                i++;
+                if (!pd_can_rewrite(ra)) { continue; };
+                if (ra.msg >= 0 & ra.msg < IDEKA::errors::DIAG_N) { println(IDEKA::errors::DIAG_T[ra.msg]); };
+                if (ask_choice("This can be rewritten. Rewrite? [Y/n] \0", false) == 1)
+                {
+                    println("Rewritten.\0");
+                    pv_push(chosen, (void*)ra);
+                };
+            };
+            if (chosen.len == 0)
+            {
+                log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
+                -> 1;
+            };
+            files = pv_new();
+            outs = pv_new();
+            total = pd_dry_run(chosen, files, outs);
+            if (total == 0)
+            {
+                log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
+                -> 1;
+            };
         };
         // write every *_pedantic.idk
         i = 0;
@@ -1865,6 +2002,7 @@ module IDEKA_Compiler_Entrypoint
         X64_ABI = 1;
         #endif;
         bool lex_mode, pp_mode, parse_mode, check_mode, dump_mode, verbose, show_count, emit_mode, full_mode, borrow_mode, borrow_warn, warn_as_error, pedantic_mode, rwx_mode;
+        int rwx_limit;
         bool want_x64, want_a64, host_x64;
         byte* entry_name = (byte*)0;
         byte* module_sel;
@@ -1966,7 +2104,15 @@ module IDEKA_Compiler_Entrypoint
                 -> 1;
             };
             if (arg_eq(a, "--asm-only", 10)) { ASM_ONLY = true; i++; continue; };
-            if (arg_eq(a, "--pedantic-rwx", 14)) { pedantic_mode = true; rwx_mode = true; warn_as_error = true; IDEKA::errors::WARN_SHOW_AS_ERROR = true; borrow_mode = true; borrow_warn = false; i++; continue; };
+            if (arg_eq(a, "--pedantic-rwx", 14))
+            {
+                pedantic_mode = true; rwx_mode = true; warn_as_error = true; IDEKA::errors::WARN_SHOW_AS_ERROR = true; borrow_mode = true; borrow_warn = false;
+                IDEKA::errors::DIAG_CAPTURE = true;
+                i++;
+                // an optional N (the first N messages) or -N (the last N)
+                if (i < argc) { if (parse_limit(argv[i], @rwx_limit)) { i++; }; };
+                continue;
+            };
             if (arg_eq(a, "--pedantic", 10)) { pedantic_mode = true; warn_as_error = true; IDEKA::errors::WARN_SHOW_AS_ERROR = true; borrow_mode = true; borrow_warn = false; i++; continue; };
             if (arg_eq(a, "--warn-as-error", 15)) { warn_as_error = true; i++; continue; };
             if (arg_eq(a, "--borrowcheck-warn", 18)) { borrow_mode = true; borrow_warn = true; i++; continue; };
@@ -2338,11 +2484,12 @@ module IDEKA_Compiler_Entrypoint
                 int ldk = 0;
                 int ldj;
                 bool ldup;
-                while (ldk + 1 < IDEKA::errors::LD_N)
+                while (ldk + 2 < IDEKA::errors::LD_N)
                 {
                     int ldl = IDEKA::errors::LD_REC[ldk];
                     int ldc = IDEKA::errors::LD_REC[ldk + 1];
-                    ldk = ldk + 2;
+                    int ldq = IDEKA::errors::LD_REC[ldk + 2];
+                    ldk = ldk + 3;
                     if (ldl < 1 | ldl > ps.lmapn) { continue; };
                     byte* ldf = path;
                     if (ps.lfiles !== (byte**)0) { if (ps.lfiles[ldl - 1] !== (byte*)0) { ldf = ps.lfiles[ldl - 1]; }; };
@@ -2364,25 +2511,49 @@ module IDEKA_Compiler_Entrypoint
                     lr.opch = 0;
                     lr.bit = 0;
                     lr.name = (byte*)0;
+                    lr.msg = ldq;
                     pv_push(pd_rw, (void*)lr);
                 };
             };
+            bool pd_fail = false;
             if (pedantic_mode)
             {
                 // every finding is shown before anything stops the build
                 int pd_n = IDEKA::pedantic::pedantic_check_program(prog, usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles, ps.diag_color, pd_rw, path);
-                if (rwx_mode & pd_rw.len > 0) { -> pedantic_rwx(pd_rw, path, argc, argv); };
-                if (pd_n > 0)
+                if (rwx_mode)
                 {
-                    log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
-                    -> 1;
+                    // the queued messages: all of them, the first N or the last N, and only the rewrites for those
+                    int dq_lo = 0;
+                    int dq_hi = IDEKA::errors::DIAG_N;
+                    int dq_i = 0;
+                    int dq_k = 0;
+                    IDEKA::unused::RwRec* dq_r;
+                    if (rwx_limit > 0 & rwx_limit < dq_hi) { dq_hi = rwx_limit; };
+                    if (rwx_limit < 0 & 0 - rwx_limit < dq_hi) { dq_lo = dq_hi + rwx_limit; };
+                    dq_i = dq_lo;
+                    while (dq_i < dq_hi) { println(IDEKA::errors::DIAG_T[dq_i]); dq_i++; };
+                    IDEKA::errors::DIAG_CAPTURE = false;
+                    if (rwx_limit !== 0)
+                    {
+                        dq_i = 0;
+                        while (dq_i < pd_rw.len)
+                        {
+                            dq_r = (IDEKA::unused::RwRec*)pd_rw.items[dq_i];
+                            dq_i++;
+                            if (dq_r.msg >= dq_lo & dq_r.msg < dq_hi) { pd_rw.items[dq_k] = (void*)dq_r; dq_k++; };
+                        };
+                        pd_rw.len = dq_k;
+                    };
                 };
+                if (rwx_mode & pd_rw.len > 0) { -> pedantic_rwx(pd_rw, path, argc, argv); };
+                if (pd_n > 0) { pd_fail = true; };
             };
             if (warn_as_error)
             {
                 // the warning-only checks become errors too
                 borrow_warn = false;
-                if (IDEKA::errors::WARN_COUNT > 0)
+                if (IDEKA::errors::WARN_COUNT > 0 & pedantic_mode) { pd_fail = true; };
+                if (IDEKA::errors::WARN_COUNT > 0 & !pedantic_mode)
                 {
                     Buf wm;
                     wm.__init();
@@ -2544,6 +2715,11 @@ module IDEKA_Compiler_Entrypoint
             if (eff_abort & !(emit_mode & full_mode))
             {
                 log_error("effects\0", "Effect check failed -- compilation aborted.\0");
+                -> 1;
+            };
+            if (pd_fail)
+            {
+                log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
                 -> 1;
             };
             if (!emit_mode)

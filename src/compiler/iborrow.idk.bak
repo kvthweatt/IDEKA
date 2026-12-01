@@ -3981,6 +3981,48 @@ namespace IDEKA
                         v = (BVio*)vs.items[i];
                         is_warn = warn;
                         out.clear();
+                        if (v.detail.len > 0)
+                        {
+                            if (((byte*)v.detail.items[0])[0] == 2)
+                            {
+                                // a diagram: its own header, the rows as they were built
+                                if (color)
+                                {
+                                    IDEKA::errors::diag_sgr(@out, g"1\0");
+                                    if (is_warn) { IDEKA::errors::diag_sgr(@out, g"93\0"); }
+                                    else { IDEKA::errors::diag_sgr(@out, g"91\0"); };
+                                };
+                                if (is_warn) { out.put_str(g"[IBC warning]\0"); } else { out.put_str(g"[IBC error]\0"); };
+                                if (color) { IDEKA::errors::diag_sgr(@out, g"0\0"); IDEKA::errors::diag_sgr(@out, g"1\0"); };
+                                out.put_str(g" \0");
+                                out.put_str(v.kind);
+                                if (color) { IDEKA::errors::diag_sgr(@out, g"0\0"); };
+                                out.put_str(g"   \0");
+                                out.put_str(bc_last_seg(v.func));
+                                out.put_str(g"   \0");
+                                if (color) { IDEKA::errors::diag_sgr(@out, g"96\0"); };
+                                out.put_str(v.file);
+                                out.put_str(g":\0");
+                                out.put_int(v.line);
+                                if (color) { IDEKA::errors::diag_sgr(@out, g"0\0"); };
+                                out.put(10);
+                                out.put(32);
+                                bc_put_hl(@out, v.msg, color);
+                                out.put(10);
+                                out.put(10);
+                                j = 1;
+                                while (j < v.detail.len)
+                                {
+                                    d = (byte*)v.detail.items[j];
+                                    out.put_str(d + 1);
+                                    out.put(10);
+                                    j++;
+                                };
+                                println(out.mem);
+                                i++;
+                                continue;
+                            };
+                        };
                         // header: severity in its color, kind in bold
                         if (color)
                         {
@@ -4049,9 +4091,27 @@ namespace IDEKA
             };
         };
 
+        // How many conflicts a violation stands for: a diagram carries its number after the marker byte
+        def bc_weight(BVio* v) -> int
+        {
+            byte* d;
+            int i, w;
+            if (v.detail.len == 0) { return 1; };
+            d = (byte*)v.detail.items[0];
+            if (d[0] !== 2) { return 1; };
+            i = 1;
+            while (d[i] >= '0' & d[i] <= '9')
+            {
+                w = w * 10 + ((int)d[i] - 48);
+                i++;
+            };
+            if (w < 1) { return 1; };
+            return w;
+        };
+
         def bc_print_summary(PtrVec* vs, int files_checked, int funcs_checked) -> void
         {
-            int i, j;
+            int i, j, total;
             int n = vs.len;
             BVio* v;
             OMap* kinds;
@@ -4072,6 +4132,7 @@ namespace IDEKA
             while (i < n)
             {
                 v = (BVio*)vs.items[i];
+                total = total + bc_weight(v);
                 cnt = (int*)om_get(kinds, v.kind);
                 switch (cnt == (int*)0)
                 {
@@ -4104,7 +4165,9 @@ namespace IDEKA
             print(files_checked);
             print(g" file(s), \0");
             print(funcs_checked);
-            println(g" function(s) checked\0");
+            print(g" function(s) checked -- \0");
+            print(total);
+            println(g" total conflicts\0");
             print(g"  \0");
             i = 0;
             while (i < order.len)
@@ -4387,9 +4450,50 @@ namespace IDEKA
 
         struct LPos
         {
-            int seq;
+            int seq, line;
             PtrVec* path;       // byte* "<node>:<branch>"
             PtrVec* loops;      // byte* loop node keys
+        };
+
+        // an access that conflicts with a live pointer, kept until the function is done so the
+        // conflicts of one allocation are shown as one diagram
+        struct BConf
+        {
+            byte* p, y, reg, how;
+            bool is_write;
+            int line;
+            LPos* pos;
+        };
+
+        // two arguments of a call that share an allocation while the callee may write through one
+        struct BCall
+        {
+            byte* a, b, callee, reg;
+            bool wa, wb, known;
+            int line;
+            LPos* pos;
+        };
+
+        // a heap allocation that is still owned when a path ends
+        struct BLeak
+        {
+            byte* reg, name;
+            int aline, xline;
+        };
+
+        // one mark of the diagram: kind 0 born, 1 write, 2 later use, 3 write without a reachable use,
+        // 4 structure line, 5 function header, 6 argument aliasing the one written
+        struct BEv
+        {
+            int line, lane, kind;
+            byte* note;
+        };
+
+        struct BSrc
+        {
+            byte* text;
+            int* starts;
+            int n;
         };
 
         // facts for the readers/writer rule, per function
@@ -4405,6 +4509,12 @@ namespace IDEKA
             OMap* deriv;        // name to OMap* of names
             OMap* wr_params;    // index text
             OMap* vtypes;       // variable name to declared type name (byte*)
+            OMap* nline;        // branch entry or loop key to the line of its head
+            PtrVec* rets;       // LPos* of the return statements
+            PtrVec* conf;       // BConf* conflicts found in the function
+            PtrVec* wlog;       // BConf* writes through pointer variables
+            PtrVec* calls;      // BCall* calls whose arguments alias
+            PtrVec* leaks;      // BLeak* allocations still owned at the end of a path
             int seq;
         };
 
@@ -5010,6 +5120,12 @@ namespace IDEKA
                 .deriv = om_new();
                 .wr_params = om_new();
                 .vtypes = om_new();
+                .nline = om_new();
+                .rets = pv_new();
+                .conf = pv_new();
+                .wlog = pv_new();
+                .calls = pv_new();
+                .leaks = pv_new();
                 .seq = 0;
             };
             return a;
@@ -5035,10 +5151,64 @@ namespace IDEKA
             p
             {
                 .seq = seq;
+                .line = 0;
                 .path = path;
                 .loops = loops;
             };
             return p;
+        };
+
+        // The text of a source file with the offset of every line, null text when it cannot be read
+        def bc_src_load(byte* path) -> BSrc*
+        {
+            i64 tl;
+            int i, n;
+            byte* t = standard::fs::fs_read_all(path, @tl);
+            BSrc* sr = (BSrc*)fmalloc((u64)((sizeof(BSrc) + 7) / 8));
+            sr.text = (byte*)0;
+            sr.n = 0;
+            if (t == (byte*)0 | t == (byte*)STDLIB_GVP) { return sr; };
+            n = 1;
+            while (t[i] !== 0)
+            {
+                if (t[i] == 10) { n++; };
+                i++;
+            };
+            sr.starts = (int*)fmalloc((u64)((n + 1) * 4));
+            sr.starts[0] = 0;
+            n = 1;
+            i = 0;
+            while (t[i] !== 0)
+            {
+                if (t[i] == 10) { sr.starts[n] = i + 1; n++; };
+                i++;
+            };
+            sr.text = t;
+            sr.n = n;
+            return sr;
+        };
+
+        // Line ln (1 based) with tabs widened and trailing blanks cut, null when there is no such line
+        def bc_src_line(BSrc* sr, int ln) -> byte*
+        {
+            Buf b;
+            byte* out;
+            int i, e;
+            if (sr.text == (byte*)0 | ln < 1 | ln > sr.n) { return (byte*)0; };
+            i = sr.starts[ln - 1];
+            e = i;
+            while (sr.text[e] !== 0 & sr.text[e] !== 10) { e++; };
+            while (e > i & (sr.text[e - 1] == 13 | sr.text[e - 1] == 32 | sr.text[e - 1] == 9)) { e--; };
+            b.__init();
+            while (i < e)
+            {
+                if (sr.text[i] == 9) { b.put_str(g"    \0"); }
+                else { b.put((int)sr.text[i]); };
+                i++;
+            };
+            out = ts_dup(b.mem);
+            b.__exit();
+            return out;
         };
 
         def lf_pv_add(PtrVec* v, byte* e) -> PtrVec*
@@ -5210,6 +5380,8 @@ namespace IDEKA
             OMap* async_waits;      // node key to PtrVec* of node keys
             OMap* async_target;     // node key to resolved callee name
             LAcc* hit_a, hit_b;
+            byte* how;              // how the access being checked reaches the pointer, null for a direct access
+            OMap* srcs;             // file path to BSrc*
             Buf xb, mb;
             PtrVec* cells_r;        // results of cells_of
             PtrVec* deref_r;
@@ -5232,6 +5404,8 @@ namespace IDEKA
                 this.async_waits = om_new();
                 this.async_target = om_new();
                 this.async_recv_addr = om_new();
+                this.how = (byte*)0;
+                this.srcs = om_new();
                 this.xb.__init();
                 this.mb.__init();
                 this.violations = pv_new();
@@ -6698,6 +6872,7 @@ namespace IDEKA
                         .free_at = om_copy(exit_state.free_at);
                     };
                 };
+                this.flush_conf();
                 this.fn = s_fn;
                 this.locals = s_locals;
                 this.heapvars = s_heapvars;
@@ -7253,9 +7428,8 @@ namespace IDEKA
             exit_path(LState* st, PtrVec* ret, int line) -> void
             {
                 int i;
-                byte* r, o;
+                byte* r;
                 int* fl;
-                PtrVec* d;
                 while (i < st.status.ks.len)
                 {
                     r = (byte*)st.status.ks.items[i];
@@ -7265,20 +7439,7 @@ namespace IDEKA
                     if (lf_rs_has(ret, r)) { continue; };
                     if (om_has(st.esc, r)) { continue; };
                     if (fl[0] !== LF_O) { continue; };
-                    o = lf_origin(r);
-                    this.sb.clear();
-                    this.sb.put_str(f"heap allocation '{this.rdesc(r)}' has no reachable ffree on all paths\0");
-                    d = pv_new();
-                    this.sb.clear();
-                    this.sb.put_str(g"allocated at \0");
-                    this.sb.put_str(this.where(lf_atoi(lf_seg(o, 2))));
-                    pv_push(d, (void*)this.take());
-                    this.sb.clear();
-                    this.sb.put_str(f"never freed or handed off on the path ending at {this.where(line)}\0");
-                    pv_push(d, (void*)this.take());
-                    this.sb.clear();
-                    this.sb.put_str(f"heap allocation '{this.rdesc(r)}' has no reachable ffree on all paths\0");
-                    this.report(g"heap_leak\0", this.take(), lf_atoi(lf_seg(r, 2)), d);
+                    this.add_leak(r, st, line);
                 };
                 ->;
             };
@@ -8175,6 +8336,7 @@ namespace IDEKA
                 if (k == NodeKind.IDENTIFIER)
                 {
                     p = lf_pos_new(this.al.seq, path, loops);
+                    p.line = n.line;
                     this.al.seq++;
                     om_put(this.al.ix, lf_addr_key((void*)n), (void*)p);
                     -> this.uses_add(this.al.uses, n.text, p);
@@ -8182,12 +8344,14 @@ namespace IDEKA
                 if (k == NodeKind.IF_STATEMENT)
                 {
                     nk = lf_addr_key((void*)n);
+                    om_put(this.al.nline, lf_pe(nk, 0), (void*)bx_new(n.line));
                     this.ix_walk(n.a, path, loops);
                     this.ix_walk(n.b, lf_pv_add(path, lf_pe(nk, 0)), loops);
                     c = bc_count(n, 0);
                     i = 0;
                     while (i < c)
                     {
+                        om_put(this.al.nline, lf_pe(nk, i + 1), (void*)bx_new(node_child(n, 0, i).line));
                         p2 = lf_pv_add(path, lf_pe(nk, i + 1));
                         this.ix_walk(node_child(n, 0, i), p2, loops);
                         this.ix_walk(node_child(n, 1, i), p2, loops);
@@ -8204,6 +8368,7 @@ namespace IDEKA
                     i = 0;
                     while (i < c)
                     {
+                        om_put(this.al.nline, lf_pe(nk, i), (void*)bx_new(node_child(n, 0, i).line));
                         this.ix_walk(node_child(n, 0, i).a, path, loops);
                         this.ix_walk(node_child(n, 0, i).b, lf_pv_add(path, lf_pe(nk, i)), loops);
                         i++;
@@ -8214,6 +8379,7 @@ namespace IDEKA
                     | k == NodeKind.FOR_LOOP | k == NodeKind.FOR_IN_LOOP)
                 {
                     nk = lf_addr_key((void*)n);
+                    om_put(this.al.nline, nk, (void*)bx_new(n.line));
                     if (k == NodeKind.FOR_LOOP) { this.ix_walk(n.a, path, loops); };
                     if (k == NodeKind.FOR_IN_LOOP) { this.ix_walk(n.a, path, loops); };
                     om_put(this.al.loop_start, nk, (void*)bx_new(this.al.seq));
@@ -8243,7 +8409,9 @@ namespace IDEKA
                     this.ix_walk(n.b, path, loops);
                     if (n.a.kind == NodeKind.IDENTIFIER)
                     {
-                        this.uses_add(this.al.defs, n.a.text, lf_pos_new(this.al.seq, path, loops));
+                        p = lf_pos_new(this.al.seq, path, loops);
+                        p.line = n.a.line;
+                        this.uses_add(this.al.defs, n.a.text, p);
                         this.al.seq++;
                         ->;
                     };
@@ -8270,8 +8438,18 @@ namespace IDEKA
                 {
                     this.ix_walk(n.a, path, loops);
                     om_put(this.al.first, n.text, (void*)bx_new(this.al.seq));
-                    this.uses_add(this.al.defs, n.text, lf_pos_new(this.al.seq, path, loops));
+                    p = lf_pos_new(this.al.seq, path, loops);
+                    p.line = n.line;
+                    this.uses_add(this.al.defs, n.text, p);
                     this.al.seq++;
+                    ->;
+                };
+                if (k == NodeKind.RETURN_STATEMENT)
+                {
+                    this.ix_walk(n.a, path, loops);
+                    p = lf_pos_new(this.al.seq, path, loops);
+                    p.line = n.line;
+                    pv_push(this.al.rets, (void*)p);
                     ->;
                 };
                 this.ix_walk(n.a, path, loops);
@@ -8299,11 +8477,28 @@ namespace IDEKA
             };
 
             // will the value the variable holds at pos be used again?
+            // sequence number of the first return that is certain to run once pos has run, a huge
+            // number when there is none; nothing after it is reachable from pos
+            term_seq(LPos* pos) -> int
+            {
+                int best = 1073741824;
+                int i;
+                LPos* t;
+                while (i < this.al.rets.len)
+                {
+                    t = (LPos*)this.al.rets.items[i];
+                    i++;
+                    if (t.seq > pos.seq & t.seq < best & lf_prefix(t.path, pos.path)) { best = t.seq; };
+                };
+                -> best;
+            };
+
             live_after(byte* name, LPos* pos) -> bool
             {
                 PtrVec* defs = (PtrVec*)om_get(this.al.defs, name);
                 PtrVec* uses = (PtrVec*)om_get(this.al.uses, name);
                 int ui, di, li, first, lstart, lend;
+                int tseq = this.term_seq(pos);
                 LPos* u, d;
                 bool killed, k1, k2;
                 byte* L;
@@ -8313,7 +8508,7 @@ namespace IDEKA
                 {
                     u = (LPos*)uses.items[ui];
                     ui++;
-                    if (u.seq > pos.seq & !lf_exclusive(u.path, pos.path))
+                    if (u.seq > pos.seq & u.seq < tseq & !lf_exclusive(u.path, pos.path))
                     {
                         killed = false;
                         di = 0;
@@ -8329,6 +8524,7 @@ namespace IDEKA
                         if (!killed) { -> true; };
                     };
                     li = 0;
+                    if (tseq < 1073741824) { li = u.loops.len; };
                     while (li < u.loops.len)
                     {
                         L = (byte*)u.loops.items[li];
@@ -8422,6 +8618,1293 @@ namespace IDEKA
                 -> best;
             };
 
+            // ----- the readers/writer diagram -----
+
+            get_src(byte* path) -> BSrc*
+            {
+                BSrc* sr = (BSrc*)om_get(this.srcs, path);
+                if (sr == (BSrc*)0)
+                {
+                    sr = bc_src_load(path);
+                    om_put(this.srcs, ts_dup(path), (void*)sr);
+                };
+                -> sr;
+            };
+
+            // the uses of name that can run after pos, by the same rules as live_after
+            later_uses(byte* name, LPos* pos) -> PtrVec*
+            {
+                PtrVec* out = pv_new();
+                PtrVec* defs = (PtrVec*)om_get(this.al.defs, name);
+                PtrVec* uses = (PtrVec*)om_get(this.al.uses, name);
+                int ui, di, li, first, lstart, lend;
+                int tseq = this.term_seq(pos);
+                LPos* u, d;
+                bool killed, k1, k2, hit;
+                byte* L;
+                if (uses == (PtrVec*)0) { -> out; };
+                if (defs == (PtrVec*)0) { defs = pv_new(); };
+                while (ui < uses.len)
+                {
+                    u = (LPos*)uses.items[ui];
+                    ui++;
+                    hit = false;
+                    if (u.seq > pos.seq & u.seq < tseq & !lf_exclusive(u.path, pos.path))
+                    {
+                        killed = false;
+                        di = 0;
+                        while (di < defs.len)
+                        {
+                            d = (LPos*)defs.items[di];
+                            di++;
+                            if (d.seq > pos.seq & lf_prefix(d.path, pos.path) & d.seq < u.seq & lf_prefix(d.path, u.path))
+                            {
+                                killed = true;
+                            };
+                        };
+                        if (!killed) { hit = true; };
+                    };
+                    li = 0;
+                    if (tseq < 1073741824) { li = u.loops.len; };
+                    while (li < u.loops.len & !hit)
+                    {
+                        L = (byte*)u.loops.items[li];
+                        li++;
+                        if (!lf_pv_has(pos.loops, L)) { continue; };
+                        first = lf_int_get(this.al.first, name, -1);
+                        lstart = lf_int_get(this.al.loop_start, L, 0);
+                        if (first >= lstart) { continue; };
+                        lend = lf_int_get(this.al.loop_end, L, 1073741824);
+                        k1 = false;
+                        k2 = false;
+                        di = 0;
+                        while (di < defs.len)
+                        {
+                            d = (LPos*)defs.items[di];
+                            di++;
+                            if (d.seq > pos.seq & lf_prefix(d.path, pos.path) & lf_pv_has(d.loops, L) & d.seq < lend)
+                            {
+                                k1 = true;
+                            };
+                            if (lstart <= d.seq & d.seq < u.seq & lf_prefix(d.path, u.path) & lf_pv_has(d.loops, L))
+                            {
+                                k2 = true;
+                            };
+                        };
+                        if (k1 !| k2) { hit = true; };
+                    };
+                    if (hit) { pv_push(out, (void*)u); };
+                };
+                -> out;
+            };
+
+            last_use_seq(byte* name) -> int
+            {
+                PtrVec* uses = (PtrVec*)om_get(this.al.uses, name);
+                int i, best;
+                LPos* u;
+                best = -1;
+                if (uses == (PtrVec*)0) { -> best; };
+                while (i < uses.len)
+                {
+                    u = (LPos*)uses.items[i];
+                    i++;
+                    if (u.seq > best) { best = u.seq; };
+                };
+                -> best;
+            };
+
+            def_pos(byte* name) -> LPos*
+            {
+                PtrVec* defs = (PtrVec*)om_get(this.al.defs, name);
+                LPos* best, d;
+                int i;
+                if (defs == (PtrVec*)0) { -> (LPos*)0; };
+                while (i < defs.len)
+                {
+                    d = (LPos*)defs.items[i];
+                    i++;
+                    if (best == (LPos*)0) { best = d; }
+                    else
+                    {
+                        if (d.seq < best.seq) { best = d; };
+                    };
+                };
+                -> best;
+            };
+
+            lane_ix(PtrVec* names, byte* nm) -> int
+            {
+                int i;
+                while (i < names.len)
+                {
+                    if (cstr_eq((byte*)names.items[i], nm)) { -> i; };
+                    i++;
+                };
+                -> -1;
+            };
+
+            ev_add(PtrVec* evs, int line, int lane, int kind, byte* note) -> void
+            {
+                int i;
+                BEv* e;
+                while (i < evs.len)
+                {
+                    e = (BEv*)evs.items[i];
+                    i++;
+                    if (e.line == line & e.lane == lane & e.kind == kind) { ->; };
+                };
+                e = (BEv*)fmalloc((u64)((sizeof(BEv) + 7) / 8));
+                e.line = line;
+                e.lane = lane;
+                e.kind = kind;
+                e.note = note;
+                pv_push(evs, (void*)e);
+                ->;
+            };
+
+            // the lines of the if, case and loop heads around pos
+            ev_struct(PtrVec* evs, LPos* pos) -> void
+            {
+                int i, ln;
+                while (i < pos.path.len)
+                {
+                    ln = lf_int_get(this.al.nline, (byte*)pos.path.items[i], 0);
+                    if (ln > 0) { this.ev_add(evs, this.remap_line(ln), -1, 4, (byte*)0); };
+                    i++;
+                };
+                i = 0;
+                while (i < pos.loops.len)
+                {
+                    ln = lf_int_get(this.al.nline, (byte*)pos.loops.items[i], 0);
+                    if (ln > 0) { this.ev_add(evs, this.remap_line(ln), -1, 4, (byte*)0); };
+                    i++;
+                };
+                ->;
+            };
+
+            pos_line(BConf* c) -> int
+            {
+                if (c.pos.line > 0) { -> c.pos.line; };
+                -> c.line;
+            };
+
+            log_write(byte* p, LPos* pos) -> void
+            {
+                BConf* c = (BConf*)fmalloc((u64)((sizeof(BConf) + 7) / 8));
+                c.p = p;
+                c.y = (byte*)0;
+                c.reg = (byte*)0;
+                c.how = this.how;
+                c.is_write = true;
+                c.line = this.cur_line;
+                c.pos = pos;
+                -> pv_push(this.al.wlog, (void*)c);
+            };
+
+            add_conf(byte* p, byte* y, PtrVec* both, bool is_write, LPos* pos) -> void
+            {
+                BConf* c = (BConf*)fmalloc((u64)((sizeof(BConf) + 7) / 8));
+                int i = 1;
+                byte* best = (byte*)both.items[0];
+                byte* d = this.rdesc(best);
+                byte* d2;
+                while (i < both.len)
+                {
+                    d2 = this.rdesc((byte*)both.items[i]);
+                    if (bc_str_lt(d2, d)) { d = d2; best = (byte*)both.items[i]; };
+                    i++;
+                };
+                c.p = p;
+                c.y = y;
+                c.reg = best;
+                c.how = this.how;
+                c.is_write = is_write;
+                c.line = this.cur_line;
+                c.pos = pos;
+                -> pv_push(this.al.conf, (void*)c);
+            };
+
+            // "param 0 'cx' (IasmCtx*)": the allocation the pointers share
+            alloc_desc(byte* reg, Node* fnode) -> byte*
+            {
+                Buf b;
+                Node* pn;
+                byte* tn;
+                byte* out;
+                int idx, i;
+                b.__init();
+                if (reg[0] == 'P' & fnode !== (Node*)0)
+                {
+                    idx = lf_atoi(lf_seg(reg, 2));
+                    if (idx < bc_count(fnode, 0))
+                    {
+                        pn = node_child(fnode, 0, idx);
+                        b.put_str(g"param \0");
+                        b.put_int(idx);
+                        b.put_str(g" '\0");
+                        b.put_str(pn.text);
+                        b.put_str(g"'\0");
+                        tn = (byte*)om_get(this.al.vtypes, pn.text);
+                        if (tn !== (byte*)0)
+                        {
+                            b.put_str(g" (\0");
+                            b.put_str(tn);
+                            if (pn.ts !== (TypeSpec*)0)
+                            {
+                                while (i < pn.ts.pointer_depth) { b.put(42); i++; };
+                            };
+                            b.put_str(g")\0");
+                        };
+                        out = ts_dup(b.mem);
+                        b.__exit();
+                        -> out;
+                    };
+                };
+                if (reg[0] == 'S' | reg[0] == 'D')
+                {
+                    b.put_str(g"stack variable '\0");
+                    b.put_str(lf_seg(reg, 2));
+                    b.put_str(g"'\0");
+                    out = ts_dup(b.mem);
+                    b.__exit();
+                    -> out;
+                };
+                b.put_str(g"allocation '\0");
+                b.put_str(this.rdesc(reg));
+                b.put_str(g"'\0");
+                out = ts_dup(b.mem);
+                b.__exit();
+                -> out;
+            };
+
+            // the diagram of the conflicts on one allocation; false when the source cannot be read
+            diagram(PtrVec* uniq) -> bool
+            {
+                Node* fnode = (Node*)nm_get(this.cg.funcs, this.fn);
+                byte* file = this.remap_file(fnode.line);
+                BSrc* src = this.get_src(file);
+                PtrVec* names = pv_new();
+                PtrVec* evs = pv_new();
+                PtrVec* us, det;
+                BConf* c;
+                BEv* e;
+                LPos* u;
+                Buf nb, row;
+                int* laneborn;
+                int i, j, m, hdr, wl, ul, hi, lo, n, lane, lseq;
+                bool gl;
+                if (src.text == (byte*)0) { -> false; };
+                hdr = this.remap_line(fnode.line);
+                nb.__init();
+                row.__init();
+                i = 0;
+                while (i < uniq.len)
+                {
+                    c = (BConf*)uniq.items[i];
+                    i++;
+                    if (this.lane_ix(names, c.p) < 0) { pv_push(names, (void*)c.p); };
+                    if (this.lane_ix(names, c.y) < 0) { pv_push(names, (void*)c.y); };
+                };
+                this.sort_lanes(names);
+                n = names.len;
+                laneborn = (int*)fmalloc((u64)(names.len * 4 + 4));
+                // conflicts: the access, then every use of the live pointer that can follow it
+                i = 0;
+                while (i < uniq.len)
+                {
+                    c = (BConf*)uniq.items[i];
+                    i++;
+                    wl = this.remap_line(this.pos_line(c));
+                    nb.clear();
+                    nb.put_str(c.p);
+                    nb.put(32);
+                    if (c.how !== (byte*)0)
+                    {
+                        nb.put_str(c.how);
+                        if (c.is_write) { nb.put_str(g" (writes)\0"); } else { nb.put_str(g" (reads)\0"); };
+                    }
+                    else
+                    {
+                        if (c.is_write) { nb.put_str(g"written\0"); }
+                        else
+                        {
+                            nb.put_str(g"read, \0");
+                            nb.put_str(c.y);
+                            nb.put_str(g" is a writer\0");
+                        };
+                    };
+                    this.ev_add(evs, wl, this.lane_ix(names, c.p), 1, ts_dup(nb.mem));
+                    this.ev_struct(evs, c.pos);
+                    us = this.later_uses(c.y, c.pos);
+                    lseq = this.last_use_seq(c.y);
+                    j = 0;
+                    while (j < us.len)
+                    {
+                        u = (LPos*)us.items[j];
+                        j++;
+                        ul = this.remap_line(u.line);
+                        nb.clear();
+                        nb.put_str(c.y);
+                        nb.put_str(g" used again\0");
+                        if (u.seq == lseq) { nb.put_str(g" (last use)\0"); };
+                        if (c.is_write) { nb.put_str(g", after write at \0"); } else { nb.put_str(g", after read at \0"); };
+                        nb.put_int(wl);
+                        this.ev_add(evs, ul, this.lane_ix(names, c.y), 2, ts_dup(nb.mem));
+                        this.ev_struct(evs, u);
+                    };
+                };
+                // where every pointer starts
+                lo = this.add_born(names, evs, laneborn, hdr);
+                hi = 0;
+                i = 0;
+                while (i < evs.len)
+                {
+                    e = (BEv*)evs.items[i];
+                    i++;
+                    if (e.line > hi) { hi = e.line; };
+                };
+                // writes through the same pointers that did not reach a later use
+                i = 0;
+                while (i < this.al.wlog.len)
+                {
+                    c = (BConf*)this.al.wlog.items[i];
+                    i++;
+                    lane = this.lane_ix(names, c.p);
+                    if (lane < 0) { continue; };
+                    wl = this.remap_line(this.pos_line(c));
+                    if (wl < lo | wl > hi) { continue; };
+                    gl = false;
+                    j = 0;
+                    while (j < uniq.len)
+                    {
+                        if (((BConf*)uniq.items[j]).pos == c.pos) { gl = true; };
+                        j++;
+                    };
+                    j = 0;
+                    while (j < evs.len)
+                    {
+                        e = (BEv*)evs.items[j];
+                        j++;
+                        if (e.line == wl & (e.kind == 1 | e.kind == 2)) { gl = true; };
+                    };
+                    if (gl) { continue; };
+                    nb.clear();
+                    nb.put_str(c.p);
+                    nb.put(32);
+                    if (c.how !== (byte*)0) { nb.put_str(c.how); nb.put_str(g" (writes)\0"); }
+                    else { nb.put_str(g"written\0"); };
+                    if (this.term_seq(c.pos) < 1073741824) { nb.put_str(g", path ends\0"); }
+                    else { nb.put_str(g", no later use reachable\0"); };
+                    this.ev_add(evs, wl, lane, 3, ts_dup(nb.mem));
+                    this.ev_struct(evs, c.pos);
+                };
+                det = this.render(names, evs, laneborn, hdr, src, g" ✗ write through   ┬ alias born   │ alias live   ◄ later use reachable from a write\0");
+                // header
+                nb.clear();
+                nb.put_int(uniq.len);
+                if (uniq.len == 1) { nb.put_str(g" conflict\0"); } else { nb.put_str(g" conflicts\0"); };
+                nb.put_str(g", 1 allocation: \0");
+                nb.put_str(this.alloc_desc(((BConf*)uniq.items[0]).reg, fnode));
+                row.clear();
+                row.put(2);
+                row.put_int(uniq.len);
+                us = pv_new();
+                pv_push(us, (void*)ts_dup(row.mem));
+                j = 0;
+                while (j < det.len) { pv_push(us, det.items[j]); j++; };
+                m = this.pos_line((BConf*)uniq.items[0]);
+                j = 1;
+                while (j < uniq.len)
+                {
+                    if (this.pos_line((BConf*)uniq.items[j]) < m) { m = this.pos_line((BConf*)uniq.items[j]); };
+                    j++;
+                };
+                this.report(g"mutable_alias\0", ts_dup(nb.mem), m, us);
+                nb.__exit();
+                row.__exit();
+                -> true;
+            };
+
+            // the rows of a diagram: the header of the lanes, the lines that have a mark, the gaps, the legend
+            render(PtrVec* names, PtrVec* evs, int* laneborn, int hdr, BSrc* src, byte* legend) -> PtrVec*
+            {
+                PtrVec* det;
+                BEv* e;
+                Buf nb, row;
+                byte** codes;
+                int* ls;
+                int* lanecol;
+                int* lanelast;
+                int* rank;
+                int i, j, k, m, hi, w, hl, bw, nl, prev, maxc, n, tl, cl, dashcol, rk, ci;
+                bool col = IDEKA::errors::DIAG_COLOR_ON;
+                bool gl;
+                nb.__init();
+                row.__init();
+                n = names.len;
+                lanecol = (int*)fmalloc((u64)(n * 4 + 4));
+                lanelast = (int*)fmalloc((u64)(n * 4 + 4));
+                hl = 0;
+                k = 0;
+                while (k < n)
+                {
+                    if (k > 0) { hl++; };
+                    lanecol[k] = hl;
+                    hl = hl + bc_len((byte*)names.items[k]);
+                    lanelast[k] = -1;
+                    k++;
+                };
+                bw = hl + 1;
+                i = 0;
+                while (i < evs.len)
+                {
+                    e = (BEv*)evs.items[i];
+                    i++;
+                    if (e.line > hi) { hi = e.line; };
+                };
+                // the lines, in order
+                ls = (int*)fmalloc((u64)(evs.len * 4 + 4));
+                nl = 0;
+                i = 0;
+                while (i < evs.len)
+                {
+                    e = (BEv*)evs.items[i];
+                    i++;
+                    gl = false;
+                    j = 0;
+                    while (j < nl)
+                    {
+                        if (ls[j] == e.line) { gl = true; };
+                        j++;
+                    };
+                    if (!gl) { ls[nl] = e.line; nl++; };
+                    if (e.lane >= 0 & e.kind !== 4)
+                    {
+                        if (e.line > lanelast[e.lane]) { lanelast[e.lane] = e.line; };
+                    };
+                };
+                i = 1;
+                while (i < nl)
+                {
+                    m = ls[i];
+                    j = i - 1;
+                    while (j >= 0 & ls[j] > m) { ls[j + 1] = ls[j]; j--; };
+                    ls[j + 1] = m;
+                    i++;
+                };
+                k = 0;
+                while (k < n)
+                {
+                    if (lf_int_get(this.al.first, (byte*)names.items[k], 1073741824) < 0) { lanelast[k] = ls[nl - 1]; };
+                    k++;
+                };
+                // the source text of every line
+                codes = (byte**)fmalloc((u64)(nl * 8 + 8));
+                maxc = 0;
+                i = 0;
+                while (i < nl)
+                {
+                    codes[i] = bc_src_line(src, ls[i]);
+                    if (codes[i] == (byte*)0) { codes[i] = g"\0"; };
+                    cl = bc_len(codes[i]);
+                    if (cl > maxc & cl <= 72) { maxc = cl; };
+                    i++;
+                };
+                w = 4;
+                m = hi;
+                tl = 0;
+                while (m > 0) { tl++; m = m / 10; };
+                if (tl > w) { w = tl; };
+                det = pv_new();
+                rank = (int*)fmalloc((u64)(n * 4 + 4));
+                // header of the lanes
+                row.clear();
+                row.put(1);
+                row.put_str(g" line\0");
+                i = 4;
+                while (i < w) { row.put(32); i++; };
+                row.put_str(g"  \0");
+                k = 0;
+                while (k < n)
+                {
+                    if (k > 0) { row.put(32); };
+                    row.put_str((byte*)names.items[k]);
+                    k++;
+                };
+                pv_push(det, (void*)ts_dup(row.mem));
+                prev = -1;
+                i = 0;
+                while (i < nl)
+                {
+                    // lines left out between two shown ones
+                    if (prev > 0 & ls[i] - prev > 1)
+                    {
+                        row.clear();
+                        row.put(1);
+                        row.put(32);
+                        j = 0;
+                        while (j < w) { row.put(32); j++; };
+                        row.put_str(g"  \0");
+                        if (col) { IDEKA::errors::diag_sgr(@row, g"2\0"); };
+                        j = 0;
+                        while (j < bw)
+                        {
+                            gl = false;
+                            k = 0;
+                            while (k < n)
+                            {
+                                if (lanecol[k] == j)
+                                {
+                                    gl = true;
+                                    if (laneborn[k] <= prev & lanelast[k] >= ls[i]) { row.put_str(g"│\0"); } else { row.put(32); };
+                                };
+                                k++;
+                            };
+                            if (!gl) { row.put(32); };
+                            j++;
+                        };
+                        row.put_str(g" … \0");
+                        row.put_int(ls[i] - prev - 1);
+                        if (ls[i] - prev - 1 == 1) { row.put_str(g" line\0"); } else { row.put_str(g" lines\0"); };
+                        if (col) { IDEKA::errors::diag_sgr(@row, g"0\0"); };
+                        pv_push(det, (void*)ts_dup(row.mem));
+                    };
+                    prev = ls[i];
+                    // what each lane shows on this line
+                    k = 0;
+                    while (k < n)
+                    {
+                        rank[k] = 0;
+                        j = 0;
+                        while (j < evs.len)
+                        {
+                            e = (BEv*)evs.items[j];
+                            j++;
+                            if (e.line == ls[i] & e.lane == k)
+                            {
+                                rk = 0;
+                                if (e.kind == 1) { rk = 5; };
+                                if (e.kind == 2) { rk = 4; };
+                                if (e.kind == 3) { rk = 3; };
+                                if (e.kind == 0) { rk = 2; };
+                                if (e.kind == 5) { rk = 1; };
+                                if (e.kind == 6) { rk = 6; };
+                                if (rk > rank[k]) { rank[k] = rk; };
+                            };
+                        };
+                        k++;
+                    };
+                    dashcol = -1;
+                    k = 0;
+                    while (k < n)
+                    {
+                        if (rank[k] == 2) { dashcol = lanecol[k]; };
+                        k++;
+                    };
+                    ci = 0;
+                    nb.clear();
+                    j = 0;
+                    while (j < evs.len)
+                    {
+                        e = (BEv*)evs.items[j];
+                        j++;
+                        if (e.line == ls[i] & e.note !== (byte*)0)
+                        {
+                            if (nb.len > 0) { nb.put_str(g"; \0"); };
+                            nb.put_str(e.note);
+                            if (e.kind == 1) { ci = 1; };
+                            if (e.kind == 2 & ci !== 1) { ci = 2; };
+                            if (e.kind == 3 & ci == 0) { ci = 3; };
+                        };
+                    };
+                    row.clear();
+                    row.put(1);
+                    row.put(32);
+                    tl = 0;
+                    m = ls[i];
+                    while (m > 0) { tl++; m = m / 10; };
+                    j = tl;
+                    while (j < w) { row.put(32); j++; };
+                    row.put_int(ls[i]);
+                    row.put_str(g"  \0");
+                    j = 0;
+                    while (j < bw)
+                    {
+                        gl = false;
+                        k = 0;
+                        while (k < n)
+                        {
+                            if (lanecol[k] == j)
+                            {
+                                gl = true;
+                                if (rank[k] == 5)
+                                {
+                                    if (col) { IDEKA::errors::diag_sgr(@row, g"1\0"); IDEKA::errors::diag_sgr(@row, g"91\0"); };
+                                    row.put_str(g"✗\0");
+                                    if (col) { IDEKA::errors::diag_sgr(@row, g"0\0"); };
+                                };
+                                if (rank[k] == 6) { row.put_str(g"●\0"); };
+                                if (rank[k] == 4)
+                                {
+                                    if (col) { IDEKA::errors::diag_sgr(@row, g"1\0"); IDEKA::errors::diag_sgr(@row, g"92\0"); };
+                                    row.put_str(g"◄\0");
+                                    if (col) { IDEKA::errors::diag_sgr(@row, g"0\0"); };
+                                };
+                                if (rank[k] == 3)
+                                {
+                                    if (col) { IDEKA::errors::diag_sgr(@row, g"2\0"); };
+                                    row.put_str(g"✗\0");
+                                    if (col) { IDEKA::errors::diag_sgr(@row, g"0\0"); };
+                                };
+                                if (rank[k] == 2) { row.put_str(g"┬\0"); };
+                                if (rank[k] == 1) { row.put_str(g"│\0"); };
+                                if (rank[k] == 0)
+                                {
+                                    if (laneborn[k] <= ls[i] & lanelast[k] >= ls[i]) { row.put_str(g"│\0"); }
+                                    else
+                                    {
+                                        if (dashcol >= 0 & j > dashcol) { row.put(45); } else { row.put(32); };
+                                    };
+                                };
+                            };
+                            k++;
+                        };
+                        if (!gl)
+                        {
+                            if (dashcol >= 0 & j > dashcol) { row.put(45); } else { row.put(32); };
+                        };
+                        j++;
+                    };
+                    row.put(32);
+                    if (ci == 1 & col) { IDEKA::errors::diag_sgr(@row, g"91\0"); };
+                    if (ci == 2 & col) { IDEKA::errors::diag_sgr(@row, g"92\0"); };
+                    if (ci == 3 & col) { IDEKA::errors::diag_sgr(@row, g"2\0"); };
+                    row.put_str(codes[i]);
+                    if (ci !== 0 & col) { IDEKA::errors::diag_sgr(@row, g"0\0"); };
+                    if (nb.len > 0)
+                    {
+                        cl = bc_len(codes[i]);
+                        j = cl;
+                        while (j < maxc) { row.put(32); j++; };
+                        row.put_str(g"   \0");
+                        if (col) { IDEKA::errors::diag_sgr(@row, g"96\0"); };
+                        row.put_str(g"// \0");
+                        row.put_str(nb.mem);
+                        if (col) { IDEKA::errors::diag_sgr(@row, g"0\0"); };
+                    };
+                    pv_push(det, (void*)ts_dup(row.mem));
+                    i++;
+                };
+                row.clear();
+                row.put(1);
+                pv_push(det, (void*)ts_dup(row.mem));
+                row.put_str(legend);
+                pv_push(det, (void*)ts_dup(row.mem));
+                nb.__exit();
+                row.__exit();
+                -> det;
+            };
+
+            // the born line of every lane and its mark; the earliest born line of a non parameter, huge when none
+            add_born(PtrVec* names, PtrVec* evs, int* laneborn, int hdr) -> int
+            {
+                OMap* dv;
+                LPos* bp;
+                Buf nb;
+                byte* nt;
+                int j, k, lo;
+                bool par;
+                nb.__init();
+                this.ev_add(evs, hdr, -1, 4, (byte*)0);
+                lo = 1073741824;
+                k = 0;
+                while (k < names.len)
+                {
+                    nt = (byte*)names.items[k];
+                    par = lf_int_get(this.al.first, nt, 1073741824) < 0;
+                    bp = this.def_pos(nt);
+                    laneborn[k] = hdr;
+                    if (!par & bp !== (LPos*)0)
+                    {
+                        laneborn[k] = this.remap_line(bp.line);
+                        if (laneborn[k] < lo) { lo = laneborn[k]; };
+                        nb.clear();
+                        nb.put_str(nt);
+                        nb.put_str(g" born\0");
+                        dv = (OMap*)om_get(this.al.deriv, nt);
+                        if (dv !== (OMap*)0)
+                        {
+                            j = 0;
+                            while (j < k)
+                            {
+                                if (om_has(dv, (byte*)names.items[j]))
+                                {
+                                    nb.put_str(g", aliases \0");
+                                    nb.put_str((byte*)names.items[j]);
+                                    break;
+                                };
+                                j++;
+                            };
+                        };
+                        this.ev_add(evs, laneborn[k], k, 0, ts_dup(nb.mem));
+                        this.ev_struct(evs, bp);
+                    }
+                    else { this.ev_add(evs, hdr, k, 5, (byte*)0); };
+                    k++;
+                };
+                nb.__exit();
+                -> lo;
+            };
+
+            // lanes ordered by the birth of their pointers, parameters first
+            sort_lanes(PtrVec* names) -> void
+            {
+                int i, j;
+                byte* nt;
+                i = 1;
+                while (i < names.len)
+                {
+                    nt = (byte*)names.items[i];
+                    j = i - 1;
+                    while (j >= 0)
+                    {
+                        if (lf_int_get(this.al.first, (byte*)names.items[j], 1073741824) > lf_int_get(this.al.first, nt, 1073741824))
+                        {
+                            names.items[j + 1] = names.items[j];
+                            j--;
+                        }
+                        else { break; };
+                    };
+                    names.items[j + 1] = (void*)nt;
+                    i++;
+                };
+                ->;
+            };
+
+            // two arguments of a call that share an allocation, kept for the diagram
+            add_call(Node* call, Node* ra, Node* rb, bool wi, bool wj, bool known, PtrVec* both) -> void
+            {
+                BCall* k = (BCall*)fmalloc((u64)((sizeof(BCall) + 7) / 8));
+                int i = 1;
+                byte* best = (byte*)both.items[0];
+                byte* d = this.rdesc(best);
+                byte* d2;
+                while (i < both.len)
+                {
+                    d2 = this.rdesc((byte*)both.items[i]);
+                    if (bc_str_lt(d2, d)) { d = d2; best = (byte*)both.items[i]; };
+                    i++;
+                };
+                k.a = ra.text;
+                k.b = rb.text;
+                k.callee = (byte*)0;
+                if (call.text !== (byte*)0) { k.callee = ts_dup(call.text); };
+                k.reg = best;
+                k.wa = wi;
+                k.wb = wj;
+                k.known = known;
+                k.line = this.cur_line;
+                k.pos = (LPos*)om_get(this.al.ix, lf_addr_key((void*)ra));
+                -> pv_push(this.al.calls, (void*)k);
+            };
+
+            // the diagram of the calls whose arguments share one allocation
+            call_diagram(PtrVec* uniq) -> bool
+            {
+                Node* fnode = (Node*)nm_get(this.cg.funcs, this.fn);
+                BSrc* src = this.get_src(this.remap_file(fnode.line));
+                PtrVec* names = pv_new();
+                PtrVec* evs = pv_new();
+                PtrVec* det, out;
+                BCall* k;
+                Buf nb, row;
+                int* laneborn;
+                int i, j, hdr, wl, la, lb;
+                if (src.text == (byte*)0) { -> false; };
+                hdr = this.remap_line(fnode.line);
+                nb.__init();
+                row.__init();
+                i = 0;
+                while (i < uniq.len)
+                {
+                    k = (BCall*)uniq.items[i];
+                    i++;
+                    if (this.lane_ix(names, k.a) < 0) { pv_push(names, (void*)k.a); };
+                    if (this.lane_ix(names, k.b) < 0) { pv_push(names, (void*)k.b); };
+                };
+                this.sort_lanes(names);
+                laneborn = (int*)fmalloc((u64)(names.len * 4 + 4));
+                j = this.add_born(names, evs, laneborn, hdr);
+                i = 0;
+                while (i < uniq.len)
+                {
+                    k = (BCall*)uniq.items[i];
+                    i++;
+                    wl = this.remap_line(k.line);
+                    la = this.lane_ix(names, k.a);
+                    lb = this.lane_ix(names, k.b);
+                    nb.clear();
+                    nb.put_str(k.a);
+                    nb.put_str(g" and \0");
+                    nb.put_str(k.b);
+                    nb.put_str(g" share one allocation; \0");
+                    if (k.callee !== (byte*)0) { nb.put_str(k.callee); } else { nb.put_str(g"the callee\0"); };
+                    if (!k.known) { nb.put_str(g" may write through \0"); } else { nb.put_str(g" writes through \0"); };
+                    if (k.wa & k.wb)
+                    {
+                        nb.put_str(k.a);
+                        if (k.known) { nb.put_str(g" and \0"); } else { nb.put_str(g" or \0"); };
+                        nb.put_str(k.b);
+                    }
+                    else
+                    {
+                        if (k.wa) { nb.put_str(k.a); } else { nb.put_str(k.b); };
+                    };
+                    if (k.wa) { this.ev_add(evs, wl, la, 1, ts_dup(nb.mem)); }
+                    else { this.ev_add(evs, wl, la, 6, ts_dup(nb.mem)); };
+                    if (k.wb) { this.ev_add(evs, wl, lb, 1, (byte*)0); }
+                    else { this.ev_add(evs, wl, lb, 6, (byte*)0); };
+                    if (k.pos !== (LPos*)0) { this.ev_struct(evs, k.pos); };
+                };
+                det = this.render(names, evs, laneborn, hdr, src, g" ✗ argument the callee writes through   ● argument aliasing it   ┬ alias born   │ alias live\0");
+                nb.clear();
+                nb.put_int(uniq.len);
+                if (uniq.len == 1) { nb.put_str(g" conflict\0"); } else { nb.put_str(g" conflicts\0"); };
+                nb.put_str(g", 1 allocation: \0");
+                nb.put_str(this.alloc_desc(((BCall*)uniq.items[0]).reg, fnode));
+                row.put(2);
+                row.put_int(uniq.len);
+                out = pv_new();
+                pv_push(out, (void*)ts_dup(row.mem));
+                j = 0;
+                while (j < det.len) { pv_push(out, det.items[j]); j++; };
+                wl = ((BCall*)uniq.items[0]).line;
+                j = 1;
+                while (j < uniq.len)
+                {
+                    if (((BCall*)uniq.items[j]).line < wl) { wl = ((BCall*)uniq.items[j]).line; };
+                    j++;
+                };
+                this.report(g"mutable_alias\0", ts_dup(nb.mem), wl, out);
+                nb.__exit();
+                row.__exit();
+                -> true;
+            };
+
+            // the message for two aliasing arguments, used when the source text is not available
+            call_plain(BCall* k) -> void
+            {
+                PtrVec* d = this.det1(g"call at \0", this.where(k.line));
+                byte* site = this.rdesc(k.reg);
+                this.sb.clear();
+                this.sb.put_str(g"arguments '\0");
+                this.sb.put_str(k.a);
+                this.sb.put_str(g"' and '\0");
+                this.sb.put_str(k.b);
+                this.sb.put_str(f"' alias the same allocation '{site}' and the callee may write through one of them (many readers or one writer)\0");
+                this.report(g"mutable_alias\0", this.take(), k.line, d);
+                ->;
+            };
+
+            // ----- the heap leak diagram -----
+
+            // an allocation still owned when the path ending at line ends
+            add_leak(byte* r, LState* st, int line) -> void
+            {
+                BLeak* lk = (BLeak*)fmalloc((u64)((sizeof(BLeak) + 7) / 8));
+                int j;
+                lk.reg = r;
+                lk.name = (byte*)0;
+                while (j < st.env.ks.len)
+                {
+                    if (lf_rs_has((PtrVec*)st.env.vs.items[j], r)) { lk.name = (byte*)st.env.ks.items[j]; break; };
+                    j++;
+                };
+                lk.aline = lf_atoi(lf_seg(r, 2));
+                lk.xline = line;
+                -> pv_push(this.al.leaks, (void*)lk);
+            };
+
+            // where a path ends: the return on that line, else the end of the function
+            exit_pos(int xline) -> LPos*
+            {
+                int i;
+                LPos* t;
+                LPos* q;
+                while (i < this.al.rets.len)
+                {
+                    t = (LPos*)this.al.rets.items[i];
+                    i++;
+                    if (t.line == xline) { -> t; };
+                };
+                q = lf_pos_new(1073741823, pv_new(), pv_new());
+                q.line = xline;
+                -> q;
+            };
+
+            // the definition of name written on line ln
+            def_at(byte* name, int ln) -> LPos*
+            {
+                PtrVec* defs = (PtrVec*)om_get(this.al.defs, name);
+                LPos* d;
+                int i;
+                if (defs == (PtrVec*)0) { -> (LPos*)0; };
+                while (i < defs.len)
+                {
+                    d = (LPos*)defs.items[i];
+                    i++;
+                    if (d.line == ln) { -> d; };
+                };
+                -> (LPos*)0;
+            };
+
+            // the diagram of the allocations of the function that a path leaves still owned
+            leak_diagram(PtrVec* grp) -> bool
+            {
+                Node* fnode = (Node*)nm_get(this.cg.funcs, this.fn);
+                BSrc* src = this.get_src(this.remap_file(fnode.line));
+                PtrVec* names = pv_new();
+                PtrVec* evs = pv_new();
+                PtrVec* det, out, us, xs;
+                BLeak* lk;
+                BEv* e;
+                LPos* ap, xp, u;
+                Buf nb, row;
+                int* laneborn;
+                byte* o;
+                int i, j, k, hdr, al, xl, lane, ul, first, nalloc;
+                bool dup;
+                if (src.text == (byte*)0) { -> false; };
+                hdr = this.remap_line(fnode.line);
+                nb.__init();
+                row.__init();
+                // oldest allocation first
+                i = 1;
+                while (i < grp.len)
+                {
+                    lk = (BLeak*)grp.items[i];
+                    j = i - 1;
+                    while (j >= 0 & ((BLeak*)grp.items[j]).aline > lk.aline)
+                    {
+                        grp.items[j + 1] = grp.items[j];
+                        j--;
+                    };
+                    grp.items[j + 1] = (void*)lk;
+                    i++;
+                };
+                i = 0;
+                while (i < grp.len)
+                {
+                    lk = (BLeak*)grp.items[i];
+                    i++;
+                    if (lk.name == (byte*)0)
+                    {
+                        nb.clear();
+                        nb.put_str(g"heap@\0");
+                        nb.put_int(this.remap_line(lk.aline));
+                        lk.name = ts_dup(nb.mem);
+                    };
+                    if (this.lane_ix(names, lk.name) < 0) { pv_push(names, (void*)lk.name); };
+                };
+                laneborn = (int*)fmalloc((u64)(names.len * 4 + 4));
+                i = 0;
+                while (i < names.len) { laneborn[i] = 1073741824; i++; };
+                this.ev_add(evs, hdr, -1, 4, (byte*)0);
+                xs = pv_new();
+                i = 0;
+                while (i < grp.len)
+                {
+                    lk = (BLeak*)grp.items[i];
+                    i++;
+                    lane = this.lane_ix(names, lk.name);
+                    al = this.remap_line(lk.aline);
+                    xl = this.remap_line(lk.xline);
+                    if (al < laneborn[lane]) { laneborn[lane] = al; };
+                    o = lf_origin(lk.reg);
+                    nb.clear();
+                    nb.put_str(lk.name);
+                    nb.put_str(g" allocated\0");
+                    if (!cstr_eq(lf_seg(o, 1), this.fn))
+                    {
+                        nb.put_str(g" (\0");
+                        nb.put_str(bc_last_seg(lf_seg(o, 1)));
+                        nb.put_str(g")\0");
+                    };
+                    this.ev_add(evs, al, lane, 0, ts_dup(nb.mem));
+                    ap = this.def_at(lk.name, lk.aline);
+                    if (ap !== (LPos*)0) { this.ev_struct(evs, ap); };
+                    xp = this.exit_pos(lk.xline);
+                    this.ev_add(evs, xl, lane, 1, (byte*)0);
+                    this.ev_struct(evs, xp);
+                    us = (PtrVec*)om_get(this.al.uses, lk.name);
+                    j = 0;
+                    while (us !== (PtrVec*)0 & j < us.len)
+                    {
+                        u = (LPos*)us.items[j];
+                        j++;
+                        ul = this.remap_line(u.line);
+                        if (ul <= al | ul >= xl) { continue; };
+                        if (ap !== (LPos*)0)
+                        {
+                            if (u.seq < ap.seq) { continue; };
+                        };
+                        if (u.seq > xp.seq | lf_exclusive(u.path, xp.path)) { continue; };
+                        if (this.term_seq(u) < xp.seq) { continue; };
+                        nb.clear();
+                        nb.put_str(lk.name);
+                        nb.put_str(g" used\0");
+                        this.ev_add(evs, ul, lane, 5, ts_dup(nb.mem));
+                        this.ev_struct(evs, u);
+                    };
+                    dup = false;
+                    j = 0;
+                    while (j < xs.len)
+                    {
+                        if ((int)xs.items[j] == xl) { dup = true; };
+                        j++;
+                    };
+                    if (!dup) { pv_push(xs, (void*)xl); };
+                };
+                // the note of a line where paths end names every allocation that ends there
+                i = 0;
+                while (i < xs.len)
+                {
+                    xl = (int)xs.items[i];
+                    i++;
+                    nb.clear();
+                    nb.put_str(g"path ends: \0");
+                    first = 1;
+                    nalloc = 0;
+                    j = 0;
+                    while (j < evs.len)
+                    {
+                        e = (BEv*)evs.items[j];
+                        j++;
+                        if (e.line == xl & e.kind == 1)
+                        {
+                            if (nalloc > 0) { nb.put_str(g", \0"); };
+                            nb.put_str((byte*)names.items[e.lane]);
+                            nalloc++;
+                        };
+                    };
+                    nb.put_str(g" never freed or handed off\0");
+                    j = 0;
+                    while (j < evs.len)
+                    {
+                        e = (BEv*)evs.items[j];
+                        j++;
+                        if (e.line == xl & e.kind == 1 & first == 1)
+                        {
+                            e.note = ts_dup(nb.mem);
+                            first = 0;
+                        };
+                    };
+                };
+                det = this.render(names, evs, laneborn, hdr, src, g" ✗ path ends with the allocation still owned   ┬ allocated   │ still owned\0");
+                nalloc = 0;
+                i = 0;
+                while (i < grp.len)
+                {
+                    dup = false;
+                    j = 0;
+                    while (j < i)
+                    {
+                        if (cstr_eq(((BLeak*)grp.items[j]).reg, ((BLeak*)grp.items[i]).reg)) { dup = true; };
+                        j++;
+                    };
+                    if (!dup) { nalloc++; };
+                    i++;
+                };
+                nb.clear();
+                nb.put_int(nalloc);
+                if (nalloc == 1)
+                {
+                    lk = (BLeak*)grp.items[0];
+                    o = lf_origin(lk.reg);
+                    nb.put_str(g" allocation never freed: heap:\0");
+                    nb.put_str(bc_last_seg(lf_seg(o, 1)));
+                    nb.put_str(g" (\0");
+                    nb.put_str(this.where(lf_atoi(lf_seg(o, 2))));
+                    nb.put_str(g")\0");
+                }
+                else { nb.put_str(g" allocations never freed\0"); };
+                row.put(2);
+                row.put_int(nalloc);
+                out = pv_new();
+                pv_push(out, (void*)ts_dup(row.mem));
+                j = 0;
+                while (j < det.len) { pv_push(out, det.items[j]); j++; };
+                k = ((BLeak*)grp.items[0]).aline;
+                this.report(g"heap_leak\0", ts_dup(nb.mem), k, out);
+                nb.__exit();
+                row.__exit();
+                -> true;
+            };
+
+            // the messages of one leak, used when the source text is not available
+            leak_plain(BLeak* lk) -> void
+            {
+                PtrVec* d = pv_new();
+                byte* o = lf_origin(lk.reg);
+                this.sb.clear();
+                this.sb.put_str(g"allocated at \0");
+                this.sb.put_str(this.where(lf_atoi(lf_seg(o, 2))));
+                pv_push(d, (void*)this.take());
+                this.sb.clear();
+                this.sb.put_str(f"never freed or handed off on the path ending at {this.where(lk.xline)}\0");
+                pv_push(d, (void*)this.take());
+                this.sb.clear();
+                this.sb.put_str(f"heap allocation '{this.rdesc(lk.reg)}' has no reachable ffree on all paths\0");
+                this.report(g"heap_leak\0", this.take(), lk.aline, d);
+                ->;
+            };
+
+            // one violation line for a conflict, used when the source text is not available
+            conf_plain(BConf* c) -> void
+            {
+                PtrVec* d = pv_new();
+                byte* site = this.rdesc(c.reg);
+                byte* msg;
+                this.sb.clear();
+                this.sb.put_str(f"pointer '{c.p}' is \0");
+                if (c.is_write) { this.sb.put_str(g"written\0"); } else { this.sb.put_str(g"read\0"); };
+                this.sb.put_str(f" through while pointer '{c.y}' to the same allocation '{site}' is still live (many readers or one writer)\0");
+                msg = this.take();
+                this.sb.clear();
+                this.sb.put_str(f"'{c.p}' accessed at {this.where(c.line)}\0");
+                pv_push(d, (void*)this.take());
+                this.sb.clear();
+                this.sb.put_str(f"'{c.y}' is used again after this point\0");
+                pv_push(d, (void*)this.take());
+                this.report(g"mutable_alias\0", msg, c.line, d);
+                ->;
+            };
+
+            // the conflicts of the function, one diagram for each allocation
+            flush_conf() -> void
+            {
+                PtrVec* cf = this.al.conf;
+                OMap* groups = om_new();
+                OMap* seenc = om_new();
+                PtrVec* grp;
+                BConf* c;
+                BCall* k;
+                BLeak* lk;
+                Buf kb;
+                byte* key;
+                int i, j;
+                if (cf.len == 0 & this.al.calls.len == 0 & this.al.leaks.len == 0) { ->; };
+                kb.__init();
+                while (i < cf.len)
+                {
+                    c = (BConf*)cf.items[i];
+                    i++;
+                    kb.clear();
+                    kb.put_str(this.rdesc(c.reg));
+                    kb.put(124);
+                    kb.put_str(c.p);
+                    kb.put(124);
+                    kb.put_str(c.y);
+                    kb.put(124);
+                    kb.put_int(c.pos.seq);
+                    kb.put(124);
+                    if (c.is_write) { kb.put(49); } else { kb.put(48); };
+                    key = ts_dup(kb.mem);
+                    if (om_has(seenc, key)) { continue; };
+                    om_put(seenc, key, (void*)1);
+                    kb.clear();
+                    kb.put_str(this.rdesc(c.reg));
+                    key = ts_dup(kb.mem);
+                    grp = (PtrVec*)om_get(groups, key);
+                    if (grp == (PtrVec*)0)
+                    {
+                        grp = pv_new();
+                        om_put(groups, key, (void*)grp);
+                    };
+                    pv_push(grp, (void*)c);
+                };
+                i = 0;
+                while (i < groups.ks.len)
+                {
+                    grp = (PtrVec*)groups.vs.items[i];
+                    i++;
+                    if (!this.diagram(grp))
+                    {
+                        j = 0;
+                        while (j < grp.len) { this.conf_plain((BConf*)grp.items[j]); j++; };
+                    };
+                };
+                // calls whose arguments share an allocation
+                groups = om_new();
+                seenc = om_new();
+                i = 0;
+                while (i < this.al.calls.len)
+                {
+                    k = (BCall*)this.al.calls.items[i];
+                    i++;
+                    kb.clear();
+                    kb.put_str(this.rdesc(k.reg));
+                    kb.put(124);
+                    kb.put_int(k.line);
+                    kb.put(124);
+                    kb.put_str(k.a);
+                    kb.put(124);
+                    kb.put_str(k.b);
+                    key = ts_dup(kb.mem);
+                    if (om_has(seenc, key)) { continue; };
+                    om_put(seenc, key, (void*)1);
+                    kb.clear();
+                    kb.put_str(this.rdesc(k.reg));
+                    key = ts_dup(kb.mem);
+                    grp = (PtrVec*)om_get(groups, key);
+                    if (grp == (PtrVec*)0)
+                    {
+                        grp = pv_new();
+                        om_put(groups, key, (void*)grp);
+                    };
+                    pv_push(grp, (void*)k);
+                };
+                i = 0;
+                while (i < groups.ks.len)
+                {
+                    grp = (PtrVec*)groups.vs.items[i];
+                    i++;
+                    if (!this.call_diagram(grp))
+                    {
+                        j = 0;
+                        while (j < grp.len) { this.call_plain((BCall*)grp.items[j]); j++; };
+                    };
+                };
+                // allocations still owned when a path ends: one diagram for the function
+                seenc = om_new();
+                grp = pv_new();
+                i = 0;
+                while (i < this.al.leaks.len)
+                {
+                    lk = (BLeak*)this.al.leaks.items[i];
+                    i++;
+                    kb.clear();
+                    kb.put_str(lk.reg);
+                    kb.put(124);
+                    kb.put_int(lk.xline);
+                    key = ts_dup(kb.mem);
+                    if (om_has(seenc, key)) { continue; };
+                    om_put(seenc, key, (void*)1);
+                    pv_push(grp, (void*)lk);
+                };
+                if (grp.len > 0)
+                {
+                    if (!this.leak_diagram(grp))
+                    {
+                        j = 0;
+                        while (j < grp.len) { this.leak_plain((BLeak*)grp.items[j]); j++; };
+                    };
+                };
+                kb.__exit();
+                ->;
+            };
+
             alias_check(Node* e, PtrVec* dr, LState* st, bool is_write) -> void
             {
                 Node* rn;
@@ -8435,6 +9918,7 @@ namespace IDEKA
                 if (!lf_rs_eq(dr, lf_env_get(st.env, p))) { ->; };
                 pos = (LPos*)om_get(this.al.ix, lf_addr_key((void*)rn));
                 if (pos == (LPos*)0) { ->; };
+                if (is_write) { this.log_write(p, pos); };
                 -> this.alias_vs_live(p, pos, dr, is_write, st, (OMap*)0);
             };
 
@@ -8442,10 +9926,9 @@ namespace IDEKA
             {
                 OMap* anc = this.ancestors(p);
                 int i;
-                byte* y, site;
-                PtrVec* yregs, both, d;
+                byte* y;
+                PtrVec* yregs, both;
                 int n = st.env.ks.len;
-                byte* msg;
                 while (i < n)
                 {
                     y = (byte*)st.env.ks.items[i];
@@ -8463,26 +9946,7 @@ namespace IDEKA
                     if (om_has(anc, y)) { continue; };
                     if (!this.live_after(y, pos)) { continue; };
                     if (!(is_write | om_has(this.al.writers, y) | om_has(this.al.writers, p))) { continue; };
-                    site = this.pick_site(both);
-                    this.sb.clear();
-                    this.sb.put_str(f"pointer '{p}' is \0");
-                    if (is_write) { this.sb.put_str(g"written\0"); } else { this.sb.put_str(g"read\0"); };
-                    this.sb.put_str(f" through while pointer '{y}' to the same allocation '{site}' is still live (many readers or one writer)\0");
-                    d = pv_new();
-                    this.sb.clear();
-                    this.sb.put_str(f"pointer '{p}' is \0");
-                    if (is_write) { this.sb.put_str(g"written\0"); } else { this.sb.put_str(g"read\0"); };
-                    this.sb.put_str(f" through while pointer '{y}' to the same allocation '{site}' is still live (many readers or one writer)\0");
-                    {
-                        msg = this.take();
-                        this.sb.clear();
-                        this.sb.put_str(f"'{p}' accessed at {this.where(this.cur_line)}\0");
-                        pv_push(d, (void*)this.take());
-                        this.sb.clear();
-                        this.sb.put_str(f"'{y}' is used again after this point\0");
-                        pv_push(d, (void*)this.take());
-                        this.report(g"mutable_alias\0", msg, this.cur_line, d);
-                    };
+                    this.add_conf(p, y, both, is_write, pos);
                 };
                 ->;
             };
@@ -8495,9 +9959,8 @@ namespace IDEKA
                 OMap* names = om_new();
                 int i, j;
                 Node* r, a;
-                PtrVec* both, d;
+                PtrVec* both;
                 bool wi, wj;
-                byte* site;
                 LPos* pos;
                 while (i < n)
                 {
@@ -8507,7 +9970,6 @@ namespace IDEKA
                     i++;
                 };
                 i = 0;
-                byte* msg2;
                 while (i < n)
                 {
                     j = i + 1;
@@ -8527,18 +9989,7 @@ namespace IDEKA
                                 };
                                 if (wi | wj)
                                 {
-                                    site = this.pick_site(both);
-                                    this.sb.clear();
-                                    this.sb.put_str(g"arguments '\0");
-                                    this.sb.put_str(((Node*)roots.items[i]).text);
-                                    this.sb.put_str(g"' and '\0");
-                                    this.sb.put_str(((Node*)roots.items[j]).text);
-                                    this.sb.put_str(f"' alias the same allocation '{site}' and the callee may write through one of them (many readers or one writer)\0");
-                                    {
-                                        msg2 = this.take();
-                                        d = this.det1(g"call at \0", this.where(this.cur_line));
-                                        this.report(g"mutable_alias\0", msg2, this.cur_line, d);
-                                    };
+                                    this.add_call(call, (Node*)roots.items[i], (Node*)roots.items[j], wi, wj, wr !== (OMap*)0, both);
                                 };
                             };
                         };
@@ -8561,7 +10012,11 @@ namespace IDEKA
                     if (pos == (LPos*)0) { continue; };
                     wi = true;
                     if (wr !== (OMap*)0) { wi = om_has(wr, lf_itoa(i - 1)); };
+                    this.how = (byte*)0;
+                    if (call.text !== (byte*)0) { this.how = ts_dup(f"passed to {call.text}\0"); };
+                    if (wi) { this.log_write(r.text, pos); };
                     this.alias_vs_live(r.text, pos, (PtrVec*)arg_regs.items[i - 1], wi, st, names);
+                    this.how = (byte*)0;
                 };
                 ->;
             };
