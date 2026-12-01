@@ -108,6 +108,19 @@ namespace IDEKA
         };
 
         // Text after the last "__" found scanning left to right, as str.split('__')[-1]
+        // the struct name without its namespace qualifier
+        def bc_short_type(byte* s) -> byte*
+        {
+            int i = 0;
+            int start = 0;
+            while (s[i] !== 0)
+            {
+                if (s[i] == ':') { start = i + 1; };
+                i++;
+            };
+            return s + start;
+        };
+
         def bc_last_seg(byte* s) -> byte*
         {
             int i = 0;
@@ -1025,7 +1038,7 @@ namespace IDEKA
                                                             case (true) { continue; }
                                                             default
                                                             {
-                                                                switch (info.mut !| ex.mut)
+                                                                switch (!(info.mut | ex.mut))
                                                                 {
                                                                     case (true) { continue; }
                                                                     default
@@ -1372,6 +1385,7 @@ namespace IDEKA
             NameMap* spawn_count;       // name to int*
             NameMap* async_names;       // function keys declared async
             NameMap* async_tags;        // tag name to ASYNC_TAG_DEF
+            NameMap* owners;            // short struct name to the names of its tied pointer members
             NameMap* method_obj;        // method key to the name of its object (byte*)
             NameMap* lifted;            // async method key to its lifted FUNCTION_DEF (explicit this)
             PtrVec* async_uses;         // AUse* clauses
@@ -1387,6 +1401,7 @@ namespace IDEKA
                 this.spawn_count = nm_new();
                 this.async_names = nm_new();
                 this.async_tags = nm_new();
+                this.owners = nm_new();
                 this.method_obj = nm_new();
                 this.lifted = nm_new();
                 this.async_uses = bc_pv_new();
@@ -1406,6 +1421,7 @@ namespace IDEKA
                 nm_free(this.spawn_count);
                 nm_free(this.async_names);
                 nm_free(this.async_tags);
+                nm_free(this.owners);
                 nm_free(this.method_obj);
                 nm_free(this.lifted);
                 -> this.kb.__exit();
@@ -1480,12 +1496,60 @@ namespace IDEKA
                 -> nm_put(this.funcs, name, (void*)f);
             };
 
+            // every struct that declares a pointer member tied (~): the struct owns what that member holds
+            scan_structs(Node* n) -> void
+            {
+                int i, c, s;
+                Node* m;
+                Buf lst;
+                bool any;
+                if (n == (Node*)0) { ->; };
+                if (n.kind == NodeKind.STRUCT_DEF)
+                {
+                    lst.__init();
+                    c = bc_count(n, 0);
+                    while (i < c)
+                    {
+                        m = node_child(n, 0, i);
+                        i++;
+                        if (m.kind == NodeKind.STRUCT_MEMBER & m.ts !== (TypeSpec*)0)
+                        {
+                            if ((m.ts.flags `& TS_TIED) !== 0 & bc_is_pointer_type(m.ts))
+                            {
+                                if (any) { lst.put_str(g", \0"); };
+                                lst.put_str(m.text);
+                                any = true;
+                            };
+                        };
+                    };
+                    if (any) { nm_put(this.owners, bc_short_type(n.text), (void*)ts_dup(lst.mem)); };
+                    lst.__exit();
+                };
+                this.scan_structs(n.a);
+                this.scan_structs(n.b);
+                this.scan_structs(n.c);
+                this.scan_structs(n.d);
+                while (s < 6)
+                {
+                    c = bc_count(n, s);
+                    i = 0;
+                    while (i < c)
+                    {
+                        this.scan_structs(node_child(n, s, i));
+                        i++;
+                    };
+                    s++;
+                };
+                ->;
+            };
+
             collect(Node* program) -> void
             {
                 int c = bc_count(program, 0);
                 int i;
                 byte* mangled, short_name, base;
                 NameMap* short_count = nm_new();
+                this.scan_structs(program);
                 int* cnt;
                 PtrVec* lst;
                 while (i < c)
@@ -4485,7 +4549,7 @@ namespace IDEKA
         {
             int bits = a.bits `| b.bits;
             if ((bits `& LA_F) !== 0) { return true; };
-            if ((bits `& LA_W) !== 0) { return (a.atomic !& b.atomic); };
+            if ((bits `& LA_W) !== 0) { return !(a.atomic & b.atomic); };
             return false;
         };
 
@@ -5604,6 +5668,7 @@ namespace IDEKA
             byte* fn;
             OMap* locals;           // var name to LocInfo*
             OMap* heapvars;         // names of heap T x locals
+            OMap* ownvars;          // stack struct locals that own tied members: name -> region
             PtrVec* loops;          // LLoop*
             PtrVec* defers;         // PtrVec* of DEFER nodes
             PtrVec* returns;        // LRet*
@@ -5660,6 +5725,7 @@ namespace IDEKA
                 this.fn = (byte*)0;
                 this.locals = om_new();
                 this.heapvars = om_new();
+                this.ownvars = om_new();
                 this.loops = bc_pv_new();
                 this.defers = bc_pv_new();
                 this.returns = bc_pv_new();
@@ -6894,7 +6960,7 @@ namespace IDEKA
                 LHeld* lh;
                 // saved walk context
                 byte* s_fn;
-                OMap* s_locals, s_fp, s_ivars, s_heapvars;
+                OMap* s_locals, s_fp, s_ivars, s_heapvars, s_ownvars;
                 PtrVec* s_loops, s_defers, s_returns;
                 int s_line;
                 LAl* s_al;
@@ -6920,6 +6986,7 @@ namespace IDEKA
                 s_fn = this.fn;
                 s_locals = this.locals;
                 s_heapvars = this.heapvars;
+                s_ownvars = this.ownvars;
                 s_loops = this.loops;
                 s_defers = this.defers;
                 s_returns = this.returns;
@@ -6942,6 +7009,7 @@ namespace IDEKA
                 this.fn = name;
                 this.locals = om_new();
                 this.heapvars = om_new();
+                this.ownvars = om_new();
                 this.loops = bc_pv_new();
                 this.defers = bc_pv_new();
                 pv_push(this.defers, (void*)bc_pv_new());
@@ -7119,6 +7187,7 @@ namespace IDEKA
                 this.fn = s_fn;
                 this.locals = s_locals;
                 this.heapvars = s_heapvars;
+                this.ownvars = s_ownvars;
                 this.loops = s_loops;
                 this.defers = s_defers;
                 this.returns = s_returns;
@@ -7402,6 +7471,22 @@ namespace IDEKA
                     };
                 };
                 if (!is_heap) { om_del(this.heapvars, node.text); };
+                om_del(this.ownvars, node.text);
+                // a stack struct whose type owns tied members must be released with (void)x
+                if (ts !== (TypeSpec*)0 & !is_arr & !is_heap & (node.flags `& NF_GLOBAL) == 0 & !bc_is_pointer_type(ts))
+                {
+                    if (ts.custom_typename !== (byte*)0)
+                    {
+                        if (nm_get(this.cg.owners, bc_short_type(ts.custom_typename)) !== (void*)0)
+                        {
+                            hsite = lf_heap(this.fn, this.cur_line, node.text);
+                            om_put(st.status, hsite, (void*)bcx_new(LF_O));
+                            om_del(st.esc, hsite);
+                            om_del(st.free_at, hsite);
+                            om_put(this.ownvars, node.text, (void*)hsite);
+                        };
+                    };
+                };
                 if (iv !== (Node*)0) { this.add_deriv(node.text, iv); };
                 if (iv !== (Node*)0)
                 {
@@ -8348,6 +8433,12 @@ namespace IDEKA
                         };
                         if (e.a.kind == NodeKind.IDENTIFIER & e.ts.base_type == DataType.VOID & !bc_is_pointer_type(e.ts))
                         {
+                            if (om_has(this.ownvars, e.a.text))
+                            {
+                                // (void)s releases every tied member the stack struct owns
+                                this.do_free(lf_rs_one((byte*)om_get(this.ownvars, e.a.text)), st, true);
+                                -> lf_rs_new();
+                            };
                             if (om_has(this.heapvars, e.a.text) | om_has(this.al.ptr_vars, e.a.text))
                             {
                                 // (void)p on a heap variable or a pointer variable releases what it points to
@@ -10262,7 +10353,7 @@ namespace IDEKA
                     if (both.len == 0) { continue; };
                     if (om_has(anc, y)) { continue; };
                     if (!this.live_after(y, pos)) { continue; };
-                    if ((is_write | om_has(this.al.writers, y)) !| om_has(this.al.writers, p)) { continue; };
+                    if (!(is_write | om_has(this.al.writers, y) | om_has(this.al.writers, p))) { continue; };
                     this.add_conf(p, y, both, is_write, pos);
                 };
                 ->;
@@ -10385,6 +10476,7 @@ namespace IDEKA
                 };
                 if (cstr_eq(base, g"ffree\0") & n == 1)
                 {
+                    this.check_owned_free(node_child(e, 0, 0));
                     v = this.eval(node_child(e, 0, 0), st);
                     this.do_free(v, st, true);
                     -> lf_rs_new();
@@ -10409,6 +10501,26 @@ namespace IDEKA
                 summ = this.summary(resolved);
                 this.check_call_alias(e, arg_regs, summ.wr, st);
                 -> this.call_resolved(e, resolved, summ, arg_regs, st);
+            };
+
+            // ffree on a pointer cast to raw bytes frees the block of a struct and leaves what its tied
+            // members own behind; ffree on the typed pointer releases those members too
+            check_owned_free(Node* a0) -> void
+            {
+                Node* r;
+                byte* tn;
+                byte* mem;
+                if (a0.kind !== NodeKind.CAST_EXPRESSION) { ->; };
+                r = this.arg_ident(a0);
+                if (r == (Node*)0) { ->; };
+                tn = (byte*)om_get(this.al.vtypes, r.text);
+                if (tn == (byte*)0) { ->; };
+                mem = (byte*)nm_get(this.cg.owners, bc_short_type(tn));
+                if (mem == (byte*)0) { ->; };
+                this.sb.clear();
+                this.sb.put_str(f"'{r.text}' is freed as raw bytes, but struct '{bc_short_type(tn)}' owns the tied member(s) {mem}: they are never released, use ffree({r.text})\0");
+                this.report(g"owned_member_leak\0", this.take(), this.cur_line, (PtrVec*)0);
+                ->;
             };
 
             // the key of the async method a call names, when its receiver is a variable of known type
@@ -10799,8 +10911,8 @@ namespace IDEKA
             while (vi < bc.violations.len)
             {
                 vv = (BVio*)bc.violations.items[vi];
-                if ((cstr_eq(vv.kind, g"scope_escape\0") | cstr_eq(vv.kind, g"use_after_scope\0")
-                      | cstr_eq(vv.kind, g"use_after_free\0") | cstr_eq(vv.kind, g"heap_leak\0")) !| cstr_eq(vv.kind, g"mutable_alias\0"))
+                if (!(cstr_eq(vv.kind, g"scope_escape\0") | cstr_eq(vv.kind, g"use_after_scope\0")
+                      | cstr_eq(vv.kind, g"use_after_free\0") | cstr_eq(vv.kind, g"heap_leak\0") | cstr_eq(vv.kind, g"mutable_alias\0")))
                 {
                     pv_push(all, (void*)vv);
                 };

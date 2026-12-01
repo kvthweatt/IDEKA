@@ -14935,6 +14935,10 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                     {
                         if ((si.specs[i].flags `& TS_TIED) !== 0) { -> true; };
                     };
+                    if (si.ftys[i].kind == LK.ISTRUCT & si.ftys[i].name !== si.ty.name)
+                    {
+                        if (this.si_owns(this.sinfo_of(si.ftys[i]))) { -> true; };
+                    };
                     i++;
                 };
                 -> false;
@@ -14953,7 +14957,12 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
             // __release__<struct>(T* p): frees every tied pointer member (a member that points to a
             // struct which owns something is released through that struct's own function), then
             // the block itself with the plain ffree
-            release_fn(SInfo* si) -> IRFunc*
+            release_fn(SInfo* si) -> IRFunc* -> this.release_gen(si, true);
+
+            // the same without freeing the block: for a struct that lives on the stack or inside another one
+            members_fn(SInfo* si) -> IRFunc* -> this.release_gen(si, false);
+
+            release_gen(SInfo* si, bool blk) -> IRFunc*
             {
                 IRFunc* f;
                 IRFunc* sf;
@@ -14973,7 +14982,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                 SInfo* sub;
                 int i;
                 this.sc.clear();
-                this.sc.put_str(f"__release__{si.name}\0");
+                if (blk) { this.sc.put_str(f"__release__{si.name}\0"); } else { this.sc.put_str(f"__ownedfree__{si.name}\0"); };
                 f = this.mod.find_function(this.mod.own(this.sc.mem));
                 if (f !== (IRFunc*)0) { -> f; };
                 pt = this.mod.t_ptr(si.ty);
@@ -14981,7 +14990,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                 this.keep((void*)ps);
                 ps[0] = pt;
                 this.sc.clear();
-                this.sc.put_str(f"__release__{si.name}\0");
+                if (blk) { this.sc.put_str(f"__release__{si.name}\0"); } else { this.sc.put_str(f"__ownedfree__{si.name}\0"); };
                 f = this.mod.add_function(this.mod.t_func(this.t_void, ps, 1, false), this.sc.mem);
                 sf = this.fn;
                 sb = this.mod.cur_block();
@@ -15000,6 +15009,16 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                 this.mod.position(f, body);
                 while (i < si.n)
                 {
+                    // a struct held by value that owns something is released in place
+                    if (si.ftys[i].kind == LK.ISTRUCT)
+                    {
+                        sub = this.sinfo_of(si.ftys[i]);
+                        if (this.si_owns(sub))
+                        {
+                            this.mod.ia[0] = this.mod.gep_field(p, i, true, g"own_in\0");
+                            this.mod.call(this.members_fn(sub).self, this.mod.ia, 1, (byte*)0);
+                        };
+                    };
                     if (si.specs[i] !== (TypeSpec*)0 & si.ftys[i].kind == LK.PTR)
                     {
                         if ((si.specs[i].flags `& TS_TIED) !== 0)
@@ -15024,7 +15043,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                     };
                     i++;
                 };
-                this.emit_ffree(p, g"self\0");
+                if (blk) { this.emit_ffree(p, g"self\0"); };
                 this.mod.br(done);
                 this.mod.position(f, done);
                 this.mod.ret_void();
@@ -20716,6 +20735,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                 IRGlobal* gl;
                 LVar* lv;
                 IRType* pt;
+                SInfo* sinf;
                 IRValue* ev;
                 int i;
                 switch (e.kind == NodeKind.IDENTIFIER)
@@ -20778,6 +20798,38 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                     {
                         case (true) {
                         this.unsup(n, g"void cast of type\0");
+                        -> (IRValue*)0;
+                    }
+                        default {};
+                    };
+                    // A struct held by value: release what its tied members own, then zero all of it
+                    switch (pt.kind == LK.ISTRUCT)
+                    {
+                        case (true) {
+                        sinf = this.sinfo_of(pt);
+                        switch (this.si_owns(sinf))
+                        {
+                            case (true) {
+                            this.mod.ia[0] = lv.ptr;
+                            this.mod.call(this.members_fn(sinf).self, this.mod.ia, 1, (byte*)0);
+                        }
+                            default {};
+                        };
+                        // all of the struct is cleared with memset, its whole width including padding
+                        this.memset_object(lv.ptr, pt);
+                        i = this.scopes.len - 1;
+                        while (i >= 0)
+                        {
+                            switch (nm_get((NameMap*)this.scopes.items[i], e.text) !== (void*)0)
+                            {
+                                case (true) {
+                                nm_del((NameMap*)this.scopes.items[i], e.text);
+                                break;
+                            }
+                                default {};
+                            };
+                            i--;
+                        };
                         -> (IRValue*)0;
                     }
                         default {};

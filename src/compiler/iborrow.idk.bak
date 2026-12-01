@@ -108,6 +108,19 @@ namespace IDEKA
         };
 
         // Text after the last "__" found scanning left to right, as str.split('__')[-1]
+        // the struct name without its namespace qualifier
+        def bc_short_type(byte* s) -> byte*
+        {
+            int i = 0;
+            int start = 0;
+            while (s[i] !== 0)
+            {
+                if (s[i] == ':') { start = i + 1; };
+                i++;
+            };
+            return s + start;
+        };
+
         def bc_last_seg(byte* s) -> byte*
         {
             int i = 0;
@@ -1372,6 +1385,7 @@ namespace IDEKA
             NameMap* spawn_count;       // name to int*
             NameMap* async_names;       // function keys declared async
             NameMap* async_tags;        // tag name to ASYNC_TAG_DEF
+            NameMap* owners;            // short struct name to the names of its tied pointer members
             NameMap* method_obj;        // method key to the name of its object (byte*)
             NameMap* lifted;            // async method key to its lifted FUNCTION_DEF (explicit this)
             PtrVec* async_uses;         // AUse* clauses
@@ -1387,6 +1401,7 @@ namespace IDEKA
                 this.spawn_count = nm_new();
                 this.async_names = nm_new();
                 this.async_tags = nm_new();
+                this.owners = nm_new();
                 this.method_obj = nm_new();
                 this.lifted = nm_new();
                 this.async_uses = bc_pv_new();
@@ -1406,6 +1421,7 @@ namespace IDEKA
                 nm_free(this.spawn_count);
                 nm_free(this.async_names);
                 nm_free(this.async_tags);
+                nm_free(this.owners);
                 nm_free(this.method_obj);
                 nm_free(this.lifted);
                 -> this.kb.__exit();
@@ -1480,12 +1496,60 @@ namespace IDEKA
                 -> nm_put(this.funcs, name, (void*)f);
             };
 
+            // every struct that declares a pointer member tied (~): the struct owns what that member holds
+            scan_structs(Node* n) -> void
+            {
+                int i, c, s;
+                Node* m;
+                Buf lst;
+                bool any;
+                if (n == (Node*)0) { ->; };
+                if (n.kind == NodeKind.STRUCT_DEF)
+                {
+                    lst.__init();
+                    c = bc_count(n, 0);
+                    while (i < c)
+                    {
+                        m = node_child(n, 0, i);
+                        i++;
+                        if (m.kind == NodeKind.STRUCT_MEMBER & m.ts !== (TypeSpec*)0)
+                        {
+                            if ((m.ts.flags `& TS_TIED) !== 0 & bc_is_pointer_type(m.ts))
+                            {
+                                if (any) { lst.put_str(g", \0"); };
+                                lst.put_str(m.text);
+                                any = true;
+                            };
+                        };
+                    };
+                    if (any) { nm_put(this.owners, bc_short_type(n.text), (void*)ts_dup(lst.mem)); };
+                    lst.__exit();
+                };
+                this.scan_structs(n.a);
+                this.scan_structs(n.b);
+                this.scan_structs(n.c);
+                this.scan_structs(n.d);
+                while (s < 6)
+                {
+                    c = bc_count(n, s);
+                    i = 0;
+                    while (i < c)
+                    {
+                        this.scan_structs(node_child(n, s, i));
+                        i++;
+                    };
+                    s++;
+                };
+                ->;
+            };
+
             collect(Node* program) -> void
             {
                 int c = bc_count(program, 0);
                 int i;
                 byte* mangled, short_name, base;
                 NameMap* short_count = nm_new();
+                this.scan_structs(program);
                 int* cnt;
                 PtrVec* lst;
                 while (i < c)
@@ -10385,6 +10449,7 @@ namespace IDEKA
                 };
                 if (cstr_eq(base, g"ffree\0") & n == 1)
                 {
+                    this.check_owned_free(node_child(e, 0, 0));
                     v = this.eval(node_child(e, 0, 0), st);
                     this.do_free(v, st, true);
                     -> lf_rs_new();
@@ -10409,6 +10474,26 @@ namespace IDEKA
                 summ = this.summary(resolved);
                 this.check_call_alias(e, arg_regs, summ.wr, st);
                 -> this.call_resolved(e, resolved, summ, arg_regs, st);
+            };
+
+            // ffree on a pointer cast to raw bytes frees the block of a struct and leaves what its tied
+            // members own behind; ffree on the typed pointer releases those members too
+            check_owned_free(Node* a0) -> void
+            {
+                Node* r;
+                byte* tn;
+                byte* mem;
+                if (a0.kind !== NodeKind.CAST_EXPRESSION) { ->; };
+                r = this.arg_ident(a0);
+                if (r == (Node*)0) { ->; };
+                tn = (byte*)om_get(this.al.vtypes, r.text);
+                if (tn == (byte*)0) { ->; };
+                mem = (byte*)nm_get(this.cg.owners, bc_short_type(tn));
+                if (mem == (byte*)0) { ->; };
+                this.sb.clear();
+                this.sb.put_str(f"'{r.text}' is freed as raw bytes, but struct '{bc_short_type(tn)}' owns the tied member(s) {mem}: they are never released, use ffree({r.text})\0");
+                this.report(g"owned_member_leak\0", this.take(), this.cur_line, (PtrVec*)0);
+                ->;
             };
 
             // the key of the async method a call names, when its receiver is a variable of known type
