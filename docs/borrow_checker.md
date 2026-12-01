@@ -56,6 +56,49 @@ program being checked and cannot produce a violation. Reachable code is checked
 flow-sensitively: the state of every pointer is followed through branches, loops
 and calls, and joined where paths meet.
 
+### The more you say, the more it proves
+
+The checker works without ties. It needs nothing from your source, and a plain
+program with `fmalloc` and `ffree` is analyzed as it stands. But it is built to use
+every fact the program gives it, and the more information you give, the sharper
+its answers are.
+
+Information reaches the checker before it walks a single function:
+
+1. **The parser** records the tie. A `~` on a declaration, a parameter, a member,
+   a return type or an argument becomes part of the type the node carries. A tied
+   `this` on a method (`-> ~T`) marks every call to that method as one that
+   consumes its receiver.
+2. **The type system** runs over a typed copy of the program, before the checker
+   starts. The checker reads what the type pass knows: which variables are tied,
+   which struct members are tied, which methods consume their receiver, and which
+   function a method call actually targets.
+3. **The call graph** collects those facts into tables the walk uses. For every
+   struct that declares a tied pointer member it records that the struct *owns*
+   what the member holds.
+
+So when the walk reaches `defer ffree((byte*)~buf)`, the checker already knows
+`buf` is a single owner, that the call consumes it, and that the allocation is
+released on every path. It does not have to infer ownership from the shape of the
+code, and it cannot be fooled by a shape it has not seen.
+
+What each kind of information buys you:
+
+| You write | The checker gains |
+|-----------|-------------------|
+| Nothing | Alias, leak, free and scope analysis from the code as written |
+| `~` on a pointer | A single owner: no alias conflicts, moves tracked, use-after-move and use-after-theft proven |
+| `~` on a struct member | The struct owns what the member holds, so a leak or overwrite of that member is found |
+| `(void)s` on an owning struct | An explicit release of every owned member |
+| `-> ~T` on a method's `this` | Calls that consume their receiver are tracked as moves |
+| `defer ffree(...)` | A release on every path out of the scope |
+| An async tag | Declared relations between tasks instead of a derived sequential order |
+| Effects (`Alloc.Heap` and the rest of the allocator behavior) | Allocator and async behavior the checker can reason about |
+
+None of these is required, and an unannotated program is never rejected for
+lacking them. They make the checker more precise, and they remove the cases where
+it would otherwise have to stay silent because it could not prove something.
+
 ---
 
 ## 2. Running It
@@ -73,16 +116,16 @@ The checker visits every function reachable from it.
 Async code is validated by the borrow checker, so a program that uses `async`
 should be built with `--borrowcheck`. See section 10.
 
-A build that fails the check prints:
+A build that fails the check ends with:
 
 ```
-[IBC] Borrow check failed -- compilation aborted.
+[ERROR] [IBC] Borrow check failed -- compilation aborted.
 ```
 
 A clean build prints one line:
 
 ```
-[IBC] OK -- 1 file(s), 412 function(s) checked, no violations found.
+[IBC] OK -- 1 file(s), 13 function(s) checked, no violations found.
 ```
 
 ---
@@ -206,19 +249,35 @@ The aliasing rule is the same one that governs all safe shared memory: any numbe
 of readers, or exactly one writer, at a time.
 
 ```IDEKA
-def bad(int* a, int* b) -> void;
-
-def run() -> void
+def main() -> int
 {
     int* p = (int*)fmalloc(16);
-    defer ffree(p);
-    bad(p, p);           // mutable_alias: both arguments reach one allocation
+    int* q = p;
+    q[0] = 2;
+    p[1] = 3;            // p writes while q is still live
+    writer(q);           // q used again
+    ffree(p);
+    return 0;
 };
 ```
 
 ```
-[IBC error] mutable_alias
-  file.idk:7  arguments 'p' and 'p' alias the same allocation 'heap:run:5@19' and the callee may write through one of them (many readers or one writer)
+[IBC error] mutable_alias   main   a.idk:11
+ 1 conflict, 1 allocation: allocation 'heap:main:8'
+
+ line  p q
+    6       def main() -> int
+            … 1 line
+    8  ┬---     int* p = (int*)fmalloc(16);   // p born
+    9  │ ┬-     int* q = p;                   // q born, aliases p
+   10  │ ✗      q[0] = 2;                     // q written, path ends
+   11  ✗ │      p[1] = 3;                     // p written
+   12    ◄      writer(q);                    // q used again (last use), after write at 11
+
+ ✗ write through   ┬ alias born   │ alias live   ◄ later use reachable from a write
+
+[IBC] 1 violation(s) -- 1 file(s), 13 function(s) checked -- 1 total conflicts
+  mutable_alias: 1
 ```
 
 A conflict is reported when a pointer writes (or reads, with another writing)
@@ -227,8 +286,10 @@ again afterwards. The "used again afterwards" condition is what makes the rule
 precise. Two pointers to the same allocation are fine so long as one of them is
 finished before the other is used.
 
-Several conflicts on one allocation are shown as one diagram, so the whole story
-of that allocation reads in one place.
+Conflicts are never printed as a bare line of text when the source is readable.
+They are drawn as a diagram of the allocation, one diagram per allocation, so
+the whole story of that allocation reads in one place. Section 11 explains how
+to read it.
 
 Tied pointers (section 6) are exempt: a tied pointer is a single owner by
 definition, so it cannot be one side of an aliasing conflict.
@@ -257,23 +318,64 @@ def ok() -> void
 
 If a path exists on which none of these happen, the allocation is a `heap_leak`:
 
-```
-[IBC error] heap_leak
-  file.idk:12  heap allocation 'heap:run:12@21' has no reachable ffree on all paths
-  allocated at file.idk:12
-  never freed or handed off on the path ending at file.idk:20
+Leaks are drawn as a diagram with one lane per allocation. This function frees
+`a` and `b` on some paths and not on others:
+
+```IDEKA
+def f(int c) -> int
+{
+    byte* a = (byte*)fmalloc(32);
+    byte* b = (byte*)fmalloc(16);
+    a[0] = 1;
+    if (c == 1) { ffree(a); ffree(b); return 1; };
+    if (c == 2) { ffree(b); return 2; };
+    ffree(a);
+    return 0;
+};
 ```
 
-A second free is a `double_free`. The report names the first free:
+```
+[IBC error] heap_leak   f   leak2.idk:4
+ 2 allocations never freed
+
+ line  a b
+    2       def f(int c) -> int
+            … 1 line
+    4  ┬---     byte* a = (byte*)fmalloc(32);          // a allocated
+    5  │ ┬-     byte* b = (byte*)fmalloc(16);          // b allocated
+    6  │ │      a[0] = 1;                              // a used
+       │ │  … 1 line
+    8  ✗ │      if (c == 2) { ffree(b); return 2; };   // path ends: a never freed or handed off
+         │  … 1 line
+   10    ✗      return 0;                              // path ends: b never freed or handed off
+
+ ✗ path ends with the allocation still owned   ┬ allocated   │ still owned
+```
+
+Each lane runs from the allocation to the line where a path out of the function
+leaves it still owned.
+
+A second free is a `double_free`, and a use after the first free is a
+`use_after_free`. The report names the first free:
 
 ```
+[IBC error] use_after_free
+  dfree.idk:6  pointer 'b' used after its allocation site 'heap:main:4' was passed to ffree
+  ffree called at dfree.idk:5
+
 [IBC error] double_free
-  file.idk:9  allocation site 'heap:run:5@19' passed to ffree again
-  first ffree at file.idk:8
+  dfree.idk:7  allocation site 'heap:main:4' passed to ffree again
+  first ffree at dfree.idk:5
 ```
 
-When the allocation may already have been freed on some path, the message adds
-`(it may already have been freed)`.
+When the allocation may already have been freed on some path, the use is a
+`maybe_use_after_free` instead:
+
+```
+[IBC error] maybe_use_after_free
+  leak.idk:6  pointer 'b' used but its allocation site 'heap:f:4' may already have been passed to ffree
+  ffree called at leak.idk:5
+```
 
 `ffree` on a stack address or on a static is an `invalid_free`.
 
@@ -344,9 +446,15 @@ def bad() -> int*
 
 ```
 [IBC error] scope_escape
-  file.idk:3  pointer to local 'x' returned and outlives its stack allocation 'stack:bad:x@2' (allocation scope exited)
-  returned at file.idk:3
+  esc.idk:5  pointer to local 'x' returned and outlives its stack allocation 'stack:bad:x' (allocation scope exited)
+  returned at esc.idk:5
+
+[IBC error] use_after_scope
+  esc.idk:7  pointer 'p' used after the stack allocation 'stack:bad:x' it points to was returned from a callee
 ```
+
+The second violation is the caller side: the pointer `bad` returned is
+dangling, and the caller used it.
 
 **Storing it somewhere longer lived.** A pointer to a local stored through a
 parameter, into a heap cell or into a global outlives the function that owns the
@@ -459,10 +567,34 @@ printed even with `--borrowcheck-warn`.
 `--borrowcheck-warn` the conflicting tasks are made sequential, so the program
 still runs correctly, with less overlap.
 
+Two launches of `fill` over overlapping ranges of one array:
+
+```IDEKA
+i32[16] t;
+fill(@t[0], 0, 12);
+fill(@t[0], 8, 16);
+```
+
 ```
 [Async Error] async_conflict
-  file.idk:14  async calls 'fill' and 'sum' both reach table[0..512) and no relation orders or separates them
-  first call launched at file.idk:13
+  asy.idk:11  async calls 'fill' and 'fill' both reach 'stack:main:t' (write [8, 16) vs write [0, 12)) and no relation orders or separates them; 'fill' cannot be proven safe to run concurrently
+  first call launched at asy.idk:10
+  declare an async tag with ! or > between them if that is intended
+```
+
+The ranges are the derived footprint: the second call writes `[8, 16)` and the
+first still-running call writes `[0, 12)`, so they overlap on `[8, 12)`. Had the
+calls covered `[0, 8)` and `[8, 16)` there would be no conflict and no tag would
+be needed.
+
+A claim the footprints disprove is an `async_contradiction`. Here a `#` tag
+states that the two calls are disjoint, and the code says otherwise:
+
+```
+[Async Error] async_contradiction
+  con.idk:12  relation '#' between 'fill' and 'fill' is contradicted by the code: both reach 'stack:main:t' (write [8, 16) vs write [0, 12))
+  first call launched at con.idk:11
+  the derived footprint is the truth, the tag claim is wrong
 ```
 
 Method tasks are checked the same way. For the checker a method is a function
@@ -472,37 +604,209 @@ whose first parameter is `this`.
 
 ## 11. Reading the Output
 
-A violation has a header, a location, a message and a list of detail lines:
+### Plain violations
+
+Violations that name one pointer and one fact are printed as a header, a location
+with the message, and detail lines:
 
 ```
-[IBC error] heap_leak
-  file.idk:12  heap allocation 'heap:run:12@21' has no reachable ffree on all paths
-  allocated at file.idk:12
-  never freed or handed off on the path ending at file.idk:20
+[IBC error] use_after_free
+  dfree.idk:6  pointer 'b' used after its allocation site 'heap:main:4' was passed to ffree
+  ffree called at dfree.idk:5
 ```
 
 - **Header:** the severity and the kind.
 - **Location:** the original file and line. Lines are remapped through the
   preprocessor, so a violation in an imported file is attributed to that file.
-- **Message:** what is wrong, with the pointer names and the region.
-- **Detail:** the supporting facts, such as where an allocation was made and
-  where it escaped.
+- **Message:** what is wrong, naming the pointer and the allocation.
+- **Detail:** the supporting facts, such as where the free happened.
 
-Allocation names in messages use the forms `stack:func:var@line`, `heap:func:line@col`,
-`param:func:param`, `derived:site` and `freed:site`.
+Allocation names use these forms:
 
-Aliasing conflicts, and async conflicts, are drawn as a diagram of the source with
-the conflicting accesses marked, so the order of events is visible at a glance.
+| Form | Meaning |
+|------|---------|
+| `stack:func:var` | A local variable |
+| `heap:func:line` | An `fmalloc` call site |
+| `param:func:param` | A pointer parameter with no caller-supplied site |
+| `derived:site` | Pointer arithmetic or a cast of another site |
+| `freed:site` | A pointer read after its site was freed |
 
-The final line summarizes the run, with the count of each kind, sorted by name:
+Tie violations are plain too:
 
 ```
-[IBC] 3 file(s), 412 function(s) checked -- 4 total conflicts
-  double_free: 1, heap_leak: 2, mutable_alias: 1
+[IBC error] use_after_move
+  tie.idk:6  'a' used after it was moved by a tie (~)
 ```
+
+### Diagrams
+
+Aliasing conflicts, argument aliasing and heap leaks are different. A line of text
+cannot show *when* a pointer is born, which pointer wrote, and which pointer is
+used later, so the checker draws the source instead. A diagram has one column
+(a lane) per pointer, and one row per source line that matters. You read it from
+top to bottom as time.
+
+There are three diagrams. All share the same layout.
+
+```
+[IBC error] mutable_alias   main   lanes.idk:7
+ 8 conflicts, 1 allocation: allocation 'heap:main:4'
+
+ line  p q r
+    2         def main() -> int
+              … 1 line
+    4  ┬-----     int* p = (int*)fmalloc(64);   // p born
+    5  │ ┬---     int* q = p;                   // q born, aliases p
+    6  │ │ ┬-     int* r = p + 1;               // r born, aliases p
+    7  ✗ │ │      p[0] = 1;                     // p written
+    8  │ ✗ │      q[1] = 2;                     // q used again, after write at 7; q written
+    9  │ │ ✗      r[0] = 3;                     // r used again, after write at 7; r written
+   10  ✗ ✗ │      int v = p[2] + q[3];          // q used again, after write at 7; p read, q is a writer; q read, r is a writer
+   11    │ ✗      r[1] = v;                     // r used again (last use), after write at 7; r written
+   12    ◄        q[0] = 9;                     // q used again (last use), after write at 7
+
+ ✗ write through   ┬ alias born   │ alias live   ◄ later use reachable from a write
+
+[IBC] 1 violation(s) -- 1 file(s), 12 function(s) checked -- 8 total conflicts
+  mutable_alias: 1
+```
+
+**The header** gives the kind, the function, and the file and line of the first
+conflict. The line under it counts the conflicts and the allocations they are on,
+and names the allocation.
+
+**The lane row** (`line  p q r`) names one lane per pointer variable. Lanes appear
+in the order the pointers are born.
+
+**The rows** are the lines of source that matter, with their original line
+numbers, the lane marks to the left, the source text, and a comment on the right.
+Lines that do not matter are folded into a gap marker such as `… 1 line`, so a
+long function stays short. The function's own signature is shown at the top so you
+know where you are.
+
+**The marks.** A lane starts where the pointer is born and carries on while the
+pointer is still live, that is while it is used again later:
+
+| Mark | Meaning |
+|------|---------|
+| `┬` | A pointer is born here. It is an alias of the one above it if the comment says so |
+| `│` | The pointer is still live: it is used again later |
+| `✗` | A write through this pointer. In a readers/writer diagram this is the write that conflicts |
+| `◄` | A later use that is reachable from a write: the use that turns the write into a conflict |
+| `-` | The horizontal line from a lane to its source text |
+
+**The comments** name what happened on that line: which pointer was born, which
+wrote, and the rule that makes the line a conflict, for example `q used again,
+after write at 7`. When a line reads and writes through several pointers at once,
+the comment lists each pair, such as `p read, q is a writer`.
+
+The legend under the diagram lists the marks that appear in it, and only those.
+
+#### Reading the example
+
+1. `p`, `q` and `r` are born at lines 4, 5 and 6 and all point into one
+   allocation.
+2. Line 7 writes through `p`. `q` and `r` are still live, so they are used again
+   later: those later uses are what the checker holds against the write.
+3. Lines 8 and 9 write through `q` and `r` while the others are live. Each is a
+   writer with other pointers live.
+4. Line 12 is the last use of `q`. The `◄` says it is reachable from the write at
+   line 7, so the write at line 7 was not the only access to the allocation.
+
+The fix is to end the use of one pointer before the next writes, or to make one
+pointer the sole owner. A tied pointer would not conflict at all.
+
+#### Argument aliasing
+
+When two arguments of one call share an allocation and the callee writes through
+one of them, the diagram has two extra marks:
+
+```
+[IBC error] mutable_alias   main   call2.idk:11
+ 1 conflict, 1 allocation: allocation 'heap:main:9'
+
+ line  buf alt
+    7           def main() -> int
+                … 1 line
+    9  ┬-------     byte* buf = (byte*)fmalloc(64);   // buf born
+   10  │   ┬---     byte* alt = buf;                  // alt born, aliases buf
+   11  ✗   ●        copy(buf, alt, 8);                // buf and alt share one allocation; copy writes through buf
+
+ ✗ argument the callee writes through   ● argument aliasing it   ┬ alias born   │ alias live
+```
+
+`✗` marks the argument the callee writes through. `●` marks the argument that
+aliases it. The comment names the callee and which argument it writes through.
+
+#### Heap leaks
+
+A leak diagram has one lane per allocation. Lanes begin at the allocation (`┬`)
+and stay open (`│`, still owned) until a path out of the function reaches the
+line marked `✗`, with the allocation still owned. Each such line is a path that
+leaves without freeing, returning or handing off the allocation.
+
+```
+[IBC error] heap_leak   f   leak2.idk:4
+ 2 allocations never freed
+
+ line  a b
+    2       def f(int c) -> int
+            … 1 line
+    4  ┬---     byte* a = (byte*)fmalloc(32);          // a allocated
+    5  │ ┬-     byte* b = (byte*)fmalloc(16);          // b allocated
+    6  │ │      a[0] = 1;                              // a used
+       │ │  … 1 line
+    8  ✗ │      if (c == 2) { ffree(b); return 2; };   // path ends: a never freed or handed off
+         │  … 1 line
+   10    ✗      return 0;                              // path ends: b never freed or handed off
+
+ ✗ path ends with the allocation still owned   ┬ allocated   │ still owned
+```
+
+Lane `a` ends at line 8: the `c == 2` path frees `b` and returns, and `a` is
+never freed on it. Lane `b` ends at line 10: the fall-through path frees `a` but
+never `b`.
+
+#### When the source cannot be read
+
+A diagram needs the original source text. If it cannot be read, such as for
+preprocessor-generated code, the checker prints the same finding as plain text:
+
+```
+[IBC error] mutable_alias
+  file.idk:11  pointer 'p' is written through while pointer 'q' to the same allocation 'heap:main:8' is still live (many readers or one writer)
+  'p' accessed at file.idk:11
+  'q' is used again after this point
+```
+
+### Async violations
+
+Async violations are plain text with a different label, and carry a hint line:
+
+```
+[Async Error] async_conflict
+  asy.idk:11  async calls 'fill' and 'fill' both reach 'stack:main:t' (write [8, 16) vs write [0, 12)) and no relation orders or separates them; 'fill' cannot be proven safe to run concurrently
+  first call launched at asy.idk:10
+  declare an async tag with ! or > between them if that is intended
+```
+
+Under `--borrowcheck-warn` the label becomes `[Async Warning]`.
+
+### The summary
+
+The last lines summarize the run:
+
+```
+[IBC] 3 violation(s) -- 1 file(s), 13 function(s) checked -- 10 total conflicts
+  double_free: 1, mutable_alias: 1, use_after_free: 1
+```
+
+`violation(s)` counts reports. `total conflicts` counts every conflict, so a
+diagram that shows eight conflicts is one violation and eight conflicts. The
+second line gives the count of each kind, sorted by name.
 
 Colors are used when the terminal supports them: red for an error, yellow for a
-warning, cyan for locations.
+warning, cyan for locations, green for the declaration hints.
 
 ---
 
