@@ -7022,7 +7022,7 @@ GREATER_THAN = ">"
 GREATER_EQUAL = ">="
 # Assignment
 ASSIGN = "="
-NOT_ASSIGN = "!=="
+NOT_ASSIGN = "!="
 PLUS_ASSIGN = "+="
 MINUS_ASSIGN = "-="
 MULTIPLY_ASSIGN = "*="
