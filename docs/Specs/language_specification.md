@@ -3134,7 +3134,7 @@ The pre and post sides are separated by `:`.
 ```
 contract Validated(x)
 {
-    assert(x != 0, "x must not be zero");
+    assert(x !== 0, "x must not be zero");
 } # binding { this : ! };
 
 // OK -- Validated is pre
@@ -4458,7 +4458,7 @@ object Lock
 
     password(byte* pass) -> void
     {
-        if (pass != this.password) println("Bad password.");
+        if (pass !== this.password) println("Bad password.");
 
         this.unlock() if (this.locked == true) else ->;
     };
@@ -4794,8 +4794,8 @@ using standard::io::console;
 
 contract NonZero(a,b)
 {
-    assert(a != 0, "a must be nonzero");
-    assert(b != 0, "b must be nonzero");
+    assert(a !== 0, "a must be nonzero");
+    assert(b !== 0, "b must be nonzero");
 };
 
 operator(int x, i32 y)[+] -> int : NonZero(x,y)
@@ -4847,7 +4847,7 @@ def bar(myStru<int> a, int b) -> int
 
 macro macNZ(x)
 {
-    x != 0
+    x !== 0
 };
 
 contract ctNonZero(a,b)
@@ -5788,7 +5788,7 @@ def main() -> int
     fill(@table[0], 512, 1024);       // disjoint ranges, no conflict
     i64 lo = sum_range(@table[0], 0, 512);     // waits for fill
     i64 hi = sum_range(@table[0], 512, 1024);
-    return (int)(lo + hi != (i64)524800);      // joins at first use of lo and hi
+    return (int)(lo + hi !== (i64)524800);      // joins at first use of lo and hi
 };
 ```
 
@@ -6755,17 +6755,17 @@ Result:
 | Operator | Name | Meaning |
 |---|---|---|
 | `==` | equal | true when both sides are equal |
-| `!==` | not equal | true when the sides differ |
+| `!===` | not equal | true when the sides differ |
 | `<` | less than | |
 | `<=` | less or equal | |
 | `>` | greater than | |
 | `>=` | greater or equal | |
 
-`!==` is the inequality comparison. `!=` is not a comparison, it is the not-assign operator (see [Assignment operators](#operators-assignment)).
+`!===` is the inequality comparison. `!==` is not a comparison, it is the not-assign operator (see [Assignment operators](#operators-assignment)).
 
 ```
 bool e  = a == b;   // false
-bool n  = a !== b;  // true
+bool n  = a !=== b;  // true
 bool l  = a < b;    // true
 bool le = a <= 3;   // true
 bool g  = a > b;    // false
@@ -6843,8 +6843,8 @@ int s2 = a >> 1;   // 6
 | Operator | Name | Meaning |
 |---|---|---|
 | `=` | assign | store the right value in the left operand |
-| `!=` | not-assign | `x != y` stores `!y` in `x` (logical not) |
-| `` `!= `` | bitwise not-assign | `` x `!= y `` stores `` `!y `` in `x` |
+| `!==` | not-assign | `x !== y` stores `!y` in `x` (logical not) |
+| `` `!== `` | bitwise not-assign | `` x `!== y `` stores `` `!y `` in `x` |
 | `+=` `-=` `*=` `/=` `%=` `^=` | arithmetic compound | `x op= y` is `x = x op y` |
 | `&=` `\|=` `^\|=` | logical compound | `x op= y` is `x = x op y` for the logical operator |
 | `` `&= `` `` `\|= `` `` `^\|= `` | bitwise compound | `x op= y` is `x = x op y` for the bitwise operator |
@@ -6853,7 +6853,7 @@ int s2 = a >> 1;   // 6
 | `@=` | address-assign | rebinds a pointer, see [Pointer operators](#operators-pointer) |
 | `?=` | assign if null | stores the right value only when the left operand is null (zero) |
 
-`!=` is an assignment, not a comparison. `x = !y;` and `x != y;` mean the same thing.
+`!==` is an assignment, not a comparison. `x = !y;` and `x !== y;` mean the same thing.
 
 ```
 int a = 10;
@@ -6873,9 +6873,9 @@ k <<= 2;          // 12
 int l = 12;
 l >>= 2;          // 3
 int m = 7;
-m != 3;           // 0
+m !== 3;           // 0
 int n = 2;
-n `!= 0;          // -1
+n `!== 0;          // -1
 ```
 
 <a id="operators-pointer"></a>
@@ -7015,14 +7015,14 @@ NOR = "!|"
 XOR = "^|"
 # Comparison
 EQUAL = "=="
-NOT_EQUAL = "!=="
+NOT_EQUAL = "!==="
 LESS_THAN = "<"
 LESS_EQUAL = "<="
 GREATER_THAN = ">"
 GREATER_EQUAL = ">="
 # Assignment
 ASSIGN = "="
-NOT_ASSIGN = "!="
+NOT_ASSIGN = "!=="
 PLUS_ASSIGN = "+="
 MINUS_ASSIGN = "-="
 MULTIPLY_ASSIGN = "*="
@@ -7049,7 +7049,7 @@ BITOR_ASSIGN = "`|="
 BITNAND_ASSIGN = "`!&="
 BITNOR_ASSIGN = "`!|="
 BITXOR_ASSIGN = "`^|="
-BITXNOT_ASSIGN = "`^|!="
+BITXNOT_ASSIGN = "`^|!=="
 BITXNAND_ASSIGN = "`^|!&="
 BITXNOR_ASSIGN = "`^|!|="
 
@@ -7103,7 +7103,7 @@ IDEKA's operators bind in the following order, from **loosest** (evaluated last)
 
 | Level | Operators | Associativity |
 |---|---|---|
-| 1 | `=` `+=` `-=` `*=` `/=` `%=` `^=` `&=` `\|=` `!=` `^\|=` `` `&= `` `` `\|= `` `` `!&= `` `` `!\|= `` `` `^\|!= `` `<<=` `>>=` `@=` `?=` | right |
+| 1 | `=` `+=` `-=` `*=` `/=` `%=` `^=` `&=` `\|=` `!==` `^\|=` `` `&= `` `` `\|= `` `` `!&= `` `` `!\|= `` `` `^\|!== `` `<<=` `>>=` `@=` `?=` | right |
 | 2 | `?:` (ternary) | right |
 | 3 | `??` (null-coalesce) | right |
 | 4 | `or` / `\|` | left |
@@ -7112,7 +7112,7 @@ IDEKA's operators bind in the following order, from **loosest** (evaluated last)
 | 7 | `` `\| `` `` `!\| `` (bitwise or / nor) | left |
 | 8 | `` `& `` `` `!& `` (bitwise and / nand) | left |
 | 9 | `` `^\| ``, `` `^\|! `` and `` `^\|!\| `` (bitwise xor / xnot / xnor) | left |
-| 10 | `==` `!==` `is` `in` | left |
+| 10 | `==` `!===` `is` `in` | left |
 | 11 | `<-` (chain arrow) | right |
 | 12 | `<` `<=` `>` `>=` | left |
 | 13 | `<<` `>>` (shift) | left |
@@ -7131,7 +7131,7 @@ otherwise resembles:
   evaluated left to right.** `2 * 3 ^ 2` is `(2 * 3) ^ 2`, not `2 * (3 ^ 2)`. If you want
   exponentiation to bind tighter than multiplication, parenthesize explicitly.
 - **Bitwise `` `& ``, `` `\| ``, and `` `^| `` bind tighter than the comparison operators**
-  (`==`, `!==`, `<`, `<=`, `>`, `>=`). `a == b `&` c` means `a == (b `&` c)`. This is the opposite
+  (`==`, `!===`, `<`, `<=`, `>`, `>=`). `a == b `&` c` means `a == (b `&` c)`. This is the opposite
   of C, where bitwise operators are notoriously looser than comparisons - in IDEKA you do not
   need extra parentheses to get the intuitive reading.
 - `xor`/`^|` is a **logical** connective, sitting with `and`/`or` above the bitwise tier. It is
