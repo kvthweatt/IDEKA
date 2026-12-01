@@ -201,9 +201,43 @@ namespace IDEKA
             return -1;
         };
 
+        // Everything the borrow checker builds lives until the process ends, so it is bump allocated from an
+        // arena: no per-block bookkeeping in the heap table, and nothing to free.
+        standard::memory::allocators::stdarena::Arena BC_ARENA;
+
+        // Maps are also built by global initialisers elsewhere, so the arena sets itself up on first use
+        // (an untouched arena has no chunk size cap) and has no initialiser of its own to run later.
+        def bc_alloc(u64 bytes) -> u64
+        {
+            if (BC_ARENA.chunk_size_cap == (size_t)0)
+            {
+                standard::memory::allocators::stdarena::arena_init(@BC_ARENA);
+            };
+            return (u64)standard::memory::allocators::stdarena::alloc_zero(@BC_ARENA, (size_t)bytes);
+        };
+
+        // Vector for the borrow checker's own lists: header from the arena, items from the heap so pv_push can still grow it. Never pv_free these.
+        def bc_pv_new() -> PtrVec*
+        {
+            PtrVec* v = (PtrVec*)bc_alloc((u64)(sizeof(PtrVec) / 8));
+            v.len = 0;
+            v.cap = 8;
+            v.items = (void**)fmalloc((u64)v.cap * (u64)(sizeof(void*) / 8));
+            return v;
+        };
+
+        // heap box, for callers that free it
         def bx_new(int v) -> int*
         {
             int* p = (int*)fmalloc((u64)((sizeof(int) + 7) / 8));
+            p[0] = v;
+            return p;
+        };
+
+        // arena box for the borrow checker's own values
+        def bcx_new(int v) -> int*
+        {
+            int* p = (int*)bc_alloc((u64)((sizeof(int) + 7) / 8));
             p[0] = v;
             return p;
         };
@@ -216,29 +250,145 @@ namespace IDEKA
         struct OMap
         {
             PtrVec* ks, vs;
+            int* hx;      // open addressing index into ks (slot holds position + 1), built on demand for big maps
+            int hcap;     // slots in hx
+            int hok;      // 1 when hx is current (an int, so the struct has no tail padding the layout math in om_new would miss)
+        };
+
+        // A map is one allocation: the OMap, both vector headers and OM_CAP inline slots per vector.
+        // The vectors move to the heap only when they outgrow the inline slots (see om_push).
+        const int OM_CAP = 4;
+
+        def om_inline_ks(OMap* m) -> void**
+        {
+            return (void**)((byte*)m + ((sizeof(OMap) + 2 * sizeof(PtrVec)) / 8));
+        };
+
+        def om_inline_vs(OMap* m) -> void**
+        {
+            return (void**)((byte*)m + ((sizeof(OMap) + 2 * sizeof(PtrVec)) / 8) + OM_CAP * 8);
         };
 
         def om_new() -> OMap*
         {
-            OMap* m = (OMap*)fmalloc((u64)((sizeof(OMap) + 7) / 8));
-            m.ks = pv_new();
-            m.vs = pv_new();
+            OMap* m = (OMap*)bc_alloc((u64)((sizeof(OMap) + 2 * sizeof(PtrVec)) / 8 + 2 * OM_CAP * 8));
+            m.ks = (PtrVec*)((byte*)m + sizeof(OMap) / 8);
+            m.vs = (PtrVec*)((byte*)m + sizeof(OMap) / 8 + sizeof(PtrVec) / 8);
+            m.ks.items = om_inline_ks(m);
+            m.vs.items = om_inline_vs(m);
+            m.ks.len = 0;
+            m.vs.len = 0;
+            m.ks.cap = OM_CAP;
+            m.vs.cap = OM_CAP;
+            m.hx = (int*)0;
+            m.hcap = 0;
+            m.hok = 0;
             return m;
+        };
+
+        def om_grow(PtrVec* v, void** inl) -> void
+        {
+            int nc = v.cap * 2;
+            int i;
+            void** np;
+            np = (void**)bc_alloc((u64)nc * 8);
+            while (i < v.len) { np[i] = v.items[i]; i++; };
+            v.items = np;
+            v.cap = nc;
+            return;
+        };
+
+        const int OM_IDX_MIN = 12;
+
+        def om_hash(byte* s) -> u64
+        {
+            u64 h = 0xCBF29CE484222325;
+            int i = 0;
+            while (s[i] !== 0)
+            {
+                h = (h `^| (u64)s[i]) * 0x100000001B3;
+                i++;
+            };
+            return h `^| (h >> 29);
+        };
+
+        // the index is rebuilt on the next lookup; its buffer is kept for reuse
+        def om_hx_drop(OMap* m) -> void
+        {
+            m.hok = 0;
+            return;
+        };
+
+        def om_hx_add(OMap* m, int at) -> void
+        {
+            u64 pos = om_hash((byte*)m.ks.items[at]) `& (u64)(m.hcap - 1);
+            while (m.hx[pos] !== 0) { pos = (pos + 1) `& (u64)(m.hcap - 1); };
+            m.hx[pos] = at + 1;
+            return;
+        };
+
+        def om_hx_build(OMap* m) -> void
+        {
+            int cap = 64;
+            int i;
+            while (cap < m.ks.len * 3) { cap = cap * 2; };
+            if (m.hx == (int*)0 | m.hcap < cap)
+            {
+                m.hx = (int*)bc_alloc((u64)cap * 4);
+                m.hcap = cap;
+            };
+            while (i < m.hcap) { m.hx[i] = 0; i++; };
+            m.hok = 1;
+            i = 0;
+            while (i < m.ks.len) { om_hx_add(m, i); i++; };
+            return;
+        };
+
+        // append a key and value
+        def om_push(OMap* m, void* key, void* v) -> void
+        {
+            if (m.ks.len >= m.ks.cap) { om_grow(m.ks, om_inline_ks(m)); };
+            if (m.vs.len >= m.vs.cap) { om_grow(m.vs, om_inline_vs(m)); };
+            m.ks.items[m.ks.len] = key;
+            m.vs.items[m.vs.len] = v;
+            m.ks.len++;
+            m.vs.len++;
+            if (m.hok !== 0)
+            {
+                if (m.ks.len * 2 > m.hcap) { om_hx_drop(m); }
+                else { om_hx_add(m, m.ks.len - 1); };
+            };
+            return;
         };
 
         // Frees the map. The keys and values belong to the caller.
         def om_free(OMap* m) -> void
         {
             if (m == (OMap*)0) { return; };
-            pv_free(m.ks);
-            pv_free(m.vs);
-            ffree((byte*)m);
+            om_hx_drop(m);
             return;
         };
 
         def om_find(OMap* m, byte* key) -> int
         {
             int i = 0;
+            u64 pos;
+            int e;
+            byte* k;
+            if (m.ks.len >= OM_IDX_MIN)
+            {
+                if (m.hok == 0) { om_hx_build(m); };
+                pos = om_hash(key) `& (u64)(m.hcap - 1);
+                while (m.hx[pos] !== 0)
+                {
+                    e = m.hx[pos] - 1;
+                    k = (byte*)m.ks.items[e];
+                    if (k == key) { return e; };
+                    if (cstr_eq(k, key)) { return e; };
+                    pos = (pos + 1) `& (u64)(m.hcap - 1);
+                };
+                return -1;
+            };
             while (i < m.ks.len)
             {
                 if (cstr_eq((byte*)m.ks.items[i], key)) { return i; };
@@ -248,6 +398,18 @@ namespace IDEKA
         };
 
         def om_has(OMap* m, byte* key) -> bool -> om_find(m, key) >= 0;
+
+        // Like om_find but tries index h first. Joined maps usually share key order.
+        def om_find_h(OMap* m, byte* key, int h) -> int
+        {
+            if (h >= 0 & h < m.ks.len)
+            {
+                byte* k = (byte*)m.ks.items[h];
+                if (k == key) { return h; };
+                if (cstr_eq(k, key)) { return h; };
+            };
+            return om_find(m, key);
+        };
 
         def om_get(OMap* m, byte* key) -> void*
         {
@@ -264,8 +426,7 @@ namespace IDEKA
                 m.vs.items[i] = v;
                 return;
             };
-            pv_push(m.ks, (void*)key);
-            pv_push(m.vs, v);
+            om_push(m, (void*)key, v);
             return;
         };
 
@@ -280,6 +441,7 @@ namespace IDEKA
             };
             m.ks.len--;
             m.vs.len--;
+            om_hx_drop(m);
             return;
         };
 
@@ -294,6 +456,7 @@ namespace IDEKA
         {
             m.ks.len = 0;
             m.vs.len = 0;
+            om_hx_drop(m);
             return;
         };
 
@@ -303,8 +466,7 @@ namespace IDEKA
             int i = 0;
             while (i < m.ks.len)
             {
-                pv_push(r.ks, m.ks.items[i]);
-                pv_push(r.vs, m.vs.items[i]);
+                om_push(r, m.ks.items[i], m.vs.items[i]);
                 i++;
             };
             return r;
@@ -346,7 +508,7 @@ namespace IDEKA
 
         def bpos_new(byte* file, int line) -> BPos*
         {
-            BPos* p = (BPos*)fmalloc((u64)((sizeof(BPos) + 7) / 8));
+            BPos* p = (BPos*)bc_alloc((u64)((sizeof(BPos) + 7) / 8));
             p.file = file;
             p.line = line;
             return p;
@@ -354,7 +516,7 @@ namespace IDEKA
 
         def frame_new(int depth, byte* func_name) -> ScopeFrame*
         {
-            ScopeFrame* f = (ScopeFrame*)fmalloc((u64)((sizeof(ScopeFrame) + 7) / 8));
+            ScopeFrame* f = (ScopeFrame*)bc_alloc((u64)((sizeof(ScopeFrame) + 7) / 8));
             f.depth = depth;
             f.func_name = func_name;
             f.ptrs = om_new();
@@ -380,8 +542,8 @@ namespace IDEKA
 
             __init() -> this
             {
-                this.frames = pv_new();
-                this.violations = pv_new();
+                this.frames = bc_pv_new();
+                this.violations = bc_pv_new();
                 this.func_name = g"<global>\0";
                 this.heap_sites = om_new();
                 this.freed_sites = om_new();
@@ -412,7 +574,7 @@ namespace IDEKA
                 v.func = this.func_name;
                 switch (detail == (PtrVec*)0)
                 {
-                    case (true) { v.detail = pv_new(); }
+                    case (true) { v.detail = bc_pv_new(); }
                     default {};
                 };
                 -> pv_push(this.violations, (void*)v);
@@ -540,7 +702,7 @@ namespace IDEKA
                             case (true) { om_put(frame.owned, site, (void*)1); }
                             default {};
                         };
-                        info = (BPtr*)fmalloc((u64)((sizeof(BPtr) + 7) / 8));
+                        info = (BPtr*)bc_alloc((u64)((sizeof(BPtr) + 7) / 8));
                         info.var_name = var_name;
                         info.site = site;
                         info.mut = mutable;
@@ -681,7 +843,7 @@ namespace IDEKA
                             default
                             {
                                 fp = (BPos*)om_get(this.freed_sites, matched);
-                                det = pv_new();
+                                det = bc_pv_new();
                                 this.sb.clear();
                                 this.sb.put_str(f"ffree called at {fp.file}:{fp.line}\0");
                                 pv_push(det, (void*)this.take());
@@ -701,7 +863,7 @@ namespace IDEKA
             {
                 switch (site[0] !== 0 & !cstr_eq(site, g"unknown\0") & !bc_starts(site, g"derived:\0"))
                 {
-                    case (true) { om_put(this.alloc_sizes, site, (void*)bx_new(size)); }
+                    case (true) { om_put(this.alloc_sizes, site, (void*)bcx_new(size)); }
                     default {};
                 };
                 ->;
@@ -741,7 +903,7 @@ namespace IDEKA
                                 switch (index < 0 | index >= size)
                                 {
                                     case (true) {
-                                    det = pv_new();
+                                    det = bc_pv_new();
                                     this.sb.clear();
                                     this.sb.put_str(f"'{var_name}' -> {site} (size {size}) at {file}:{line}\0");
                                     pv_push(det, (void*)this.take());
@@ -868,7 +1030,7 @@ namespace IDEKA
                                                                     case (true) { continue; }
                                                                     default
                                                                     {
-                                                                        det = pv_new();
+                                                                        det = bc_pv_new();
                                                                         pv_push(det, (void*)this.alias_line(var_name, site, info.mut, file, line));
                                                                         pv_push(det, (void*)this.alias_line(ex.var_name, ex.site, ex.mut, ex.file, ex.line));
                                                                         this.sb.clear();
@@ -919,7 +1081,7 @@ namespace IDEKA
                                         switch (cstr_eq(sa, sb2))
                                         {
                                             case (true) {
-                                            det = pv_new();
+                                            det = bc_pv_new();
                                             this.sb.clear();
                                             this.sb.put_str(g"argument '\0");
                                             this.sb.put_str((byte*)names.items[i]);
@@ -988,7 +1150,7 @@ namespace IDEKA
                                                         switch (ex.mut | info.mut)
                                                         {
                                                             case (true) {
-                                                            det = pv_new();
+                                                            det = bc_pv_new();
                                                             this.sb.clear();
                                                             this.sb.put_str(f"'{ex.var_name}' -> {ex.site} at {ex.file}:{ex.line}\0");
                                                             pv_push(det, (void*)this.take());
@@ -1054,7 +1216,7 @@ namespace IDEKA
                                     case (true) { ->; }
                                     default
                                     {
-                                        det = pv_new();
+                                        det = bc_pv_new();
                                         this.sb.clear();
                                         this.sb.put_str(f"site escaped to thread at {sp.file}:{sp.line}\0");
                                         pv_push(det, (void*)this.take());
@@ -1227,7 +1389,7 @@ namespace IDEKA
                 this.async_tags = nm_new();
                 this.method_obj = nm_new();
                 this.lifted = nm_new();
-                this.async_uses = pv_new();
+                this.async_uses = bc_pv_new();
                 this.kb.__init();
                 -> this;
             };
@@ -1300,7 +1462,7 @@ namespace IDEKA
                 if ((f.flags `& NF_ASYNC) !== 0) { nm_put(this.async_names, key, (void*)1); };
                 while (i < c)
                 {
-                    u = (AUse*)fmalloc((u64)((sizeof(AUse) + 7) / 8));
+                    u = (AUse*)bc_alloc((u64)((sizeof(AUse) + 7) / 8));
                     u
                     {
                         .key = key;
@@ -1342,7 +1504,7 @@ namespace IDEKA
                         cnt = (int*)nm_get(short_count, short_name);
                         switch (cnt == (int*)0)
                         {
-                            case (true) { nm_put(short_count, short_name, (void*)bx_new(1)); }
+                            case (true) { nm_put(short_count, short_name, (void*)bcx_new(1)); }
                             default { cnt[0] = cnt[0] + 1; };
                         };
                     }
@@ -1369,7 +1531,7 @@ namespace IDEKA
                         switch (lst == (PtrVec*)0)
                         {
                             case (true) {
-                            lst = pv_new();
+                            lst = bc_pv_new();
                             nm_put(this.overloads, base, (void*)lst);
                         }
                             default {};
@@ -1682,7 +1844,7 @@ namespace IDEKA
                 this.check_leaks = leaks;
                 this.pp = p;
                 this.alias.__init();
-                this.violations = pv_new();
+                this.violations = bc_pv_new();
                 this.seen = nm_new();
                 this.funcs_checked = 0;
                 this.in_thread = false;
@@ -1846,9 +2008,9 @@ namespace IDEKA
                         switch (f !== (Node*)0)
                         {
                             case (true) {
-                            switch (!this.cg.is_visited(this.cg.funcs.keys[i], pv_new(), false))
+                            switch (!this.cg.is_visited(this.cg.funcs.keys[i], bc_pv_new(), false))
                             {
-                                case (true) { this.check_function(f, false, pv_new()); }
+                                case (true) { this.check_function(f, false, bc_pv_new()); }
                                 default {};
                             };
                         }
@@ -1858,7 +2020,7 @@ namespace IDEKA
                     };
                 }
                     default {
-                    this.check_function((Node*)nm_get(this.cg.funcs, this.entry), false, pv_new());
+                    this.check_function((Node*)nm_get(this.cg.funcs, this.entry), false, bc_pv_new());
                 };
                 };
                 ->;
@@ -1963,7 +2125,7 @@ namespace IDEKA
 
             ptr_params(Node* func) -> PtrVec*
             {
-                PtrVec* r = pv_new();
+                PtrVec* r = bc_pv_new();
                 int c = bc_count(func, 0);
                 int i;
                 Node* p;
@@ -2023,7 +2185,7 @@ namespace IDEKA
                                 prev_node = this.cur_func;
                                 // isolate the callee from the caller's live pointer frames
                                 prev_frames = this.alias.frames;
-                                this.alias.frames = pv_new();
+                                this.alias.frames = bc_pv_new();
                                 prev_heap = this.alias.heap_sites;
                                 this.alias.heap_sites = om_new();
                                 prev_freed = this.alias.freed_sites;
@@ -2039,8 +2201,8 @@ namespace IDEKA
                                 this.alias.push_scope();
 
                                 params = this.ptr_params(func);
-                                names = pv_new();
-                                sites = pv_new();
+                                names = bc_pv_new();
+                                sites = bc_pv_new();
                                 idx = 0;
                                 while (idx < params.len)
                                 {
@@ -2118,7 +2280,7 @@ namespace IDEKA
                                     merged = v.line;
                                     v.file = this.remap_file(merged);
                                     v.line = this.remap_line(merged);
-                                    nd = pv_new();
+                                    nd = bc_pv_new();
                                     idx = 0;
                                     while (idx < v.detail.len)
                                     {
@@ -2363,8 +2525,8 @@ namespace IDEKA
                                                                                                     this.walk_expr(node.a);
                                                                                                     pre_freed = om_copy(this.alias.freed_sites);
                                                                                                     pre_heap = om_copy(this.alias.heap_sites);
-                                                                                                    case_freeds = pv_new();
-                                                                                                    case_heaps = pv_new();
+                                                                                                    case_freeds = bc_pv_new();
+                                                                                                    case_heaps = bc_pv_new();
                                                                                                     c = bc_count(node, 0);
                                                                                                     i = 0;
                                                                                                     while (i < c)
@@ -2449,8 +2611,8 @@ namespace IDEKA
                                                                                                                             };
                                                                                                                             then_freed = om_copy(this.alias.freed_sites);
                                                                                                                             then_heap = om_copy(this.alias.heap_sites);
-                                                                                                                            case_freeds = pv_new();
-                                                                                                                            case_heaps = pv_new();
+                                                                                                                            case_freeds = bc_pv_new();
+                                                                                                                            case_heaps = bc_pv_new();
                                                                                                                             c = bc_count(node, 0);
                                                                                                                             i = 0;
                                                                                                                             while (i < c)
@@ -2491,7 +2653,7 @@ namespace IDEKA
                                                                                                                                 {
                                                                                                                                     case (true) {
                                                                                                                                     // nested function definition, walked under the current context
-                                                                                                                                    -> this.check_function(node.a, this.in_thread, pv_new());
+                                                                                                                                    -> this.check_function(node.a, this.in_thread, bc_pv_new());
                                                                                                                                 }
                                                                                                                                     default
                                                                                                                                     {
@@ -2718,7 +2880,7 @@ namespace IDEKA
                                 switch (lst == (PtrVec*)0)
                                 {
                                     case (true) {
-                                    lst = pv_new();
+                                    lst = bc_pv_new();
                                     om_put(this.array_heap, arr_name, (void*)lst);
                                 }
                                     default {};
@@ -2871,7 +3033,7 @@ namespace IDEKA
             // Sites of the pointer arguments, in parameter order, as the cache key of a call
             build_call_ctx(Node* func, NodeVec* args, byte* file, int line) -> PtrVec*
             {
-                PtrVec* r = pv_new();
+                PtrVec* r = bc_pv_new();
                 PtrVec* pp2 = this.ptr_params(func);
                 int c = bc_count(func, 0);
                 int i, j, full_idx;
@@ -3239,7 +3401,7 @@ namespace IDEKA
                                                     switch (size >= 0 & (idx < 0 | idx >= size))
                                                     {
                                                         case (true) {
-                                                        det = pv_new();
+                                                        det = bc_pv_new();
                                                         this.sb.clear();
                                                         this.sb.put_str(f"'{var_name}' -> {site} (size {size})\0");
                                                         pv_push(det, (void*)ts_dup(this.sb.mem));
@@ -3386,7 +3548,7 @@ namespace IDEKA
                         sc = (int*)nm_get(this.cg.spawn_count, spawned);
                         prev_count = 0;
                         switch (sc !== (int*)0) { case (true) { prev_count = sc[0]; } default {}; };
-                        nm_put(this.cg.spawn_count, spawned, (void*)bx_new(prev_count + 1));
+                        nm_put(this.cg.spawn_count, spawned, (void*)bcx_new(prev_count + 1));
                         sf = (Node*)nm_get(this.cg.funcs, spawned);
                         ctx = this.build_call_ctx(sf, args, file, line);
                         switch (!this.cg.is_visited(spawned, ctx, true))
@@ -3414,7 +3576,7 @@ namespace IDEKA
                                     this.sb.put_str(mpn.text);
                                     i++;
                                 };
-                                det = pv_new();
+                                det = bc_pv_new();
                                 pv_push(det, (void*)g"each spawn receives a separate pointer value but if those values alias the same allocation site, a data race exists between the concurrent instances\0");
                                 this.add_direct(g"thread_self_race\0", ts_dup(this.sb.mem), file, line, det);
                             }
@@ -3498,8 +3660,8 @@ namespace IDEKA
                             switch (ov == (PtrVec*)0)
                             {
                                 case (true) {
-                                names = pv_new();
-                                sites = pv_new();
+                                names = bc_pv_new();
+                                sites = bc_pv_new();
                                 this.collect_arg_sites(node.l0, file, line, names, sites);
                                 this.alias.check_call_args(names, sites, file, line);
                             }
@@ -3507,8 +3669,8 @@ namespace IDEKA
                                 switch (ov.len == 0)
                                 {
                                     case (true) {
-                                    names = pv_new();
-                                    sites = pv_new();
+                                    names = bc_pv_new();
+                                    sites = bc_pv_new();
                                     this.collect_arg_sites(node.l0, file, line, names, sites);
                                     this.alias.check_call_args(names, sites, file, line);
                                 }
@@ -3523,8 +3685,8 @@ namespace IDEKA
                     };
                 }
                     default {
-                    names = pv_new();
-                    sites = pv_new();
+                    names = bc_pv_new();
+                    sites = bc_pv_new();
                     this.collect_arg_sites(node.l0, file, line, names, sites);
                     this.alias.check_call_args(names, sites, file, line);
                 };
@@ -3610,8 +3772,8 @@ namespace IDEKA
                                 {
                                     case (true) { this.enter_callee(resolved, node.l0, file, line); }
                                     default {
-                                    names = pv_new();
-                                    sites = pv_new();
+                                    names = bc_pv_new();
+                                    sites = bc_pv_new();
                                     this.collect_arg_sites(node.l0, file, line, names, sites);
                                     this.alias.check_call_args(names, sites, file, line);
                                 };
@@ -4137,7 +4299,7 @@ namespace IDEKA
                 switch (cnt == (int*)0)
                 {
                     case (true) {
-                    om_put(kinds, v.kind, (void*)bx_new(1));
+                    om_put(kinds, v.kind, (void*)bcx_new(1));
                     pv_push(order, (void*)v.kind);
                 }
                     default { cnt[0] = cnt[0] + 1; };
@@ -4180,12 +4342,6 @@ namespace IDEKA
                 i++;
             };
             println(g"\0");
-            i = 0;
-            while (i < kinds.vs.len)
-            {
-                ffree((byte*)kinds.vs.items[i]);
-                i++;
-            };
             om_free(kinds);
             pv_free(order);
             return;
@@ -4273,7 +4429,7 @@ namespace IDEKA
 
         def lf_term(int p, int c) -> LTerm*
         {
-            LTerm* t = (LTerm*)fmalloc((u64)((sizeof(LTerm) + 7) / 8));
+            LTerm* t = (LTerm*)bc_alloc((u64)((sizeof(LTerm) + 7) / 8));
             t
             {
                 .p = p;
@@ -4291,7 +4447,7 @@ namespace IDEKA
 
         def lf_rng(LTerm* lo, LTerm* hi) -> LRng*
         {
-            LRng* r = (LRng*)fmalloc((u64)((sizeof(LRng) + 7) / 8));
+            LRng* r = (LRng*)bc_alloc((u64)((sizeof(LRng) + 7) / 8));
             r
             {
                 .lo = lo;
@@ -4309,7 +4465,7 @@ namespace IDEKA
 
         def lf_acc(int bits, bool atomic, LRng* rng) -> LAcc*
         {
-            LAcc* a = (LAcc*)fmalloc((u64)((sizeof(LAcc) + 7) / 8));
+            LAcc* a = (LAcc*)bc_alloc((u64)((sizeof(LAcc) + 7) / 8));
             a
             {
                 .bits = bits;
@@ -4383,7 +4539,7 @@ namespace IDEKA
             PtrVec* lst = (PtrVec*)om_get(d, key);
             if (lst == (PtrVec*)0)
             {
-                lst = pv_new();
+                lst = bc_pv_new();
                 om_put(d, key, (void*)lst);
             };
             return lst;
@@ -4414,7 +4570,7 @@ namespace IDEKA
                     at = at & ((LAcc*)lst.items[i]).atomic;
                     i++;
                 };
-                one = pv_new();
+                one = bc_pv_new();
                 pv_push(one, (void*)lf_acc(b, at, (LRng*)0));
                 om_put(d, key, (void*)one);
             };
@@ -4506,6 +4662,7 @@ namespace IDEKA
             OMap* writers;
             OMap* loop_start;   // loop key to int*
             OMap* loop_end, ptr_vars;
+            OMap* tied_vars;    // pointer variables declared tied: they own what they took
             OMap* deriv;        // name to OMap* of names
             OMap* wr_params;    // index text
             OMap* vtypes;       // variable name to declared type name (byte*)
@@ -4543,7 +4700,7 @@ namespace IDEKA
 
         // ----- region sets -----
 
-        def lf_rs_new() -> PtrVec* -> pv_new();
+        def lf_rs_new() -> PtrVec* -> bc_pv_new();
 
         def lf_rs_has(PtrVec* s, byte* r) -> bool
         {
@@ -4584,18 +4741,63 @@ namespace IDEKA
 
         def lf_rs_one(byte* r) -> PtrVec*
         {
-            PtrVec* s = pv_new();
+            PtrVec* s = bc_pv_new();
             pv_push(s, (void*)r);
             return s;
         };
 
-        def lf_rs_union(PtrVec* a, PtrVec* b) -> PtrVec*
+        // -1, 0 or 1 as a sorts before, equal to or after b, in one pass over the text
+        def bc_str_cmp(byte* a, byte* b) -> int
         {
             int i;
+            while (a[i] !== 0 & a[i] == b[i]) { i++; };
+            if (a[i] == b[i]) { return 0; };
+            if (a[i] < b[i]) { return -1; };
+            return 1;
+        };
+
+        // Adds x to the end of the sorted set r when it sorts after the last member; false when it does not
+        def lf_rs_push_sorted(PtrVec* r, byte* x) -> bool
+        {
+            if (r.len > 0)
+            {
+                if (bc_str_cmp((byte*)r.items[r.len - 1], x) >= 0) { return false; };
+            };
+            pv_push(r, (void*)x);
+            return true;
+        };
+
+        def lf_rs_union(PtrVec* a, PtrVec* b) -> PtrVec*
+        {
+            int i, j, c;
             PtrVec* r;
+            bool ok = true;
             if (a.len == 0) { return b; };
             if (b.len == 0) { return a; };
-            r = pv_new();
+            // both sets are sorted, so one merge builds the union; a set that is not sorted takes the slow way below
+            r = bc_pv_new();
+            while (i < a.len & j < b.len & ok)
+            {
+                if (a.items[i] == b.items[j]) { c = 0; }
+                else { c = bc_str_cmp((byte*)a.items[i], (byte*)b.items[j]); };
+                if (c <= 0)
+                {
+                    ok = lf_rs_push_sorted(r, (byte*)a.items[i]);
+                    i++;
+                    if (c == 0) { j++; };
+                }
+                else
+                {
+                    ok = lf_rs_push_sorted(r, (byte*)b.items[j]);
+                    j++;
+                };
+            };
+            while (i < a.len & ok) { ok = lf_rs_push_sorted(r, (byte*)a.items[i]); i++; };
+            while (j < b.len & ok) { ok = lf_rs_push_sorted(r, (byte*)b.items[j]); j++; };
+            if (ok) { return r; };
+            ffree((byte*)r.items);
+            r = bc_pv_new();
+            i = 0;
             while (i < a.len) { lf_rs_add(r, (byte*)a.items[i]); i++; };
             i = 0;
             while (i < b.len) { lf_rs_add(r, (byte*)b.items[i]); i++; };
@@ -4814,7 +5016,7 @@ namespace IDEKA
 
         def lf_state_new() -> LState*
         {
-            LState* s = (LState*)fmalloc((u64)((sizeof(LState) + 7) / 8));
+            LState* s = (LState*)bc_alloc((u64)((sizeof(LState) + 7) / 8));
             s
             {
                 .env = om_new();
@@ -4822,7 +5024,7 @@ namespace IDEKA
                 .status = om_new();
                 .esc = om_new();
                 .free_at = om_new();
-                .active = pv_new();
+                .active = bc_pv_new();
                 .dead = false;
                 .tasks = om_new();
                 .terms = om_new();
@@ -4833,7 +5035,7 @@ namespace IDEKA
 
         def lf_state_copy(LState* a) -> LState*
         {
-            LState* s = (LState*)fmalloc((u64)((sizeof(LState) + 7) / 8));
+            LState* s = (LState*)bc_alloc((u64)((sizeof(LState) + 7) / 8));
             int i;
             s
             {
@@ -4842,7 +5044,7 @@ namespace IDEKA
                 .status = om_copy(a.status);
                 .esc = om_copy(a.esc);
                 .free_at = om_copy(a.free_at);
-                .active = pv_new();
+                .active = bc_pv_new();
             };
             while (i < a.active.len) { pv_push(s.active, a.active.items[i]); i++; };
             s
@@ -4873,22 +5075,53 @@ namespace IDEKA
             return;
         };
 
+        // om_put every entry of src into dst (src values win), hinted by position
+        def om_put_all(OMap* dst, OMap* src) -> void
+        {
+            int i;
+            int j;
+            int h;
+            byte* k;
+            while (i < src.ks.len)
+            {
+                k = (byte*)src.ks.items[i];
+                j = om_find_h(dst, k, h);
+                if (j >= 0)
+                {
+                    dst.vs.items[j] = src.vs.items[i];
+                    h = j + 1;
+                }
+                else
+                {
+                    om_push(dst, (void*)k, src.vs.items[i]);
+                    h = dst.ks.len;
+                };
+                i++;
+            };
+            return;
+        };
+
         // union of two maps of sets
         def lf_join_sets(OMap* a, OMap* b) -> OMap*
         {
             OMap* out = om_copy(a);
             int i;
+            int j;
+            int h;
             byte* k;
             while (i < b.ks.len)
             {
                 k = (byte*)b.ks.items[i];
-                if (om_has(out, k))
+                j = om_find_h(out, k, h);
+                if (j >= 0)
                 {
-                    om_put(out, k, (void*)lf_rs_union((PtrVec*)om_get(out, k), (PtrVec*)b.vs.items[i]));
+                    out.vs.items[j] = (void*)lf_rs_union((PtrVec*)out.vs.items[j], (PtrVec*)b.vs.items[i]);
+                    h = j + 1;
                 }
                 else
                 {
-                    om_put(out, k, b.vs.items[i]);
+                    om_push(out, (void*)k, b.vs.items[i]);
+                    h = out.ks.len;
                 };
                 i++;
             };
@@ -4899,20 +5132,25 @@ namespace IDEKA
         {
             OMap* out = om_copy(a);
             int i;
+            int j;
+            int h;
             byte* k;
             int* x, y;
             while (i < b.ks.len)
             {
                 k = (byte*)b.ks.items[i];
-                if (om_has(out, k))
+                j = om_find_h(out, k, h);
+                if (j >= 0)
                 {
-                    x = (int*)om_get(out, k);
+                    x = (int*)out.vs.items[j];
                     y = (int*)b.vs.items[i];
-                    om_put(out, k, (void*)bx_new(x[0] `| y[0]));
+                    out.vs.items[j] = (void*)bcx_new(x[0] `| y[0]);
+                    h = j + 1;
                 }
                 else
                 {
-                    om_put(out, k, b.vs.items[i]);
+                    om_push(out, (void*)k, b.vs.items[i]);
+                    h = out.ks.len;
                 };
                 i++;
             };
@@ -4924,23 +5162,42 @@ namespace IDEKA
         {
             OMap* o = om_new();
             int i;
+            int j;
+            int h;
             byte* k;
             while (i < a.ks.len)
             {
                 k = (byte*)a.ks.items[i];
-                if (om_has(b, k))
+                j = om_find_h(b, k, h);
+                if (j >= 0)
                 {
-                    if ((i64)a.vs.items[i] == 1 & (i64)om_get(b, k) == 1) { om_put(o, k, (void*)1); }
-                    else { om_put(o, k, (void*)2); };
+                    if ((i64)a.vs.items[i] == (i64)b.vs.items[j] & ((i64)a.vs.items[i] == 1 | (i64)a.vs.items[i] == 3)) { om_push(o, (void*)k, a.vs.items[i]); }
+                    else
+                    {
+                        if ((i64)a.vs.items[i] >= 3 | (i64)b.vs.items[j] >= 3) { om_push(o, (void*)k, (void*)4); }
+                        else { om_push(o, (void*)k, (void*)2); };
+                    };
+                    h = j + 1;
                 }
-                else { om_put(o, k, (void*)2); };
+                else
+                {
+                    if ((i64)a.vs.items[i] >= 3) { om_push(o, (void*)k, (void*)4); }
+                    else { om_push(o, (void*)k, (void*)2); };
+                };
                 i++;
             };
             i = 0;
+            h = 0;
             while (i < b.ks.len)
             {
                 k = (byte*)b.ks.items[i];
-                if (!om_has(a, k)) { om_put(o, k, (void*)2); };
+                j = om_find_h(a, k, h);
+                if (j < 0)
+                {
+                    if ((i64)b.vs.items[i] >= 3) { om_put(o, k, (void*)4); }
+                    else { om_put(o, k, (void*)2); };
+                }
+                else { h = j + 1; };
                 i++;
             };
             return o;
@@ -4954,7 +5211,7 @@ namespace IDEKA
             if (b == (LState*)0) { return a; };
             if (a.dead) { return lf_state_copy(b); };
             if (b.dead) { return lf_state_copy(a); };
-            s = (LState*)fmalloc((u64)((sizeof(LState) + 7) / 8));
+            s = (LState*)bc_alloc((u64)((sizeof(LState) + 7) / 8));
             s
             {
                 .env = lf_join_sets(a.env, b.env);
@@ -4962,28 +5219,13 @@ namespace IDEKA
                 .status = lf_join_flags(a.status, b.status);
                 .esc = om_copy(a.esc);
             };
-            i = 0;
-            while (i < b.esc.ks.len)
-            {
-                om_put(s.esc, (byte*)b.esc.ks.items[i], b.esc.vs.items[i]);
-                i++;
-            };
+            om_put_all(s.esc, b.esc);
             s.free_at = om_copy(a.free_at);
-            i = 0;
-            while (i < b.free_at.ks.len)
-            {
-                om_put(s.free_at, (byte*)b.free_at.ks.items[i], b.free_at.vs.items[i]);
-                i++;
-            };
+            om_put_all(s.free_at, b.free_at);
             s.dead = false;
             if (a.active.len <= b.active.len) { s.active = a.active; } else { s.active = b.active; };
             s.tasks = om_copy(a.tasks);
-            i = 0;
-            while (i < b.tasks.ks.len)
-            {
-                om_put(s.tasks, (byte*)b.tasks.ks.items[i], b.tasks.vs.items[i]);
-                i++;
-            };
+            om_put_all(s.tasks, b.tasks);
             s.moved = lf_join_moved(a.moved, b.moved);
             s.terms = om_new();
             i = 0;
@@ -5106,7 +5348,7 @@ namespace IDEKA
 
         def lf_al_new() -> LAl*
         {
-            LAl* a = (LAl*)fmalloc((u64)((sizeof(LAl) + 7) / 8));
+            LAl* a = (LAl*)bc_alloc((u64)((sizeof(LAl) + 7) / 8));
             a
             {
                 .ix = om_new();
@@ -5117,15 +5359,16 @@ namespace IDEKA
                 .loop_start = om_new();
                 .loop_end = om_new();
                 .ptr_vars = om_new();
+                .tied_vars = om_new();
                 .deriv = om_new();
                 .wr_params = om_new();
                 .vtypes = om_new();
                 .nline = om_new();
-                .rets = pv_new();
-                .conf = pv_new();
-                .wlog = pv_new();
-                .calls = pv_new();
-                .leaks = pv_new();
+                .rets = bc_pv_new();
+                .conf = bc_pv_new();
+                .wlog = bc_pv_new();
+                .calls = bc_pv_new();
+                .leaks = bc_pv_new();
                 .seq = 0;
             };
             return a;
@@ -5147,7 +5390,7 @@ namespace IDEKA
 
         def lf_pos_new(int seq, PtrVec* path, PtrVec* loops) -> LPos*
         {
-            LPos* p = (LPos*)fmalloc((u64)((sizeof(LPos) + 7) / 8));
+            LPos* p = (LPos*)bc_alloc((u64)((sizeof(LPos) + 7) / 8));
             p
             {
                 .seq = seq;
@@ -5213,7 +5456,7 @@ namespace IDEKA
 
         def lf_pv_add(PtrVec* v, byte* e) -> PtrVec*
         {
-            PtrVec* r = pv_new();
+            PtrVec* r = bc_pv_new();
             int i;
             while (i < v.len) { pv_push(r, v.items[i]); i++; };
             pv_push(r, (void*)e);
@@ -5313,7 +5556,7 @@ namespace IDEKA
 
         def lf_rs_inter(PtrVec* a, PtrVec* b) -> PtrVec*
         {
-            PtrVec* r = pv_new();
+            PtrVec* r = bc_pv_new();
             int i;
             while (i < a.len)
             {
@@ -5325,7 +5568,7 @@ namespace IDEKA
 
         def lf_loc_put(OMap* m, byte* name, int kind, byte* reg) -> void
         {
-            LocInfo* li = (LocInfo*)fmalloc((u64)((sizeof(LocInfo) + 7) / 8));
+            LocInfo* li = (LocInfo*)bc_alloc((u64)((sizeof(LocInfo) + 7) / 8));
             li
             {
                 .kind = kind;
@@ -5408,7 +5651,7 @@ namespace IDEKA
                 this.srcs = om_new();
                 this.xb.__init();
                 this.mb.__init();
-                this.violations = pv_new();
+                this.violations = bc_pv_new();
                 this.seen = nm_new();
                 this.summaries = nm_new();
                 this.active_summ = nm_new();
@@ -5417,14 +5660,14 @@ namespace IDEKA
                 this.fn = (byte*)0;
                 this.locals = om_new();
                 this.heapvars = om_new();
-                this.loops = pv_new();
-                this.defers = pv_new();
-                this.returns = pv_new();
-                this.blks = pv_new();
+                this.loops = bc_pv_new();
+                this.defers = bc_pv_new();
+                this.returns = bc_pv_new();
+                this.blks = bc_pv_new();
                 this.cur_line = 0;
                 this.al = lf_al_new();
-                this.cells_r = pv_new();
-                this.deref_r = pv_new();
+                this.cells_r = bc_pv_new();
+                this.deref_r = bc_pv_new();
                 this.sb.__init();
                 this.tb.__init();
                 -> this;
@@ -5498,13 +5741,13 @@ namespace IDEKA
                     .detail = detail;
                     .func = this.fn;
                 };
-                if (detail == (PtrVec*)0) { v.detail = pv_new(); };
+                if (detail == (PtrVec*)0) { v.detail = bc_pv_new(); };
                 -> pv_push(this.violations, (void*)v);
             };
 
             det1(byte* a, byte* loc) -> PtrVec*
             {
-                PtrVec* d = pv_new();
+                PtrVec* d = bc_pv_new();
                 this.sb.clear();
                 this.sb.put_str(f"{a}{loc}\0");
                 pv_push(d, (void*)this.take());
@@ -5915,7 +6158,7 @@ namespace IDEKA
                     if (mods !== 1 | c == 0) { -> (LPat*)0; };
                     if (!this.is_inc(node_child(body, 0, c - 1), name)) { -> (LPat*)0; };
                 };
-                pat = (LPat*)fmalloc((u64)((sizeof(LPat) + 7) / 8));
+                pat = (LPat*)bc_alloc((u64)((sizeof(LPat) + 7) / 8));
                 pat
                 {
                     .name = name;
@@ -6021,7 +6264,7 @@ namespace IDEKA
             translate_fp(LSumm* summ, PtrVec* arg_regs, Node* call, LState* st) -> OMap*
             {
                 OMap* out = om_new();
-                PtrVec* aterms = pv_new();
+                PtrVec* aterms = bc_pv_new();
                 int n = bc_count(call, 0);
                 int i, j, k;
                 byte* key;
@@ -6099,7 +6342,7 @@ namespace IDEKA
                 };
                 if (st.tasks.ks.len == 0) { ->; };
                 m = lf_acc(bits, atomic, rng);
-                mine = pv_new();
+                mine = bc_pv_new();
                 pv_push(mine, (void*)m);
                 q = 0;
                 while (q < st.tasks.vs.len)
@@ -6127,7 +6370,7 @@ namespace IDEKA
                         this.mb.clear();
                         this.mb.put_str(f"{kind} of '{this.rdesc(r)}' conflicts with async call '{bc_last_seg(t.fn)}' still running ({lf_mode_name(this.hit_a)} {this.fmt_rng(this.hit_a.rng)} vs {lf_mode_name(this.hit_b)} {this.fmt_rng(this.hit_b.rng)}); the call has no relation to this code{oc}\0");
                         msg = ts_dup(this.mb.mem);
-                        det = pv_new();
+                        det = bc_pv_new();
                         pv_push(det, (void*)join3(g"async call launched at \0", this.where(t.line), g"\0"));
                         pv_push(det, (void*)g"use the call's result, or relate the two with an async tag, to order them\0");
                         this.report(g"async_conflict\0", msg, this.cur_line, det);
@@ -6223,7 +6466,7 @@ namespace IDEKA
                     this.mb.clear();
                     this.mb.put_str(f"'{this.rdesc(r)}' ({lf_mode_name(ma)} {this.fmt_rng(ma.rng)} vs {lf_mode_name(mb2)} {this.fmt_rng(mb2.rng)})\0");
                     what = ts_dup(this.mb.mem);
-                    det = pv_new();
+                    det = bc_pv_new();
                     pv_push(det, (void*)join3(g"first call launched at \0", this.where(u.line), g"\0"));
                     if ((ops `& LA_OP_INDEP) !== 0)
                     {
@@ -6294,7 +6537,7 @@ namespace IDEKA
 
             resolve_target(Node* tgt, byte* carrier) -> PtrVec*
             {
-                PtrVec* cands = pv_new();
+                PtrVec* cands = bc_pv_new();
                 PtrVec* lst, keep;
                 byte* name = tgt.text;
                 byte* k;
@@ -6344,7 +6587,7 @@ namespace IDEKA
                 };
                 if (tgt.ival == (i64)1)
                 {
-                    keep = pv_new();
+                    keep = bc_pv_new();
                     n = bc_count(tgt, 0);
                     i = 0;
                     while (i < cands.len)
@@ -6373,7 +6616,7 @@ namespace IDEKA
                 int* p = (int*)om_get(this.rel, key);
                 if (p == (int*)0)
                 {
-                    -> om_put(this.rel, key, (void*)bx_new(bit));
+                    -> om_put(this.rel, key, (void*)bcx_new(bit));
                 };
                 p[0] = p[0] `| bit;
                 ->;
@@ -6465,7 +6708,7 @@ namespace IDEKA
                             w = (PtrVec*)om_get(this.async_waits, lf_addr_key((void*)e));
                             if (w == (PtrVec*)0)
                             {
-                                w = pv_new();
+                                w = bc_pv_new();
                                 om_put(this.async_waits, lf_addr_key((void*)e), (void*)w);
                             };
                             nk = lf_addr_key((void*)u.node);
@@ -6495,7 +6738,7 @@ namespace IDEKA
                 tfp = this.translate_fp(summ, arg_regs, e, st);
                 if (launch)
                 {
-                    task = (LTask*)fmalloc((u64)((sizeof(LTask) + 7) / 8));
+                    task = (LTask*)bc_alloc((u64)((sizeof(LTask) + 7) / 8));
                     task
                     {
                         .fn = resolved;
@@ -6577,7 +6820,7 @@ namespace IDEKA
                         {
                             if (nm_has(this.cg.funcs, base))
                             {
-                                cands = pv_new();
+                                cands = bc_pv_new();
                                 pv_push(cands, (void*)base);
                             };
                         };
@@ -6616,7 +6859,7 @@ namespace IDEKA
 
             active_push(LState* st, byte* bid) -> void
             {
-                PtrVec* a = pv_new();
+                PtrVec* a = bc_pv_new();
                 int i;
                 while (i < st.active.len) { pv_push(a, st.active.items[i]); i++; };
                 pv_push(a, (void*)bid);
@@ -6626,7 +6869,7 @@ namespace IDEKA
 
             active_pop(LState* st, byte* bid) -> void
             {
-                PtrVec* a = pv_new();
+                PtrVec* a = bc_pv_new();
                 int i;
                 while (i < st.active.len)
                 {
@@ -6659,14 +6902,14 @@ namespace IDEKA
                 LTask* s_last_task;
 
                 if (nm_has(this.summaries, name)) { -> (LSumm*)nm_get(this.summaries, name); };
-                sm = (LSumm*)fmalloc((u64)((sizeof(LSumm) + 7) / 8));
+                sm = (LSumm*)bc_alloc((u64)((sizeof(LSumm) + 7) / 8));
                 sm
                 {
-                    .ret = pv_new();
+                    .ret = bc_pv_new();
                     .nparams = 0;
                     .param_status = om_new();
                     .wr = om_new();
-                    .param_held = pv_new();
+                    .param_held = bc_pv_new();
                     .heap_status = om_new();
                     .esc = om_new();
                     .free_at = om_new();
@@ -6699,10 +6942,10 @@ namespace IDEKA
                 this.fn = name;
                 this.locals = om_new();
                 this.heapvars = om_new();
-                this.loops = pv_new();
-                this.defers = pv_new();
-                pv_push(this.defers, (void*)pv_new());
-                this.returns = pv_new();
+                this.loops = bc_pv_new();
+                this.defers = bc_pv_new();
+                pv_push(this.defers, (void*)bc_pv_new());
+                this.returns = bc_pv_new();
                 this.cur_line = func.line;
 
                 st = lf_state_new();
@@ -6726,7 +6969,7 @@ namespace IDEKA
                                     if (p.ts.custom_typename[0] !== 0) { om_put(this.al.vtypes, p.text, (void*)p.ts.custom_typename); };
                                 };
                             };
-                            om_put(this.al.first, p.text, (void*)bx_new(-1));
+                            om_put(this.al.first, p.text, (void*)bcx_new(-1));
                             if (this.may_carry_pointer(p.ts))
                             {
                                 om_put(st.env, p.text, (void*)lf_rs_one(lf_param(name, i)));
@@ -6762,7 +7005,7 @@ namespace IDEKA
                 {
                     this.run_defers_all(st);
                     this.exit_path(st, lf_rs_new(), this.cur_line);
-                    lr = (LRet*)fmalloc((u64)((sizeof(LRet) + 7) / 8));
+                    lr = (LRet*)bc_alloc((u64)((sizeof(LRet) + 7) / 8));
                     lr
                     {
                         .st = lf_state_copy(st);
@@ -6803,7 +7046,7 @@ namespace IDEKA
                         {
                             k = (byte*)exit_state.held.ks.items[j];
                             v = (PtrVec*)exit_state.held.vs.items[j];
-                            path = pv_new();
+                            path = bc_pv_new();
                             c = k;
                             while (c[0] == 'F')
                             {
@@ -6812,14 +7055,14 @@ namespace IDEKA
                             };
                             if (cstr_eq(c, pr) & v.len > 0)
                             {
-                                lh = (LHeld*)fmalloc((u64)((sizeof(LHeld) + 7) / 8));
+                                lh = (LHeld*)bc_alloc((u64)((sizeof(LHeld) + 7) / 8));
                                 lh
                                 {
                                     .idx = i;
                                     .regs = v;
                                 };
                                 // outermost member first
-                                lh.path = pv_new();
+                                lh.path = bc_pv_new();
                                 {
                                     q = path.len - 1;
                                     while (q >= 0)
@@ -6863,7 +7106,7 @@ namespace IDEKA
                         };
                         if (seen_any)
                         {
-                            om_put(sm.heap_status, k, (void*)bx_new(along));
+                            om_put(sm.heap_status, k, (void*)bcx_new(along));
                         };
                     };
                     sm
@@ -6905,7 +7148,7 @@ namespace IDEKA
                     bid = this.blk_id(b);
                     this.active_push(st, bid);
                 };
-                pv_push(this.defers, (void*)pv_new());
+                pv_push(this.defers, (void*)bc_pv_new());
                 while (i < c)
                 {
                     s = node_child(b, 0, i);
@@ -6940,7 +7183,7 @@ namespace IDEKA
                     this.run_defer((Node*)top.items[i], st);
                     i--;
                 };
-                this.defers.items[this.defers.len - 1] = (void*)pv_new();
+                this.defers.items[this.defers.len - 1] = (void*)bc_pv_new();
                 ->;
             };
 
@@ -7149,7 +7392,7 @@ namespace IDEKA
                     if (ts.storage_class == StorageClass.HEAP)
                     {
                         hsite = lf_heap(this.fn, this.cur_line, (byte*)0);
-                        om_put(st.status, hsite, (void*)bx_new(LF_O));
+                        om_put(st.status, hsite, (void*)bcx_new(LF_O));
                         om_del(st.esc, hsite);
                         om_del(st.free_at, hsite);
                         om_put(this.heapvars, node.text, (void*)1);
@@ -7180,6 +7423,16 @@ namespace IDEKA
                     if (!is_arr & !bc_is_pointer_type(ts)) { tm = this.term_of(iv, st); };
                     v = this.eval(iv, st);
                     if (tm !== (LTerm*)0) { om_put(st.terms, node.text, (void*)tm); };
+                    // a tied pointer takes possession of the data it points into: the variable it
+                    // was taken from is stolen from, and any later use of it is reported
+                    if (ts !== (TypeSpec*)0 & !is_arr)
+                    {
+                        if ((ts.flags `& TS_TIED) !== 0 & bc_is_pointer_type(ts))
+                        {
+                            om_put(this.al.tied_vars, node.text, (void*)1);
+                            this.steal_from(iv, node.text, st);
+                        };
+                    };
                     if (this.last_task !== (LTask*)0)
                     {
                         if (this.last_task.node == iv)
@@ -7304,8 +7557,10 @@ namespace IDEKA
 
             store_cells(PtrVec* cells, PtrVec* v, LState* st, bool check, Node* node) -> void
             {
-                int i;
-                byte* c;
+                int i, j;
+                byte* c, r;
+                bool own;
+                PtrVec* one;
                 if (v.len == 0) { ->; };
                 if (check) { this.escape_check(cells, v, st, node); };
                 while (i < cells.len)
@@ -7321,7 +7576,26 @@ namespace IDEKA
                     };
                     i++;
                 };
-                -> this.mark_esc(v, st);
+                // a pointer stored back into its own allocation stays owned by it, so it is not handed off
+                i = 0;
+                while (i < v.len)
+                {
+                    r = (byte*)v.items[i];
+                    own = false;
+                    j = 0;
+                    while (j < cells.len)
+                    {
+                        if (cstr_eq(lf_root((byte*)cells.items[j]), r)) { own = true; };
+                        j++;
+                    };
+                    if (!own)
+                    {
+                        one = lf_rs_one(r);
+                        this.mark_esc(one, st);
+                    };
+                    i++;
+                };
+                ->;
             };
 
             mark_esc(PtrVec* v, LState* st) -> void
@@ -7340,7 +7614,7 @@ namespace IDEKA
             // storing a pointer to a local into a longer lived place
             escape_check(PtrVec* cells, PtrVec* v, LState* st, Node* node) -> void
             {
-                PtrVec* locs = pv_new();
+                PtrVec* locs = bc_pv_new();
                 int i, j;
                 byte* r, c, cf, what, nm;
                 bool outlives;
@@ -7413,7 +7687,7 @@ namespace IDEKA
                 };
                 this.run_defers_all(st);
                 this.exit_path(st, v, this.cur_line);
-                lr = (LRet*)fmalloc((u64)((sizeof(LRet) + 7) / 8));
+                lr = (LRet*)bc_alloc((u64)((sizeof(LRet) + 7) / 8));
                 lr
                 {
                     .st = lf_state_copy(st);
@@ -7571,7 +7845,7 @@ namespace IDEKA
 
             do_if(Node* node, LState* st) -> void
             {
-                PtrVec* outs = pv_new();
+                PtrVec* outs = bc_pv_new();
                 LState* s1, rest, s, res;
                 int c, i;
                 this.eval(node.a, st);
@@ -7616,7 +7890,7 @@ namespace IDEKA
 
             do_switch(Node* node, LState* st) -> void
             {
-                PtrVec* outs = pv_new();
+                PtrVec* outs = bc_pv_new();
                 bool has_default;
                 int c = bc_count(node, 0);
                 int i, tv, nseen, seen0, k;
@@ -7669,7 +7943,7 @@ namespace IDEKA
 
             loop(LState* st, Node* cond, Node* body, bool check_first, Node* update, bool once) -> void
             {
-                LLoop* ctx = (LLoop*)fmalloc((u64)((sizeof(LLoop) + 7) / 8));
+                LLoop* ctx = (LLoop*)bc_alloc((u64)((sizeof(LLoop) + 7) / 8));
                 LState* entry = lf_state_copy(st);
                 LState* cur = entry;
                 LState* s, nxt, out;
@@ -7680,15 +7954,15 @@ namespace IDEKA
                 if (check_first & !once) { pat = this.loop_pattern(cond, body, update, st); };
                 ctx
                 {
-                    .breaks = pv_new();
-                    .conts = pv_new();
+                    .breaks = bc_pv_new();
+                    .conts = bc_pv_new();
                 };
                 while (pass < 4)
                 {
                     ctx
                     {
-                        .breaks = pv_new();
-                        .conts = pv_new();
+                        .breaks = bc_pv_new();
+                        .conts = bc_pv_new();
                     };
                     pv_push(this.loops, (void*)ctx);
                     s = lf_state_copy(cur);
@@ -7777,6 +8051,19 @@ namespace IDEKA
             {
                 if (!om_has(st.moved, name)) { ->; };
                 this.sb.clear();
+                if ((i64)om_get(st.moved, name) >= 3)
+                {
+                    if ((i64)om_get(st.moved, name) == 3)
+                    {
+                        this.sb.put_str(f"'{name}' used after a tied pointer took possession of its data\0");
+                    }
+                    else
+                    {
+                        this.sb.put_str(f"'{name}' used but a tied pointer may already have taken possession of its data\0");
+                    };
+                    this.report(g"use_after_theft\0", this.take(), this.cur_line, (PtrVec*)0);
+                    ->;
+                };
                 if ((i64)om_get(st.moved, name) == 1)
                 {
                     this.sb.put_str(f"'{name}' used after it was moved by a tie (~)\0");
@@ -7909,7 +8196,7 @@ namespace IDEKA
             deref_check(PtrVec* regs, Node* node, LState* st) -> void
             {
                 byte* name = this.hint(node);
-                PtrVec* hp = pv_new();
+                PtrVec* hp = bc_pv_new();
                 bool allf;
                 int i, fl;
                 byte* r;
@@ -7946,7 +8233,7 @@ namespace IDEKA
                         fl = lf_flags(st.status, r);
                         if ((fl `& LF_F) !== 0)
                         {
-                            det = pv_new();
+                            det = bc_pv_new();
                             if (om_has(st.free_at, r))
                             {
                                 wp = (int*)om_get(st.free_at, r);
@@ -8206,6 +8493,25 @@ namespace IDEKA
                 -> true;
             };
 
+            // the variable a tied declaration takes its pointer from loses it: @a.f, a + n, a.f
+            steal_from(Node* init, byte* self, LState* st) -> void
+            {
+                Node* x = init;
+                Node* rn;
+                while (x !== (Node*)0)
+                {
+                    if (x.kind == NodeKind.ADDRESS_OF | x.kind == NodeKind.CAST_EXPRESSION) { x = x.a; }
+                    else { break; };
+                };
+                rn = this.root_ident(x);
+                if (rn == (Node*)0) { ->; };
+                if (cstr_eq(rn.text, self)) { ->; };
+                if (lf_loc_get(this.locals, rn.text) == (LocInfo*)0) { ->; };
+                if (!om_has(this.al.ptr_vars, rn.text)) { ->; };
+                om_put(st.moved, rn.text, (void*)3);
+                ->;
+            };
+
             // ~x moves the value out of x: x holds null afterwards
             tie(Node* e, LState* st) -> PtrVec*
             {
@@ -8311,7 +8617,7 @@ namespace IDEKA
                 PtrVec* v = (PtrVec*)om_get(m, name);
                 if (v == (PtrVec*)0)
                 {
-                    v = pv_new();
+                    v = bc_pv_new();
                     om_put(m, name, (void*)v);
                 };
                 -> pv_push(v, (void*)p);
@@ -8344,14 +8650,14 @@ namespace IDEKA
                 if (k == NodeKind.IF_STATEMENT)
                 {
                     nk = lf_addr_key((void*)n);
-                    om_put(this.al.nline, lf_pe(nk, 0), (void*)bx_new(n.line));
+                    om_put(this.al.nline, lf_pe(nk, 0), (void*)bcx_new(n.line));
                     this.ix_walk(n.a, path, loops);
                     this.ix_walk(n.b, lf_pv_add(path, lf_pe(nk, 0)), loops);
                     c = bc_count(n, 0);
                     i = 0;
                     while (i < c)
                     {
-                        om_put(this.al.nline, lf_pe(nk, i + 1), (void*)bx_new(node_child(n, 0, i).line));
+                        om_put(this.al.nline, lf_pe(nk, i + 1), (void*)bcx_new(node_child(n, 0, i).line));
                         p2 = lf_pv_add(path, lf_pe(nk, i + 1));
                         this.ix_walk(node_child(n, 0, i), p2, loops);
                         this.ix_walk(node_child(n, 1, i), p2, loops);
@@ -8368,7 +8674,7 @@ namespace IDEKA
                     i = 0;
                     while (i < c)
                     {
-                        om_put(this.al.nline, lf_pe(nk, i), (void*)bx_new(node_child(n, 0, i).line));
+                        om_put(this.al.nline, lf_pe(nk, i), (void*)bcx_new(node_child(n, 0, i).line));
                         this.ix_walk(node_child(n, 0, i).a, path, loops);
                         this.ix_walk(node_child(n, 0, i).b, lf_pv_add(path, lf_pe(nk, i)), loops);
                         i++;
@@ -8379,10 +8685,10 @@ namespace IDEKA
                     | k == NodeKind.FOR_LOOP | k == NodeKind.FOR_IN_LOOP)
                 {
                     nk = lf_addr_key((void*)n);
-                    om_put(this.al.nline, nk, (void*)bx_new(n.line));
+                    om_put(this.al.nline, nk, (void*)bcx_new(n.line));
                     if (k == NodeKind.FOR_LOOP) { this.ix_walk(n.a, path, loops); };
                     if (k == NodeKind.FOR_IN_LOOP) { this.ix_walk(n.a, path, loops); };
-                    om_put(this.al.loop_start, nk, (void*)bx_new(this.al.seq));
+                    om_put(this.al.loop_start, nk, (void*)bcx_new(this.al.seq));
                     l2 = lf_pv_add(loops, nk);
                     if (k == NodeKind.FOR_LOOP)
                     {
@@ -8402,7 +8708,7 @@ namespace IDEKA
                         this.ix_walk(n.b, path, l2);
                     };
                     if (k == NodeKind.DO_LOOP) { this.ix_walk(n.b, path, l2); };
-                    -> om_put(this.al.loop_end, nk, (void*)bx_new(this.al.seq));
+                    -> om_put(this.al.loop_end, nk, (void*)bcx_new(this.al.seq));
                 };
                 if (k == NodeKind.ASSIGNMENT)
                 {
@@ -8437,7 +8743,7 @@ namespace IDEKA
                 if (k == NodeKind.VARIABLE_DECLARATION)
                 {
                     this.ix_walk(n.a, path, loops);
-                    om_put(this.al.first, n.text, (void*)bx_new(this.al.seq));
+                    om_put(this.al.first, n.text, (void*)bcx_new(this.al.seq));
                     p = lf_pos_new(this.al.seq, path, loops);
                     p.line = n.line;
                     this.uses_add(this.al.defs, n.text, p);
@@ -8473,7 +8779,7 @@ namespace IDEKA
 
             index_function(Node* func) -> void
             {
-                -> this.ix_walk(func.a, pv_new(), pv_new());
+                -> this.ix_walk(func.a, bc_pv_new(), bc_pv_new());
             };
 
             // will the value the variable holds at pos be used again?
@@ -8503,7 +8809,7 @@ namespace IDEKA
                 bool killed, k1, k2;
                 byte* L;
                 if (uses == (PtrVec*)0) { -> false; };
-                if (defs == (PtrVec*)0) { defs = pv_new(); };
+                if (defs == (PtrVec*)0) { defs = bc_pv_new(); };
                 while (ui < uses.len)
                 {
                     u = (LPos*)uses.items[ui];
@@ -8560,7 +8866,7 @@ namespace IDEKA
             ancestors(byte* name) -> OMap*
             {
                 OMap* seen = om_new();
-                PtrVec* todo = pv_new();
+                PtrVec* todo = bc_pv_new();
                 byte* x;
                 OMap* ds;
                 int i;
@@ -8634,7 +8940,7 @@ namespace IDEKA
             // the uses of name that can run after pos, by the same rules as live_after
             later_uses(byte* name, LPos* pos) -> PtrVec*
             {
-                PtrVec* out = pv_new();
+                PtrVec* out = bc_pv_new();
                 PtrVec* defs = (PtrVec*)om_get(this.al.defs, name);
                 PtrVec* uses = (PtrVec*)om_get(this.al.uses, name);
                 int ui, di, li, first, lstart, lend;
@@ -8643,7 +8949,7 @@ namespace IDEKA
                 bool killed, k1, k2, hit;
                 byte* L;
                 if (uses == (PtrVec*)0) { -> out; };
-                if (defs == (PtrVec*)0) { defs = pv_new(); };
+                if (defs == (PtrVec*)0) { defs = bc_pv_new(); };
                 while (ui < uses.len)
                 {
                     u = (LPos*)uses.items[ui];
@@ -8754,7 +9060,7 @@ namespace IDEKA
                     i++;
                     if (e.line == line & e.lane == lane & e.kind == kind) { ->; };
                 };
-                e = (BEv*)fmalloc((u64)((sizeof(BEv) + 7) / 8));
+                e = (BEv*)bc_alloc((u64)((sizeof(BEv) + 7) / 8));
                 e.line = line;
                 e.lane = lane;
                 e.kind = kind;
@@ -8791,7 +9097,7 @@ namespace IDEKA
 
             log_write(byte* p, LPos* pos) -> void
             {
-                BConf* c = (BConf*)fmalloc((u64)((sizeof(BConf) + 7) / 8));
+                BConf* c = (BConf*)bc_alloc((u64)((sizeof(BConf) + 7) / 8));
                 c.p = p;
                 c.y = (byte*)0;
                 c.reg = (byte*)0;
@@ -8804,7 +9110,7 @@ namespace IDEKA
 
             add_conf(byte* p, byte* y, PtrVec* both, bool is_write, LPos* pos) -> void
             {
-                BConf* c = (BConf*)fmalloc((u64)((sizeof(BConf) + 7) / 8));
+                BConf* c = (BConf*)bc_alloc((u64)((sizeof(BConf) + 7) / 8));
                 int i = 1;
                 byte* best = (byte*)both.items[0];
                 byte* d = this.rdesc(best);
@@ -8884,8 +9190,8 @@ namespace IDEKA
                 Node* fnode = (Node*)nm_get(this.cg.funcs, this.fn);
                 byte* file = this.remap_file(fnode.line);
                 BSrc* src = this.get_src(file);
-                PtrVec* names = pv_new();
-                PtrVec* evs = pv_new();
+                PtrVec* names = bc_pv_new();
+                PtrVec* evs = bc_pv_new();
                 PtrVec* us, det;
                 BConf* c;
                 BEv* e;
@@ -9009,7 +9315,7 @@ namespace IDEKA
                 row.clear();
                 row.put(2);
                 row.put_int(uniq.len);
-                us = pv_new();
+                us = bc_pv_new();
                 pv_push(us, (void*)ts_dup(row.mem));
                 j = 0;
                 while (j < det.len) { pv_push(us, det.items[j]); j++; };
@@ -9116,7 +9422,7 @@ namespace IDEKA
                 tl = 0;
                 while (m > 0) { tl++; m = m / 10; };
                 if (tl > w) { w = tl; };
-                det = pv_new();
+                det = bc_pv_new();
                 rank = (int*)fmalloc((u64)(n * 4 + 4));
                 // header of the lanes
                 row.clear();
@@ -9385,7 +9691,7 @@ namespace IDEKA
             // two arguments of a call that share an allocation, kept for the diagram
             add_call(Node* call, Node* ra, Node* rb, bool wi, bool wj, bool known, PtrVec* both) -> void
             {
-                BCall* k = (BCall*)fmalloc((u64)((sizeof(BCall) + 7) / 8));
+                BCall* k = (BCall*)bc_alloc((u64)((sizeof(BCall) + 7) / 8));
                 int i = 1;
                 byte* best = (byte*)both.items[0];
                 byte* d = this.rdesc(best);
@@ -9414,8 +9720,8 @@ namespace IDEKA
             {
                 Node* fnode = (Node*)nm_get(this.cg.funcs, this.fn);
                 BSrc* src = this.get_src(this.remap_file(fnode.line));
-                PtrVec* names = pv_new();
-                PtrVec* evs = pv_new();
+                PtrVec* names = bc_pv_new();
+                PtrVec* evs = bc_pv_new();
                 PtrVec* det, out;
                 BCall* k;
                 Buf nb, row;
@@ -9475,7 +9781,7 @@ namespace IDEKA
                 nb.put_str(this.alloc_desc(((BCall*)uniq.items[0]).reg, fnode));
                 row.put(2);
                 row.put_int(uniq.len);
-                out = pv_new();
+                out = bc_pv_new();
                 pv_push(out, (void*)ts_dup(row.mem));
                 j = 0;
                 while (j < det.len) { pv_push(out, det.items[j]); j++; };
@@ -9512,7 +9818,7 @@ namespace IDEKA
             // an allocation still owned when the path ending at line ends
             add_leak(byte* r, LState* st, int line) -> void
             {
-                BLeak* lk = (BLeak*)fmalloc((u64)((sizeof(BLeak) + 7) / 8));
+                BLeak* lk = (BLeak*)bc_alloc((u64)((sizeof(BLeak) + 7) / 8));
                 int j;
                 lk.reg = r;
                 lk.name = (byte*)0;
@@ -9538,7 +9844,7 @@ namespace IDEKA
                     i++;
                     if (t.line == xline) { -> t; };
                 };
-                q = lf_pos_new(1073741823, pv_new(), pv_new());
+                q = lf_pos_new(1073741823, bc_pv_new(), bc_pv_new());
                 q.line = xline;
                 -> q;
             };
@@ -9564,8 +9870,8 @@ namespace IDEKA
             {
                 Node* fnode = (Node*)nm_get(this.cg.funcs, this.fn);
                 BSrc* src = this.get_src(this.remap_file(fnode.line));
-                PtrVec* names = pv_new();
-                PtrVec* evs = pv_new();
+                PtrVec* names = bc_pv_new();
+                PtrVec* evs = bc_pv_new();
                 PtrVec* det, out, us, xs;
                 BLeak* lk;
                 BEv* e;
@@ -9611,7 +9917,7 @@ namespace IDEKA
                 i = 0;
                 while (i < names.len) { laneborn[i] = 1073741824; i++; };
                 this.ev_add(evs, hdr, -1, 4, (byte*)0);
-                xs = pv_new();
+                xs = bc_pv_new();
                 i = 0;
                 while (i < grp.len)
                 {
@@ -9731,7 +10037,7 @@ namespace IDEKA
                 else { nb.put_str(g" allocations never freed\0"); };
                 row.put(2);
                 row.put_int(nalloc);
-                out = pv_new();
+                out = bc_pv_new();
                 pv_push(out, (void*)ts_dup(row.mem));
                 j = 0;
                 while (j < det.len) { pv_push(out, det.items[j]); j++; };
@@ -9745,7 +10051,7 @@ namespace IDEKA
             // the messages of one leak, used when the source text is not available
             leak_plain(BLeak* lk) -> void
             {
-                PtrVec* d = pv_new();
+                PtrVec* d = bc_pv_new();
                 byte* o = lf_origin(lk.reg);
                 this.sb.clear();
                 this.sb.put_str(g"allocated at \0");
@@ -9763,7 +10069,7 @@ namespace IDEKA
             // one violation line for a conflict, used when the source text is not available
             conf_plain(BConf* c) -> void
             {
-                PtrVec* d = pv_new();
+                PtrVec* d = bc_pv_new();
                 byte* site = this.rdesc(c.reg);
                 byte* msg;
                 this.sb.clear();
@@ -9819,7 +10125,7 @@ namespace IDEKA
                     grp = (PtrVec*)om_get(groups, key);
                     if (grp == (PtrVec*)0)
                     {
-                        grp = pv_new();
+                        grp = bc_pv_new();
                         om_put(groups, key, (void*)grp);
                     };
                     pv_push(grp, (void*)c);
@@ -9860,7 +10166,7 @@ namespace IDEKA
                     grp = (PtrVec*)om_get(groups, key);
                     if (grp == (PtrVec*)0)
                     {
-                        grp = pv_new();
+                        grp = bc_pv_new();
                         om_put(groups, key, (void*)grp);
                     };
                     pv_push(grp, (void*)k);
@@ -9878,7 +10184,7 @@ namespace IDEKA
                 };
                 // allocations still owned when a path ends: one diagram for the function
                 seenc = om_new();
-                grp = pv_new();
+                grp = bc_pv_new();
                 i = 0;
                 while (i < this.al.leaks.len)
                 {
@@ -9940,6 +10246,7 @@ namespace IDEKA
                         if (om_has(skip, y)) { continue; };
                     };
                     if (!om_has(this.al.ptr_vars, y)) { continue; };
+                    if (om_has(this.al.tied_vars, y) | om_has(this.al.tied_vars, p)) { continue; };
                     if (yregs.len == 0) { continue; };
                     both = lf_rs_inter(regs, yregs);
                     if (both.len == 0) { continue; };
@@ -9955,7 +10262,7 @@ namespace IDEKA
             check_call_alias(Node* call, PtrVec* arg_regs, OMap* wr, LState* st) -> void
             {
                 int n = arg_regs.len;
-                PtrVec* roots = pv_new();
+                PtrVec* roots = bc_pv_new();
                 OMap* names = om_new();
                 int i, j;
                 Node* r, a;
@@ -10049,7 +10356,7 @@ namespace IDEKA
                     while (i < n) { this.eval(node_child(e, 0, i), st); i++; };
                     this.mark_esc(old, st);
                     site = lf_heap(this.fn, this.cur_line, (byte*)0);
-                    om_put(st.status, site, (void*)bx_new(LF_O));
+                    om_put(st.status, site, (void*)bcx_new(LF_O));
                     om_del(st.esc, site);
                     om_del(st.free_at, site);
                     -> lf_rs_one(site);
@@ -10059,7 +10366,7 @@ namespace IDEKA
                     i = 0;
                     while (i < n) { this.eval(node_child(e, 0, i), st); i++; };
                     site = lf_heap(this.fn, this.cur_line, (byte*)0);
-                    om_put(st.status, site, (void*)bx_new(LF_O));
+                    om_put(st.status, site, (void*)bcx_new(LF_O));
                     om_del(st.esc, site);
                     om_del(st.free_at, site);
                     -> lf_rs_one(site);
@@ -10071,7 +10378,7 @@ namespace IDEKA
                     -> lf_rs_new();
                 };
 
-                arg_regs = pv_new();
+                arg_regs = bc_pv_new();
                 i = 0;
                 while (i < n)
                 {
@@ -10123,7 +10430,7 @@ namespace IDEKA
                 Node* arg;
                 NodeVec* syn = nv_new();
                 NodeVec* saved = e.l0;
-                PtrVec* regs = pv_new();
+                PtrVec* regs = bc_pv_new();
                 PtrVec* res;
                 LSumm* summ;
                 int n = bc_count(e, 0);
@@ -10174,7 +10481,7 @@ namespace IDEKA
                 byte* mkey = this.method_key(e);
                 if (mkey !== (byte*)0) { -> this.async_method(e, mkey, st); };
                 obj = this.eval(e.a, st);
-                regs = pv_new();
+                regs = bc_pv_new();
                 while (i < n)
                 {
                     pv_push(regs, (void*)this.eval(node_child(e, 0, i), st));
@@ -10198,7 +10505,7 @@ namespace IDEKA
             do_free(PtrVec* regs, LState* st, bool definite) -> void
             {
                 bool single = regs.len == 1;
-                PtrVec* hp = pv_new();
+                PtrVec* hp = bc_pv_new();
                 bool allf, has_stat;
                 int i, stat;
                 byte* r;
@@ -10225,7 +10532,7 @@ namespace IDEKA
                 };
                 i = 0;
                 {
-                    PtrVec* fr = pv_new();
+                    PtrVec* fr = bc_pv_new();
                     while (i < regs.len)
                     {
                         r = (byte*)regs.items[i];
@@ -10247,7 +10554,7 @@ namespace IDEKA
                         if (r[0] == 'P' & !has_stat) { stat = LF_O; has_stat = true; };
                         if (has_stat & (stat `& LF_F) !== 0 & allf)
                         {
-                            det = pv_new();
+                            det = bc_pv_new();
                             if (om_has(st.free_at, r))
                             {
                                 wp = (int*)om_get(st.free_at, r);
@@ -10261,19 +10568,19 @@ namespace IDEKA
                             if ((stat `& 3) !== LF_F) { this.sb.put_str(g" (it may already have been freed)\0"); };
                             this.report(g"double_free\0", this.take(), this.cur_line, det);
                         };
-                        if (definite & single) { om_put(st.status, r, (void*)bx_new(LF_F)); }
+                        if (definite & single) { om_put(st.status, r, (void*)bcx_new(LF_F)); }
                         else
                         {
-                            if (single) { om_put(st.status, r, (void*)bx_new(stat `| LF_F)); }
+                            if (single) { om_put(st.status, r, (void*)bcx_new(stat `| LF_F)); }
                             else
                             {
                                 // freed through a pointer that may point elsewhere: it may be
                                 // freed, which neither proves nor excludes a later free or use
-                                om_put(st.status, r, (void*)bx_new(stat `| LF_W));
+                                om_put(st.status, r, (void*)bcx_new(stat `| LF_W));
                                 continue;
                             };
                         };
-                        om_put(st.free_at, r, (void*)bx_new(this.cur_line));
+                        om_put(st.free_at, r, (void*)bcx_new(this.cur_line));
                         continue;
                     };
                     if (r[0] == 'S' | r[0] == 'D')

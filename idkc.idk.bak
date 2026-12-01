@@ -935,7 +935,8 @@ module IDEKA_Compiler_Entrypoint
     // Assembles the x86_64 text the x64 backend emitted into an ELF or COFF object with iasm
     iasm_object(byte* text, int len, byte* dst) -> bool
     {
-        Asm* a;
+        ~Asm* a;
+        defer ffree((byte*)~a);
         if (X64_ABI == 1) { a = iasm_new_for(IA_FMT_COFF); }
         else { a = iasm_new_for(IA_FMT_ELF); };
         if (!iasm_assemble(a, text, len))
@@ -977,7 +978,8 @@ module IDEKA_Compiler_Entrypoint
     // Assembles the AArch64 text the a64 backend emitted into an ELF object with iasm
     iasm_object_a64(byte* text, int len, byte* dst) -> bool
     {
-        A6* a = a6_new();
+        ~A6* a = a6_new();
+        defer ffree((byte*)~a);
         if (!a6_assemble(a, text, len))
         {
             print("iasm: line \0");
@@ -1667,16 +1669,49 @@ module IDEKA_Compiler_Entrypoint
         -> 2;
     };
 
+    // The rewrite of one file from the records that belong to it. Returns the rewrites applied, 0 when it cannot be read.
+    pd_dry_file(PtrVec* rw, byte* nm, PtrVec* files, PtrVec* outs) -> int
+    {
+        ~PtrVec* recs = pv_new();
+        defer pv_free(~recs);
+        IDEKA::unused::RwRec* r;
+        Buf* ob;
+        byte* text;
+        int tlen, j, applied;
+        j = 0;
+        while (j < rw.len)
+        {
+            r = (IDEKA::unused::RwRec*)rw.items[j];
+            if (cstr_eq(r.file, nm)) { pv_push(recs, (void*)r); };
+            j++;
+        };
+        tlen = 0;
+        text = read_source(nm, @tlen);
+        if (text == (byte*)0)
+        {
+            print("Cannot read \0");
+            println(nm);
+            -> 0;
+        };
+        ob = (Buf*)fmalloc((u64)((sizeof(Buf) + 7) / 8));
+        ob.__init();
+        applied = IDEKA::pedantic::pedantic_rewrite_file(text, tlen, recs, ob);
+        ffree(text);
+        if (applied > 0)
+        {
+            pv_push(files, (void*)nm);
+            pv_push(outs, (void*)ob);
+        };
+        -> applied;
+    };
+
     // The files the records belong to and what each one becomes. Returns the number of rewrites applied.
     pd_dry_run(PtrVec* rw, PtrVec* files, PtrVec* outs) -> int
     {
         PtrVec* uniq = pv_new();
-        PtrVec* recs;
         IDEKA::unused::RwRec* r;
-        Buf* ob;
-        byte* text;
         byte* nm;
-        int tlen, i, j, applied, total;
+        int i, j, total;
         bool seen;
         // the distinct files
         i = 0;
@@ -1699,32 +1734,7 @@ module IDEKA_Compiler_Entrypoint
         {
             nm = (byte*)uniq.items[i];
             i++;
-            recs = pv_new();
-            j = 0;
-            while (j < rw.len)
-            {
-                r = (IDEKA::unused::RwRec*)rw.items[j];
-                if (cstr_eq(r.file, nm)) { pv_push(recs, (void*)r); };
-                j++;
-            };
-            tlen = 0;
-            text = read_source(nm, @tlen);
-            if (text == (byte*)0)
-            {
-                print("Cannot read \0");
-                println(nm);
-                continue;
-            };
-            ob = (Buf*)fmalloc((u64)((sizeof(Buf) + 7) / 8));
-            ob.__init();
-            applied = IDEKA::pedantic::pedantic_rewrite_file(text, tlen, recs, ob);
-            ffree(text);
-            if (applied > 0)
-            {
-                pv_push(files, (void*)nm);
-                pv_push(outs, (void*)ob);
-                total = total + applied;
-            };
+            total = total + pd_dry_file(rw, nm, files, outs);
         };
         pv_free(uniq);
         -> total;
@@ -1798,18 +1808,66 @@ module IDEKA_Compiler_Entrypoint
         -> 0;
     };
 
+    // Audit: the rewrites are confirmed one by one, in the order the messages were shown. Fills files and outs with
+    // the chosen ones and returns the number of rewrites applied, 0 when none were chosen or none can be applied.
+    pd_audit(PtrVec* rw, PtrVec* files, PtrVec* outs) -> int
+    {
+        ~PtrVec* sorted = pv_new();
+        defer pv_free(~sorted);
+        ~PtrVec* chosen = pv_new();
+        defer pv_free(~chosen);
+        IDEKA::unused::RwRec* ra;
+        IDEKA::unused::RwRec* rb;
+        int i, j;
+        i = 0;
+        while (i < rw.len) { pv_push(sorted, rw.items[i]); i++; };
+        i = 1;
+        while (i < sorted.len)
+        {
+            ra = (IDEKA::unused::RwRec*)sorted.items[i];
+            j = i - 1;
+            while (j >= 0)
+            {
+                rb = (IDEKA::unused::RwRec*)sorted.items[j];
+                if (rb.msg > ra.msg) { sorted.items[j + 1] = sorted.items[j]; j--; }
+                else { break; };
+            };
+            sorted.items[j + 1] = (void*)ra;
+            i++;
+        };
+        i = 0;
+        while (i < sorted.len)
+        {
+            ra = (IDEKA::unused::RwRec*)sorted.items[i];
+            i++;
+            if (!pd_can_rewrite(ra)) { continue; };
+            if (ra.msg >= 0 & ra.msg < IDEKA::errors::DIAG_N) { println(IDEKA::errors::DIAG_T[ra.msg]); };
+            if (ask_choice("This can be rewritten. Rewrite? [Y/n] \0", false) == 1)
+            {
+                println("Rewritten.\0");
+                pv_push(chosen, (void*)ra);
+            };
+        };
+        if (chosen.len == 0) { -> 0; };
+        files.len = 0;
+        outs.len = 0;
+        -> pd_dry_run(chosen, files, outs);
+    };
+
     // --pedantic-rwx: offers to rewrite every location the pedantic check found and can rewrite.
     // Each target file is written as *_pedantic.idk, the original is renamed to *.idk.bak, and the
     // rewritten file takes the original name. The program is compiled again as --pedantic and the
     // rewrite is kept or undone by the answer.
     pedantic_rwx(PtrVec* rw, byte* main_path, int argc, byte** argv) -> int
     {
-        PtrVec* files = pv_new();
-        PtrVec* outs = pv_new();
-        PtrVec* uniq = pv_new();
-        PtrVec* recs;
-        PtrVec* pnames = pv_new();
-        PtrVec* bnames = pv_new();
+        ~PtrVec* files = pv_new();
+        defer pv_free(~files);
+        ~PtrVec* outs = pv_new();
+        defer pv_free(~outs);
+        ~PtrVec* pnames = pv_new();
+        defer pv_free(~pnames);
+        ~PtrVec* bnames = pv_new();
+        defer pv_free(~bnames);
         IDEKA::unused::RwRec* r;
         Buf* ob;
         byte* text;
@@ -1840,48 +1898,7 @@ module IDEKA_Compiler_Entrypoint
         };
         if (choice == 3)
         {
-            // one by one, in the order the messages were shown
-            PtrVec* sorted = pv_new();
-            PtrVec* chosen = pv_new();
-            IDEKA::unused::RwRec* ra;
-            IDEKA::unused::RwRec* rb;
-            i = 0;
-            while (i < rw.len) { pv_push(sorted, rw.items[i]); i++; };
-            i = 1;
-            while (i < sorted.len)
-            {
-                ra = (IDEKA::unused::RwRec*)sorted.items[i];
-                j = i - 1;
-                while (j >= 0)
-                {
-                    rb = (IDEKA::unused::RwRec*)sorted.items[j];
-                    if (rb.msg > ra.msg) { sorted.items[j + 1] = sorted.items[j]; j--; }
-                    else { break; };
-                };
-                sorted.items[j + 1] = (void*)ra;
-                i++;
-            };
-            i = 0;
-            while (i < sorted.len)
-            {
-                ra = (IDEKA::unused::RwRec*)sorted.items[i];
-                i++;
-                if (!pd_can_rewrite(ra)) { continue; };
-                if (ra.msg >= 0 & ra.msg < IDEKA::errors::DIAG_N) { println(IDEKA::errors::DIAG_T[ra.msg]); };
-                if (ask_choice("This can be rewritten. Rewrite? [Y/n] \0", false) == 1)
-                {
-                    println("Rewritten.\0");
-                    pv_push(chosen, (void*)ra);
-                };
-            };
-            if (chosen.len == 0)
-            {
-                log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
-                -> 1;
-            };
-            files = pv_new();
-            outs = pv_new();
-            total = pd_dry_run(chosen, files, outs);
+            total = pd_audit(rw, files, outs);
             if (total == 0)
             {
                 log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
@@ -2475,7 +2492,8 @@ module IDEKA_Compiler_Entrypoint
                 #endif;
                 ffree(ltmp);
             };
-            PtrVec* pd_rw = (PtrVec*)0;
+            ~PtrVec* pd_rw = (PtrVec*)0;
+            defer pv_free(~pd_rw);
             if (rwx_mode) { pd_rw = pv_new(); };
             IDEKA::unused::unused_warnings(prog, usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles, ps.diag_color, pd_rw, path);
             if (rwx_mode)

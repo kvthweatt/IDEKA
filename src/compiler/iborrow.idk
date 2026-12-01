@@ -1025,7 +1025,7 @@ namespace IDEKA
                                                             case (true) { continue; }
                                                             default
                                                             {
-                                                                switch (!(info.mut | ex.mut))
+                                                                switch (info.mut !| ex.mut)
                                                                 {
                                                                     case (true) { continue; }
                                                                     default
@@ -4485,7 +4485,7 @@ namespace IDEKA
         {
             int bits = a.bits `| b.bits;
             if ((bits `& LA_F) !== 0) { return true; };
-            if ((bits `& LA_W) !== 0) { return !(a.atomic & b.atomic); };
+            if ((bits `& LA_W) !== 0) { return (a.atomic !& b.atomic); };
             return false;
         };
 
@@ -4662,6 +4662,7 @@ namespace IDEKA
             OMap* writers;
             OMap* loop_start;   // loop key to int*
             OMap* loop_end, ptr_vars;
+            OMap* tied_vars;    // pointer variables declared tied: they own what they took
             OMap* deriv;        // name to OMap* of names
             OMap* wr_params;    // index text
             OMap* vtypes;       // variable name to declared type name (byte*)
@@ -5170,11 +5171,19 @@ namespace IDEKA
                 j = om_find_h(b, k, h);
                 if (j >= 0)
                 {
-                    if ((i64)a.vs.items[i] == 1 & (i64)b.vs.items[j] == 1) { om_push(o, (void*)k, (void*)1); }
-                    else { om_push(o, (void*)k, (void*)2); };
+                    if ((i64)a.vs.items[i] == (i64)b.vs.items[j] & ((i64)a.vs.items[i] == 1 | (i64)a.vs.items[i] == 3)) { om_push(o, (void*)k, a.vs.items[i]); }
+                    else
+                    {
+                        if ((i64)a.vs.items[i] >= 3 | (i64)b.vs.items[j] >= 3) { om_push(o, (void*)k, (void*)4); }
+                        else { om_push(o, (void*)k, (void*)2); };
+                    };
                     h = j + 1;
                 }
-                else { om_push(o, (void*)k, (void*)2); };
+                else
+                {
+                    if ((i64)a.vs.items[i] >= 3) { om_push(o, (void*)k, (void*)4); }
+                    else { om_push(o, (void*)k, (void*)2); };
+                };
                 i++;
             };
             i = 0;
@@ -5183,7 +5192,11 @@ namespace IDEKA
             {
                 k = (byte*)b.ks.items[i];
                 j = om_find_h(a, k, h);
-                if (j < 0) { om_put(o, k, (void*)2); }
+                if (j < 0)
+                {
+                    if ((i64)b.vs.items[i] >= 3) { om_put(o, k, (void*)4); }
+                    else { om_put(o, k, (void*)2); };
+                }
                 else { h = j + 1; };
                 i++;
             };
@@ -5346,6 +5359,7 @@ namespace IDEKA
                 .loop_start = om_new();
                 .loop_end = om_new();
                 .ptr_vars = om_new();
+                .tied_vars = om_new();
                 .deriv = om_new();
                 .wr_params = om_new();
                 .vtypes = om_new();
@@ -7409,6 +7423,16 @@ namespace IDEKA
                     if (!is_arr & !bc_is_pointer_type(ts)) { tm = this.term_of(iv, st); };
                     v = this.eval(iv, st);
                     if (tm !== (LTerm*)0) { om_put(st.terms, node.text, (void*)tm); };
+                    // a tied pointer takes possession of the data it points into: the variable it
+                    // was taken from is stolen from, and any later use of it is reported
+                    if (ts !== (TypeSpec*)0 & !is_arr)
+                    {
+                        if ((ts.flags `& TS_TIED) !== 0 & bc_is_pointer_type(ts))
+                        {
+                            om_put(this.al.tied_vars, node.text, (void*)1);
+                            this.steal_from(iv, node.text, st);
+                        };
+                    };
                     if (this.last_task !== (LTask*)0)
                     {
                         if (this.last_task.node == iv)
@@ -8027,6 +8051,19 @@ namespace IDEKA
             {
                 if (!om_has(st.moved, name)) { ->; };
                 this.sb.clear();
+                if ((i64)om_get(st.moved, name) >= 3)
+                {
+                    if ((i64)om_get(st.moved, name) == 3)
+                    {
+                        this.sb.put_str(f"'{name}' used after a tied pointer took possession of its data\0");
+                    }
+                    else
+                    {
+                        this.sb.put_str(f"'{name}' used but a tied pointer may already have taken possession of its data\0");
+                    };
+                    this.report(g"use_after_theft\0", this.take(), this.cur_line, (PtrVec*)0);
+                    ->;
+                };
                 if ((i64)om_get(st.moved, name) == 1)
                 {
                     this.sb.put_str(f"'{name}' used after it was moved by a tie (~)\0");
@@ -8454,6 +8491,25 @@ namespace IDEKA
                     -> false;
                 };
                 -> true;
+            };
+
+            // the variable a tied declaration takes its pointer from loses it: @a.f, a + n, a.f
+            steal_from(Node* init, byte* self, LState* st) -> void
+            {
+                Node* x = init;
+                Node* rn;
+                while (x !== (Node*)0)
+                {
+                    if (x.kind == NodeKind.ADDRESS_OF | x.kind == NodeKind.CAST_EXPRESSION) { x = x.a; }
+                    else { break; };
+                };
+                rn = this.root_ident(x);
+                if (rn == (Node*)0) { ->; };
+                if (cstr_eq(rn.text, self)) { ->; };
+                if (lf_loc_get(this.locals, rn.text) == (LocInfo*)0) { ->; };
+                if (!om_has(this.al.ptr_vars, rn.text)) { ->; };
+                om_put(st.moved, rn.text, (void*)3);
+                ->;
             };
 
             // ~x moves the value out of x: x holds null afterwards
@@ -10190,12 +10246,13 @@ namespace IDEKA
                         if (om_has(skip, y)) { continue; };
                     };
                     if (!om_has(this.al.ptr_vars, y)) { continue; };
+                    if (om_has(this.al.tied_vars, y) | om_has(this.al.tied_vars, p)) { continue; };
                     if (yregs.len == 0) { continue; };
                     both = lf_rs_inter(regs, yregs);
                     if (both.len == 0) { continue; };
                     if (om_has(anc, y)) { continue; };
                     if (!this.live_after(y, pos)) { continue; };
-                    if (!(is_write | om_has(this.al.writers, y) | om_has(this.al.writers, p))) { continue; };
+                    if ((is_write | om_has(this.al.writers, y)) !| om_has(this.al.writers, p)) { continue; };
                     this.add_conf(p, y, both, is_write, pos);
                 };
                 ->;
@@ -10730,8 +10787,8 @@ namespace IDEKA
             while (vi < bc.violations.len)
             {
                 vv = (BVio*)bc.violations.items[vi];
-                if (!(cstr_eq(vv.kind, g"scope_escape\0") | cstr_eq(vv.kind, g"use_after_scope\0")
-                      | cstr_eq(vv.kind, g"use_after_free\0") | cstr_eq(vv.kind, g"heap_leak\0") | cstr_eq(vv.kind, g"mutable_alias\0")))
+                if ((cstr_eq(vv.kind, g"scope_escape\0") | cstr_eq(vv.kind, g"use_after_scope\0")
+                      | cstr_eq(vv.kind, g"use_after_free\0") | cstr_eq(vv.kind, g"heap_leak\0")) !| cstr_eq(vv.kind, g"mutable_alias\0"))
                 {
                     pv_push(all, (void*)vv);
                 };
