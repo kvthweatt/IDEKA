@@ -13,7 +13,7 @@
 
 ---
 
-IDEKA ("I Don't Even Know Anymore") is a compiled, statically typed systems programming language with the performance of C and a type system that goes further than C in every direction that matters.
+IDEKA ("I Don't Even Know Anymore") is a compiled, statically typed systems programming language with the performance of C and a type system that goes further than C in every direction that matters. It is multi-paradigm, but primarily what may be an entirely new paradigm of Architectural Programming.
 
 - **Endianness as a type property:** The compiler can catch a big-endian typed value passed to a little-endian typed parameter and convert values on assignments crossing an endianness-barrier, totally eliminating entire classes of functions and footguns where you forget to swap bytes.
 - **Bits are first class.** Bits can be sliced, iterated over, indexed from a value, and you can take slices of slices. You can snip out a run of bits from the middle of a struct, across member boundaries, or from any starting position with bit pointers. This eliminates the headache of bit shifting and masking boilerplate which we've all gotten used to by writing wrappers over our operations.
@@ -21,7 +21,7 @@ IDEKA ("I Don't Even Know Anymore") is a compiled, statically typed systems prog
 - **There is no token parsing exposed** so the language can't be changed per domain. This eliminates the ability to change the language in unexpected ways. Ideka's grammar and syntax was very deliberately designed, allowing arbitrary token parsing via some kind of macro hook would totally ruin that. You never have to wonder what context you're in or if someone's token parser has an edge case.
 - **Interfaces** that govern which objects may call, feed, and be called from which other objects, enforced by the compiler. More than just a list of "what this one thing can do". It's a data flow protocol between two or more objects. Calling a function is not passing data, passing data by parameter is calling a function. Returning data is passing data, but not by parameter. The relationships are asymmetrical, with more in development.
 - **A module system** with per-module build settings, declared dependencies, and overrides, and the ability to lock build settings from being overridden by other modules. An example is the borrow check flag - some module X can lock this as true, and any other module using X cannot turn the borrow checker off for X. Libraries with modules can carry their own safety with them.
-- **Effects:** Instead of hard-coded compiler knowledge of IO and other effects found in most languages with them, Ideka effects are inert labels - the active parts doing the work are the operators which relate effects together. `!@` means not-attenuatable, meaning this effect propagates up to callers and cannot be laundered away. For example, the functions `print()` and `println()` have `#effect {!@IO}`, meaning functions calling `print` and `println` will have `IO` in their effect set, and `# attenuate {IO}` on the parent function will be a compiler error. 
+- **Effects:** Instead of hard-coded compiler knowledge of IO and other effects found in most languages with them, Ideka effects are inert labels - the active parts doing the work are the operators which relate effects together. `!@` means not-attenuatable, meaning this effect propagates up to callers and cannot be laundered away. For example, the functions `print()` and `println()` have `#effect {!@IO}`, meaning functions calling `print` and `println` will have `IO` in their effect set, and `# attenuate {IO}` on the parent function will be a compiler error. You can even enforce a function and all code it calls into are non-branching by using `# effect {!Control.Branch}`, verified at the language level and at the machine level, guaranteeing branchless code.
 - **Recursive C-to-IDEKA translation (cit.py):** The repo includes cit.py, a libclang-based translator that doesn't just convert a single C file - it recursively walks `#includes` and translates the transitive include graph (including CRT/system headers when `cstdlib.output_root` is configured) into `.idk` files, handling cstruct layouts, bitwise/pointer rewrites, sizeof bit-width scaling, switch fallthrough/goto lowering, and hoisting conditional assignments.
 
 It is not a C derivative, and it is not a safe language in the Rust sense. It is a high-trust language that gives you sharp tools and expects you to use them correctly. It is dense, with a high learning curve and a high skill ceiling. Most languages give you some form of type safety, IDEKA lets you create your own.
@@ -86,9 +86,9 @@ operator (int L, int R) [<=>] -> int
 };
 
 // A new operator made of a word
-operator (int L, int R) [NAND] -> int
+operator (int L, int R) [bnand] -> int
 {
-    -> L !& R;
+    -> L `!& R;
 };
 
 // Operators take any type: here, two Vec2 pointers
@@ -104,7 +104,7 @@ def main() -> int
 
     println(f"{pa DOT pb}");                       // 11.0
     println(f"{7 <=> 3} {3 <=> 7} {5 <=> 5}");     // 1 -1 0
-    println(f"{6 NAND 1} {6 NAND 2}");             // -1 -3  (bitwise: `! is complement on integers)
+    println(f"{6 bnand 1} {6 bnand 2}");           // -1 -3  (bitwise: `! is complement on integers)
     return 0;
 };
 ```
@@ -743,16 +743,17 @@ fp();
 The syntax and grammar are stable and will not change. The compiler works. Real programs run. The standard library is the current focus of development.
 
 **What exists:**
-- Base compiler (LLVM backend)
+- Base Compiler (custom native backend including custom native assembler & linker)
 - Bootstrapped compiler source
 - Language Server Protocol (LSP)
-- Package Manager (FPM)
+- Package Manager (IPM)
 - [Online Compiler / IDE](https://IDEKAspl.org/ide)
 - [Language Specification](docs/Specs/language_specification.md)
 - [Beginner Tutorial](docs/learn_IDEKA_intro.md) and [Adept Tutorial](docs/learn_IDEKA_adept.md)
 - Style Guide, Keyword Reference
 - Windows, Linux, and macOS setup guides
-- C->IDEKA translation utility
+- C->IDEKA mass-translation utility in `scripts\`
+- Easy Setup utility in `scripts\`
 
 **In progress:**
 - Standard library expansion
@@ -763,23 +764,27 @@ The syntax and grammar are stable and will not change. The compiler works. Real 
 
 ## Requirements
 
-- Python 3.12+ (can be removed once you bootstrap IDEKA)
+### For initial bootstrap:
+- Python 3.12+
 - LLVM 21+
+
+### After initial bootstrap:
+- Python and LLVM can be removed if desired and are no longer required.
 
 ---
 
 ## Get involved
 
-- **Discord:** [discord.gg/wVAm2E6ymf](https://discord.gg/Y9RhdWThmB)
+- **Discord:** [discord.gg/Y9RhdWThmB](https://discord.gg/Y9RhdWThmB)
 - **Online IDE:** [IDEKAspl.org/ide](https://IDEKAspl.org/ide)
-- **GitHub:** [github.com/kvthweatt/IDEKALang](https://github.com/kvthweatt/IDEKALang)
+- **GitHub:** [github.com/kvthweatt/IDEKA](https://github.com/kvthweatt/IDEKA)
 
 ---
 
 ## Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=kvthweatt/IDEKALang&type=date&legend=top-left)](https://www.star-history.com/#kvthweatt/IDEKALang&type=date&legend=top-left)
+[![Star History Chart](https://api.star-history.com/svg?repos=kvthweatt/IDEKA&type=date&legend=top-left)](https://www.star-history.com/#kvthweatt/IDEKA&type=date&legend=top-left)
 
 ---
 
-*Copyright (C) 2024 Karac Von Thweatt. All rights reserved.*
+*Copyright (C) 2024-2026 Karac Von Thweatt. All rights reserved.*

@@ -1880,7 +1880,7 @@ class IDEKAParser:
             
             while not self.expect(TokenType.RIGHT_BRACE):
                 # Each declaration must be a function prototype or variable declaration
-                if self.expect(TokenType.DEF) or self.current_token.type in _CALLING_CONV_TOKENS:
+                if self.expect(TokenType.DEF) or self.expect(TokenType.NO_MANGLE) or self.current_token.type in _CALLING_CONV_TOKENS:
                     func_def = self.function_def()
                     # Handle both single FunctionDef and list of FunctionDef (multi-function prototypes)
                     if isinstance(func_def, list):
@@ -1905,7 +1905,7 @@ class IDEKAParser:
             
             self.consume(TokenType.RIGHT_BRACE)
             self.consume(TokenType.SEMICOLON)
-        elif self.expect(TokenType.DEF) or self.current_token.type in _CALLING_CONV_TOKENS:
+        elif self.expect(TokenType.DEF) or self.expect(TokenType.NO_MANGLE) or self.current_token.type in _CALLING_CONV_TOKENS:
             # Single declaration form: extern def ...;  or  extern cdecl ...;
             func_def = self.function_def()
             # Handle both single FunctionDef and list of FunctionDef (multi-function prototypes)

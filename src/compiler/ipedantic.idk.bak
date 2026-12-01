@@ -1,0 +1,1213 @@
+// Author: Karac V. Thweatt
+//
+// ipedantic.idk - IDEKA --pedantic checks
+//
+// Style rules that are always straightforward to fix. With --pedantic every finding is an
+// error and compilation stops. Each finding shows the offending line and a rewrite to try.
+//
+// Rules:
+//   - !(a | b) negates a result: two operations. a !| b is one (NOR).
+//   - !(a & b) negates a result: two operations. a !& b is one (NAND).
+//
+// Code that comes lo the standard library is not checked.
+
+#ifndef IDEKA_AST
+#import g"iast.idk";
+#endif;
+
+#ifndef IDEKA_TYPES
+#import g"itypesys.idk";
+#endif;
+
+#ifndef IDEKA_ERRORS
+#import g"ierrors.idk";
+#endif;
+
+#ifndef IDEKA_BORROW
+#import g"iborrow.idk";
+#endif;
+
+#ifndef IDEKA_UNUSED
+#import g"iunused.idk";
+#endif;
+
+#ifndef IDEKA_PEDANTIC
+#def IDEKA_PEDANTIC 1;
+
+using IDEKA::ast;
+using IDEKA::preprocessor;
+using IDEKA::types;
+using IDEKA::borrow;
+
+namespace IDEKA
+{
+    namespace pedantic
+    {
+        struct PdState
+        {
+            byte* src;
+            int n;
+            int* lmap;
+            int lmapn;
+            byte** lfiles;
+            bool color;
+            PtrVec* found;     // Node* of the offending negations
+        };
+
+        def pd_is_space(int c) -> bool
+        {
+            -> c == 32 | c == 9;
+        };
+
+        // Offset of the ')' that closes the '(' at open, searching up to end. -1 when it is not found.
+        // String and character literals are skipped.
+        def pd_match_close(byte* src, int open, int end) -> int
+        {
+            int i = open;
+            int depth = 0;
+            int c, q;
+            while (i < end)
+            {
+                c = (int)src[i];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    i++;
+                    while (i < end & (int)src[i] !== q)
+                    {
+                        if ((int)src[i] == 92) { i++; };
+                        i++;
+                    };
+                }
+                elif (c == 40) { depth++; }
+                elif (c == 41)
+                {
+                    depth--;
+                    if (depth == 0) { -> i; };
+                };
+                i++;
+            };
+            -> 0 - 1;
+        };
+
+        // Offset of the last operator character ch (38 for &, 124 for |) at nesting depth 0 in [lo, to).
+        // bit 0 looks for the logical operator: a bitwise, negated or power form of the character does not
+        // count, the character before it is not ` ! ^ | & and the one after it is not | & =.
+        // bit 1 looks for the bitwise operator, the character before it is the backtick.
+        def pd_find_split(byte* src, int lo, int to, int ch, int bit) -> int
+        {
+            int i = lo;
+            int depth = 0;
+            int found = 0 - 1;
+            int c, q, pv, nx;
+            while (i < to)
+            {
+                c = (int)src[i];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    i++;
+                    while (i < to & (int)src[i] !== q)
+                    {
+                        if ((int)src[i] == 92) { i++; };
+                        i++;
+                    };
+                }
+                elif (c == 40 | c == 91 | c == 123) { depth++; }
+                elif (c == 41 | c == 93 | c == 125) { depth--; }
+                elif (c == ch & depth == 0)
+                {
+                    pv = 0;
+                    nx = 0;
+                    if (i > lo) { pv = (int)src[i - 1]; };
+                    if (i + 1 < to) { nx = (int)src[i + 1]; };
+                    if (bit == 1)
+                    {
+                        // `& and `| : the backtick comes right before, `!& and `^| do not match
+                        if (pv == 96 & nx !== 124 & nx !== 38 & nx !== 61) { found = i; };
+                    }
+                    elif (pv !== 96 & pv !== 33 & pv !== 94 & pv !== 124 & pv !== 38 & nx !== 124 & nx !== 38 & nx !== 61)
+                    {
+                        found = i;
+                    };
+                };
+                i++;
+            };
+            -> found;
+        };
+
+        // True when [lo, to) has no space at nesting depth 0, so it can sit next to an operator as written
+        def pd_is_simple(byte* src, int lo, int to) -> bool
+        {
+            int i = lo;
+            int depth = 0;
+            int c;
+            while (i < to)
+            {
+                c = (int)src[i];
+                if (c == 40 | c == 91 | c == 123) { depth++; }
+                elif (c == 41 | c == 93 | c == 125) { depth--; }
+                elif (pd_is_space(c) & depth == 0) { -> false; };
+                i++;
+            };
+            -> true;
+        };
+
+        // Appends [lo, to) trimmed, in parentheses unless it is simple
+        def pd_put_operand(Buf* o, byte* src, int lo, int to) -> void
+        {
+            bool simple;
+            while (lo < to & pd_is_space((int)src[lo])) { lo++; };
+            while (to > lo & pd_is_space((int)src[to - 1])) { to--; };
+            simple = pd_is_simple(src, lo, to);
+            if (!simple) { o.put(40); };
+            o.put_n(src + lo, to - lo);
+            if (!simple) { o.put(41); };
+            ->;
+        };
+
+        // Builds the line with the negation at [p, close] replaced by the single operator form.
+        // Returns false when the negation cannot be located on its line.
+        def pd_build_fix(Buf* o, byte* src, int ls, int le, int p, int opch, int bit, Buf* expr) -> bool
+        {
+            int q = p + 1;
+            int close, split, k, a, z;
+            int prevc = 0;
+            int nextc = 0;
+            bool bare;
+            byte* opname;
+            if (bit == 1)
+            {
+                // the negation is the two characters `!
+                if ((int)src[p] !== 96) { -> false; };
+                if (p + 1 >= le) { -> false; };
+                if ((int)src[p + 1] !== 33) { -> false; };
+                q = p + 2;
+            }
+            else
+            {
+                if ((int)src[p] !== 33) { -> false; };
+            };
+            while (q < le & pd_is_space((int)src[q])) { q++; };
+            if (q >= le) { -> false; };
+            if ((int)src[q] !== 40) { -> false; };
+            close = pd_match_close(src, q, le);
+            if (close < 0) { -> false; };
+            split = pd_find_split(src, q + 1, close, opch, bit);
+            if (split < 0) { -> false; };
+            a = q + 1;
+            z = close;
+            // the replacement expression
+            if (bit == 1) { pd_put_operand(expr, src, a, split - 1); } else { pd_put_operand(expr, src, a, split); };
+            if (bit == 1)
+            {
+                if (opch == 124) { expr.put_str(" `!| \0"); } else { expr.put_str(" `!& \0"); };
+            }
+            else
+            {
+                if (opch == 124) { expr.put_str(" !| \0"); } else { expr.put_str(" !& \0"); };
+            };
+            pd_put_operand(expr, src, split + 1, z);
+            // the neighbours decide whether it needs parentheses of its own
+            k = p - 1;
+            while (k >= ls & pd_is_space((int)src[k])) { k--; };
+            if (k >= ls) { prevc = (int)src[k]; };
+            k = close + 1;
+            while (k < le & pd_is_space((int)src[k])) { k++; };
+            if (k < le) { nextc = (int)src[k]; };
+            bare = (prevc == 0 | prevc == 40 | prevc == 44 | prevc == 61) & (nextc == 0 | nextc == 41 | nextc == 44 | nextc == 59);
+            o.put_n(src + ls, p - ls);
+            if (!bare) { o.put(40); };
+            o.put_n(expr.mem, expr.len);
+            if (!bare) { o.put(41); };
+            o.put_n(src + close + 1, le - close - 1);
+            -> true;
+        };
+
+        def pd_collect(PdState* st, Node* n) -> void
+        {
+            int k, s, c, i;
+            Node* inner;
+            if (n == (Node*)0) { return; };
+            k = n.kind;
+            if (k == NodeKind.UNARY_OP & n.op == Operator.NOT)
+            {
+                inner = n.a;
+                if (inner !== (Node*)0)
+                {
+                    if (inner.kind == NodeKind.BINARY_OP)
+                    {
+                        if (inner.op == Operator.AND | inner.op == Operator.OR) { pv_push(st.found, (void*)n); };
+                    };
+                };
+            };
+            if (k == NodeKind.UNARY_OP & n.op == Operator.BITNOT)
+            {
+                inner = n.a;
+                if (inner !== (Node*)0)
+                {
+                    if (inner.kind == NodeKind.BINARY_OP)
+                    {
+                        if (inner.op == Operator.BITAND | inner.op == Operator.BITOR) { pv_push(st.found, (void*)n); };
+                    };
+                };
+            };
+            pd_collect(st, n.a);
+            pd_collect(st, n.b);
+            pd_collect(st, n.c);
+            pd_collect(st, n.d);
+            pd_collect(st, n.e);
+            s = 0;
+            while (s < 6)
+            {
+                c = bc_count(n, s);
+                i = 0;
+                while (i < c) { pd_collect(st, node_child(n, s, i)); i++; };
+                s++;
+            };
+            return;
+        };
+
+        def pd_is_ident(int c) -> bool
+        {
+            -> (c >= 97 & c <= 122) | (c >= 65 & c <= 90) | (c >= 48 & c <= 57) | c == 95;
+        };
+
+        // True when t[lo..hi) starts with the word w
+        def pd_word_is(byte* t, int lo, int hi, byte* w) -> bool
+        {
+            int k = 0;
+            while (w[k] !== 0)
+            {
+                if (lo + k >= hi) { -> false; };
+                if (t[lo + k] !== w[k]) { -> false; };
+                k++;
+            };
+            if (lo + k < hi) { -> !pd_is_ident((int)t[lo + k]); };
+            -> true;
+        };
+
+        // True when the line [ls, le) of t is one declaration statement of the variable name at column
+        // col0 that can be removed without changing what the program does: 'type name;' or
+        // 'type name = value;' where the value has no call, no increment and no further assignment.
+        def pd_unused_removable(byte* t, int ls, int le, int col0, byte* name) -> bool
+        {
+            int i, k, nl, c, q, semis, st;
+            int p = ls + col0 - 1;
+            int last = 0 - 1;
+            nl = 0;
+            while (name[nl] !== 0) { nl++; };
+            if (p < ls | p + nl > le) { -> false; };
+            k = 0;
+            while (k < nl) { if (t[p + k] !== name[k]) { -> false; }; k++; };
+            // the line up to a comment, quotes skipped
+            i = ls;
+            semis = 0;
+            while (i < le)
+            {
+                c = (int)t[i];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    i++;
+                    while (i < le & (int)t[i] !== q)
+                    {
+                        if ((int)t[i] == 92) { i++; };
+                        i++;
+                    };
+                }
+                elif (c == 47 & i + 1 < le & (int)t[i + 1] == 47) { break; }
+                elif (c == 59) { semis++; last = i; }
+                elif (c == 123 | c == 125) { -> false; };
+                i++;
+            };
+            if (semis !== 1) { -> false; };
+            // the statement starts with a type, not a keyword, and has nothing but the type before the name
+            st = ls;
+            while (st < p & pd_is_space((int)t[st])) { st++; };
+            if (st >= p) { -> false; };
+            if (!pd_is_ident((int)t[st])) { -> false; };
+            if (pd_word_is(t, st, p, "for\0") | pd_word_is(t, st, p, "while\0") | pd_word_is(t, st, p, "if\0") | pd_word_is(t, st, p, "elif\0") | pd_word_is(t, st, p, "else\0") | pd_word_is(t, st, p, "return\0") | pd_word_is(t, st, p, "switch\0") | pd_word_is(t, st, p, "case\0") | pd_word_is(t, st, p, "default\0") | pd_word_is(t, st, p, "defer\0") | pd_word_is(t, st, p, "using\0")) { -> false; };
+            i = st;
+            while (i < p)
+            {
+                c = (int)t[i];
+                if (c == 61 | c == 40 | c == 44 | c == 59) { -> false; };
+                i++;
+            };
+            // after the name: ';' or '=' value ';', whatever the value is
+            i = p + nl;
+            while (i < last & pd_is_space((int)t[i])) { i++; };
+            if (i == last) { -> true; };
+            if ((int)t[i] !== 61) { -> false; };
+            // the value is the last declarator of the statement: no comma outside brackets
+            k = 0;
+            while (i < last)
+            {
+                c = (int)t[i];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    i++;
+                    while (i < last & (int)t[i] !== q)
+                    {
+                        if ((int)t[i] == 92) { i++; };
+                        i++;
+                    };
+                }
+                elif (c == 40 | c == 91) { k++; }
+                elif (c == 41 | c == 93) { k--; }
+                elif (c == 44 & k == 0) { -> false; };
+                i++;
+            };
+            -> true;
+        };
+
+
+        // ===== hoisting a declaration out of a loop =====
+
+        // Positions found by pd_scan_loops, all offsets into the text
+        struct PdScan
+        {
+            int loop_kw;        // the for, while or do of the outermost loop around the declaration
+            int loop_close;     // its closing brace
+            int parent_open;    // the block holding that loop
+            int parent_close;
+        };
+
+        // True when the identifier w occurs at t[i] as a whole word
+        def pd_word_at(byte* t, int tlen, int i, byte* w) -> bool
+        {
+            int k = 0;
+            if (i > 0) { if (pd_is_ident((int)t[i - 1])) { -> false; }; };
+            while (w[k] !== 0)
+            {
+                if (i + k >= tlen) { -> false; };
+                if (t[i + k] !== w[k]) { -> false; };
+                k++;
+            };
+            if (i + k < tlen) { if (pd_is_ident((int)t[i + k])) { -> false; }; };
+            -> true;
+        };
+
+        // Occurrences of the whole word w in t[lo, hi)
+        def pd_count_word(byte* t, int tlen, int lo, int hi, byte* w) -> int
+        {
+            int i = lo;
+            int n = 0;
+            while (i < hi)
+            {
+                if (pd_is_ident((int)t[i]))
+                {
+                    if (pd_word_at(t, tlen, i, w)) { n++; };
+                    // skip the rest of this identifier
+                    while (i < hi & pd_is_ident((int)t[i])) { i++; };
+                }
+                else { i++; };
+            };
+            -> n;
+        };
+
+        // Walks t from the start. At offset p it picks the outermost loop block around p, then goes
+        // on to the end of that loop and of the block that holds it. Strings, characters and comments
+        // are skipped. False when p is not inside a loop block or the layout is not understood.
+        def pd_scan_loops(byte* t, int len, int p, PdScan* r) -> bool
+        {
+            int* kind = (int*)fmalloc((u64)(512 * 4));
+            int* opn = (int*)fmalloc((u64)(512 * 4));
+            int* kw = (int*)fmalloc((u64)(512 * 4));
+            int i = 0;
+            int sp = 0;
+            int hs = 0;
+            int hd = 0;
+            int pend = 0 - 1;
+            int idx = 0 - 1;
+            int c, j, q, k;
+            bool ok = false;
+            bool done = false;
+            r.loop_close = 0 - 1;
+            r.parent_close = 0 - 1;
+            while (i < len & !done)
+            {
+                if (idx < 0 & i >= p)
+                {
+                    // the declaration is reached: the outermost loop block still open
+                    k = 0;
+                    while (k < sp & idx < 0)
+                    {
+                        if (kind[k] == 1) { idx = k; };
+                        k++;
+                    };
+                    if (idx < 1) { break; };
+                    r.loop_kw = kw[idx];
+                    r.parent_open = opn[idx - 1];
+                };
+                c = (int)t[i];
+                if (pd_is_space(c) | c == 10 | c == 13) { i++; continue; };
+                if (c == 47 & i + 1 < len & (int)t[i + 1] == 47)
+                {
+                    while (i < len & (int)t[i] !== 10) { i++; };
+                    continue;
+                };
+                if (c == 47 & i + 1 < len & (int)t[i + 1] == 42)
+                {
+                    i = i + 2;
+                    while (i + 1 < len & !((int)t[i] == 42 & (int)t[i + 1] == 47)) { i++; };
+                    i = i + 2;
+                    continue;
+                };
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    i++;
+                    while (i < len & (int)t[i] !== q)
+                    {
+                        if ((int)t[i] == 92) { i++; };
+                        i++;
+                    };
+                    i++;
+                    if (hs == 1 | hs == 3) { hs = 0; };
+                    continue;
+                };
+                if (pd_is_ident(c))
+                {
+                    j = i;
+                    while (j < len & pd_is_ident((int)t[j])) { j++; };
+                    if (hs !== 2)
+                    {
+                        if (pd_word_is(t, i, j, "for\0") & j - i == 3) { pend = i; hs = 1; }
+                        elif (pd_word_is(t, i, j, "while\0") & j - i == 5) { pend = i; hs = 1; }
+                        elif (pd_word_is(t, i, j, "do\0") & j - i == 2) { pend = i; hs = 3; }
+                        else { hs = 0; };
+                    };
+                    i = j;
+                    continue;
+                };
+                if (c == 40)
+                {
+                    if (hs == 1) { hs = 2; hd = 1; }
+                    elif (hs == 2) { hd++; }
+                    else { hs = 0; };
+                }
+                elif (c == 41)
+                {
+                    if (hs == 2) { hd--; if (hd == 0) { hs = 3; }; };
+                }
+                elif (c == 123)
+                {
+                    if (hs !== 2)
+                    {
+                        if (sp >= 500) { break; };
+                        if (hs == 3) { kind[sp] = 1; } else { kind[sp] = 0; };
+                        opn[sp] = i;
+                        kw[sp] = pend;
+                        sp++;
+                        hs = 0;
+                    };
+                }
+                elif (c == 125)
+                {
+                    if (sp > 0)
+                    {
+                        sp--;
+                        if (idx >= 0)
+                        {
+                            if (sp == idx) { r.loop_close = i; };
+                            if (sp == idx - 1) { r.parent_close = i; done = true; };
+                        };
+                    };
+                    hs = 0;
+                }
+                elif (c == 59) { if (hs !== 2) { hs = 0; }; }
+                else
+                {
+                    if (hs == 1 | hs == 3) { hs = 0; };
+                };
+                i++;
+            };
+            if (idx >= 1 & r.loop_close >= 0 & r.parent_close >= 0) { ok = true; };
+            ffree((byte*)kind);
+            ffree((byte*)opn);
+            ffree((byte*)kw);
+            -> ok;
+        };
+
+        // Declaration types that can become an assignment without changing what the program does
+        def pd_plain_type(byte* t, int lo, int hi) -> bool
+        {
+            -> pd_word_is(t, lo, hi, "int\0") | pd_word_is(t, lo, hi, "uint\0") | pd_word_is(t, lo, hi, "long\0") | pd_word_is(t, lo, hi, "ulong\0") | pd_word_is(t, lo, hi, "byte\0") | pd_word_is(t, lo, hi, "char\0") | pd_word_is(t, lo, hi, "bool\0") | pd_word_is(t, lo, hi, "float\0") | pd_word_is(t, lo, hi, "double\0") | pd_word_is(t, lo, hi, "short\0") | pd_word_is(t, lo, hi, "ushort\0") | pd_word_is(t, lo, hi, "i8\0") | pd_word_is(t, lo, hi, "u8\0") | pd_word_is(t, lo, hi, "i16\0") | pd_word_is(t, lo, hi, "u16\0") | pd_word_is(t, lo, hi, "i32\0") | pd_word_is(t, lo, hi, "u32\0") | pd_word_is(t, lo, hi, "i64\0") | pd_word_is(t, lo, hi, "u64\0") | pd_word_is(t, lo, hi, "size_t\0");
+        };
+
+        // Turns 'T name = value;' at line a_line, column a_col of work into 'name = value;' and puts
+        // 'T name;' above the outermost loop around it. Only a primitive or pointer type with an
+        // initializer qualifies: a declaration without one is cleared on every pass, so moving it
+        // would change the program. The name must not occur elsewhere in the block that holds the
+        // loop. Returns true when the text was changed.
+        def pd_hoist(Buf* work, Buf* nw, int a_line, int a_col) -> int
+        {
+            byte* t = work.mem;
+            int len = work.len;
+            int ln, ls, le, p, i, j, n0, n1, x, stars, semis, q, c, lk, kwl, k;
+            bool crlf, has_init;
+            int ins_ln;
+            PdScan sc;
+            Buf decl, ins;
+            ln = 1;
+            ls = 0;
+            while (ln < a_line & ls < len)
+            {
+                if ((int)t[ls] == 10) { ln++; };
+                ls++;
+            };
+            if (ln !== a_line) { -> 0; };
+            le = ls;
+            while (le < len & (int)t[le] !== 10) { le++; };
+            if (le > ls & (int)t[le - 1] == 13) { le--; };
+            p = ls + a_col - 1;
+            if (p < ls | p >= le) { -> 0; };
+            if (!pd_is_ident((int)t[p])) { -> 0; };
+            // the type: words joined by ::, then stars, then the name
+            i = p;
+            while (i < le & (pd_is_ident((int)t[i]) | (int)t[i] == 58)) { i++; };
+            j = i;
+            stars = 0;
+            while (j < le & (pd_is_space((int)t[j]) | (int)t[j] == 42))
+            {
+                if ((int)t[j] == 42) { stars++; };
+                j++;
+            };
+            n0 = j;
+            if (n0 >= le) { -> 0; };
+            if (!pd_is_ident((int)t[n0])) { -> 0; };
+            if (stars == 0)
+            {
+                if (!pd_plain_type(t, p, i)) { -> 0; };
+                if (i - p > 8) { -> 0; };
+            }
+            else
+            {
+                if (pd_word_is(t, p, i, "const\0") | pd_word_is(t, p, i, "singinit\0") | pd_word_is(t, p, i, "global\0") | pd_word_is(t, p, i, "volatile\0") | pd_word_is(t, p, i, "return\0") | pd_word_is(t, p, i, "static\0")) { -> 0; };
+            };
+            n1 = n0;
+            while (n1 < le & pd_is_ident((int)t[n1])) { n1++; };
+            x = n1;
+            while (x < le & pd_is_space((int)t[x])) { x++; };
+            if (x >= le) { -> 0; };
+            has_init = true;
+            if ((int)t[x] == 59) { has_init = false; }
+            elif ((int)t[x] !== 61) { -> 0; };
+            if (has_init & x + 1 < le) { if ((int)t[x + 1] == 61) { -> 0; }; };
+            // one statement: the first ; ends it, which may be some lines down. No block inside it.
+            k = x + 1;
+            semis = 0;
+            if (!has_init) { semis = 1; };
+            while (k < len & semis == 0)
+            {
+                c = (int)t[k];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    k++;
+                    while (k < len & (int)t[k] !== q)
+                    {
+                        if ((int)t[k] == 92) { k++; };
+                        k++;
+                    };
+                }
+                elif (c == 47 & k + 1 < len & (int)t[k + 1] == 47) { while (k < len & (int)t[k] !== 10) { k++; }; }
+                elif (c == 59) { semis = 1; }
+                elif (c == 123 | c == 125) { -> 0; };
+                k++;
+            };
+            if (semis !== 1) { -> 0; };
+            // the loop and its block
+            if (!pd_scan_loops(t, len, p, @sc)) { -> 0; };
+            // the loop keyword starts its line
+            lk = sc.loop_kw;
+            if (lk < 0) { -> 0; };
+            kwl = lk;
+            while (kwl > 0 & (int)t[kwl - 1] !== 10) { kwl--; };
+            k = kwl;
+            while (k < lk) { if (!pd_is_space((int)t[k])) { -> 0; }; k++; };
+            // the name is free: not in the block outside the loop, not in the loop before the declaration
+            c = n1 - n0;
+            decl.__init();
+            ins.__init();
+            decl.put_n(t + n0, c);
+            decl.put(0);
+            if (pd_count_word(t, len, sc.parent_open + 1, lk, decl.mem) !== 0
+                | pd_count_word(t, len, sc.loop_close + 1, sc.parent_close, decl.mem) !== 0
+                | pd_count_word(t, len, lk, p, decl.mem) !== 0)
+            {
+                decl.__exit();
+                ins.__exit();
+                -> 0;
+            };
+            ins_ln = 1;
+            k = 0;
+            while (k < kwl) { if ((int)t[k] == 10) { ins_ln++; }; k++; };
+            // the text to put above the loop
+            ins.put_n(t + kwl, lk - kwl);
+            k = p;
+            while (k < n0)
+            {
+                if (!pd_is_space((int)t[k])) { ins.put((int)t[k]); };
+                k++;
+            };
+            ins.put(32);
+            ins.put_n(t + n0, c);
+            ins.put(59);
+            crlf = false;
+            k = kwl;
+            while (k < len & (int)t[k] !== 10) { k++; };
+            if (k > 0) { if ((int)t[k - 1] == 13) { crlf = true; }; };
+            if (crlf) { ins.put(13); };
+            ins.put(10);
+            // the declaration line loses its type, then the new line goes in above the loop
+            nw.clear();
+            nw.put_n(t, p);
+            if (has_init)
+            {
+                nw.put_n(t + n0, len - n0);
+            }
+            else
+            {
+                // 'T name;' clears the variable on every pass, so the line becomes the clearing assignment
+                nw.put_n(t + n0, c);
+                nw.put_str(" = \0");
+                if (stars > 0)
+                {
+                    nw.put(40);
+                    k = p;
+                    while (k < n0)
+                    {
+                        if (!pd_is_space((int)t[k])) { nw.put((int)t[k]); };
+                        k++;
+                    };
+                    nw.put_str(")0\0");
+                }
+                elif (pd_word_is(t, p, i, "bool\0")) { nw.put_str("false\0"); }
+                elif (pd_word_is(t, p, i, "float\0") | pd_word_is(t, p, i, "double\0")) { nw.put_str("0.0\0"); }
+                else { nw.put_str("0\0"); };
+                nw.put_n(t + x, len - x);
+            };
+            work.clear();
+            work.put_n(nw.mem, kwl);
+            work.put_n(ins.mem, ins.len);
+            work.put_n(nw.mem + kwl, nw.len - kwl);
+            decl.__exit();
+            ins.__exit();
+            -> ins_ln;
+        };
+
+        // Bounds of the statement on the line [ls, le) of t that holds position p: ss is its first character
+        // and se the ';' that ends it.
+        def pd_stmt_bounds(byte* t, int ls, int le, int p, int* ss, int* se) -> bool
+        {
+            int i = ls;
+            int c, q;
+            int prev = 0 - 1;
+            int nxt = 0 - 1;
+            while (i < le)
+            {
+                c = (int)t[i];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    i++;
+                    while (i < le & (int)t[i] !== q)
+                    {
+                        if ((int)t[i] == 92) { i++; };
+                        i++;
+                    };
+                }
+                elif (c == 47 & i + 1 < le & (int)t[i + 1] == 47) { break; }
+                elif (c == 123 | c == 125) { -> false; }
+                elif (c == 59)
+                {
+                    if (i < p) { prev = i; }
+                    elif (nxt < 0) { nxt = i; };
+                };
+                i++;
+            };
+            if (nxt < 0) { -> false; };
+            i = ls;
+            if (prev >= 0) { i = prev + 1; };
+            while (i < p & pd_is_space((int)t[i])) { i++; };
+            ss[0] = i;
+            se[0] = nxt;
+            -> true;
+        };
+
+        // Removes the declarator at column col0 named name from the statement that holds it on the line
+        // [ls, le) of t, builds the new line into o. Works for 'T a, b, c;', for a name with an initializer and
+        // for lines of several statements.
+        def pd_unused_cut(byte* t, int ls, int le, int col0, byte* name, Buf* o) -> bool
+        {
+            int i, k, nl, c, q, st, a, z, e, depth, r0, r1;
+            int ss, se;
+            int p = ls + col0 - 1;
+            bool first;
+            nl = 0;
+            while (name[nl] !== 0) { nl++; };
+            if (p < ls | p + nl > le) { -> false; };
+            k = 0;
+            while (k < nl) { if (t[p + k] !== name[k]) { -> false; }; k++; };
+            if (p + nl < le) { if (pd_is_ident((int)t[p + nl])) { -> false; }; };
+            if (p > ls) { if (pd_is_ident((int)t[p - 1])) { -> false; }; };
+            if (!pd_stmt_bounds(t, ls, le, p, @ss, @se)) { -> false; };
+            st = ss;
+            if (st >= p) { -> false; };
+            if (!pd_is_ident((int)t[st])) { -> false; };
+            if (pd_word_is(t, st, p, "for\0") | pd_word_is(t, st, p, "while\0") | pd_word_is(t, st, p, "if\0") | pd_word_is(t, st, p, "elif\0") | pd_word_is(t, st, p, "else\0") | pd_word_is(t, st, p, "return\0") | pd_word_is(t, st, p, "switch\0") | pd_word_is(t, st, p, "case\0") | pd_word_is(t, st, p, "default\0") | pd_word_is(t, st, p, "defer\0") | pd_word_is(t, st, p, "using\0")) { -> false; };
+            // the declarators before this one
+            first = true;
+            depth = 0;
+            i = st;
+            while (i < p)
+            {
+                c = (int)t[i];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    i++;
+                    while (i < p & (int)t[i] !== q)
+                    {
+                        if ((int)t[i] == 92) { i++; };
+                        i++;
+                    };
+                }
+                elif (c == 40 | c == 91) { depth++; }
+                elif (c == 41 | c == 93) { depth--; }
+                elif (c == 44 & depth == 0) { first = false; };
+                i++;
+            };
+            if (depth !== 0) { -> false; };
+            // the end of this declarator: the next ',' outside brackets, or the ';'
+            e = p + nl;
+            depth = 0;
+            while (e < se)
+            {
+                c = (int)t[e];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    e++;
+                    while (e < se & (int)t[e] !== q)
+                    {
+                        if ((int)t[e] == 92) { e++; };
+                        e++;
+                    };
+                }
+                elif (c == 40 | c == 91) { depth++; }
+                elif (c == 41 | c == 93) { depth--; }
+                elif (c == 44 & depth == 0) { break; };
+                e++;
+            };
+            if (!first)
+            {
+                // from the comma before the name up to the comma or ';' after the declarator
+                a = p - 1;
+                while (a > st & pd_is_space((int)t[a])) { a--; };
+                if ((int)t[a] !== 44) { -> false; };
+                o.put_n(t + ls, a - ls);
+                o.put_n(t + e, le - e);
+                -> true;
+            };
+            if (e < se)
+            {
+                // the first of several: the name, its initializer, the comma and the spaces after it
+                z = e + 1;
+                while (z < le & pd_is_space((int)t[z])) { z++; };
+                o.put_n(t + ls, p - ls);
+                o.put_n(t + z, le - z);
+                -> true;
+            };
+            // the only declarator of its statement: the statement goes
+            r0 = st;
+            r1 = se + 1;
+            while (r1 < le & pd_is_space((int)t[r1])) { r1++; };
+            if (r1 >= le) { while (r0 > ls & pd_is_space((int)t[r0 - 1])) { r0--; }; };
+            if (r0 <= ls & r1 >= le) { -> false; };
+            o.put_n(t + ls, r0 - ls);
+            o.put_n(t + r1, le - r1);
+            -> true;
+        };
+
+        // The rightmost negation on the line [ls, le) of t that pd_build_fix can rewrite, or -1. Used when the
+        // recorded column does not land on one: the column is counted in the macro-expanded text, so a macro
+        // earlier on the line that expands to a different length than its name moves it.
+        def pd_find_neg(byte* t, int ls, int le, int opch, int bit) -> int
+        {
+            Buf o, ex;
+            int i, c, q;
+            int best = 0 - 1;
+            bool tick;
+            o.__init();
+            ex.__init();
+            i = ls;
+            while (i < le)
+            {
+                c = (int)t[i];
+                if (c == 34 | c == 39)
+                {
+                    q = c;
+                    i++;
+                    while (i < le & (int)t[i] !== q)
+                    {
+                        if ((int)t[i] == 92) { i++; };
+                        i++;
+                    };
+                }
+                elif (c == 47 & i + 1 < le & (int)t[i + 1] == 47) { break; }
+                elif ((bit == 1 & c == 96) | (bit == 0 & c == 33))
+                {
+                    tick = false;
+                    if (bit == 0 & i > ls) { if ((int)t[i - 1] == 96) { tick = true; }; };
+                    if (!tick)
+                    {
+                        o.clear();
+                        ex.clear();
+                        if (pd_build_fix(@o, t, ls, le, i, opch, bit, @ex)) { best = i; };
+                    };
+                };
+                i++;
+            };
+            o.__exit();
+            ex.__exit();
+            -> best;
+        };
+
+        // The 1-based column of name on the line [ls, le) of t when it occurs there exactly once as a word, else 0.
+        def pd_name_col(byte* t, int ls, int le, byte* name) -> int
+        {
+            int i = ls;
+            int found = 0;
+            int col = 0;
+            while (i < le)
+            {
+                if (pd_is_ident((int)t[i]))
+                {
+                    if (pd_word_at(t, le, i, name)) { found++; col = i - ls + 1; };
+                    while (i < le & pd_is_ident((int)t[i])) { i++; };
+                }
+                else { i++; };
+            };
+            if (found !== 1) { -> 0; };
+            -> col;
+        };
+
+        // Rewrites the findings in recs (IDEKA::unused::RwRec of one file) inside text[0..len) into out.
+        // Records are applied from the end of the file to the start, so the positions of the ones
+        // still to do stay valid. A record whose position does not hold a rewritable negation in
+        // this text is left alone. Returns the number applied.
+        def pedantic_rewrite_file(byte* text, int len, PtrVec* recs, Buf* out) -> int
+        {
+            PtrVec* order = pv_new();
+            IDEKA::unused::RwRec* a;
+            IDEKA::unused::RwRec* b;
+            Buf work, nw, o, ex;
+            int i, j, ln, ls, le, applied, k, ins_line, q, le2;
+            bool ok;
+            work.__init();
+            nw.__init();
+            o.__init();
+            ex.__init();
+            work.put_n(text, len);
+            i = 0;
+            while (i < recs.len)
+            {
+                pv_push(order, recs.items[i]);
+                i++;
+            };
+            // descending by line, then by column
+            i = 1;
+            while (i < order.len)
+            {
+                a = (IDEKA::unused::RwRec*)order.items[i];
+                j = i - 1;
+                while (j >= 0)
+                {
+                    b = (IDEKA::unused::RwRec*)order.items[j];
+                    if (b.line < a.line | (b.line == a.line & b.col < a.col))
+                    {
+                        order.items[j + 1] = order.items[j];
+                        j--;
+                    }
+                    else { break; };
+                };
+                order.items[j + 1] = (void*)a;
+                i++;
+            };
+            i = 0;
+            while (i < order.len)
+            {
+                a = (IDEKA::unused::RwRec*)order.items[i];
+                i++;
+                // bounds of line a.line in work, without the line break
+                ln = 1;
+                ls = 0;
+                while (ln < a.line & ls < work.len)
+                {
+                    if ((int)work.mem[ls] == 10) { ln++; };
+                    ls++;
+                };
+                if (ln !== a.line) { continue; };
+                le = ls;
+                while (le < work.len & (int)work.mem[le] !== 10) { le++; };
+                if (le > ls & (int)work.mem[le - 1] == 13) { le--; };
+                if (a.kind == 2)
+                {
+                    // a declaration in a loop body: hoisted above the loop
+                    ins_line = pd_hoist(@work, @nw, a.line, a.col);
+                    if (ins_line == 0) { continue; };
+                    // the lines from the new one on moved down
+                    k = i;
+                    while (k < order.len)
+                    {
+                        b = (IDEKA::unused::RwRec*)order.items[k];
+                        if (b.line >= ins_line) { b.line = b.line + 1; };
+                        k++;
+                    };
+                    applied++;
+                    continue;
+                };
+                if (a.kind == 1)
+                {
+                    // an unused variable: the whole line goes, with its line break
+                    k = a.col;
+                    if (!pd_unused_removable(work.mem, ls, le, k, a.name))
+                    {
+                        // the column may be off when a macro earlier on the line was expanded
+                        j = pd_name_col(work.mem, ls, le, a.name);
+                        if (j !== 0) { k = j; };
+                    };
+                    if (!pd_unused_removable(work.mem, ls, le, k, a.name))
+                    {
+                        // one declarator of 'T a, b, c;': the line stays without it
+                        o.clear();
+                        if (!pd_unused_cut(work.mem, ls, le, k, a.name, @o)) { continue; };
+                        nw.clear();
+                        nw.put_n(work.mem, ls);
+                        nw.put_n(o.mem, o.len);
+                        nw.put_n(work.mem + le, work.len - le);
+                        work.clear();
+                        work.put_n(nw.mem, nw.len);
+                        applied++;
+                        continue;
+                    };
+                    le = ls;
+                    while (le < work.len & (int)work.mem[le] !== 10) { le++; };
+                    if (le < work.len) { le++; };
+                    nw.clear();
+                    nw.put_n(work.mem, ls);
+                    nw.put_n(work.mem + le, work.len - le);
+                    work.clear();
+                    work.put_n(nw.mem, nw.len);
+                    applied++;
+                    continue;
+                };
+                o.clear();
+                ex.clear();
+                ok = pd_build_fix(@o, work.mem + ls, 0, le - ls, a.col - 1, a.opch, a.bit, @ex);
+                if (!ok)
+                {
+                    // the column may be off when a macro earlier on the line was expanded
+                    k = pd_find_neg(work.mem + ls, 0, le - ls, a.opch, a.bit);
+                    if (k >= 0)
+                    {
+                        o.clear();
+                        ex.clear();
+                        ok = pd_build_fix(@o, work.mem + ls, 0, le - ls, k, a.opch, a.bit, @ex);
+                    };
+                };
+                if (!ok)
+                {
+                    // the negated expression runs over several lines
+                    k = ls + a.col - 1;
+                    j = k + 1;
+                    if (a.bit == 1) { j = k + 2; };
+                    while (j < work.len & pd_is_space((int)work.mem[j])) { j++; };
+                    if (j < work.len)
+                    {
+                        if ((int)work.mem[j] == 40)
+                        {
+                            q = pd_match_close(work.mem, j, work.len);
+                            if (q > 0)
+                            {
+                                le2 = q;
+                                while (le2 < work.len & (int)work.mem[le2] !== 10) { le2++; };
+                                if (le2 > q) { if ((int)work.mem[le2 - 1] == 13) { le2--; }; };
+                                o.clear();
+                                ex.clear();
+                                ok = pd_build_fix(@o, work.mem + ls, 0, le2 - ls, a.col - 1, a.opch, a.bit, @ex);
+                                if (ok) { le = le2; };
+                            };
+                        };
+                    };
+                };
+                if (!ok) { continue; };
+                nw.clear();
+                nw.put_n(work.mem, ls);
+                nw.put_n(o.mem, o.len);
+                nw.put_n(work.mem + le, work.len - le);
+                work.clear();
+                work.put_n(nw.mem, nw.len);
+                applied++;
+            };
+            out.put_n(work.mem, work.len);
+            work.__exit();
+            nw.__exit();
+            o.__exit();
+            ex.__exit();
+            pv_free(order);
+            -> applied;
+        };
+
+        // Checks the program and prints every finding. Returns the number of findings.
+        def pedantic_check_program(Node* prog, byte* src, int n, int* lmap, int lmapn, byte** lfiles, bool color, PtrVec* rw, byte* main_path) -> int
+        {
+            PdState st;
+            PtrVec* keys = pv_new();
+            Node* u;
+            Buf mb, wb, kb, fix, ex;
+            IDEKA::unused::RwRec* rec;
+            int i, j, ls, le, p, opch, cnt, ll, bit;
+            bool dup, ok;
+            byte* fl;
+            st.src = src;
+            st.n = n;
+            st.lmap = lmap;
+            st.lmapn = lmapn;
+            st.lfiles = lfiles;
+            st.color = color;
+            st.found = pv_new();
+            pd_collect(@st, prog);
+            // report in source order, equal positions keep their discovery order
+            i = 1;
+            while (i < st.found.len)
+            {
+                u = (Node*)st.found.items[i];
+                j = i - 1;
+                while (j >= 0)
+                {
+                    Node* w = (Node*)st.found.items[j];
+                    if (w.line > u.line | (w.line == u.line & w.col > u.col))
+                    {
+                        st.found.items[j + 1] = st.found.items[j];
+                        j--;
+                    }
+                    else { break; };
+                };
+                st.found.items[j + 1] = (void*)u;
+                i++;
+            };
+            kb.__init();
+            defer kb.__exit();
+            i = 0;
+            while (i < st.found.len)
+            {
+                u = (Node*)st.found.items[i];
+                i++;
+                fl = (byte*)0;
+                ll = u.line;
+                if (lfiles !== (byte**)0 & u.line >= 1 & u.line <= lmapn) { fl = lfiles[u.line - 1]; };
+                if (lmap !== (int*)0 & u.line >= 1 & u.line <= lmapn) { ll = lmap[u.line - 1]; };
+                if (IDEKA::unused::fu_is_stdlib(fl)) { continue; };
+                // the same source position can be reached more than once (instantiated templates)
+                kb.clear();
+                if (fl !== (byte*)0) { kb.put_str(fl); };
+                kb.put_str("|\0");
+                kb.put_int(ll);
+                kb.put_str("|\0");
+                kb.put_int(u.col);
+                dup = false;
+                j = 0;
+                while (j < keys.len)
+                {
+                    if (cstr_eq((byte*)keys.items[j], kb.mem)) { dup = true; };
+                    j++;
+                };
+                if (dup) { continue; };
+                pv_push(keys, (void*)ts_dup(kb.mem));
+                bit = 0;
+                if (u.kind == NodeKind.UNARY_OP & u.op == Operator.BITNOT) { bit = 1; };
+                if (u.a.op == Operator.OR | u.a.op == Operator.BITOR) { opch = 124; } else { opch = 38; };
+                mb.__init();
+                wb.__init();
+                fix.__init();
+                ex.__init();
+                if (bit == 1)
+                {
+                    if (opch == 124) { mb.put_str("Pedantic: `!(a `| b) negates a result, it is two operations. a `!| b is one (bitwise NOR)\0"); }
+                    else { mb.put_str("Pedantic: `!(a `& b) negates a result, it is two operations. a `!& b is one (bitwise NAND)\0"); };
+                }
+                elif (opch == 124)
+                {
+                    mb.put_str("Pedantic: !(a | b) negates a result, it is two operations. a !| b is one (NOR)\0");
+                }
+                else
+                {
+                    mb.put_str("Pedantic: !(a & b) negates a result, it is two operations. a !& b is one (NAND)\0");
+                };
+                IDEKA::errors::render(@wb, color, IDEKA::errors::SEV_ERROR, mb.mem, u.line, u.col, src, n, lmap, lmapn, lfiles, -1, 0, 0, 0, (byte*)0);
+                ok = false;
+                if (IDEKA::errors::line_bounds(src, n, u.line, @ls, @le))
+                {
+                    p = ls + u.col - 1;
+                    if (p >= ls & p < le) { ok = pd_build_fix(@fix, src, ls, le, p, opch, bit, @ex); };
+                };
+                if (ok)
+                {
+                    wb.put(10);
+                    if (color) { IDEKA::errors::diag_sgr(@wb, "92\0"); };
+                    wb.put_n(fix.mem, fix.len);
+                    wb.put_str("  // try this\0");
+                    if (color) { IDEKA::errors::diag_sgr(@wb, "0\0"); };
+                }
+                else
+                {
+                    wb.put(10);
+                    if (color) { IDEKA::errors::diag_sgr(@wb, "92\0"); };
+                    if (bit == 1)
+                    {
+                        if (opch == 124) { wb.put_str("  try this: replace `!(a `| b) with (a `!| b)\0"); }
+                        else { wb.put_str("  try this: replace `!(a `& b) with (a `!& b)\0"); };
+                    }
+                    elif (opch == 124) { wb.put_str("  try this: replace !(a | b) with (a !| b)\0"); }
+                    else { wb.put_str("  try this: replace !(a & b) with (a !& b)\0"); };
+                    if (color) { IDEKA::errors::diag_sgr(@wb, "0\0"); };
+                };
+                println(wb.mem);
+                if (rw !== (PtrVec*)0)
+                {
+                    rec = (IDEKA::unused::RwRec*)fmalloc((u64)((sizeof(IDEKA::unused::RwRec) + 7) / 8));
+                    if (fl !== (byte*)0) { rec.file = ts_dup(fl); } else { rec.file = ts_dup(main_path); };
+                    rec.line = ll;
+                    rec.col = u.col;
+                    rec.kind = 0;
+                    rec.opch = opch;
+                    rec.bit = bit;
+                    rec.name = (byte*)0;
+                    pv_push(rw, (void*)rec);
+                };
+                mb.__exit();
+                wb.__exit();
+                fix.__exit();
+                ex.__exit();
+                cnt++;
+            };
+            i = 0;
+            while (i < keys.len)
+            {
+                ffree((byte*)keys.items[i]);
+                i++;
+            };
+            pv_free(keys);
+            pv_free(st.found);
+            -> cnt;
+        };
+    };
+};
+
+#endif;
