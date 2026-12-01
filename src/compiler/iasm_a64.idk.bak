@@ -157,19 +157,19 @@ namespace IDEKA
 
         a6_symsz() -> int
         {
-            A6Sym* z = (A6Sym*)0;
+            ~A6Sym* z = (A6Sym*)0;
             -> (int)(u64)@z[1];
         };
 
         a6_fixsz() -> int
         {
-            A6Fix* z = (A6Fix*)0;
+            ~A6Fix* z = (A6Fix*)0;
             -> (int)(u64)@z[1];
         };
 
         a6_relsz() -> int
         {
-            A6Rel* z = (A6Rel*)0;
+            ~A6Rel* z = (A6Rel*)0;
             -> (int)(u64)@z[1];
         };
 
@@ -2177,6 +2177,14 @@ namespace IDEKA
             -> true;
         };
 
+        // raises the alignment of the current section
+        a6_sec_align_up(A6* a, int al) -> void
+        {
+            ~A6Sec* sec = @a.secs[a.cur];
+            if (al > sec.align) { sec.align = al; };
+            ->;
+        };
+
         a6_dir_align(A6* a, byte* s, int n, int log2) -> bool
         {
             int[4] st;
@@ -2185,9 +2193,9 @@ namespace IDEKA
             i64 al = 0;
             i64 fill = -1;
             i64 al2;
-            A6Sec* sec = @a.secs[a.cur];
             i64 pad;
             byte[1] one;
+            int slen, sflags;
             if (cnt < 1) { -> a6_fail(a, "bad alignment\0"); };
             if (!a6_const(a, @s[st[0]], en[0] - st[0], @al)) { -> a6_fail(a, "bad alignment\0"); };
             if (cnt >= 2 & en[1] > st[1])
@@ -2201,12 +2209,14 @@ namespace IDEKA
             }
             else { al2 = al; };
             if (al2 < 1) { -> a6_fail(a, "bad alignment\0"); };
-            if (al2 > (i64)sec.align) { sec.align = (int)al2; };
-            pad = (al2 - (sec.len % al2)) % al2;
+            a6_sec_align_up(a, (int)al2);
+            slen = a.secs[a.cur].len;
+            sflags = a.secs[a.cur].flags;
+            pad = (al2 - (slen % al2)) % al2;
             if (pad == 0) { -> true; };
-            if (fill < 0 & (sec.flags `& 4) !== 0)
+            if (fill < 0 & (sflags `& 4) !== 0)
             {
-                while (pad >= 4 & sec.len % 4 == 0)
+                while (pad >= 4 & a.secs[a.cur].len % 4 == 0)
                 {
                     a6_put_le(a, 0xD503201F, 4);
                     pad = pad - 4;
@@ -2550,91 +2560,124 @@ namespace IDEKA
         };
 
         // Patches a PC relative field with the byte distance v
-        a6_apply(A6* a, A6Sec* s, i64 off, int type, i64 v) -> bool
+        // the section at index sec is reached through the assembler by index so that the
+        // assembler itself stays usable around each tied access
+        a6_get32_at(A6* a, int sec, i64 off) -> i64
+        {
+            ~A6Sec* s = @a.secs[sec];
+            -> a6_get32(s, off);
+        };
+
+        a6_set_le_at(A6* a, int sec, i64 off, i64 v, int size) -> void
+        {
+            ~A6Sec* s = @a.secs[sec];
+            a6_set_le(s, off, v, size);
+            ->;
+        };
+
+        a6_rel_add_at(A6* a, int sec, i64 off, int type, int sym, i64 add) -> void
+        {
+            ~A6Sec* s = @a.secs[sec];
+            a6_rel_add(s, off, type, sym, add);
+            ->;
+        };
+
+        a6_apply(A6* a, int sec, i64 off, int type, i64 v) -> bool
         {
             i64 w;
             if (type == A6R_CALL26 | type == A6R_JUMP26)
             {
                 if (v % 4 !== 0 | v < 0 - 134217728 | v >= 134217728) { -> a6_fail(a, "branch target out of range\0"); };
-                w = a6_get32(s, off) `| ((v >> 2) `& 0x3FFFFFF);
+                w = a6_get32_at(a, sec, off) `| ((v >> 2) `& 0x3FFFFFF);
             }
             elif (type == A6R_CONDBR19 | type == A6R_LD_LO19)
             {
                 if (v % 4 !== 0 | v < 0 - 1048576 | v >= 1048576) { -> a6_fail(a, "branch target out of range\0"); };
-                w = a6_get32(s, off) `| (((v >> 2) `& 0x7FFFF) << 5);
+                w = a6_get32_at(a, sec, off) `| (((v >> 2) `& 0x7FFFF) << 5);
             }
             elif (type == A6R_TSTBR14)
             {
                 if (v % 4 !== 0 | v < 0 - 32768 | v >= 32768) { -> a6_fail(a, "branch target out of range\0"); };
-                w = a6_get32(s, off) `| (((v >> 2) `& 0x3FFF) << 5);
+                w = a6_get32_at(a, sec, off) `| (((v >> 2) `& 0x3FFF) << 5);
             }
             elif (type == A6R_ADR_LO21)
             {
                 if (v < 0 - 1048576 | v >= 1048576) { -> a6_fail(a, "address out of range\0"); };
-                w = a6_get32(s, off) `| ((v `& 3) << 29) `| (((v >> 2) `& 0x7FFFF) << 5);
+                w = a6_get32_at(a, sec, off) `| ((v `& 3) << 29) `| (((v >> 2) `& 0x7FFFF) << 5);
             }
             else { -> a6_fail(a, "cannot resolve relocation\0"); };
-            a6_set_le(s, off, w, 4);
+            a6_set_le_at(a, sec, off, w, 4);
             -> true;
+        };
+
+        // one fixup: 0 done, 1 failed (the error is set)
+        a6_fix_one(A6* a, int i) -> int
+        {
+            int fsec = a.fx[i].sec;
+            int ftype = a.fx[i].type;
+            int fsym = a.fx[i].sym;
+            int fsym2 = a.fx[i].sym2;
+            i64 foff = a.fx[i].off;
+            i64 fadd = a.fx[i].add;
+            bool yisdef = a.syms[fsym].isdef;
+            bool ytemp = a.syms[fsym].temp;
+            int ysec = a.syms[fsym].sec;
+            int ybind = a.syms[fsym].bind;
+            i64 yval = a.syms[fsym].val;
+            i64 v, pb;
+            int rs;
+            i64 ra;
+            a.line = a.fx[i].line;
+            if (ftype >= A6X_DIFF8)
+            {
+                bool y2isdef = a.syms[fsym2].isdef;
+                int y2sec = a.syms[fsym2].sec;
+                i64 y2val = a.syms[fsym2].val;
+                if (!yisdef | !y2isdef) { a6_fail(a, "difference of undefined symbols\0"); -> 1; };
+                if (ysec == y2sec)
+                {
+                    v = yval - y2val + fadd;
+                    if (ftype == A6X_DIFF8) { a6_set_le_at(a, fsec, foff, v, 1); }
+                    elif (ftype == A6X_DIFF16) { a6_set_le_at(a, fsec, foff, v, 2); }
+                    elif (ftype == A6X_DIFF32) { a6_set_le_at(a, fsec, foff, v, 4); }
+                    else { a6_set_le_at(a, fsec, foff, v, 8); };
+                }
+                elif (y2sec == fsec & ftype == A6X_DIFF32)
+                {
+                    // symbol minus a label of this section: a PC relative value
+                    pb = y2val;
+                    if (ytemp) { a6_rel_add_at(a, fsec, foff, A6R_PREL32, 0 - (ysec + 1), yval + fadd + foff - pb); }
+                    else { a6_rel_add_at(a, fsec, foff, A6R_PREL32, fsym, fadd + foff - pb); };
+                }
+                else { a6_fail(a, "difference across sections\0"); -> 1; };
+                -> 0;
+            };
+            if (!yisdef & ytemp) { a6_fail(a, "undefined local label\0"); -> 1; };
+            if (a6_pcrel(ftype) & yisdef & ysec == fsec & ybind == 0)
+            {
+                if (!a6_apply(a, fsec, foff, ftype, yval + fadd - foff)) { -> 1; };
+                -> 0;
+            };
+            if (ytemp)
+            {
+                rs = 0 - (ysec + 1);
+                ra = yval + fadd;
+            }
+            else
+            {
+                rs = fsym;
+                ra = fadd;
+            };
+            a6_rel_add_at(a, fsec, foff, ftype, rs, ra);
+            -> 0;
         };
 
         a6_finish(A6* a) -> bool
         {
             int i = 0;
-            A6Fix* f;
-            A6Sec* s;
-            A6Sym* y;
-            A6Sym* y2;
-            i64 v, pb;
-            int rs;
-            i64 ra;
             while (i < a.nfx)
             {
-                f = @a.fx[i];
-                s = @a.secs[f.sec];
-                a.line = f.line;
-                y = @a.syms[f.sym];
-                if (f.type >= A6X_DIFF8)
-                {
-                    y2 = @a.syms[f.sym2];
-                    if (!y.isdef | !y2.isdef) { -> a6_fail(a, "difference of undefined symbols\0"); };
-                    if (y.sec == y2.sec)
-                    {
-                        v = y.val - y2.val + f.add;
-                        if (f.type == A6X_DIFF8) { a6_set_le(s, f.off, v, 1); }
-                        elif (f.type == A6X_DIFF16) { a6_set_le(s, f.off, v, 2); }
-                        elif (f.type == A6X_DIFF32) { a6_set_le(s, f.off, v, 4); }
-                        else { a6_set_le(s, f.off, v, 8); };
-                    }
-                    elif (y2.sec == f.sec & f.type == A6X_DIFF32)
-                    {
-                        // symbol minus a label of this section: a PC relative value
-                        pb = y2.val;
-                        if (y.temp) { a6_rel_add(s, f.off, A6R_PREL32, 0 - (y.sec + 1), y.val + f.add + f.off - pb); }
-                        else { a6_rel_add(s, f.off, A6R_PREL32, f.sym, f.add + f.off - pb); };
-                    }
-                    else { -> a6_fail(a, "difference across sections\0"); };
-                    i++;
-                    continue;
-                };
-                if (!y.isdef & y.temp) { -> a6_fail(a, "undefined local label\0"); };
-                if (a6_pcrel(f.type) & y.isdef & y.sec == f.sec & y.bind == 0)
-                {
-                    if (!a6_apply(a, s, f.off, f.type, y.val + f.add - f.off)) { -> false; };
-                    i++;
-                    continue;
-                };
-                if (y.temp)
-                {
-                    rs = 0 - (y.sec + 1);
-                    ra = y.val + f.add;
-                }
-                else
-                {
-                    rs = f.sym;
-                    ra = f.add;
-                };
-                a6_rel_add(s, f.off, f.type, rs, ra);
+                if (a6_fix_one(a, i) !== 0) { -> a.ok; };
                 i++;
             };
             -> a.ok;

@@ -7990,6 +7990,16 @@ namespace IDEKA
             {
                 IRType* vt = v.ty;
                 IRValue* d;
+                // ffree(p) on a pointer to a struct that owns tied members releases the struct and what
+                // it owns; the plain ffree that follows then receives a null address
+                if (site.text !== (byte*)0 & expected.kind == LK.INT & expected.width == 64 & this.owner_of(v) !== (SInfo*)0)
+                {
+                    if (cstr_eq(site.text, g"ffree\0"))
+                    {
+                        this.emit_release(v, g"ffree\0");
+                        -> this.mod.c_int(expected, 0);
+                    };
+                };
                 switch (lt_eq(vt, expected))
                 {
                     case (true) { -> v; }
@@ -14914,6 +14924,128 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                 -> f;
             };
 
+            // does the struct own anything: a pointer member declared tied (~)
+            si_owns(SInfo* si) -> bool
+            {
+                int i;
+                if (si == (SInfo*)0) { -> false; };
+                while (i < si.n)
+                {
+                    if (si.specs[i] !== (TypeSpec*)0 & si.ftys[i].kind == LK.PTR)
+                    {
+                        if ((si.specs[i].flags `& TS_TIED) !== 0) { -> true; };
+                    };
+                    i++;
+                };
+                -> false;
+            };
+
+            // the struct a pointer value points to when that struct owns something, else null
+            owner_of(IRValue* p) -> SInfo*
+            {
+                SInfo* si;
+                if (p.ty.kind !== LK.PTR) { -> (SInfo*)0; };
+                si = this.sinfo_of(p.ty.elem);
+                if (!this.si_owns(si)) { -> (SInfo*)0; };
+                -> si;
+            };
+
+            // __release__<struct>(T* p): frees every tied pointer member (a member that points to a
+            // struct which owns something is released through that struct's own function), then
+            // the block itself with the plain ffree
+            release_fn(SInfo* si) -> IRFunc*
+            {
+                IRFunc* f;
+                IRFunc* sf;
+                IRBlock* sb;
+                IRBlock* se;
+                IRBlock* eb;
+                IRBlock* body;
+                IRBlock* done;
+                IRBlock* fb;
+                IRBlock* nb;
+                IRType** ps;
+                IRType* pt;
+                IRValue* p;
+                IRValue* fp;
+                IRValue* fv;
+                IRValue* isn;
+                SInfo* sub;
+                int i;
+                this.sc.clear();
+                this.sc.put_str(f"__release__{si.name}\0");
+                f = this.mod.find_function(this.mod.own(this.sc.mem));
+                if (f !== (IRFunc*)0) { -> f; };
+                pt = this.mod.t_ptr(si.ty);
+                ps = (IRType**)fmalloc((u64)2 * (u64)((sizeof(IRType*) + 7) / 8));
+                this.keep((void*)ps);
+                ps[0] = pt;
+                this.sc.clear();
+                this.sc.put_str(f"__release__{si.name}\0");
+                f = this.mod.add_function(this.mod.t_func(this.t_void, ps, 1, false), this.sc.mem);
+                sf = this.fn;
+                sb = this.mod.cur_block();
+                if (sf !== (IRFunc*)0)
+                {
+                    if (sf.blocks.len > 0) { se = (IRBlock*)sf.blocks.items[0]; };
+                };
+                eb = this.mod.append_block(f, g"entry\0");
+                this.mod.position(f, eb);
+                this.mod.set_entry(eb);
+                p = f.args[0];
+                body = this.mod.append_block(f, g"body\0");
+                done = this.mod.append_block(f, g"done\0");
+                isn = this.mod.icmp(g"eq\0", p, this.mod.c_null(pt), g"isnull\0");
+                this.mod.cbr(isn, done, body);
+                this.mod.position(f, body);
+                while (i < si.n)
+                {
+                    if (si.specs[i] !== (TypeSpec*)0 & si.ftys[i].kind == LK.PTR)
+                    {
+                        if ((si.specs[i].flags `& TS_TIED) !== 0)
+                        {
+                            fp = this.mod.gep_field(p, i, true, g"own_fp\0");
+                            fv = this.mod.load(fp, g"own_fv\0");
+                            fb = this.mod.append_block(f, g"own_free\0");
+                            nb = this.mod.append_block(f, g"own_next\0");
+                            isn = this.mod.icmp(g"eq\0", fv, this.mod.c_null(si.ftys[i]), g"own_isnull\0");
+                            this.mod.cbr(isn, nb, fb);
+                            this.mod.position(f, fb);
+                            sub = this.owner_of(fv);
+                            if (sub !== (SInfo*)0)
+                            {
+                                this.mod.ia[0] = fv;
+                                this.mod.call(this.release_fn(sub).self, this.mod.ia, 1, (byte*)0);
+                            }
+                            else { this.emit_ffree(fv, g"own\0"); };
+                            this.mod.br(nb);
+                            this.mod.position(f, nb);
+                        };
+                    };
+                    i++;
+                };
+                this.emit_ffree(p, g"self\0");
+                this.mod.br(done);
+                this.mod.position(f, done);
+                this.mod.ret_void();
+                if (sf !== (IRFunc*)0)
+                {
+                    this.mod.position(sf, sb);
+                    if (se !== (IRBlock*)0) { this.mod.set_entry(se); };
+                };
+                -> f;
+            };
+
+            // frees what p points to: a struct that owns something releases its owned members first
+            emit_release(IRValue* p, byte* name) -> void
+            {
+                SInfo* si = this.owner_of(p);
+                if (si == (SInfo*)0) { this.emit_ffree(p, name); ->; };
+                this.mod.ia[0] = p;
+                this.mod.call(this.release_fn(si).self, this.mod.ia, 1, (byte*)0);
+                ->;
+            };
+
             // _cast_ffree: ffree(ptrtoint(p))
             emit_ffree(IRValue* p, byte* name) -> void
             {
@@ -20623,7 +20755,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                         this.sc.clear();
                         this.sc.put_str(f"{e.text}_heapptr\0");
                         ev = this.mod.load(lv.ptr, this.sc.mem);
-                        this.emit_ffree(ev, e.text);
+                        this.emit_release(ev, e.text);
                         this.mod.store(this.mod.c_null(pt), lv.ptr);
                         i = this.scopes.len - 1;
                         while (i >= 0)
@@ -20657,7 +20789,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op) !== (PtrVec*)0;
                         this.sc.clear();
                         this.sc.put_str(f"{e.text}_voidptr\0");
                         ev = this.mod.load(lv.ptr, this.sc.mem);
-                        this.emit_ffree(ev, e.text);
+                        this.emit_release(ev, e.text);
                     }
                         default {};
                     };
