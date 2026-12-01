@@ -954,9 +954,9 @@ instead.
 
 These describe the native compiler's current behavior.
 
-- **Where rules apply.** `A : B`, `A -> B`, `B(A)` and all capability operators are
-  enforced for calls made inside **object method bodies**. Free functions, including
-  `main`, are not governed.
+- **Where rules apply.** By design, interfaces govern objects. `A : B`, `A -> B`,
+  `B(A)` and all capability operators are enforced for calls made inside **object
+  method bodies**. Free functions, including `main`, are not governed.
 - **`B(A)` sees direct arguments only.** The argument must be a method call on a
   named variable. A value stored in a variable first and then passed is not tracked.
 - **Role traits are not verified at attach time.** Binding an object to a role does
