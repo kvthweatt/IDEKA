@@ -2939,7 +2939,7 @@ class ArrayTypeHandler:
                 _null_terminate = _fconfig.config.get('null_terminate_strings', '0').strip() == '1'
                 if _null_terminate and (not string_val or string_val[-1] != '\0'):
                     string_val += '\0'
-                string_bytes = string_val.encode('ascii')
+                string_bytes = string_val.encode('utf-8')
                 str_arr_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
                 str_const = ir.Constant(str_arr_ty, bytearray(string_bytes))
                 gv_name = f".str.{abs(hash(string_val))}"
@@ -3632,7 +3632,7 @@ class ArrayTypeHandler:
         if isinstance(llvm_type, ir.PointerType) and isinstance(llvm_type.pointee, ir.IntType) and llvm_type.pointee.width == 8:
             
             # Store string data on stack
-            string_bytes = string_val.encode('ascii')
+            string_bytes = string_val.encode('utf-8')
             str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
             str_alloca = builder.alloca(str_array_ty, name="str_data")
             
@@ -3646,7 +3646,7 @@ class ArrayTypeHandler:
         elif isinstance(llvm_type, ir.ArrayType) and isinstance(llvm_type.element, ir.IntType) and llvm_type.element.width == 8:
             
             # Store string characters
-            string_bytes = string_val.encode('ascii')[:llvm_type.count]
+            string_bytes = string_val.encode('utf-8')[:llvm_type.count]
             ArrayTypeHandler._store_bytes_to_array(builder, alloca, string_bytes)
             
             # Null-terminate remaining
@@ -3662,7 +3662,7 @@ class ArrayTypeHandler:
         _null_terminate = _fconfig.config.get('null_terminate_strings', '0').strip() == '1'
         if _null_terminate and (not string_value or string_value[-1] != '\0'):
             string_value += '\0'
-        string_bytes = string_value.encode('ascii')
+        string_bytes = string_value.encode('utf-8')
         str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
         str_alloca = builder.alloca(str_array_ty, name=f"{name_hint}_str_data")
         

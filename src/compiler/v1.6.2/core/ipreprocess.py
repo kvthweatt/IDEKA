@@ -130,6 +130,13 @@ class FXPreprocessor:
                 i += 1
                 continue
 
+            # The ditto token #" is not a quote
+            if c == '#' and i + 1 < n and content[i+1] == '"':
+                result.append(c)
+                result.append('"')
+                i += 2
+                continue
+
             if c in ('"', "'"):
                 in_string = True
                 string_char = c
@@ -780,7 +787,9 @@ class FXPreprocessor:
                             elif c == str_char:
                                 in_str = False
                         else:
-                            if c in ('"', "'"):
+                            if c == '#' and k + 1 < n and line[k + 1] == '"':
+                                k += 1  # the ditto token #" is not a quote
+                            elif c in ('"', "'"):
                                 in_str = True
                                 str_char = c
                             elif c == '(':
@@ -836,6 +845,8 @@ class FXPreprocessor:
                 current.append(c)
                 if c == str_char:
                     in_str = False
+            elif c == '"' and current and current[-1] == '#':
+                current.append(c)  # the ditto token #" is not a quote
             elif c in ('"', "'"):
                 in_str = True
                 str_char = c
@@ -888,7 +899,9 @@ class FXPreprocessor:
         current_token = ""
 
         for char in line:
-            if char == '"':
+            if char == '"' and not in_quotes and current_token.endswith('#'):
+                current_token += char  # the ditto token #" is not a quote
+            elif char == '"':
                 in_quotes = not in_quotes
                 current_token += char
             elif char.isspace() or char in '.,;:()[]{}+-*/%=!<>|&^~':

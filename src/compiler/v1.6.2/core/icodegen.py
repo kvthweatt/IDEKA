@@ -214,7 +214,7 @@ def get_struct_vtable(module: ir.Module, struct_name: str):
 
 def _create_global_string(module: ir.Module, string_val: str, name_hint: str, array_literal_cls) -> ir.Value:
     """Create a global string constant (formerly ArrayLiteral.create_global_string)."""
-    string_bytes = string_val.encode('ascii')
+    string_bytes = string_val.encode('utf-8')
     str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
     str_val = ir.Constant(str_array_ty, bytearray(string_bytes))
 
@@ -929,7 +929,7 @@ class CodegenVisitor:
                     if (isinstance(field_expr, Literal) and
                             field_expr.type == DataType.CHAR and
                             LiteralTypeHandler.is_string_pointer_field(expected_type)):
-                        string_bytes = field_expr.value.encode('ascii')
+                        string_bytes = field_expr.value.encode('utf-8')
                         str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
                         str_val = ir.Constant(str_array_ty, bytearray(string_bytes))
                         gv = ir.GlobalVariable(module, str_val.type,
@@ -966,7 +966,7 @@ class CodegenVisitor:
                 if (isinstance(field_value_expr, Literal) and
                         field_value_expr.type == DataType.CHAR and
                         LiteralTypeHandler.is_string_pointer_field(expected_type)):
-                    string_bytes = field_value_expr.value.encode('ascii')
+                    string_bytes = field_value_expr.value.encode('utf-8')
                     str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
                     str_val = ir.Constant(str_array_ty, bytearray(string_bytes))
                     gv = ir.GlobalVariable(module, str_val.type,
@@ -1009,7 +1009,7 @@ class CodegenVisitor:
         value = node.value
         if _null_terminate and (not value or value[-1] != '\0'):
             value += '\0'
-        string_bytes = value.encode('ascii')
+        string_bytes = value.encode('utf-8')
         str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
         str_val = ir.Constant(str_array_ty, bytearray(string_bytes))
         use_global = (
@@ -1364,7 +1364,7 @@ class CodegenVisitor:
 
     def _stringify_emit(self, builder, module, text: str, node) -> ir.Value:
         """Emit a null-terminated string constant and return a pointer to it."""
-        string_bytes = bytearray(text.encode('ascii')) + bytearray(1)
+        string_bytes = bytearray(text.encode('utf-8')) + bytearray(1)
         str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
         str_val = ir.Constant(str_array_ty, string_bytes)
         gv = ir.GlobalVariable(module, str_val.type, name=f".stringify.{text}.{id(node)}")
@@ -1455,7 +1455,7 @@ class CodegenVisitor:
         cached = module._typeof_str_cache.get(type_name)
         if cached is not None:
             return cached
-        string_bytes = type_name.encode('ascii')
+        string_bytes = type_name.encode('utf-8')
         str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
         str_val = ir.Constant(str_array_ty, bytearray(string_bytes))
         gv = ir.GlobalVariable(module, str_array_ty, name=f".typeof.{type_name}")
@@ -3358,7 +3358,7 @@ class CodegenVisitor:
         string_value = node.string_value
         if _null_terminate and (not string_value or string_value[-1] != '\0'):
             string_value += '\0'
-        string_bytes = string_value.encode('ascii')
+        string_bytes = string_value.encode('utf-8')
         str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
         str_val = ir.Constant(str_array_ty, bytearray(string_bytes))
         use_global = (
@@ -3900,11 +3900,6 @@ class CodegenVisitor:
                             f"Compile error: parameter {i} of '{node.name}' "
                             f"requires a tied argument (~, node, module), but a non-tied "
                             f"expression was passed ", node, module)
-                    if not param_spec.is_tied and arg_is_tie:
-                        raise IDEKACodegenError(
-                            f"Compile error: parameter {i} of '{node.name}' "
-                            f"is not a tied parameter, but a tie expression "
-                            f"(~, node, module) was passed ", node, module)
 
         arg_vals = [self.visit(arg, builder, module) for arg in node.arguments]
         current_ns = module.symbol_table.current_namespace if hasattr(module, 'symbol_table') else ""
@@ -4101,7 +4096,7 @@ class CodegenVisitor:
                     isinstance(func.args[param_index].type.pointee, ir.IntType) and
                     func.args[param_index].type.pointee.width == 8):
                 string_val = arg.value
-                string_bytes = string_val.encode('ascii')
+                string_bytes = string_val.encode('utf-8')
                 str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
                 str_val = ir.Constant(str_array_ty, bytearray(string_bytes))
                 str_name = f".str.{FunctionCall._string_counter}"
@@ -4823,7 +4818,7 @@ class CodegenVisitor:
                     if (isinstance(arg_expr, Literal) and arg_expr.type == DataType.CHAR and
                             isinstance(expected_type, ir.PointerType) and
                             isinstance(expected_type.pointee, ir.IntType) and expected_type.pointee.width == 8):
-                        string_bytes = arg_expr.value.encode('ascii')
+                        string_bytes = arg_expr.value.encode('utf-8')
                         str_array_ty = ir.ArrayType(ir.IntType(8), len(string_bytes))
                         str_const = ir.Constant(str_array_ty, bytearray(string_bytes))
                         str_name = f".str.fpc.{FunctionCall._string_counter}"
@@ -5317,6 +5312,7 @@ class CodegenVisitor:
                         instance_val = alloca_ptr
         def _resolve_struct_name(name):
             if not name: return None
+            if "::" in name: name = name.replace("::", "__")
             if hasattr(module, "_struct_vtables") and name in module._struct_vtables: return name
             if hasattr(module, "_using_namespaces") and hasattr(module, "_struct_vtables"):
                 for ns in module._using_namespaces:
@@ -5461,50 +5457,6 @@ class CodegenVisitor:
                         node.value.struct_type = ctn
 
         val = self.visit(node.value, builder, module)
-
-        # -- Tied return-type check --------------------------------------------
-        # If the RHS is a function call whose return type is ~T, the LHS must
-        # also be a ~T variable.  Assigning a tied return value to a non-tied
-        # variable is a compile error.
-        from iast import FunctionCall, TieExpression
-        if isinstance(node.target, Identifier):
-            target_entry = module.symbol_table.lookup_any(node.target.name)
-            target_is_tied = (target_entry is not None
-                              and target_entry.type_spec is not None
-                              and getattr(target_entry.type_spec, 'is_tied', False))
-
-            if target_is_tied:
-                # Case 1: RHS is a function call - return type must be tied
-                if isinstance(node.value, FunctionCall):
-                    current_ns = (module.symbol_table.current_namespace
-                                  if hasattr(module, 'symbol_table') else "")
-                    ov = TypeResolver.resolve_overload_entry(
-                        module, node.value.name, current_ns, None)
-                    if ov is not None:
-                        ret_spec = ov.get('return_type')
-                        if ret_spec is not None and not getattr(ret_spec, 'is_tied', False):
-                            raise IDEKACodegenError(
-                                f"Compile error: '{node.value.name}' does not return a tied type, "
-                                f"cannot assign to tied variable '{node.target.name}' ", node, module)
-
-                # Case 2: RHS is a plain identifier - must be a TieExpression (~w)
-                elif isinstance(node.value, Identifier):
-                    raise IDEKACodegenError(
-                        f"Compile error: cannot assign non-tied value to tied variable "
-                        f"'{node.target.name}' - use '~{node.value.name}' to transfer ownership ", node, module)
-
-            # Case 3: non-tied target, tied-return function (original check, flipped)
-            elif isinstance(node.value, FunctionCall):
-                current_ns = (module.symbol_table.current_namespace
-                              if hasattr(module, 'symbol_table') else "")
-                ov = TypeResolver.resolve_overload_entry(
-                    module, node.value.name, current_ns, None)
-                if ov is not None:
-                    ret_spec = ov.get('return_type')
-                    if ret_spec is not None and getattr(ret_spec, 'is_tied', False):
-                        raise IDEKACodegenError(
-                            f"Compile error: Function {node.value.name} returns a tied type (~, node, module), "
-                            f"but {node.target.name}'s type is not tied.", node, module)
 
         if isinstance(node.target, Identifier):
             return AssignmentTypeHandler.handle_identifier_assignment(
@@ -7755,7 +7707,7 @@ class CodegenVisitor:
                 msg_str = node.message
                 if _null_terminate and (not msg_str or msg_str[-1] != '\0'):
                     msg_str += '\0'
-                msg_bytes = msg_str.encode('ascii')
+                msg_bytes = msg_str.encode('utf-8')
                 msg_type  = ir.ArrayType(ir.IntType(8), len(msg_bytes))
                 msg_const = ir.Constant(msg_type, bytearray(msg_bytes))
                 msg_gv = ir.GlobalVariable(module, msg_type, name=f"assert_msg_{id(node)}")
