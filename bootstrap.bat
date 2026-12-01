@@ -2,17 +2,17 @@
 setlocal
 
 echo [1/5] Bootstrapping ... Compiler build 1 (seed compiler builds stage 1)
-idkc idkc.idk || goto :fail
+idkc idkc.idk --pedantic || goto :fail
 copy build\idkc\Windows\Release\idkc.exe idkc.exe /Y >nul
 copy build\idkc\Windows\Release\idkc.exe idkc_stage1.exe /Y >nul
 
 echo [2/5] Bootstrapping ... Compiler build 2 (stage 1 builds stage 2)
-idkc idkc.idk || goto :fail
+idkc idkc.idk --pedantic || goto :fail
 copy build\idkc\Windows\Release\idkc.exe idkc.exe /Y >nul
 copy build\idkc\Windows\Release\idkc.exe idkc_stage2.exe /Y >nul
 
 echo [3/5] Bootstrapping ... Compiler build 3 (stage 2 builds stage 3)
-idkc idkc.idk || goto :fail
+idkc idkc.idk --pedantic || goto :fail
 copy build\idkc\Windows\Release\idkc.exe idkc_stage3.exe /Y >nul
 
 echo Verifying that stage 2 and stage 3 compilers are byte identical ...
@@ -33,12 +33,12 @@ echo Copying IDEKA virtual machine executable to compiler root ...
 copy build\idkvm\Windows\Release\idkvm.exe /Y
 
 echo [4/5] Bootstrapping ... Stage 2 - Assembler
-idkc iasm_main.idk || goto :fail
+idkc iasm_main.idk --pedantic || goto :fail
 echo Copying IDEKA assembler executable to compiler root ...
 copy build\iasm\Windows\Release\iasm.exe /Y
 
 echo [5/5] Bootstrapping ... Stage 3 - Linker
-idkc ilink_main.idk || goto :fail
+idkc ilink_main.idk --pedantic || goto :fail
 echo Copying IDEKA linker executable to compiler root ...
 copy build\ilink\Windows\Release\ilink.exe /Y
 
