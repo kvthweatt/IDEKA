@@ -144,7 +144,7 @@ interface Link(A: Sendable, B: Receivable)
 is written once and can be attached to any pair of objects that fit.
 
 Traits are an ordinary language feature. They are declared and inherited the usual
-way (`object Name : Trait`). Interfaces only name them. The native compiler does
+way (`Trait object Name`). Interfaces only name them. The native compiler does
 **not** currently verify, at attach time, that the bound objects actually implement
 the role's trait. See Limits.
 
