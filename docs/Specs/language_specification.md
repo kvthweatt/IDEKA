@@ -5448,14 +5448,14 @@ def main() -> int
 By default the closing `};` of an `emitideka` block ends emission and returns control to the surrounding `comptime` context. Two special terminators allow you to interleave comptime logic with emitted code - splicing a single logical construct across multiple `emitideka` calls:
 
 <a id="exit-emitideka-stay-in-comptime"></a>
-### `}#;` - exit emitideka, stay in comptime
+### `}#` - exit emitideka, stay in comptime
 
-`}#;` terminates the current `emitideka` block and returns to the surrounding `comptime` context, leaving the emitted construct open. This lets you run arbitrary comptime code (loops, conditionals, I/O) between emitted chunks.
+`}#` terminates the current `emitideka` block and returns to the surrounding `comptime` context, leaving the emitted construct open. This lets you run arbitrary comptime code (loops, conditionals, I/O) between emitted chunks.
 
 <a id="close-a-brace-inside-emitideka-without-ending-it"></a>
-### `#};` - close a brace inside emitideka without ending it
+### `#}` - close a brace inside emitideka without ending it
 
-`#};` emits a closing brace into the generated IDEKA source without being interpreted as the closing brace of the `emitideka` block itself. Use this to close `switch`, `if`, function bodies, or any other braced construct inside emitted code when the bare `}` would prematurely end the `emitideka`.
+`#}` emits a closing brace into the generated IDEKA source without being interpreted as the closing brace of the `emitideka` block itself. Use this to close `switch`, `if`, function bodies, or any other braced construct inside emitted code when the bare `}` would prematurely end the `emitideka`.
 
 <a id="how-to-tell-them-apart"></a>
 ### How to tell them apart
