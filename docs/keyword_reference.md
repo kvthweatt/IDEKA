@@ -975,6 +975,13 @@ Declares a contract that an object must implement.
 trait Drawable { def draw() -> void; };
 ```
 
+A trait can also be attached to a union. It requires a function that consumes the union, and that function must be used by live code:
+```
+union Num { int i; float f; };
+Num trait { show(Num,) -> int; };
+```
+An empty slot is a wildcard for any number of parameters: `show(Num,)` is Num first, `show(,Num)` Num last, `show(,Num,)` Num anywhere, `show(,)` any signature. One parameter of the matching function must be the union. The return type is optional. A free function or a type function can satisfy a requirement. A type function and a free function with an identical signature are an error, otherwise they are overloads. The check fails if no function exists, or if the function is eliminated as dead code.
+
 ---
 
 **`true`**

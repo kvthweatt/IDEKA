@@ -1,0 +1,456 @@
+// Author: Karac V. Thweatt
+//
+// itypetrait.idk - traits attached to a union
+//
+//     union MyUnion { ... };
+//     MyUnion trait { foo(MyUnion,) -> some_rtype; };
+//
+// The trait says: a function foo must exist that takes MyUnion (consumes it) and the
+// program must use it. In a requirement an empty slot is a wildcard for any number of
+// parameters, so foo(MyUnion,) is "MyUnion first, anything after", foo(,MyUnion) is
+// "MyUnion last", foo(,MyUnion,) is "MyUnion anywhere" and foo(,) is any signature. A
+// requirement without a wildcard is an exact parameter list. In every case one parameter
+// of the matched function must be the union itself. The return type is optional.
+//
+// A satisfying function is a free function or a type function (MyUnion.foo(_) is the
+// function foo with the receiver as its first parameter). When a free function and a type
+// function share a name and an identical signature the program is ambiguous and that is an
+// error, any other difference is an overload.
+//
+// Two checks run. The existence check runs before dead code elimination and the use check
+// after it: the consumer has to survive elimination, which means live code reaches it.
+// Prototypes (extern and lext declarations) count as used.
+
+#ifndef IDEKA_AST
+#import "iast.idk";
+#endif;
+
+#ifndef IDEKA_TYPES
+#import "itypesys.idk";
+#endif;
+
+#ifndef IDEKA_ERRORS
+#import "ierrors.idk";
+#endif;
+
+#ifndef IDEKA_TYPETRAIT
+#def IDEKA_TYPETRAIT 1;
+
+using IDEKA::ast;
+using IDEKA::types;
+
+namespace IDEKA
+{
+    namespace typetrait
+    {
+        byte* TT_SRC = (byte*)0;
+        int TT_LEN = 0;
+        int* TT_LMAP = (int*)0;
+        int TT_LMAPN = 0;
+        byte** TT_LFILES = (byte**)0;
+        bool TT_COLOR = false;
+
+        type_trait_set_source(byte* src, int n, int* lmap, int lmapn, byte** lfiles, bool color) -> void
+        {
+            TT_SRC = src;
+            TT_LEN = n;
+            TT_LMAP = lmap;
+            TT_LMAPN = lmapn;
+            TT_LFILES = lfiles;
+            TT_COLOR = color;
+            ->;
+        };
+
+        // Every function of the program, top level and inside namespaces
+        tt_collect(Node* holder, PtrVec* out) -> void
+        {
+            int i, c;
+            Node* s;
+            c = node_count(holder, 0);
+            while (i < c)
+            {
+                s = node_child(holder, 0, i);
+                i++;
+                if (s == (Node*)0) { continue; };
+                if (s.kind == NodeKind.FUNCTION_DEF & s.text!?)
+                {
+                    pv_push(out, (void*)s);
+                }
+                elif (s.kind == NodeKind.TYPE_FUNC_DEF & s.text2!?)
+                {
+                    pv_push(out, (void*)s);
+                }
+                elif (s.kind == NodeKind.NAMESPACE_DEF_STATEMENT)
+                {
+                    if (s.a!?) { tt_collect(s.a, out); };
+                }
+                elif (s.kind == NodeKind.NAMESPACE_DEF)
+                {
+                    tt_collect(s, out);
+                };
+            };
+            ->;
+        };
+
+        // A type function is a TYPE_FUNC_DEF: its receiver is the first parameter
+        tt_is_tf(Node* f) -> bool -> f.kind == NodeKind.TYPE_FUNC_DEF;
+
+        // The name a requirement is matched against
+        tt_name(Node* f) -> byte*
+        {
+            if (f.kind == NodeKind.TYPE_FUNC_DEF) { return f.text2; };
+            return f.text;
+        };
+
+        tt_np(Node* f) -> int
+        {
+            if (f.kind == NodeKind.TYPE_FUNC_DEF) { return node_count(f, 0) + 1; };
+            return node_count(f, 0);
+        };
+
+        // Type of parameter i, the receiver of a type function counts as parameter 0
+        tt_pt(Node* f, int i) -> TypeSpec*
+        {
+            if (f.kind == NodeKind.TYPE_FUNC_DEF)
+            {
+                if (i == 0) { return f.ts2; };
+                return node_child(f, 0, i - 1).ts;
+            };
+            return node_child(f, 0, i).ts;
+        };
+
+        // Glob match of the requirement slots against the parameters of a function.
+        // A wildcard slot (ival == 1) takes any number of parameters, including none.
+        tt_glob(Node* req, int si, Node* fn, int pi) -> bool
+        {
+            int ns = node_count(req, 0),
+                np = tt_np(fn);
+            Node* slot;
+            int k;
+            if (si >= ns) { return pi >= np; };
+            slot = node_child(req, 0, si);
+            if (slot.ival == 1)
+            {
+                k = pi;
+                while (k <= np)
+                {
+                    if (tt_glob(req, si + 1, fn, k)) { return true; };
+                    k++;
+                };
+                return false;
+            };
+            if (pi >= np) { return false; };
+            if (!typespec_equal(slot.ts, tt_pt(fn, pi))) { return false; };
+            return tt_glob(req, si + 1, fn, pi + 1);
+        };
+
+        // Does one parameter of fn have the union as its type (any pointer depth)?
+        tt_takes(Node* fn, byte* uname) -> bool
+        {
+            int i;
+            int np = tt_np(fn);
+            TypeSpec* pt;
+            while (i < np)
+            {
+                pt = tt_pt(fn, i);
+                i++;
+                if (pt!?)
+                {
+                    if (pt.custom_typename!?)
+                    {
+                        if (cstr_eq(pt.custom_typename, uname)) { return true; };
+                    };
+                };
+            };
+            return false;
+        };
+
+        // Does the requirement itself allow the union to appear? It must name it or
+        // contain a wildcard.
+        tt_req_reaches(Node* req, byte* uname) -> bool
+        {
+            int i;
+            int ns = node_count(req, 0);
+            Node* slot;
+            while (i < ns)
+            {
+                slot = node_child(req, 0, i);
+                i++;
+                if (slot.ival == 1) { return true; };
+                if (slot.ts!?)
+                {
+                    if (slot.ts.custom_typename!?)
+                    {
+                        if (cstr_eq(slot.ts.custom_typename, uname)) { return true; };
+                    };
+                };
+            };
+            return false;
+        };
+
+        tt_same_signature(Node* a, Node* b) -> bool
+        {
+            int i;
+            int n = tt_np(a);
+            if (n !== tt_np(b)) { return false; };
+            while (i < n)
+            {
+                if (!typespec_equal(tt_pt(a, i), tt_pt(b, i))) { return false; };
+                i++;
+            };
+            return typespec_equal(a.ts, b.ts);
+        };
+
+        tt_report(Node* at, byte* msg) -> void
+        {
+            Buf wb;
+            wb.__init();
+            IDEKA::errors::render(@wb, TT_COLOR, IDEKA::errors::SEV_ERROR, msg, at.line, at.col, TT_SRC, TT_LEN, TT_LMAP, TT_LMAPN, TT_LFILES, -1, 0, 0, 0, (byte*)0);
+            IDEKA::errors::diag_out(wb.mem);
+            wb.__exit();
+            ->;
+        };
+
+        // The unions that exist and the traits that mention them
+        object TypeTraits
+        {
+            PtrVec* traits;     // TYPE_TRAIT_DEF nodes (owned by the tree)
+            PtrVec* reqs;       // TYPE_TRAIT_REQ nodes, one per matched entry in hits
+            PtrVec* hits;       // the matching FUNCTION_DEF nodes, parallel to reqs
+            PtrVec* owners;     // the union name of each entry, parallel to reqs
+            int errors;
+
+            __init() -> this
+            {
+                this.traits = pv_new();
+                this.reqs = pv_new();
+                this.hits = pv_new();
+                this.owners = pv_new();
+                this.errors = 0;
+                return this;
+            };
+
+            __expr() -> TypeTraits* -> this;
+
+            __exit() -> void
+            {
+                pv_free(this.traits);
+                pv_free(this.reqs);
+                pv_free(this.hits);
+                pv_free(this.owners);
+                ->;
+            };
+
+            has_union(Node* prog, byte* name) -> bool
+            {
+                int i;
+                int c = node_count(prog, 0);
+                Node* s, u;
+                while (i < c)
+                {
+                    s = node_child(prog, 0, i);
+                    i++;
+                    u = (Node*)0;
+                    if (s == (Node*)0) { continue; };
+                    if (s.kind == NodeKind.UNION_DEF_STATEMENT) { u = s.a; }
+                    elif (s.kind == NodeKind.UNION_DEF) { u = s; };
+                    if (u!?)
+                    {
+                        if (u.text!?)
+                        {
+                            if (cstr_eq(u.text, name)) { return true; };
+                        };
+                    };
+                };
+                return false;
+            };
+
+            // Before dead code elimination: every trait names a union, every requirement is
+            // satisfiable by the shape of its pattern and every requirement has a function.
+            check_exists(Node* prog) -> int
+            {
+                PtrVec* fns = pv_new();
+                int i, j, k, c, nreq, found;
+                Node* s, t, r, f, g;
+                bool is_tf, g_tf;
+                byte* bn, gn;
+                Buf mb;
+                mb.__init();
+                tt_collect(prog, fns);
+                c = node_count(prog, 0);
+                while (i < c)
+                {
+                    s = node_child(prog, 0, i);
+                    i++;
+                    if (s == (Node*)0) { continue; };
+                    if (s.kind !== NodeKind.TYPE_TRAIT_DEF) { continue; };
+                    t = s;
+                    pv_push(this.traits, (void*)t);
+                    if (!this.has_union(prog, t.text))
+                    {
+                        mb.clear();
+                        mb.put_str(f"Trait target '{t.text}' is not a union\0");
+                        tt_report(t, mb.mem);
+                        this.errors++;
+                        continue;
+                    };
+                    nreq = node_count(t, 0);
+                    j = 0;
+                    while (j < nreq)
+                    {
+                        r = node_child(t, 0, j);
+                        j++;
+                        if (!tt_req_reaches(r, t.text))
+                        {
+                            mb.clear();
+                            mb.put_str(f"Trait requirement '{r.text}' on union '{t.text}' must take '{t.text}' or contain a ',' wildcard\0");
+                            tt_report(r, mb.mem);
+                            this.errors++;
+                            continue;
+                        };
+                        found = 0;
+                        k = 0;
+                        while (k < fns.len)
+                        {
+                            f = (Node*)fns.items[k];
+                            k++;
+                            bn = tt_name(f);
+                            is_tf = tt_is_tf(f);
+                            if (!cstr_eq(bn, r.text)) { continue; };
+                            if (!tt_glob(r, 0, f, 0)) { continue; };
+                            if (!tt_takes(f, t.text)) { continue; };
+                            if (r.ts!?)
+                            {
+                                if (!typespec_equal(r.ts, f.ts)) { continue; };
+                            };
+                            found++;
+                            pv_push(this.reqs, (void*)r);
+                            pv_push(this.hits, (void*)f);
+                            pv_push(this.owners, (void*)t.text);
+                        };
+                        if (found == 0)
+                        {
+                            mb.clear();
+                            mb.put_str(f"Union '{t.text}' requires a function '{r.text}' that takes '{t.text}', none exists\0");
+                            tt_report(r, mb.mem);
+                            this.errors++;
+                        };
+                    };
+                };
+                // A type function and a free function of the same name with an identical
+                // signature do not form an overload, they are ambiguous.
+                i = 0;
+                while (i < this.hits.len)
+                {
+                    f = (Node*)this.hits.items[i];
+                    bn = tt_name(f);
+                            is_tf = tt_is_tf(f);
+                    j = i + 1;
+                    while (j < this.hits.len)
+                    {
+                        g = (Node*)this.hits.items[j];
+                        j++;
+                        if (g == f) { continue; };
+                        gn = tt_name(g);
+                        g_tf = tt_is_tf(g);
+                        if (is_tf == g_tf) { continue; };
+                        if (!cstr_eq(bn, gn)) { continue; };
+                        if (!tt_same_signature(f, g)) { continue; };
+                        mb.clear();
+                        mb.put_str(f"Ambiguous '{bn}': a type function and a free function have the identical signature\0");
+                        tt_report(g, mb.mem);
+                        this.errors++;
+                    };
+                    i++;
+                };
+                mb.__exit();
+                pv_free(fns);
+                return this.errors;
+            };
+
+            // After dead code elimination: every requirement needs one satisfying function
+            // that is still in the program. Prototypes are external and count as used.
+            check_used(Node* prog) -> int
+            {
+                PtrVec* live = pv_new();
+                int i, j, n, ok, nreq, q, w;
+                Node* r, f, t;
+                Buf mb;
+                mb.__init();
+                tt_collect(prog, live);
+                i = 0;
+                while (i < this.traits.len)
+                {
+                    t = (Node*)this.traits.items[i];
+                    i++;
+                    nreq = node_count(t, 0);
+                    q = 0;
+                    while (q < nreq)
+                    {
+                        r = node_child(t, 0, q);
+                        q++;
+                        // requirements that found nothing were already reported
+                        n = 0;
+                        ok = 0;
+                        j = 0;
+                        while (j < this.reqs.len)
+                        {
+                            if ((Node*)this.reqs.items[j] == r)
+                            {
+                                n++;
+                                f = (Node*)this.hits.items[j];
+                                if ((f.flags `& NF_PROTOTYPE) !== 0 | f.kind == NodeKind.TYPE_FUNC_DEF) { ok = 1; }
+                                else
+                                {
+                                    w = 0;
+                                    while (w < live.len)
+                                    {
+                                        if ((Node*)live.items[w] == f) { ok = 1; };
+                                        w++;
+                                    };
+                                };
+                            };
+                            j++;
+                        };
+                        if (n > 0 & ok == 0)
+                        {
+                            mb.clear();
+                            mb.put_str(f"Union '{t.text}' has a function '{r.text}' that takes it, but no live code uses it\0");
+                            tt_report(r, mb.mem);
+                            this.errors++;
+                        };
+                    };
+                };
+                mb.__exit();
+                pv_free(live);
+                return this.errors;
+            };
+
+            // Removes the trait declarations, later passes never see them
+            strip(Node* prog) -> void
+            {
+                int i, k;
+                int c = node_count(prog, 0);
+                Node* s;
+                while (i < c)
+                {
+                    s = node_child(prog, 0, i);
+                    i++;
+                    if (s.kind == NodeKind.TYPE_TRAIT_DEF)
+                    {
+                        node_free(s);
+                    }
+                    else
+                    {
+                        prog.l0.items[k] = s;
+                        k++;
+                    };
+                };
+                prog.l0.len = k;
+                ->;
+            };
+        };
+    };
+};
+
+#endif;

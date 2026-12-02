@@ -101,6 +101,7 @@
       - [Template Constraints](#template-constraints)
       - [Templates and Type Relationships](#templates-and-type-relationships)
     - [External Functions (FFI)](#external-functions-ffi)
+      - [Compiler-defined external symbols with `lext`](#external-symbols-with-lext)
     - [Exporting Functions with `export`](#exporting-functions-with-export)
   - [Namespaces](#namespaces)
     - [Namespace elimination with `!using` or `not using`](#namespace-elimination-with-using-or-not-using)
@@ -2625,6 +2626,13 @@ Each `#"` produces an independent evaluation of the repeated expression - it is 
 
 `#"` must be followed immediately by `,` or `;` in variable declarations. It is not valid as part of a larger expression (for now).
 
+Here's an example using math to calculate allocation sizes in `idkc.idk`:
+```
+        ~byte** objs = (byte**)fmalloc(8 * (9*(++i)*i + 13*i + 2)), // 16
+                libs = #",                                          // 192
+                dirs = #";                                          // 512
+```
+
 <a id="repeating-statements-with-ditto"></a>
 ### **Repeating Statements With Ditto**  
 Using `#"` on its own line will repeat the statement previous to it.  
@@ -3653,6 +3661,47 @@ extern
 - `!!` turns off name mangling, so the symbol matches the C name exactly.
 - Every `extern` function is implicitly tagged `!@Unsafe.FFI`, which cannot be attenuated and propagates to every caller. See [The Effect System](#IDEKA-effect-system).
 - `extern` and `export` are mutually exclusive.
+
+<a id="external-symbols-with-lext"></a>
+### **Compiler-defined external symbols with `lext`**
+`lext` is `extern` turned around. An `extern` symbol is defined by someone else and the linker finds it. A `lext` symbol is defined by the compiler, as a placeholder that something else is expected to replace at run time: a hook, a patcher, an injected module.
+```
+lext
+{
+    def !!on_packet(byte*, int) -> int;   // function
+    int hook_counter;                      // variable
+} #[function_stub_bytes] = 16;             // optional, see below
+```
+Single items work as with `extern`: `lext def !!foo() -> void;`.
+
+**What the compiler emits**
+
+- **Function.** A stub whose body traps (`ud2` on x86-64, `brk #0` on ARM64). Calling a `lext` function that nothing has hooked faults instead of jumping to garbage.
+- **Variable.** Zeroed storage in the image.
+- **Pointer slot.** Each `lext` symbol also gets a pointer slot named `__lext_slot_<name>`. For a function the slot starts out pointing at the stub, and for a variable it holds the variable's address. Every call to a `lext` function goes through its slot, so a hook can either overwrite the slot or patch the stub bytes.
+- **`.lext` section.** The object file lists each `lext` symbol in a `.lext` section (kind byte, symbol name, slot name). The linker reads it and does not load it into the image.
+
+**Stub size.** The stub is 14 bytes by default, the size of a detour patch (`jmp [rip+0]` plus an 8 byte address). A block can raise it with the tag `#[function_stub_bytes] = N` after the closing brace. `N` must be an integer of at least 14 and applies to every function in that block. On ARM64 the size is rounded up to a multiple of 4. The tag is only valid on a `lext` block, and any other tag name is an error.
+
+**Rules**
+
+- A program never defines a `lext` symbol. A definition of the same symbol is a compile error (`lext symbol 'foo' has a definition, a lext symbol is never defined by the program`). The linker reports the same error when a symbol that an object lists in `.lext` is defined by another object.
+- Like `extern`, a `lext` block holds prototypes and variable declarations only. A variable cannot have an initializer.
+- Use `!!` on `lext` functions you want hooked by name, so the symbol is not mangled.
+
+**Where it lives in the compiler**
+
+| Part | Location |
+|---|---|
+| Token `lext` | `TokenType.LEXT` in `src/compiler/ilexer.idk` |
+| Block flag `NF_LEXT` | `src/compiler/iast.idk`, set on the `EXTERN_BLOCK` node |
+| Parsing, `#[function_stub_bytes]` | `extern_statement`, `extern_item` and `lext_tags` in `src/compiler/iparser.idk` (the stub size is stored in the block's `ival`) |
+| Stub, slot and call routing | `lext_function`, `lext_variable` and `call_target` in `src/compiler/icodegen.idk` |
+| Definition check | the `lext symbol ... has a definition` failure in `declare_function` in `icodegen.idk` |
+| `.lext` section | `lext_add` in `src/compiler/ibackend.idk`, `ss_emit_lext` in `src/compiler/issa_types.idk` |
+| Link time check | `le_lext_has` in `ilink_elf.idk`, `pe_fail_lext` in `ilink_pe.idk` |
+
+`lext` is implemented in the native compiler. The Python bootstrap compiler does not support it, so compiler source that must build under Python cannot use it.
 
 <a id="exporting-functions-with-export"></a>
 ## **Exporting Functions with `export`**
@@ -6669,7 +6718,7 @@ and, as, asm, assert, async, auto, bool, break, byte, case, catch,
 cdecl, char, comptime, const, constraint, continue, contract, data, def, default, defer,
 deprecate, dict, do, double, effect, elif, else, emitideka, enum, error, escape, export, extern,
 false, fastcall, float, for, from, global, goto, has, heap, if, in, inline, int, interface, is,  
-jump, label, local, long, macro, module (contextual, top level only), namespace, noinit, noreturn, not, object,
+jump, label, lext, local, long, macro, module (contextual, top level only), namespace, noinit, noreturn, not, object,
 operator, or, private, public, register, return, signed, singinit,
 stack, stdcall, struct, switch, this, thiscall, throw, trait, true,
 try, uint, ulong, union, unsigned, using, vectorcall, void,
@@ -7015,14 +7064,14 @@ NOR = "!|"
 XOR = "^|"
 # Comparison
 EQUAL = "=="
-NOT_EQUAL = "!==="
+NOT_EQUAL = "!=="
 LESS_THAN = "<"
 LESS_EQUAL = "<="
 GREATER_THAN = ">"
 GREATER_EQUAL = ">="
 # Assignment
 ASSIGN = "="
-NOT_ASSIGN = "!="
+NOT_ASSIGN = "!=="
 PLUS_ASSIGN = "+="
 MINUS_ASSIGN = "-="
 MULTIPLY_ASSIGN = "*="
@@ -7043,10 +7092,13 @@ BITXNOR = "`^|!|"
 # Assignment
 AND_ASSIGN = "&="
 OR_ASSIGN = "|="
+NOT_ASSIGN = "!="
+NAND_ASSIGN = "!&=""
+NOR_ASSIGN = "!|="
 XOR_ASSIGN = "^|="
-BITNOT_ASSIGN = "`!="
 BITAND_ASSIGN = "`&="
 BITOR_ASSIGN = "`|="
+BITNOT_ASSIGN = "`!="
 BITNAND_ASSIGN = "`!&="
 BITNOR_ASSIGN = "`!|="
 BITXOR_ASSIGN = "`^|="
