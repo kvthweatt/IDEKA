@@ -1465,6 +1465,29 @@ namespace IDEKA
                 ->;
             };
 
+            // The key most recently built by a caller of ctx_key or the borrow checker's canon_key
+            key_visited(bool thread) -> bool
+            {
+                switch (thread)
+                {
+                    case (true) { -> nm_has(this.visited_thread, this.kb.mem); }
+                    default
+                    {
+                        -> nm_has(this.visited_main, this.kb.mem);
+                    };
+                };
+            };
+
+            key_mark(bool thread) -> void
+            {
+                switch (thread)
+                {
+                    case (true) { nm_put(this.visited_thread, this.kb.mem, (void*)1); }
+                    default { nm_put(this.visited_main, this.kb.mem, (void*)1); };
+                };
+                ->;
+            };
+
             note_async(Node* f, byte* key) -> void
             {
                 int c = bc_count(f, 1);
@@ -2224,7 +2247,8 @@ namespace IDEKA
                 PtrVec* nd;
                 byte* key;
 
-                switch (this.cg.is_visited(func.text, call_ctx, thread_context))
+                this.canon_key(func.text, call_ctx);
+                switch (this.cg.key_visited(thread_context))
                 {
                     case (true) { ->; }
                     default
@@ -2235,7 +2259,7 @@ namespace IDEKA
                             case (true) { ->; }
                             default
                             {
-                                this.cg.mark_visited(func.text, call_ctx, thread_context);
+                                this.cg.key_mark(thread_context);
                                 nm_put(this.call_stack, func.text, (void*)1);
                                 this.funcs_checked++;
                                 bc_progress(g"borrow check\0", this.funcs_checked);
@@ -3528,12 +3552,76 @@ namespace IDEKA
                 };
             };
 
+            // Builds, into the call graph's key buffer, the key of (name, ctx) reduced to what a walk of the
+            // callee can observe: which pointer parameters share a site (exactly, or through a derived site),
+            // whether a site is known at all, its recorded allocation size and whether it already escaped to a
+            // thread. Contexts that differ only in the names of the caller's sites walk identically.
+            canon_key(byte* name, PtrVec* ctx) -> byte*
+            {
+                Buf* kb = @this.cg.kb;
+                int i, j, ec, bc2;
+                byte* a, ab, b;
+                bool unk;
+                kb.clear();
+                kb.put_str(f"{name}\x1e\0");
+                while (i < ctx.len)
+                {
+                    switch (i > 0)
+                    {
+                        case (true) { kb.put_str(g"\x1f\0"); }
+                        default {};
+                    };
+                    a = (byte*)ctx.items[i];
+                    unk = a[0] == 0 | cstr_eq(a, g"unknown\0");
+                    switch (unk)
+                    {
+                        case (true) { kb.put_str(g"x\0"); }
+                        default
+                        {
+                            ab = this.alias.base_site(a);
+                            ec = i;
+                            bc2 = i;
+                            j = 0;
+                            while (j < i)
+                            {
+                                b = (byte*)ctx.items[j];
+                                switch ((b[0] == 0) !| cstr_eq(b, g"unknown\0"))
+                                {
+                                    case (true) {
+                                    switch (ec == i & cstr_eq(a, b)) { case (true) { ec = j; } default {}; };
+                                    switch (bc2 == i & cstr_eq(ab, this.alias.base_site(b))) { case (true) { bc2 = j; } default {}; };
+                                }
+                                    default {};
+                                };
+                                j++;
+                            };
+                            kb.put_int(ec);
+                            kb.put_str(g",\0");
+                            kb.put_int(bc2);
+                            switch (bc_starts(a, g"derived:\0")) { case (true) { kb.put_str(g"d\0"); } default { kb.put_str(g"n\0"); }; };
+                            switch (om_has(this.alias.alloc_sizes, a))
+                            {
+                                case (true) {
+                                kb.put_str(g"s\0");
+                                kb.put_int(((int*)om_get(this.alias.alloc_sizes, a))[0]);
+                            }
+                                default {};
+                            };
+                            switch (om_has(this.alias.escaped_sites, a) | om_has(this.alias.escaped_sites, ab)) { case (true) { kb.put_str(g"e\0"); } default {}; };
+                        };
+                    };
+                    i++;
+                };
+                -> kb.mem;
+            };
+
             // Calls into the callee body if its context was not analysed yet
             enter_callee(byte* name, NodeVec* args, byte* file, int line) -> void
             {
                 Node* f = (Node*)nm_get(this.cg.funcs, name);
                 PtrVec* ctx = this.build_call_ctx(f, args, file, line);
-                switch (!this.cg.is_visited(name, ctx, this.in_thread))
+                this.canon_key(name, ctx);
+                switch (!this.cg.key_visited(this.in_thread))
                 {
                     case (true) { this.check_function(f, this.in_thread, ctx); }
                     default {};
@@ -3609,7 +3697,8 @@ namespace IDEKA
                         nm_put(this.cg.spawn_count, spawned, (void*)bcx_new(prev_count + 1));
                         sf = (Node*)nm_get(this.cg.funcs, spawned);
                         ctx = this.build_call_ctx(sf, args, file, line);
-                        switch (!this.cg.is_visited(spawned, ctx, true))
+                        this.canon_key(spawned, ctx);
+                        switch (!this.cg.key_visited(true))
                         {
                             case (true) { this.check_function(sf, true, ctx); }
                             default {};
@@ -4236,7 +4325,7 @@ namespace IDEKA
                                     out.put(10);
                                     j++;
                                 };
-                                println(out.mem);
+                                IDEKA::errors::diag_out(out.mem);
                                 i++;
                                 continue;
                             };
@@ -4301,7 +4390,7 @@ namespace IDEKA
                             out.put(10);
                             j++;
                         };
-                        println(out.mem);
+                        IDEKA::errors::diag_out(out.mem);
                         i++;
                     };
                     ->;
@@ -4377,6 +4466,7 @@ namespace IDEKA
                 };
                 i++;
             };
+            IDEKA::errors::diag_flush();
             print(g"[IBC] \0");
             print(n);
             print(g" violation(s) -- \0");
@@ -9263,11 +9353,7 @@ namespace IDEKA
                     if (idx < bc_count(fnode, 0))
                     {
                         pn = node_child(fnode, 0, idx);
-                        b.put_str(g"param \0");
-                        b.put_int(idx);
-                        b.put_str(g" '\0");
-                        b.put_str(pn.text);
-                        b.put_str(g"'\0");
+                        b.put_str(f"param {idx} '{pn.text}'\0");
                         tn = (byte*)om_get(this.al.vtypes, pn.text);
                         if (tn!?)
                         {
@@ -9286,16 +9372,12 @@ namespace IDEKA
                 };
                 if (reg[0] == 'S' | reg[0] == 'D')
                 {
-                    b.put_str(g"stack variable '\0");
-                    b.put_str(lf_seg(reg, 2));
-                    b.put_str(g"'\0");
+                    b.put_str(f"stack variable '{lf_seg(reg, 2)}'\0");
                     out = ts_dup(b.mem);
                     b.__exit();
                     -> out;
                 };
-                b.put_str(g"allocation '\0");
-                b.put_str(this.rdesc(reg));
-                b.put_str(g"'\0");
+                b.put_str(f"allocation '{this.rdesc(reg)}'\0");
                 out = ts_dup(b.mem);
                 b.__exit();
                 -> out;
@@ -9352,9 +9434,7 @@ namespace IDEKA
                         if (c.is_write) { nb.put_str(g"written\0"); }
                         else
                         {
-                            nb.put_str(g"read, \0");
-                            nb.put_str(c.y);
-                            nb.put_str(g" is a writer\0");
+                            nb.put_str(f"read, {c.y} is a writer\0");
                         };
                     };
                     this.ev_add(evs, wl, this.lane_ix(names, c.p), 1, ts_dup(nb.mem));
@@ -9866,9 +9946,7 @@ namespace IDEKA
                     lb = this.lane_ix(names, k.b);
                     nb.clear();
                     nb.put_str(k.a);
-                    nb.put_str(g" and \0");
-                    nb.put_str(k.b);
-                    nb.put_str(g" share one allocation; \0");
+                    nb.put_str(f" and {k.b} share one allocation; \0");
                     if (k.callee!?) { nb.put_str(k.callee); } else { nb.put_str(g"the callee\0"); };
                     if (!k.known) { nb.put_str(g" may write through \0"); } else { nb.put_str(g" writes through \0"); };
                     if (k.wa & k.wb)
@@ -9918,9 +9996,7 @@ namespace IDEKA
                 PtrVec* d = this.det1(g"call at \0", this.where(k.line));
                 byte* site = this.rdesc(k.reg);
                 this.sb.clear();
-                this.sb.put_str(g"arguments '\0");
-                this.sb.put_str(k.a);
-                this.sb.put_str(g"' and '\0");
+                this.sb.put_str(f"arguments '{k.a}' and '\0");
                 this.sb.put_str(k.b);
                 this.sb.put_str(f"' alias the same allocation '{site}' and the callee may write through one of them (many readers or one writer)\0");
                 this.report(g"mutable_alias\0", this.take(), k.line, d);

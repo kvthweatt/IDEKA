@@ -444,6 +444,9 @@ namespace IDEKA
             PtrVec* tf_pend;        // size specialized type functions awaiting a body: node, function, concrete spec
             bool tf_drain;
             PtrVec* ext_fns;        // function nodes declared inside extern blocks
+            NameMap* lext_slots;    // lext function name -> the IRGlobal pointer slot its calls go through
+            bool lext_cur;          // declare_extern is lowering the items of a lext block
+            int lext_stub;          // size in bytes of the stubs of that block
             bool rec_fn;            // the function being generated is a <~ recursive function
             bool fwd_hit;           // a struct member named a struct whose body is not set yet
             bool retry_mode;        // re-running struct registration for forward references
@@ -507,6 +510,9 @@ namespace IDEKA
             int q_len;          // next_quoted results
             int q_end;
             PtrVec* defers;     // deferred statements of the block being generated
+            PtrVec* fs_nodes;   // f-string nodes of the function being generated, each owns a heap buffer slot
+            PtrVec* fs_pslots;  // buffer pointer slot of each f-string node, IRValue*
+            PtrVec* fs_cslots;  // buffer capacity slot of each f-string node, IRValue*
             Buf asmb;           // inline asm body
             Buf asmc;           // inline asm constraint string
             PtrVec* scopes;     // NameMap* of LVar*, innermost last
@@ -568,6 +574,7 @@ namespace IDEKA
                 this.rec_fn = false;
                 this.retry_mode = false;
                 this.ext_fns = pv_new();
+                this.lext_slots = nm_new();
                 this.tf_ast = nm_new();
                 this.tf_pend = pv_new();
                 this.tf_drain = false;
@@ -610,6 +617,9 @@ namespace IDEKA
                 this.al_tmp = 0;
                 this.sc.__init();
                 this.defers = (PtrVec*)0;
+                this.fs_nodes = pv_new();
+                this.fs_pslots = pv_new();
+                this.fs_cslots = pv_new();
                 this.asmb.__init();
                 this.asmc.__init();
                 this.scopes = pv_new();
@@ -707,6 +717,7 @@ namespace IDEKA
                 this.skip_exit();
                 pv_free(this.owned);
                 pv_free(this.ext_fns);
+                nm_free(this.lext_slots);
                 nm_free(this.tf_ast);
                 pv_free(this.tf_pend);
                 nm_free(this.structs);
@@ -2629,6 +2640,13 @@ namespace IDEKA
                                 switch (ex!?)
                                 {
                                     case (true) {
+                                    if (!proto & nm_get(this.lext_slots, ex.name)!?)
+                                    {
+                                        this.fail(join3(g"lext symbol '\0", fd.text, g"' has a definition, a lext symbol is never defined by the program\0"), fd.line);
+                                        ffree(base);
+                                        ffree(mn);
+                                        -> ex;
+                                    };
                                     switch (proto)
                                     {
                                         case (true) { f = ex; }
@@ -2728,8 +2746,15 @@ namespace IDEKA
                     switch (this.mod.find_global(fd.text) == (IRGlobal*)0)
                     {
                         case (true) {
-                        g = this.mod.add_global(vt, fd.text, (byte*)0);
-                        g.linkage = this.mod.own(g"external\0");
+                        switch (this.lext_cur)
+                        {
+                            case (true) { this.lext_variable(fd, vt); }
+                            default
+                            {
+                                g = this.mod.add_global(vt, fd.text, (byte*)0);
+                                g.linkage = this.mod.own(g"external\0");
+                            };
+                        };
                     }
                         default {};
                     };
@@ -2788,7 +2813,11 @@ namespace IDEKA
                                         }
                                             default {};
                                         };
-                                        f.linkage = this.mod.own(g"external\0");
+                                        switch (this.lext_cur)
+                                        {
+                                            case (true) { this.lext_function(f); }
+                                            default { f.linkage = this.mod.own(g"external\0"); };
+                                        };
                                         this.name_args(f, fd, 0);
                                         ffree(base);
                                         ffree(b1);
@@ -2800,6 +2829,66 @@ namespace IDEKA
                         };
                     };
                 };
+            };
+
+            // lext function: the compiler defines the symbol. The body traps, so a call nothing has hooked
+            // faults. Calls go through a pointer slot that starts out pointing at the stub, a hook can
+            // overwrite the slot or patch the stub.
+            lext_function(IRFunc* f) -> void
+            {
+                IRBlock* eb;
+                IRGlobal* slot;
+                byte* sn;
+                switch (!f.is_decl) { case (true) { ->; } default {}; };
+                eb = this.mod.append_block(f, g"entry\0");
+                this.mod.position(f, eb);
+                this.mod.set_entry(eb);
+                // The stub is this.lext_stub bytes: a trap, the fill, and the trap unreachable adds
+                IRType* aft = this.mod.t_func(this.t_void, (IRType**)0, 0, false);
+                int trap = 2;
+                byte* trapt = g"ud2\0";
+                if (this.mod.kind == BK.A64) { trap = 4; trapt = g"brk #0\0"; };
+                int pad = this.lext_stub - trap - trap;
+                if (this.mod.kind == BK.A64) { pad = ((this.lext_stub + 3) / 4) * 4 - trap - trap; };
+                if (pad > 0)
+                {
+                    this.sc.clear();
+                    this.sc.put_str(g"asm sideeffect \"\0");
+                    this.sc.put_str(trapt);
+                    this.sc.put(10);
+                    this.sc.put_str(f".space {pad}, 0xcc\0");
+                    this.sc.put_str(g"\", \"\"\n\0");
+                    this.mod.call(this.mod.new_value(this.mod.t_ptr(aft), this.sc.mem), (IRValue**)0, 0, (byte*)0);
+                };
+                this.mod.unreachable();
+                f.is_decl = false;
+                sn = join3(g"__lext_slot_\0", f.name, g"\0");
+                slot = this.mod.add_global(f.self.ty, sn, f.self.text);
+                nm_put(this.lext_slots, f.name, (void*)slot);
+                this.mod.lext_add(1, f.name, slot.name);
+                ffree(sn);
+                ->;
+            };
+
+            // lext variable: zeroed storage in the image, and a pointer slot holding its address
+            lext_variable(Node* fd, IRType* vt) -> void
+            {
+                IRGlobal* g, slot;
+                byte* sn;
+                g = this.mod.add_global(vt, fd.text, g"zeroinitializer\0");
+                sn = join3(g"__lext_slot_\0", fd.text, g"\0");
+                slot = this.mod.add_global(g.self.ty, sn, g.self.text);
+                this.mod.lext_add(2, g.name, slot.name);
+                ffree(sn);
+                ->;
+            };
+
+            // The value a call to f goes through: the slot's contents for a lext function
+            call_target(IRFunc* f) -> IRValue*
+            {
+                IRGlobal* slot = (IRGlobal*)nm_get(this.lext_slots, f.name);
+                switch (slot == (IRGlobal*)0) { case (true) { -> f.self; } default {}; };
+                -> this.mod.load(slot.self, g"lext\0");
             };
 
             // Extern prototypes lower without the dict/dual-return handling
@@ -3228,6 +3317,9 @@ namespace IDEKA
                                                 {
                                                     case (true) {
                             c = node_count(n, 0);
+                            this.lext_cur = (n.flags `& NF_LEXT) !== 0;
+                            this.lext_stub = 14;
+                            if (n.ival > 0) { this.lext_stub = n.ival; };
                             while (e < c)
                             {
                                 pv_push(this.ext_fns, (void*)node_child(n, 0, e));
@@ -3235,6 +3327,7 @@ namespace IDEKA
                                 this.declare_extern(node_child(n, 0, e), ns);
                                 e++;
                             };
+                            this.lext_cur = false;
                         }
                                                     default {
                                                         switch (k == NodeKind.EXPORT_BLOCK)
@@ -9190,22 +9283,154 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 -> l;
             };
 
+            // Index of an f-string node among the nodes of the function being generated, -1 when absent
+            fs_site(Node* n) -> int
+            {
+                int i;
+                while (i < this.fs_nodes.len)
+                {
+                    switch ((Node*)this.fs_nodes.items[i] == n)
+                    {
+                        case (true) { -> i; }
+                        default {};
+                    };
+                    i++;
+                };
+                -> -1;
+            };
+
+            // Collects the f-string nodes under n, an f-string inside an f-string part is found too
+            fs_scan(Node* n, int depth) -> void
+            {
+                int k, i, cnt;
+                switch (n == (Node*)0 | depth > 4000)
+                {
+                    case (true) { ->; }
+                    default {};
+                };
+                switch (n.kind == NodeKind.F_STRING_LITERAL & this.fs_site(n) < 0)
+                {
+                    case (true) { pv_push(this.fs_nodes, (void*)n); }
+                    default {};
+                };
+                this.fs_scan(n.a, depth + 1);
+                this.fs_scan(n.b, depth + 1);
+                this.fs_scan(n.c, depth + 1);
+                this.fs_scan(n.d, depth + 1);
+                this.fs_scan(n.e, depth + 1);
+                while (k < 6)
+                {
+                    cnt = node_count(n, k);
+                    i = 0;
+                    while (i < cnt)
+                    {
+                        this.fs_scan(node_child(n, k, i), depth + 1);
+                        i++;
+                    };
+                    k++;
+                };
+                ->;
+            };
+
+            // Called at the top of a function body: every f-string site of the body gets an empty
+            // buffer slot (pointer and capacity), freed by fs_release on each way out
+            fs_begin(Node* body) -> void
+            {
+                int i;
+                IRValue* ps, cs;
+                this.fs_nodes.len = 0;
+                this.fs_pslots.len = 0;
+                this.fs_cslots.len = 0;
+                this.fs_scan(body, 0);
+                while (i < this.fs_nodes.len)
+                {
+                    ps = this.mod.alloca_here(this.t_i8p, g"fstring_slot\0");
+                    cs = this.mod.alloca_here(this.t_i32, g"fstring_cap\0");
+                    this.mod.store(this.mod.c_null(this.t_i8p), ps);
+                    this.mod.store(this.ci32(0), cs);
+                    pv_push(this.fs_pslots, (void*)ps);
+                    pv_push(this.fs_cslots, (void*)cs);
+                    i++;
+                };
+                ->;
+            };
+
+            // Stores one f-string part (value, tag) at index k of the parts array
+            fs_part(IRValue* parts, IRType* aty, int k, IRValue* val, i64 tag) -> void
+            {
+                IRValue* ep;
+                this.mod.ia[0] = this.ci32(0);
+                this.mod.ia[1] = this.ci32(2 * k);
+                ep = this.mod.gep(parts, this.mod.ia, 2, false, (byte*)0);
+                this.mod.store(val, ep);
+                this.mod.ia[0] = this.ci32(0);
+                this.mod.ia[1] = this.ci32(2 * k + 1);
+                ep = this.mod.gep(parts, this.mod.ia, 2, false, (byte*)0);
+                this.mod.store(this.mod.c_int(this.t_i64, tag), ep);
+                ->;
+            };
+
+            // The f-string node a return hands to its caller: the caller owns that buffer
+            fs_returned(Node* v) -> Node*
+            {
+                Node* x = v;
+                while (x!? & x.kind == NodeKind.CAST_EXPRESSION) { x = x.a; };
+                switch (x!? & x.kind == NodeKind.F_STRING_LITERAL)
+                {
+                    case (true) { -> x; }
+                    default {};
+                };
+                -> (Node*)0;
+            };
+
+            // Frees the f-string buffers of the function being generated, all but the one handed to
+            // the caller (keep). A <~ function re-enters itself by a tail call, so it keeps its buffers.
+            fs_release(Node* keep) -> void
+            {
+                int i;
+                IRType** ps2;
+                IRFunc* cf;
+                switch (this.fs_nodes.len == 0 | this.rec_fn | this.mod.is_terminated())
+                {
+                    case (true) { ->; }
+                    default {};
+                };
+                ps2 = (IRType**)fmalloc((u64)2 * (u64)((sizeof(IRType*) + 7) / 8));
+                this.keep((void*)ps2);
+                ps2[0] = this.mod.t_ptr(this.t_i8p);
+                ps2[1] = this.mod.t_ptr(this.t_i32);
+                cf = this.intrinsic(g"standard__strings__fstr_release__2__byteE1_ptr2__intE1_ptr1__ret_voidE1\0", this.mod.t_func(this.t_void, ps2, 2, false));
+                while (i < this.fs_nodes.len)
+                {
+                    switch ((Node*)this.fs_nodes.items[i] !== keep)
+                    {
+                        case (true) {
+                        this.mod.ia[0] = (IRValue*)this.fs_pslots.items[i];
+                        this.mod.ia[1] = (IRValue*)this.fs_cslots.items[i];
+                        this.mod.call(cf.self, this.mod.ia, 2, (byte*)0);
+                    }
+                        default {};
+                    };
+                    i++;
+                };
+                ->;
+            };
+
             // visit_FStringLiteral
             x_fstring(Node* n) -> IRValue*
             {
                 int c = node_count(n, 0);
                 int i, st, rt;
-                int size = 256;
                 Node* p;
                 Buf* cb;
                 byte* txt;
                 int tl;
-                IRValue* val, pos, dest, buffer, pos_ptr, r, bp, cpos, cdst;
+                IRValue* val, dest, r, parts, ta, pp0, pp1;
                 IRFunc* cf;
                 IRType* aty, vt;
-                byte* fname;
-                int j, w, wt, ec;
-                bool uns, istext, ischr;
+                IRType** ps4;
+                int j, w, site, m, pn, fk;
+                bool uns, ischr;
                 // Compile time attempt
                 cb = (Buf*)fmalloc((u64)((sizeof(Buf) + 7) / 8));
                 cb.__init();
@@ -9270,178 +9495,164 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     {
                         cb.__exit();
                         ffree((byte*)cb);
-                        // Runtime path
+                        // Runtime path: the parts go into a list and fstr_build writes them into the heap
+                        // buffer of this f-string site, sized for exactly these parts
+                        site = this.fs_site(n);
+                        switch (site < 0)
+                        {
+                            case (true) {
+                            this.unsup(n, g"f-string outside a function body\0");
+                            -> (IRValue*)0;
+                        }
+                            default {};
+                        };
+                        m = 0;
                         i = 0;
                         while (i < c)
                         {
                             p = node_child(n, 0, i);
-                            switch (p.kind !== NodeKind.STRING_LITERAL)
+                            switch (p.kind == NodeKind.STRING_LITERAL)
                             {
-                                case (true) {
-                                switch (p.kind == NodeKind.LITERAL & p.op == DataType.CHAR)
+                                case (true) { switch (this.fs_len(p) > 0) { case (true) { m++; } default {}; }; }
+                                default
                                 {
-                                    case (true) {
-                                    this.unsup(n, g"f-string char part\0");
-                                    -> (IRValue*)0;
-                                }
-                                    default
+                                    switch (p.kind == NodeKind.LITERAL & p.op == DataType.CHAR)
                                     {
-                                        size = size + 32;
+                                        case (true) {
+                                        this.unsup(n, g"f-string char part\0");
+                                        -> (IRValue*)0;
+                                    }
+                                        default { m++; };
                                     };
                                 };
-                            }
-                                default {};
                             };
                             i++;
                         };
-                        aty = this.mod.t_array(this.t_i8, size);
-                        buffer = this.mod.alloca_here(aty, g"fstring_buffer\0");
-                        pos_ptr = this.mod.alloca_here(this.t_i32, g"fstring_pos\0");
-                        this.mod.store(this.ci32(0), pos_ptr);
-                        // The front end always yields a text part first and last, empty when an expression is at the edge
+                        aty = this.mod.t_array(this.t_i64, 2 * m + 2);
+                        parts = this.mod.alloca_here(aty, g"fstring_parts\0");
+                        pn = 0;
                         i = 0;
-                        switch (c > 0)
+                        while (i < c)
                         {
-                            case (true) {
-                            ec = c - 1;
-                            switch (n.op == 1)
-                            {
-                                case (true) {
-                                switch (node_child(n, 0, 0).kind !== NodeKind.STRING_LITERAL) { case (true) { i = -1; } default {}; };
-                                ec = c;
-                                switch (node_child(n, 0, c - 1).kind == NodeKind.STRING_LITERAL) { case (true) { ec = c - 1; } default {}; };
-                            }
-                                default {};
-                            };
-                        }
-                            default { ec = -1; };
-                        };
-                        while (i <= ec)
-                        {
-                            p = (Node*)0;
-                            switch (i >= 0 & i < c) { case (true) { p = node_child(n, 0, i); } default {}; };
-                            pos = this.mod.load(pos_ptr, g"current_pos\0");
-                            this.mod.ia[0] = this.ci32(0);
-                            this.mod.ia[1] = pos;
-                            dest = this.mod.gep(buffer, this.mod.ia, 2, false, g"dest\0");
-                            switch (p == (Node*)0)
-                            {
-                                case (true) { txt = g"\0"; }
-                                default {
-                                switch (p.kind == NodeKind.STRING_LITERAL) { case (true) { txt = p.text; } default { txt = (byte*)0; }; };
-                            };
-                            };
-                            istext = true;
-                            switch (p!?)
-                            {
-                                case (true) { istext = p.kind == NodeKind.STRING_LITERAL; }
-                                default {};
-                            };
-                            switch (istext)
-                            {
-                                case (true) {
-                                switch (txt == (byte*)0) { case (true) { txt = g"\0"; } default {}; };
-                                tl = 0;
-                                switch (p!?) { case (true) { tl = this.fs_len(p); } default {}; };
-                                // the text is constant: its bytes go straight into the destination, no stack copy of it first
-                                j = 0;
-                                while (j < tl)
-                                {
-                                    this.mod.ia[0] = this.ci32(j);
-                                    r = this.mod.gep(dest, this.mod.ia, 1, false, (byte*)0);
-                                    this.mod.store(this.mod.c_int(this.t_i8, (i64)((int)txt[j])), r);
-                                    j++;
-                                };
-                                this.mod.store(this.mod.binop(g"add\0", pos, this.ci32(tl), (byte*)0), pos_ptr);
-                            }
-                                default {
-                                val = this.visit(p);
-                                switch (this.bad | val == (IRValue*)0) { case (true) { -> (IRValue*)0; } default
-                                    {
-                                        switch (val.ty.kind == LK.PTR & val.ty.elem.kind == LK.ARRAY & val.ty.elem.elem.kind == LK.INT & val.ty.elem.elem.width == 8)
-                                        {
-                                            case (true) {
-                                            this.mod.ia[0] = this.ci32(0);
-                                            this.mod.ia[1] = this.ci32(0);
-                                            val = this.mod.gep(val, this.mod.ia, 2, false, g"str_decay\0");
-                                        }
-                                            default {};
-                                        };
-                                        fname = (byte*)0;
-                                        ischr = false;
-                                        vt = val.ty;
-                                        switch (vt.kind == LK.FLOAT) { case (true) { fname = g"standard__strings__fstr_append__3__floatE1__byteE1_ptr1__intE1_ptr1__ret_intE1\0"; } default {}; };
-                                        switch (vt.kind == LK.DOUBLE) { case (true) { fname = g"standard__strings__fstr_append__3__doubleE1__byteE1_ptr1__intE1_ptr1__ret_intE1\0"; } default {}; };
-                                        switch (vt.kind == LK.PTR) { case (true) { fname = g"standard__strings__fstr_append__3__byteE1_ptr1__byteE1_ptr1__intE1_ptr1__ret_intE1\0"; } default {}; };
-                                        switch (vt.kind == LK.INT)
-                                        {
-                                            case (true) {
-                                            w = vt.width;
-                                            uns = this.is_uns(val);
-                                            switch (w == 8 & val.spec!?)
-                                            {
-                                                case (true) {
-                                                switch (val.spec.base_type == DataType.CHAR)
-                                                {
-                                                    case (true) {
-                                                    // char interpolates as its character, not its code
-                                                    cpos = this.mod.load(pos_ptr, g"char_pos\0");
-                                                    this.mod.ia[0] = this.ci32(0);
-                                                    this.mod.ia[1] = cpos;
-                                                    cdst = this.mod.gep(buffer, this.mod.ia, 2, false, g"char_dest\0");
-                                                    this.mod.store(val, cdst);
-                                                    this.mod.store(this.mod.binop(g"add\0", cpos, this.ci32(1), (byte*)0), pos_ptr);
-                                                    ischr = true;
-                                                }
-                                                    default {};
-                                                };
-                                            }
-                                                default {};
-                                            };
-                                            wt = 64;
-                                            switch (w <= 32) { case (true) { wt = 32; } default {}; };
-                                            switch (w <= 16) { case (true) { wt = 16; } default {}; };
-                                            switch (uns)
-                                            {
-                                                case (true) { val = this.mod.cast(g"zext\0", val, this.mod.t_int(wt), (byte*)0); }
-                                                default { val = this.mod.cast(g"sext\0", val, this.mod.t_int(wt), (byte*)0); };
-                                            };
-                                            switch (uns & wt == 16) { case (true) { fname = g"standard__strings__fstr_append__3__dataE1_ubits16__byteE1_ptr1__intE1_ptr1__ret_intE1\0"; } default {}; };
-                                            switch (uns & wt == 32) { case (true) { fname = g"standard__strings__fstr_append__3__dataE1_ubits32__byteE1_ptr1__intE1_ptr1__ret_intE1\0"; } default {}; };
-                                            switch (uns & wt == 64) { case (true) { fname = g"standard__strings__fstr_append__3__dataE1_ubits64__byteE1_ptr1__intE1_ptr1__ret_intE1\0"; } default {}; };
-                                            switch (!uns & wt == 16) { case (true) { fname = g"standard__strings__fstr_append__3__dataE1_sbits16__byteE1_ptr1__intE1_ptr1__ret_intE1\0"; } default {}; };
-                                            switch (!uns & wt == 32) { case (true) { fname = g"standard__strings__fstr_append__3__dataE1_sbits32__byteE1_ptr1__intE1_ptr1__ret_intE1\0"; } default {}; };
-                                            switch (!uns & wt == 64) { case (true) { fname = g"standard__strings__fstr_append__3__dataE1_sbits64__byteE1_ptr1__intE1_ptr1__ret_intE1\0"; } default {}; };
-                                        }
-                                            default {};
-                                        };
-                                        switch (fname!? & !ischr)
-                                        {
-                                            case (true) {
-                                            cf = this.fa_decl(fname, val.ty);
-                                            this.mod.ia[0] = this.ci32(0);
-                                            this.mod.ia[1] = this.ci32(0);
-                                            bp = this.mod.gep(buffer, this.mod.ia, 2, false, g"fstr_buf_ptr\0");
-                                            this.mod.ia[0] = val;
-                                            this.mod.ia[1] = bp;
-                                            this.mod.ia[2] = pos_ptr;
-                                            this.mod.call(cf.self, this.mod.ia, 3, (byte*)0);
-                                        }
-                                            default {};
-                                        };
-                                    }; };
-                            };
-                            };
+                            p = node_child(n, 0, i);
                             i++;
+                            switch (p.kind == NodeKind.STRING_LITERAL)
+                            {
+                                case (true) {
+                                tl = this.fs_len(p);
+                                switch (tl > 0 & p.text!?)
+                                {
+                                    case (true) {
+                                    // text part: the bytes go to a local array, the part points at it
+                                    ta = this.mod.alloca_here(this.mod.t_array(this.t_i8, tl), g"fstring_text\0");
+                                    this.store_bytes(ta, p.text, tl);
+                                    this.mod.ia[0] = this.ci32(0);
+                                    this.mod.ia[1] = this.ci32(0);
+                                    val = this.mod.gep(ta, this.mod.ia, 2, false, g"fstring_text_ptr\0");
+                                    val = this.mod.cast(g"ptrtoint\0", val, this.t_i64, (byte*)0);
+                                    this.fs_part(parts, aty, pn, val, (i64)tl * (i64)256);
+                                    pn++;
+                                }
+                                    default {};
+                                };
+                            }
+                                default
+                                {
+                                val = this.visit(p);
+                                switch (this.bad | val == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                                switch (val.ty.kind == LK.PTR & val.ty.elem.kind == LK.ARRAY & val.ty.elem.elem.kind == LK.INT & val.ty.elem.elem.width == 8)
+                                {
+                                    case (true) {
+                                    this.mod.ia[0] = this.ci32(0);
+                                    this.mod.ia[1] = this.ci32(0);
+                                    val = this.mod.gep(val, this.mod.ia, 2, false, g"str_decay\0");
+                                }
+                                    default {};
+                                };
+                                vt = val.ty;
+                                fk = -1;
+                                switch (vt.kind == LK.FLOAT)
+                                {
+                                    case (true) {
+                                    val = this.mod.cast(g"bitcast\0", val, this.t_i32, (byte*)0);
+                                    val = this.mod.cast(g"zext\0", val, this.t_i64, (byte*)0);
+                                    fk = 4;
+                                }
+                                    default {};
+                                };
+                                switch (vt.kind == LK.DOUBLE)
+                                {
+                                    case (true) {
+                                    val = this.mod.cast(g"bitcast\0", val, this.t_i64, (byte*)0);
+                                    fk = 5;
+                                }
+                                    default {};
+                                };
+                                switch (vt.kind == LK.PTR)
+                                {
+                                    case (true) {
+                                    val = this.mod.cast(g"ptrtoint\0", val, this.t_i64, (byte*)0);
+                                    fk = 1;
+                                }
+                                    default {};
+                                };
+                                switch (vt.kind == LK.INT)
+                                {
+                                    case (true) {
+                                    w = vt.width;
+                                    uns = this.is_uns(val);
+                                    ischr = false;
+                                    switch (w == 8 & val.spec!?)
+                                    {
+                                        case (true) { ischr = val.spec.base_type == DataType.CHAR; }
+                                        default {};
+                                    };
+                                    switch (w < 64)
+                                    {
+                                        case (true) {
+                                        switch (uns | ischr)
+                                        {
+                                            case (true) { val = this.mod.cast(g"zext\0", val, this.t_i64, (byte*)0); }
+                                            default { val = this.mod.cast(g"sext\0", val, this.t_i64, (byte*)0); };
+                                        };
+                                    }
+                                        default {};
+                                    };
+                                    fk = 2;
+                                    switch (uns) { case (true) { fk = 3; } default {}; };
+                                    switch (ischr) { case (true) { fk = 6; } default {}; };
+                                }
+                                    default {};
+                                };
+                                // a value of any other type adds nothing
+                                switch (fk >= 0)
+                                {
+                                    case (true) {
+                                    this.fs_part(parts, aty, pn, val, (i64)fk);
+                                    pn++;
+                                }
+                                    default {};
+                                };
+                            };
+                            };
                         };
-                        pos = this.mod.load(pos_ptr, (byte*)0);
-                        this.mod.ia[0] = this.ci32(0);
-                        this.mod.ia[1] = pos;
-                        dest = this.mod.gep(buffer, this.mod.ia, 2, false, (byte*)0);
-                        this.mod.store(this.mod.c_int(this.t_i8, 0), dest);
+                        ps4 = (IRType**)fmalloc((u64)4 * (u64)((sizeof(IRType*) + 7) / 8));
+                        this.keep((void*)ps4);
+                        ps4[0] = this.mod.t_ptr(this.t_i8p);
+                        ps4[1] = this.mod.t_ptr(this.t_i32);
+                        ps4[2] = this.mod.t_ptr(this.t_i64);
+                        ps4[3] = this.t_i32;
+                        cf = this.intrinsic(g"standard__strings__fstr_build__4__byteE1_ptr2__intE1_ptr1__dataE1_ptr1_sbits64__intE1__ret_byteE1_ptr1\0", this.mod.t_func(this.t_i8p, ps4, 4, false));
+                        pp0 = (IRValue*)this.fs_pslots.items[site];
+                        pp1 = (IRValue*)this.fs_cslots.items[site];
                         this.mod.ia[0] = this.ci32(0);
                         this.mod.ia[1] = this.ci32(0);
-                        r = this.mod.gep(buffer, this.mod.ia, 2, false, g"fstring_result\0");
+                        dest = this.mod.gep(parts, this.mod.ia, 2, false, g"fstring_parts_ptr\0");
+                        this.mod.ia[0] = pp0;
+                        this.mod.ia[1] = pp1;
+                        this.mod.ia[2] = dest;
+                        this.mod.ia[3] = this.ci32(pn);
+                        r = this.mod.call(cf.self, this.mod.ia, 4, g"fstring_result\0");
                         r.flags = r.flags `| VF_TYPEFUNC_STR;
                         -> r;
                     };
@@ -10989,15 +11200,9 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                             {
                                                 case (true) {
                                                 this.sc.clear();
-                                                this.sc.put_str(g"Compile error: Passing argument \0");
-                                                this.sc.put_int(i);
-                                                this.sc.put_str(g" of function \0");
-                                                this.sc.put_str(n.text);
-                                                this.sc.put_str(g" is \0");
+                                                this.sc.put_str(f"Compile error: Passing argument {i} of function {n.text} is \0");
                                                 switch (se_v == 0) { case (true) { this.sc.put_str(g"little-endian\0"); } default { this.sc.put_str(g"big-endian\0"); }; };
-                                                this.sc.put_str(g", but parameter \0");
-                                                this.sc.put_int(i);
-                                                this.sc.put_str(g" expects \0");
+                                                this.sc.put_str(f", but parameter {i} expects \0");
                                                 switch (te_v == 0) { case (true) { this.sc.put_str(g"little-endian\0"); } default { this.sc.put_str(g"big-endian\0"); }; };
                                                 this.sc.put_str(g".\nEndianness mismatch in function call disallowed (assignment auto-swaps, parameter passing does not). \0");
                                                 this.fail_at(n, this.sc.mem);
@@ -11025,10 +11230,10 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                         // with no arguments op_overload_result, unless the call spells the mangled symbol
                                         switch (argc == 0 & !this.spells_mangled(n.text) & this.ptr_ovl_zero(n.text))
                                         {
-                                            case (true) { r = this.mod.call_ex(f.self, args, total, g"op_overload_result\0", f.cconv, false); }
+                                            case (true) { r = this.mod.call_ex(this.call_target(f), args, total, g"op_overload_result\0", f.cconv, false); }
                                             default {
                                                 this.mod.must_tail = this.fn == f & this.rec_fn;
-                                                r = this.mod.call_ex(f.self, args, total, (byte*)0, f.cconv, this.fn == f);
+                                                r = this.mod.call_ex(this.call_target(f), args, total, (byte*)0, f.cconv, this.fn == f);
                                             };
                                         };
                                         this.wipe_volatile(f, n);
@@ -11406,9 +11611,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                             case (true)
                             {
                                 this.sc.clear();
-                                this.sc.put_str(g"Compile error: local variable '\0");
-                                this.sc.put_str(arg.text);
-                                this.sc.put_str(g"' cannot leave its scope via \0");
+                                this.sc.put_str(f"Compile error: local variable '{arg.text}' cannot leave its scope via \0");
                                 this.sc.put_str(via);
                                 this.fail_at(n, this.sc.mem);
                                 this.stop_body(n);
@@ -12053,11 +12256,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     case (true) { this.sc.put_str(g"sideeffect\0"); }
                     default {};
                 };
-                this.sc.put_str(g" \"\0");
-                this.sc.put_str(this.asmb.mem);
-                this.sc.put_str(g"\", \"\0");
-                this.sc.put_str(this.asmc.mem);
-                this.sc.put_str(g"\"\n\0");
+                this.sc.put_str(f" \"{this.asmb.mem}\", \"{this.asmc.mem}\"\n\0");
                 callee = this.mod.new_value(this.mod.t_ptr(ft), this.sc.mem);
                 res = this.mod.call(callee, fin_ops, nfin, (byte*)0);
                 switch (nro == 1)
@@ -18949,7 +19148,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                             this.mod.ia[1] = cur;
                                             ep = this.mod.gep(coll, this.mod.ia, 2, false, g"elem.ptr\0");
                                             si = this.sinfo_of(et.elem);
-                                            switch ((n.flags `& NF_DESTRUCTURE) !== 0 & si!?)
+                                            switch ((n.flags `& NF_DESTRUCTURE)!? & si!?)
                                             {
                                                 case (true) {
                                                 k = 0;
@@ -19423,6 +19622,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     };
                 };
                 this.run_defers();
+                this.fs_release(this.fs_returned(val));
                 switch (this.bad | this.mod.is_terminated())
                 {
                     case (true) { ->; }
@@ -19526,6 +19726,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         switch (n.a == (Node*)0)
                         {
                             case (true) {
+                            this.fs_release((Node*)0);
                             switch (this.rec_fn) { case (true) { this.rec_call(false, (IRValue*)0); } default {}; };
                             -> this.mod.ret_void();
                         }
@@ -19559,6 +19760,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                     default
                                     {
                                         this.run_defers();
+                                        this.fs_release(this.fs_returned(n.a));
                                         switch (this.bad)
                                         {
                                             case (true) { ->; }
@@ -25763,6 +25965,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         }
                             default {};
                         };
+                        this.fs_begin(fd.a);
                         this.visit(fd.a);
                         this.pop_scope();
                         switch (this.bad)
@@ -25773,6 +25976,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 switch (!this.mod.is_terminated())
                                 {
                                     case (true) {
+                                    this.fs_release((Node*)0);
                                     switch (obj!? & cstr_eq(fd.text, g"__init\0"))
                                     {
                                         case (true) { this.mod.ret(f.args[0]); }
@@ -25822,15 +26026,11 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 b.__init();
                 b.put_str(g"function '\0");
                 if (fd.text!?) { b.put_str(fd.text); };
-                b.put_str(g"' line \0");
-                b.put_i64(this.bad_line);
-                b.put_str(g": \0");
+                b.put_str(f"' line {this.bad_line}: \0");
                 if (this.bad_what!?) { b.put_str(this.bad_what); };
                 if (this.bad_detail!?)
                 {
-                    b.put_str(g" '\0");
-                    b.put_str(this.bad_detail);
-                    b.put_str(g"'\0");
+                    b.put_str(f" '{this.bad_detail}'\0");
                 };
                 t = ts_dup(b.mem);
                 b.__exit();
@@ -27979,17 +28179,13 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     }
                     default {};
                 };
-                tn.put_str(g"__ct_import_\0");
-                tn.put_int(this.ct_imports);
-                tn.put_str(g".idk\0");
+                tn.put_str(f"__ct_import_{this.ct_imports}.idk\0");
                 fh = fopen(tn.mem, g"wb\0");
                 switch (fh == (void*)0)
                 {
                     case (true)
                     {
-                        m.put_str(g"compiler.import: cannot write '\0");
-                        m.put_str(tn.mem);
-                        m.put_str(g"'\0");
+                        m.put_str(f"compiler.import: cannot write '{tn.mem}'\0");
                         m.put(0);
                         this.ct_import_fail(at, kind, path, m.mem);
                         m.__exit(); tn.__exit(); wr.__exit(); tx.__exit();

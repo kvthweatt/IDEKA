@@ -254,6 +254,8 @@ class _RefCollector:
             )
             for _fn in _FSTR_OVERLOADS:
                 self._add(_fn)
+            self._add("standard__strings__fstr_build__4__byteE1_ptr2__intE1_ptr1__dataE1_ptr1_sbits64__intE1__ret_byteE1_ptr1")
+            self._add("standard__strings__fstr_release__2__byteE1_ptr2__intE1_ptr1__ret_voidE1")
             self._walk(getattr(node, 'parts', None))
             return
 
@@ -465,10 +467,16 @@ def _compute_live_functions(program, ns_func_index: Dict[str, List[Any]],
         "standard__strings__fstr_append__3__dataE1_sbits32__byteE1_ptr1__intE1_ptr1__ret_intE1",
         "standard__strings__fstr_append__3__dataE1_sbits64__byteE1_ptr1__intE1_ptr1__ret_intE1",
     )
-    for _fn in _FSTR_OVERLOADS:
+    for _fn in _FSTR_OVERLOADS + (
+            "standard__strings__fstr_build",
+            "standard__strings__fstr_release",
+            "standard__strings__fstr_build__4__byteE1_ptr2__intE1_ptr1__dataE1_ptr1_sbits64__intE1__ret_byteE1_ptr1",
+            "standard__strings__fstr_release__2__byteE1_ptr2__intE1_ptr1__ret_voidE1"):
         for _v in _all_suffixes(_fn):
             if _v:
                 seed.add(_v)
+    seed.add("fstr_build__4")
+    seed.add("fstr_release__2")
     # memset is emitted by code generation itself (llvm.memset for zero initialization),
     # so no source reference to it exists for DCE to see
     for _v in _all_suffixes("memset"):

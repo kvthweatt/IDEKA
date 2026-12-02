@@ -1,32 +1,48 @@
+<a id="contents"></a>
 # IDEKA Interfaces: In-Depth Reference
 
 ## Contents
 
-1. What an Interface Is
-2. The Mental Model
-3. Anatomy of an Interface
-4. Roles and Traits
-5. Attaching an Interface
-6. How the Compiler Builds the Rules
-7. Whitelists and Governed Pairs
-8. Protocol Operators at a Glance
-9. `A : B` Call Permission
-10. `A -> B` Return-To Permission
-11. `B(A)` Pass-Into Permission
-12. Capability Operators
-13. Combining Operators
-14. Atomicity: `:*:`
-15. Precedence and Interaction
-16. Interfaces and Effects
-17. Diagnostics
-18. Worked Examples
-19. Patterns
-20. Common Questions
-21. Limits
-22. Quick Reference
+1. [What an Interface Is](#what-an-interface-is)
+2. [The Mental Model](#the-mental-model)
+3. [Anatomy of an Interface](#anatomy-of-an-interface)
+   - [Roles](#anatomy-roles)
+4. [Roles and Traits](#roles-and-traits)
+5. [Attaching an Interface](#attaching-an-interface)
+   - [Attach from either side](#attach-from-either-side)
+   - [Several interfaces](#several-interfaces)
+   - [Attachment errors](#attachment-errors)
+6. [How the Compiler Builds the Rules](#how-the-compiler-builds-the-rules)
+7. [Whitelists and Governed Pairs](#whitelists-and-governed-pairs)
+8. [Protocol Operators at a Glance](#protocol-operators-at-a-glance)
+9. [`A : B` Call Permission](#call-permission)
+10. [`A -> B` Return-To Permission](#return-to-permission)
+11. [`B(A)` Pass-Into Permission](#pass-into-permission)
+12. [Capability Operators](#capability-operators)
+    - [Read, `<:`](#read-capability)
+    - [Write, `>:`](#write-capability)
+    - [Pointer, `@`, and no pointer, `!@`](#pointer-capability)
+    - [Steal, `+~`, and no steal, `!~`](#steal-capability)
+    - [Construct, `:+`, and destruct, `:-`](#construct-capability)
+    - [What the checks cover](#capability-checks-cover)
+13. [Combining Operators](#combining-operators)
+14. [Atomicity: `:*:`](#atomicity)
+15. [Precedence and Interaction](#precedence-and-interaction)
+16. [Interfaces and Effects](#interfaces-and-effects)
+17. [Diagnostics](#diagnostics)
+18. [Worked Examples](#worked-examples)
+    - [A database client and store](#database-client-and-store)
+    - [A guarded data holder](#guarded-data-holder)
+    - [Controlling who builds and tears down](#lifecycle-control)
+    - [Requiring atomic access](#requiring-atomic-access)
+19. [Patterns](#patterns)
+20. [Common Questions](#common-questions)
+21. [Limits](#limits)
+22. [Quick Reference](#quick-reference)
 
 ---
 
+<a id="what-an-interface-is"></a>
 ## 1. What an Interface Is
 
 An interface is a compile-time rule set that says which methods two objects may use
@@ -61,6 +77,7 @@ is, an interface says what two objects may do to each other.
 
 ---
 
+<a id="the-mental-model"></a>
 ## 2. The Mental Model
 
 Picture two objects with a wall between them. A trait describes what each object
@@ -80,6 +97,7 @@ time.
 
 ---
 
+<a id="anatomy-of-an-interface"></a>
 ## 3. Anatomy of an Interface
 
 ```IDEKA
@@ -109,6 +127,7 @@ body. Only the method name matters to the rules, the rest documents intent.
 
 The interface itself is closed with `;`.
 
+<a id="anatomy-roles"></a>
 ### Roles
 
 A role name is local to the interface. `A` and `B` in `interface Link(A: ..., B: ...)`
@@ -125,6 +144,7 @@ interface X(A, B) { A : B { f() -> int }; };
 
 ---
 
+<a id="roles-and-traits"></a>
 ## 4. Roles and Traits
 
 A role stands for "any object that implements this trait". The trait is the
@@ -150,6 +170,7 @@ the role's trait. See Limits.
 
 ---
 
+<a id="attaching-an-interface"></a>
 ## 5. Attaching an Interface
 
 An interface does nothing until it is attached to an object. Attachment is written
@@ -177,6 +198,7 @@ binds role `A` to `Sender` (`this`) and role `B` to `Receiver`.
 `this` means the object being defined. Any other argument is the name of a concrete
 object.
 
+<a id="attach-from-either-side"></a>
 ### Attach from either side
 
 An interface may be attached to either participant, or both. One attachment is enough
@@ -186,6 +208,7 @@ to register all the rules for the pair:
 object Receiver { /* ... */ } : Link(Sender, this);   // A = Sender, B = this
 ```
 
+<a id="several-interfaces"></a>
 ### Several interfaces
 
 Separate them with commas:
@@ -199,6 +222,7 @@ When two interfaces govern the same pair in the same direction, their lists
 `Link { accept }` and `Audit { flush }`, a `Sender` method may call `accept` and
 `flush` on a `Receiver`, and a call to any other `Receiver` method is rejected.
 
+<a id="attachment-errors"></a>
 ### Attachment errors
 
 ```
@@ -210,6 +234,7 @@ The count of arguments must equal the count of roles.
 
 ---
 
+<a id="how-the-compiler-builds-the-rules"></a>
 ## 6. How the Compiler Builds the Rules
 
 Interface rules are resolved before any function body is checked.
@@ -236,6 +261,7 @@ Two consequences matter in practice:
 
 ---
 
+<a id="whitelists-and-governed-pairs"></a>
 ## 7. Whitelists and Governed Pairs
 
 For every pair a protocol block governs, the listed methods form a **whitelist**.
@@ -266,6 +292,7 @@ pass-into rule, a return-to rule, and any number of capability rules at the same
 
 ---
 
+<a id="protocol-operators-at-a-glance"></a>
 ## 8. Protocol Operators at a Glance
 
 | Syntax | Name | Meaning |
@@ -288,6 +315,7 @@ which are covered in their own sections because their direction reads differentl
 
 ---
 
+<a id="call-permission"></a>
 ## 9. `A : B` Call Permission
 
 Restricts which methods of `B` code inside `A` may call.
@@ -350,6 +378,7 @@ def main() -> int { Receiver r(); r.flush(); return 0; };
 
 ---
 
+<a id="return-to-permission"></a>
 ## 10. `A -> B` Return-To Permission
 
 Controls which `A` methods may be called from inside `B`'s method bodies. It reads as
@@ -393,6 +422,7 @@ a relationship one direction at a time.
 
 ---
 
+<a id="pass-into-permission"></a>
 ## 11. `B(A)` Pass-Into Permission
 
 Controls what may be fed into `B`. When a call to a `B` method has an argument that is
@@ -448,6 +478,7 @@ capability operator on the method that produces it (Section 12).
 
 ---
 
+<a id="capability-operators"></a>
 ## 12. Capability Operators
 
 Capability operators describe what `A` does to the **data** of `B` when it calls a
@@ -471,6 +502,7 @@ satisfy every governed capability it has.
 As with every block: once any block of a capability exists for a pair, a `B` method
 that does that thing and is not listed is rejected.
 
+<a id="read-capability"></a>
 ### 12.1 Read, `<:`
 
 ```IDEKA
@@ -488,6 +520,7 @@ also reads `this.v` is rejected:
     def bad_read(Box* b) -> int { return b.getv(); };
 ```
 
+<a id="write-capability"></a>
 ### 12.2 Write, `>:`
 
 ```IDEKA
@@ -502,6 +535,7 @@ A >: B { set(int v) -> void };
 An assignment to a member, a compound assignment (`+=`), and `++`/`--` on a member
 all count as writes. A compound assignment and an increment also count as a read.
 
+<a id="pointer-capability"></a>
 ### 12.3 Pointer, `@`, and no pointer, `!@`
 
 `@` is a whitelist. If any `@` block exists for the pair, a pointer-returning `B`
@@ -524,6 +558,7 @@ def f(Box* b) -> void { int* p = b.grab(); }   // allowed
 [ERROR] Compilation failed: Interface violation: User is not permitted to take a pointer to Box through addr [27:44]
 ```
 
+<a id="steal-capability"></a>
 ### 12.4 Steal, `+~`, and no steal, `!~`
 
 A method declared `-> ~T` returns a tied result and consumes its receiver. Only a
@@ -544,6 +579,7 @@ def f(Box* b) -> void { int* p = ~b.take(); }
 
 `!~` is the exemption form: ownership may be taken except through the listed methods.
 
+<a id="construct-capability"></a>
 ### 12.5 Construct, `:+`, and destruct, `:-`
 
 Construction and destruction are governed by the `__init` and `__exit` methods.
@@ -570,6 +606,7 @@ To allow it, list the lifecycle method:
 A :+ B { __init() -> this };
 ```
 
+<a id="capability-checks-cover"></a>
 ### 12.6 What the checks cover
 
 Read and write are derived from **direct accesses in the callee's body**, not from
@@ -578,6 +615,7 @@ is invisible to the rule.
 
 ---
 
+<a id="combining-operators"></a>
 ## 13. Combining Operators
 
 Capability operators combine into one block. The operator is a run of the symbols
@@ -640,6 +678,7 @@ Prefer separate blocks when the capabilities need different lists.
 
 ---
 
+<a id="atomicity"></a>
 ## 14. Atomicity: `:*:`
 
 `A :*: B { methods }` says every use of the listed `B` methods by `A` must be
@@ -685,6 +724,7 @@ introduced, and the atomics library, which carries that tag on its operations.
 
 ---
 
+<a id="precedence-and-interaction"></a>
 ## 15. Precedence and Interaction
 
 Inside a method body, a call to a method of another object is checked in this order:
@@ -704,6 +744,7 @@ call itself.
 
 ---
 
+<a id="interfaces-and-effects"></a>
 ## 16. Interfaces and Effects
 
 An interface can carry effect annotations after its closing brace:
@@ -740,6 +781,7 @@ effects meet.
 
 ---
 
+<a id="diagnostics"></a>
 ## 17. Diagnostics
 
 Parser errors:
@@ -786,8 +828,10 @@ Effect pass reports:
 
 ---
 
+<a id="worked-examples"></a>
 ## 18. Worked Examples
 
+<a id="database-client-and-store"></a>
 ### 18.1 A database client and store
 
 This is a complete program. It compiles and runs.
@@ -845,6 +889,7 @@ def main() -> int
 Here `Client` is role `A` and `Store` is role `B`. Attaching `Database(this, Store)` to
 `Client` registers all three blocks for the pair.
 
+<a id="guarded-data-holder"></a>
 ### 18.2 A guarded data holder
 
 Allow reads and writes through named accessors only, and no raw pointers:
@@ -861,6 +906,7 @@ interface Guarded(A: Client, B: Holder)
 Any `Holder` method that touches a member must be `value` or `set` when called from a
 `Client`. A method that exposes `@this.v` is rejected.
 
+<a id="lifecycle-control"></a>
 ### 18.3 Controlling who builds and tears down
 
 ```IDEKA
@@ -875,6 +921,7 @@ An `Owner` may declare local `Resource`s because both lifecycle methods are list
 An interface with only `A :+ B { value() -> int }` would forbid construction from
 `Owner` entirely.
 
+<a id="requiring-atomic-access"></a>
 ### 18.4 Requiring atomic access
 
 ```IDEKA
@@ -895,6 +942,7 @@ If `bump` loses its tag, every `Worker` method calling it fails the effect pass 
 
 ---
 
+<a id="patterns"></a>
 ## 19. Patterns
 
 **Narrow door.** Govern a pair with a call block that lists one method. Everything
@@ -921,6 +969,7 @@ pair. Their lists merge, so each interface can carry one concern.
 
 ---
 
+<a id="common-questions"></a>
 ## 20. Common Questions
 
 **Do interfaces cost anything at runtime?** No. They are removed after checking and
@@ -950,6 +999,7 @@ instead.
 
 ---
 
+<a id="limits"></a>
 ## 21. Limits
 
 These describe the native compiler's current behavior.
@@ -972,6 +1022,7 @@ These describe the native compiler's current behavior.
 
 ---
 
+<a id="quick-reference"></a>
 ## 22. Quick Reference
 
 ```IDEKA

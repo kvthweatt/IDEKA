@@ -1642,15 +1642,6 @@ class FVMCodegen:
             self._emit(_instr(Op.PUSH, Val(TTag.BYTES, b'')))
             return True
 
-        # Strip f" prefix from first string part and closing " from last string part
-        # when parse_f_string was called from primary_expression without pre-stripping.
-        if parts and isinstance(parts[0], str) and parts[0].startswith('f"'):
-            parts = list(parts)
-            parts[0] = parts[0][2:]  # strip f"
-        if parts and isinstance(parts[-1], str) and parts[-1].endswith('"'):
-            parts = list(parts)
-            parts[-1] = parts[-1][:-1]  # strip closing "
-
         def _emit_part(part):
             if isinstance(part, str):
                 self._emit(_instr(Op.PUSH, Val(TTag.BYTES, part.encode('utf-8'))))

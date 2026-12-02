@@ -1511,6 +1511,163 @@ namespace standard
             while (value[i] !== 0) { buf[*pos] = value[i]; *pos = *pos + 1; i++; };
             return i;
         };
+
+        // ===== F-STRING BUILD =====
+        // Builds a runtime f-string into the heap buffer owned by one f-string site.
+        // The compiler gives each site a slot (*slot, *cap) that starts as (0, 0), keeps it for the
+        // whole function activation, and calls fstr_release on every exit.
+        //
+        // parts holds n parts of two i64 words each: the value, then a tag.
+        // The low 8 bits of the tag are the kind, the rest of the tag is the length of a text part.
+        //   0  text      value is a byte*, the tag carries the length in bytes (embedded NULs count)
+        //   1  c string  value is a NUL terminated byte*
+        //   2  signed    value is the integer
+        //   3  unsigned  value is the integer
+        //   4  float     the low 32 bits of value are the float bits
+        //   5  double    value is the double bits
+        //   6  char      the low 8 bits of value are the character
+        //
+        // The buffer is sized for the parts first and every write is bounded by that size, so the
+        // result can never run past it even if a string changes underneath the call.
+        // When memory runs out the result is an empty string and the slot stays empty.
+
+        byte[1] fstr_empty;
+
+        def fstr_build(byte** slot, int* cap, i64* parts, int n) -> byte*
+        {
+            int i, kind, need, pos, limit, nc, k, len;
+            i64 tag, v;
+            byte* buf;
+            byte* s;
+            byte[64] tmp;
+            float f;
+            double d;
+            u32 fb;
+            u64 db;
+            float* fp;
+            double* dp;
+
+            // pass 1: the most bytes the parts can take, and the terminator
+            need = 1;
+            i = 0;
+            while (i < n)
+            {
+                tag = parts[2 * i + 1];
+                kind = (int)(tag `& (i64)255);
+                switch (kind)
+                {
+                    case (0) { need = need + (int)(tag / (i64)256); }
+                    case (1)
+                    {
+                        s = (@)parts[2 * i];
+                        len = 0;
+                        while (s[len] !== 0) { len++; };
+                        need = need + len;
+                    }
+                    case (6) { need = need + 1; }
+                    case (2) { need = need + 21; }
+                    case (3) { need = need + 21; }
+                    case (4) { need = need + 24; }
+                    case (5) { need = need + 40; }
+                    default {};
+                };
+                i++;
+            };
+
+            // the buffer: kept while it is large enough, replaced when it is not
+            switch (*cap < need)
+            {
+                case (true)
+                {
+                    nc = *cap * 2;
+                    switch (nc < need) { case (true) { nc = need; } default {}; };
+                    switch (nc < 64) { case (true) { nc = 64; } default {}; };
+                    switch (*slot !== (byte*)0) { case (true) { ffree(*slot); } default {}; };
+                    *slot = (byte*)fmalloc((u64)nc);
+                    *cap = nc;
+                    switch (*slot == (byte*)0) { case (true) { *cap = 0; } default {}; };
+                }
+                default {};
+            };
+            switch (*slot == (byte*)0)
+            {
+                case (true)
+                {
+                    fstr_empty[0] = 0;
+                    return @fstr_empty[0];
+                }
+                default {};
+            };
+            buf = *slot;
+            limit = *cap - 1;
+
+            // pass 2: write the parts, never past limit
+            pos = 0;
+            i = 0;
+            while (i < n)
+            {
+                tag = parts[2 * i + 1];
+                v = parts[2 * i];
+                kind = (int)(tag `& (i64)255);
+                switch (kind)
+                {
+                    case (0)
+                    {
+                        s = (@)v;
+                        len = (int)(tag / (i64)256);
+                        k = 0;
+                        while (k < len & pos < limit) { buf[pos] = s[k]; pos++; k++; };
+                    }
+                    case (1)
+                    {
+                        s = (@)v;
+                        k = 0;
+                        while (s[k] !== 0 & pos < limit) { buf[pos] = s[k]; pos++; k++; };
+                    }
+                    case (6)
+                    {
+                        switch (pos < limit) { case (true) { buf[pos] = (byte)(v `& (i64)255); pos++; } default {}; };
+                    }
+                    default
+                    {
+                        len = 0;
+                        switch (kind)
+                        {
+                            case (2) { len = (int)i64str(v, @tmp[0]); }
+                            case (3) { len = (int)u64str((u64)v, @tmp[0]); }
+                            case (4)
+                            {
+                                fb = (u32)(v `& (i64)4294967295);
+                                fp = (float*)@fb;
+                                f = *fp;
+                                len = (int)float2str(f, @tmp[0], 6);
+                            }
+                            case (5)
+                            {
+                                db = (u64)v;
+                                dp = (double*)@db;
+                                d = *dp;
+                                len = (int)dbl2str(d, @tmp[0], 14);
+                            }
+                            default {};
+                        };
+                        k = 0;
+                        while (k < len & pos < limit) { buf[pos] = tmp[k]; pos++; k++; };
+                    };
+                };
+                i++;
+            };
+            buf[pos] = 0;
+            return buf;
+        };
+
+        // Frees the buffer of one f-string site and empties its slot
+        def fstr_release(byte** slot, int* cap) -> void
+        {
+            switch (*slot !== (byte*)0) { case (true) { ffree(*slot); } default {}; };
+            *slot = (byte*)0;
+            *cap = 0;
+        };
     };
 };
 

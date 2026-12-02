@@ -2937,7 +2937,7 @@ class IDEKAParser:
             # F-string function name (e.g., def f"{x} {y}"() -> void)
             # Stored as a FStringLiteral node; codegen evaluates it at compile time.
             tok = self.current_token
-            name = self.parse_f_string(self.consume(TokenType.F_STRING).value).set_location(tok.line, tok.column)
+            name = self.parse_f_string(self.consume(TokenType.F_STRING).value[2:-1]).set_location(tok.line, tok.column)
         elif self.expect(TokenType.I_STRING):
             # I-string function name (e.g., def i"{}":{x * 333;}() -> void)
             # Stored as a FStringLiteral node; codegen evaluates it at compile time.
@@ -3227,7 +3227,7 @@ class IDEKAParser:
                         proto_name = self.consume(TokenType.STRING_LITERAL).value
                     elif self.expect(TokenType.F_STRING):
                         tok = self.current_token
-                        proto_name = self.parse_f_string(self.consume(TokenType.F_STRING).value).set_location(tok.line, tok.column)
+                        proto_name = self.parse_f_string(self.consume(TokenType.F_STRING).value[2:-1]).set_location(tok.line, tok.column)
                     elif self.expect(TokenType.I_STRING):
                         tok = self.current_token
                         proto_name = self.parse_i_string(self.consume(TokenType.I_STRING).value).set_location(tok.line, tok.column)
@@ -6322,9 +6322,7 @@ class IDEKAParser:
         parts = []
         for part in node.parts:
             if isinstance(part, str):
-                clean = part[2:] if part.startswith('f"') else part
-                clean = clean[:-1] if clean.endswith('"') else clean
-                parts.append(clean)
+                parts.append(part)
             elif isinstance(part, Identifier):
                 # Look up in _comptime_strings (populated for byte* string-literal globals)
                 val = self._comptime_strings.get(part.name)
@@ -6549,7 +6547,7 @@ class IDEKAParser:
 
         if self.expect(TokenType.F_STRING, TokenType.I_STRING):
             if self.expect(TokenType.F_STRING):
-                _fname_fsl = self.parse_f_string(self.consume(TokenType.F_STRING).value)
+                _fname_fsl = self.parse_f_string(self.consume(TokenType.F_STRING).value[2:-1])
             else:
                 _fname_fsl = self.parse_i_string(self.consume(TokenType.I_STRING).value)
             func_name = self._resolve_fstring_name(_fname_fsl)
@@ -8009,7 +8007,7 @@ class IDEKAParser:
         if self.expect(TokenType.COMMA):
             self.advance()
             if self.expect(TokenType.F_STRING):
-                f_string_content = self.consume(TokenType.F_STRING).value
+                f_string_content = self.consume(TokenType.F_STRING).value[2:-1]
                 message = self.parse_f_string(f_string_content).set_location(tok.line, tok.column)
             elif self.expect(TokenType.I_STRING):
                 i_string_content = self.consume(TokenType.I_STRING).value
@@ -10731,7 +10729,7 @@ class IDEKAParser:
                 self.advance()
                 if self.expect(TokenType.F_STRING, TokenType.I_STRING):
                     if self.expect(TokenType.F_STRING):
-                        _mfsl = self.parse_f_string(self.consume(TokenType.F_STRING).value)
+                        _mfsl = self.parse_f_string(self.consume(TokenType.F_STRING).value[2:-1])
                     else:
                         _mfsl = self.parse_i_string(self.consume(TokenType.I_STRING).value)
                     member = self._resolve_fstring_name(_mfsl)
@@ -11217,7 +11215,7 @@ class IDEKAParser:
             return StringLiteral(value, storage_class=StorageClass.GLOBAL).set_location(tok.line, tok.column)
         elif self.expect(TokenType.F_STRING):
             tok = self.current_token
-            f_string_content = self.current_token.value
+            f_string_content = self.current_token.value[2:-1]
             self.advance()
             return self.parse_f_string(f_string_content).set_location(tok.line, tok.column)
         elif self.expect(TokenType.I_STRING):
@@ -11384,7 +11382,7 @@ class IDEKAParser:
             tok = self.current_token
             self.advance()  # consume CODIFY
             if self.expect(TokenType.F_STRING):
-                fstr_node = self.parse_f_string(self.consume(TokenType.F_STRING).value)
+                fstr_node = self.parse_f_string(self.consume(TokenType.F_STRING).value[2:-1])
                 return fstr_node.set_location(tok.line, tok.column)
             elif self.expect(TokenType.I_STRING):
                 istr_node = self.parse_i_string(self.consume(TokenType.I_STRING).value)

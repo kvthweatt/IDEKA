@@ -3561,8 +3561,7 @@ class CodegenVisitor:
             full_string = ""
             for part in node.parts:
                 if isinstance(part, str):
-                    clean = part[2:] if part.startswith('f"') else part
-                    clean = clean[:-1] if clean.endswith('"') else clean
+                    clean = part
                     full_string += clean
                 else:
                     full_string += str(self._fstring_eval_ct(part, node, builder, module))
@@ -3734,105 +3733,122 @@ class CodegenVisitor:
             return inner  # no narrowing needed - pass value through unchanged
         raise IDEKACodegenError(f"Cannot evaluate {type(expr).__name__} at compile time for f-string", node, module)
 
+    # ------------------------------------------------------------------
+    # f-string runtime lowering. Every runtime f-string site of a function owns a heap
+    # slot (pointer and capacity) created in the entry block. fstr_build formats the
+    # parts into that slot, sized for exactly these parts, and fstr_release frees the
+    # slots on every way out of the function except the f-string handed to the caller.
+    # ------------------------------------------------------------------
+    _FSTR_BUILD = "standard__strings__fstr_build__4__byteE1_ptr2__intE1_ptr1__dataE1_ptr1_sbits64__intE1__ret_byteE1_ptr1"
+    _FSTR_RELEASE = "standard__strings__fstr_release__2__byteE1_ptr2__intE1_ptr1__ret_voidE1"
+
+    def _fstr_collect(self, node, out, seen):
+        from iast import FStringLiteral, ASTNode
+        if node is None or id(node) in seen:
+            return
+        if isinstance(node, (list, tuple)):
+            for x in node:
+                self._fstr_collect(x, out, seen)
+            return
+        if not isinstance(node, ASTNode):
+            return
+        seen.add(id(node))
+        if isinstance(node, FStringLiteral):
+            out.append(node)
+        for v in list(vars(node).values()):
+            self._fstr_collect(v, out, seen)
+
+    def _fstr_begin(self, body, builder):
+        """Creates the empty buffer slots of the f-string sites in a function body."""
+        i32 = ir.IntType(32)
+        i8p = ir.PointerType(ir.IntType(8))
+        sites = []
+        self._fstr_collect(body, sites, set())
+        slots = {}
+        for fs in sites:
+            ps = builder.alloca(i8p, name="fstring_slot")
+            cs = builder.alloca(i32, name="fstring_cap")
+            builder.store(ir.Constant(i8p, None), ps)
+            builder.store(ir.Constant(i32, 0), cs)
+            slots[id(fs)] = (ps, cs)
+        builder._IDEKA_fstr_slots = slots
+
+    def _fstr_release(self, builder, module, keep=None):
+        from iast import FStringLiteral, CastExpression
+        slots = getattr(builder, '_IDEKA_fstr_slots', None)
+        if not slots or getattr(builder, '_IDEKA_is_recursive_func', False) or builder.block.is_terminated:
+            return
+        keep_id = None
+        if keep is not None:
+            k = keep
+            while isinstance(k, CastExpression):
+                k = getattr(k, 'expression', None) or getattr(k, 'value', None)
+            if isinstance(k, FStringLiteral):
+                keep_id = id(k)
+        i32 = ir.IntType(32)
+        i8p = ir.PointerType(ir.IntType(8))
+        fn = module.globals.get(self._FSTR_RELEASE)
+        if fn is None:
+            fn = ir.Function(module, ir.FunctionType(ir.VoidType(), [ir.PointerType(i8p), ir.PointerType(i32)]), self._FSTR_RELEASE)
+        for fid, (ps, cs) in slots.items():
+            if fid != keep_id:
+                builder.call(fn, [ps, cs])
+
     def _fstring_runtime(self, node, builder, module):
         from iast import ArrayLiteral, Literal
         from itypesys import is_unsigned as _is_unsigned
-        max_size = 256
-        for part in node.parts:
-            if isinstance(part, Literal) and part.type == DataType.CHAR:
-                max_size += len(part.value)
-            elif not isinstance(part, str):
-                max_size += 32
-        buffer_type = ir.ArrayType(ir.IntType(8), max_size)
-        buffer = builder.alloca(buffer_type, name="fstring_buffer")
-        pos_ptr = builder.alloca(ir.IntType(32), name="fstring_pos")
-        builder.store(ir.Constant(ir.IntType(32), 0), pos_ptr)
+        slots = getattr(builder, '_IDEKA_fstr_slots', None)
+        if not slots or id(node) not in slots:
+            raise IDEKACodegenError("f-string outside a function body cannot be evaluated at runtime", node, module)
+        pslot, cslot = slots[id(node)]
         i32 = ir.IntType(32)
+        i64 = ir.IntType(64)
         i8p = ir.PointerType(ir.IntType(8))
+        entries = []  # (i64 value, i64 tag)
         for part in node.parts:
-            pos = builder.load(pos_ptr, name="current_pos")
-            dest_ptr = builder.gep(buffer, [ir.Constant(i32, 0), pos], name="dest")
             if isinstance(part, str):
-                clean = part[2:] if part.startswith('f"') else part
-                clean = clean[:-1] if clean.endswith('"') else clean
-                src_val = self.visit(ArrayLiteral.from_string(clean), builder, module)
-                for i in range(len(clean)):
-                    char_ptr = builder.gep(src_val, [ir.Constant(i32, i)])
-                    char_val = builder.load(char_ptr)
-                    dest_char_ptr = builder.gep(dest_ptr, [ir.Constant(i32, i)])
-                    builder.store(char_val, dest_char_ptr)
-                builder.store(builder.add(pos, ir.Constant(i32, len(clean))), pos_ptr)
+                clean = part
+                if len(clean) > 0:
+                    src_val = self.visit(ArrayLiteral.from_string(clean), builder, module)
+                    entries.append((builder.ptrtoint(src_val, i64), ir.Constant(i64, len(clean) * 256)))
             elif isinstance(part, Literal) and part.type == DataType.CHAR:
                 src_val = self.visit(part, builder, module)
-                if isinstance(src_val.type, ir.PointerType):
-                    str_len = len(part.value)
-                    for i in range(str_len):
-                        char_ptr = builder.gep(src_val, [ir.Constant(i32, i)])
-                        char_val = builder.load(char_ptr)
-                        dest_char_ptr = builder.gep(dest_ptr, [ir.Constant(i32, i)])
-                        builder.store(char_val, dest_char_ptr)
-                    builder.store(builder.add(pos, ir.Constant(i32, str_len)), pos_ptr)
+                if isinstance(src_val.type, ir.PointerType) and len(part.value) > 0:
+                    entries.append((builder.ptrtoint(src_val, i64), ir.Constant(i64, len(part.value) * 256)))
             else:
                 val = self.visit(part, builder, module)
-                # Decay array pointer to i8*
                 if (isinstance(val.type, ir.PointerType) and
                         isinstance(val.type.pointee, ir.ArrayType) and
                         isinstance(val.type.pointee.element, ir.IntType) and
                         val.type.pointee.element.width == 8):
                     zero = ir.Constant(i32, 0)
                     val = builder.gep(val, [zero, zero], name="str_decay")
-                # Determine which fstr_append overload to call
                 if isinstance(val.type, ir.FloatType):
-                    fn_name = "standard__strings__fstr_append__3__floatE1__byteE1_ptr1__intE1_ptr1__ret_intE1"
-                    fn_type = ir.FunctionType(i32, [ir.FloatType(), i8p, ir.PointerType(i32)])
+                    bits = builder.zext(builder.bitcast(val, i32), i64)
+                    entries.append((bits, ir.Constant(i64, 4)))
                 elif isinstance(val.type, ir.DoubleType):
-                    fn_name = "standard__strings__fstr_append__3__doubleE1__byteE1_ptr1__intE1_ptr1__ret_intE1"
-                    fn_type = ir.FunctionType(i32, [ir.DoubleType(), i8p, ir.PointerType(i32)])
+                    entries.append((builder.bitcast(val, i64), ir.Constant(i64, 5)))
                 elif isinstance(val.type, ir.PointerType):
-                    fn_name = "standard__strings__fstr_append__3__byteE1_ptr1__byteE1_ptr1__intE1_ptr1__ret_intE1"
-                    fn_type = ir.FunctionType(i32, [i8p, i8p, ir.PointerType(i32)])
+                    entries.append((builder.ptrtoint(val, i64), ir.Constant(i64, 1)))
                 elif isinstance(val.type, ir.IntType):
                     unsigned = _is_unsigned(val)
-                    width = val.type.width
-                    if unsigned:
-                        if width <= 16:
-                            val = builder.zext(val, ir.IntType(16))
-                            fn_name = "standard__strings__fstr_append__3__dataE1_ubits16__byteE1_ptr1__intE1_ptr1__ret_intE1"
-                            fn_type = ir.FunctionType(i32, [ir.IntType(16), i8p, ir.PointerType(i32)])
-                        elif width <= 32:
-                            val = builder.zext(val, i32)
-                            fn_name = "standard__strings__fstr_append__3__dataE1_ubits32__byteE1_ptr1__intE1_ptr1__ret_intE1"
-                            fn_type = ir.FunctionType(i32, [i32, i8p, ir.PointerType(i32)])
-                        else:
-                            val = builder.zext(val, ir.IntType(64))
-                            fn_name = "standard__strings__fstr_append__3__dataE1_ubits64__byteE1_ptr1__intE1_ptr1__ret_intE1"
-                            fn_type = ir.FunctionType(i32, [ir.IntType(64), i8p, ir.PointerType(i32)])
-                    else:
-                        if width <= 16:
-                            val = builder.sext(val, ir.IntType(16))
-                            fn_name = "standard__strings__fstr_append__3__dataE1_sbits16__byteE1_ptr1__intE1_ptr1__ret_intE1"
-                            fn_type = ir.FunctionType(i32, [ir.IntType(16), i8p, ir.PointerType(i32)])
-                        elif width <= 32:
-                            val = builder.sext(val, i32)
-                            fn_name = "standard__strings__fstr_append__3__dataE1_sbits32__byteE1_ptr1__intE1_ptr1__ret_intE1"
-                            fn_type = ir.FunctionType(i32, [i32, i8p, ir.PointerType(i32)])
-                        else:
-                            val = builder.sext(val, ir.IntType(64))
-                            fn_name = "standard__strings__fstr_append__3__dataE1_sbits64__byteE1_ptr1__intE1_ptr1__ret_intE1"
-                            fn_type = ir.FunctionType(i32, [ir.IntType(64), i8p, ir.PointerType(i32)])
-                else:
-                    continue
-                conv_fn = module.globals.get(fn_name)
-                if conv_fn is None:
-                    conv_fn = ir.Function(module, fn_type, fn_name)
-                zero32 = ir.Constant(i32, 0)
-                buf_ptr = builder.gep(buffer, [zero32, zero32], name="fstr_buf_ptr")
-                builder.call(conv_fn, [val, buf_ptr, pos_ptr])
-        final_pos = builder.load(pos_ptr)
-        null_ptr = builder.gep(buffer, [ir.Constant(i32, 0), final_pos])
-        builder.store(ir.Constant(ir.IntType(8), 0), null_ptr)
-        zero = ir.Constant(i32, 0)
-        _result = builder.gep(buffer, [zero, zero], name="fstring_result")
+                    w = val.type.width
+                    if w < 64:
+                        val = builder.zext(val, i64) if unsigned else builder.sext(val, i64)
+                    entries.append((val, ir.Constant(i64, 3 if unsigned else 2)))
+                # a value of any other type adds nothing
+        parts_type = ir.ArrayType(i64, 2 * len(entries) + 2)
+        parts = builder.alloca(parts_type, name="fstring_parts")
+        for k, (v, t) in enumerate(entries):
+            vp = builder.gep(parts, [ir.Constant(i32, 0), ir.Constant(i32, 2 * k)])
+            builder.store(v, vp)
+            tp = builder.gep(parts, [ir.Constant(i32, 0), ir.Constant(i32, 2 * k + 1)])
+            builder.store(t, tp)
+        fn = module.globals.get(self._FSTR_BUILD)
+        if fn is None:
+            fn = ir.Function(module, ir.FunctionType(i8p, [ir.PointerType(i8p), ir.PointerType(i32), ir.PointerType(i64), i32]), self._FSTR_BUILD)
+        pp = builder.gep(parts, [ir.Constant(i32, 0), ir.Constant(i32, 0)], name="fstring_parts_ptr")
+        _result = builder.call(fn, [pslot, cslot, pp, ir.Constant(i32, len(entries))], name="fstring_result")
         _result._is_typefunc_string = True
         return _result
 
@@ -3846,8 +3862,7 @@ class CodegenVisitor:
             parts = []
             for part in node.name.parts:
                 if isinstance(part, str):
-                    clean = part[2:] if part.startswith('f"') else part
-                    clean = clean[:-1] if clean.endswith('"') else clean
+                    clean = part
                     parts.append(clean)
                 else:
                     try:
@@ -4595,8 +4610,7 @@ class CodegenVisitor:
             parts = []
             for part in method_name.parts:
                 if isinstance(part, str):
-                    clean = part[2:] if part.startswith('f"') else part
-                    clean = clean[:-1] if clean.endswith('"') else clean
+                    clean = part
                     parts.append(clean)
                 else:
                     try:
@@ -4719,8 +4733,7 @@ class CodegenVisitor:
             parts = []
             for part in node.func_name.parts:
                 if isinstance(part, str):
-                    clean = part[2:] if part.startswith('f"') else part
-                    clean = clean[:-1] if clean.endswith('"') else clean
+                    clean = part
                     parts.append(clean)
                 else:
                     try:
@@ -4781,8 +4794,7 @@ class CodegenVisitor:
             parts = []
             for part in node.pointer.parts:
                 if isinstance(part, str):
-                    clean = part[2:] if part.startswith('f"') else part
-                    clean = clean[:-1] if clean.endswith('"') else clean
+                    clean = part
                     parts.append(clean)
                 else:
                     try:
@@ -7156,6 +7168,7 @@ class CodegenVisitor:
             return None
 
         if node.value is None:
+            self._fstr_release(builder, module)
             if getattr(builder, '_IDEKA_is_recursive_func', False):
                 func = builder.block.function
                 call_instr = builder.call(func, list(func.args))
@@ -7197,6 +7210,8 @@ class CodegenVisitor:
                         self.visit(stmt, builder, module)
                 else:
                     self.visit(deferred, builder, module)
+
+        self._fstr_release(builder, module, node.value)
 
         if ret_val is None:
             builder.ret_void()
@@ -7300,6 +7315,7 @@ class CodegenVisitor:
                         self.visit(stmt, builder, module)
                 else:
                     self.visit(deferred, builder, module)
+        self._fstr_release(builder, module, node.value)
         builder.ret(s2)
         return None
 
@@ -7762,8 +7778,7 @@ class CodegenVisitor:
             parts = []
             for part in node.name.parts:
                 if isinstance(part, str):
-                    clean = part[2:] if part.startswith('f"') else part
-                    clean = clean[:-1] if clean.endswith('"') else clean
+                    clean = part
                     parts.append(clean)
                 else:
                     try:
@@ -7984,6 +7999,8 @@ class CodegenVisitor:
                 module._current_namespace = _src_ns
                 if hasattr(module, 'symbol_table'):
                     module.symbol_table.set_namespace(_src_ns)
+            _prev_fstr_slots = getattr(builder, '_IDEKA_fstr_slots', None)
+            self._fstr_begin(node.body, builder)
             self.visit(node.body, builder, module)
         finally:
             module.symbol_table.exit_scope()
@@ -7994,6 +8011,7 @@ class CodegenVisitor:
 
         if not builder.block.is_terminated:
             if isinstance(ret_type, ir.VoidType):
+                self._fstr_release(builder, module)
                 if node.is_recursive:
                     call_instr = builder.call(func, list(func.args))
                     call_instr.tail = "musttail"
@@ -8007,6 +8025,7 @@ class CodegenVisitor:
                 else:
                     raise IDEKACodegenError(f"Function '{node.name}' must end with return statement {_src_loc_with_source(node, module)}")
 
+        builder._IDEKA_fstr_slots = _prev_fstr_slots
         return func
 
     def visit_FunctionPointerDeclaration(self, node, builder, module):
@@ -8783,7 +8802,12 @@ class CodegenVisitor:
             method_builder.store(param_with_metadata, alloca)
             module.symbol_table.define(param_name, SymbolKind.VARIABLE, type_spec=param_type_spec, llvm_value=alloca)
         try:
+            self._fstr_begin(method.body, method_builder)
             self.visit(method.body, method_builder, module)
+            if not method_builder.block.is_terminated and (
+                    isinstance(func.function_type.return_type, ir.VoidType) or
+                    (isinstance(method, _FunctionDef) and method.name == '__init')):
+                self._fstr_release(method_builder, module)
             if isinstance(method, _FunctionDef) and method.name == '__init' and not method_builder.block.is_terminated:
                 method_builder.ret(func.args[0])
             if not method_builder.block.is_terminated:
