@@ -68,7 +68,7 @@ _TOKEN_SYMBOL_MAP = {
     TokenType.BITNAND_OP:       '`!&',
     TokenType.BITNOR_OP:        '`!|',
     TokenType.BITXNAND:         '`^|!&',
-    TokenType.BITXNOR:          '`^|!|',
+    TokenType.BITXNOR:          '`^!|',
     TokenType.LEFT_PAREN:       '(',
     TokenType.RIGHT_PAREN:      ')',
     TokenType.LEFT_BRACE:       '{',

@@ -263,9 +263,9 @@ int result = a `^|! b;
 int result = a `^|!& b;
 ```
 
-**`` `^|!| ``** - Bitwise XNOR
+**`` `^!| ``** - Bitwise XNOR
 ```
-int result = a `^|!| b;
+int result = a `^!| b;
 ```
 
 ---
@@ -307,9 +307,9 @@ x `^|!= y;
 x `^|!&= y;
 ```
 
-**`` `^|!|= ``** - Bitwise XNOR and assign
+**`` `^!|= ``** - Bitwise XNOR and assign
 ```
-x `^|!|= y;
+x `^!|= y;
 ```
 
 ---
@@ -764,7 +764,7 @@ Higher rows bind more tightly. Within a row, associativity is left-to-right unle
 | | `*` `/` `%` | Multiplicative |
 | | `+` `-` | Additive |
 | | `<<` `>>` | Shift |
-| | `` `& `` `` `| `` `` `^| `` `` `!& `` `` `!| `` `` `^|! `` `` `^|!& `` `` `^|!| `` | Bitwise |
+| | `` `& `` `` `| `` `` `^| `` `` `!& `` `` `!| `` `` `^|! `` `` `^|!& `` `` `^!| `` | Bitwise |
 | | `<` `<=` `>` `>=` | Relational |
 | | `==` `!=` `is` | Equality |
 | | `&` `!&` | Logical AND / NAND |
@@ -773,7 +773,7 @@ Higher rows bind more tightly. Within a row, associativity is left-to-right unle
 | | `??` | Null coalesce |
 | | `? :` | Ternary conditional |
 | | `<-` | Chain arrow |
-| Lowest | `=` `+=` `-=` `*=` `/=` `%=` `^=` `?=` `&=` `|=` `^|=` `` `&= `` `` `|= `` `` `^|= `` `` `!&= `` `` `!|= `` `` `^|!= `` `` `^|!&= `` `` `^|!|= `` `<<=` `>>=` | Assignment (right-associative) |
+| Lowest | `=` `+=` `-=` `*=` `/=` `%=` `^=` `?=` `&=` `|=` `^|=` `` `&= `` `` `|= `` `` `^|= `` `` `!&= `` `` `!|= `` `` `^|!= `` `` `^|!&= `` `` `^!|= `` `<<=` `>>=` | Assignment (right-associative) |
 
 ---
 

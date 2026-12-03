@@ -113,6 +113,7 @@
       - [You can also `defer` in blocks](#you-can-also-defer-in-blocks)
     - [Inheritance](#inheritance)
     - [Traits](#traits)
+      - [Union traits](#union-traits)
     - [Interfaces](#interfaces)
       - [Attaching an interface](#attaching-an-interface)
       - [Protocol relationship operators](#protocol-relationship-operators)
@@ -147,8 +148,8 @@
   - [Compile-Time Execution with `comptime`](#compile-time-execution-with-comptime)
   - [`emitideka` - Compile-Time Code Generation](#emitideka)
     - [Splice terminators](#splice-terminators)
-    - [`}#;` - exit emitideka, stay in comptime](#exit-emitideka-stay-in-comptime)
-    - [`#};` - close a brace inside emitideka without ending it](#close-a-brace-inside-emitideka-without-ending-it)
+    - [`}#` - exit emitideka, stay in comptime](#exit-emitideka-stay-in-comptime)
+    - [`#}` - close a brace inside emitideka without ending it](#close-a-brace-inside-emitideka-without-ending-it)
     - [How to tell them apart](#how-to-tell-them-apart)
     - [Spliced code generation example](#spliced-code-generation-example)
     - [`comptime` Execution Order](#copmtime-execution-order)
@@ -2626,13 +2627,6 @@ Each `#"` produces an independent evaluation of the repeated expression - it is 
 
 `#"` must be followed immediately by `,` or `;` in variable declarations. It is not valid as part of a larger expression (for now).
 
-Here's an example using math to calculate allocation sizes in `idkc.idk`:
-```
-        ~byte** objs = (byte**)fmalloc(8 * (9*(++i)*i + 13*i + 2)), // 16
-                libs = #",                                          // 192
-                dirs = #";                                          // 512
-```
-
 <a id="repeating-statements-with-ditto"></a>
 ### **Repeating Statements With Ditto**  
 Using `#"` on its own line will repeat the statement previous to it.  
@@ -3142,7 +3136,7 @@ The pre and post sides are separated by `:`.
 ```
 contract Validated(x)
 {
-    assert(x !== 0, "x must not be zero");
+    assert(x != 0, "x must not be zero");
 } # binding { this : ! };
 
 // OK -- Validated is pre
@@ -4060,8 +4054,10 @@ object C : B
 <a id="traits"></a>
 ### Traits
 Traits are contracts imposed on objects dictating they __must__ implement the defined prototypes.
+
+A trait is declared with `object trait Name`. The two keywords go together, in that order. A bare `trait Name` is a compile error. This leaves a bare `trait` free to follow a type name, as in [union traits](#union-traits).
 ```
-trait Drawable
+object trait Drawable
 {
     def draw() -> void;
 };
@@ -4092,13 +4088,46 @@ Drawable Deletable Resizable object Square
 
 This can get hard to read fast, so you can compose traits together:
 ```
-trait GeomT1 = Drawable & Deletable & Resizable;
+object trait GeomT1 = Drawable & Deletable & Resizable;
 
 GeomT1 object Square
 {
     /// ... ///
 };
 ```
+
+<a id="union-traits"></a>
+#### Union traits
+A trait can also be attached to a `union`. Instead of imposing methods on an object, a union trait states that a function consuming the union must exist and must be used.
+```
+union Num { int i; float f; };
+
+Num trait { show(Num,) -> int; };
+
+def show(Num n, int k) -> int { return n.i + k; };
+```
+
+The form is `UnionName trait { name(pattern) -> rtype; ... };`. The return type is optional.
+
+An empty slot in the parameter pattern is a wildcard that matches any number of parameters, including none:
+
+| Pattern | Matches |
+| --- | --- |
+| `show(Num,)` | `Num` first, anything after |
+| `show(,Num)` | `Num` last, anything before |
+| `show(,Num,)` | `Num` anywhere |
+| `show(,)` | any signature |
+
+Rules:
+- The union must appear in at least one parameter of the matching function. A requirement that does not mention the union is a compile error.
+- The trait target must be a union. A trait on a struct or any other type this way is a compile error.
+- A free function or a type function can satisfy a requirement. The receiver of a type function counts as parameter 0.
+- If a type function and a free function have identical signatures, the match is ambiguous and is a compile error. With different signatures they are overloads.
+- **Existence check:** compilation fails if no function matches a requirement. This runs before dead code elimination.
+- **Used check:** compilation fails if the matching function is not reachable from live code. This runs after dead code elimination, so a function that exists but is eliminated fails it. Prototypes and type functions always pass, since they are never eliminated.
+- Trait declarations produce no code. They are removed after the checks.
+
+Compiler: `src/compiler/itypetrait.idk` (`TypeTraits`, run from `idkc.idk` around dead code elimination), parsed by `type_trait_def` in `iparser.idk` into `TYPE_TRAIT_DEF` and `TYPE_TRAIT_REQ` nodes. The Python bootstrap compiler does not support union traits.
 
 <a id="is-and-has"></a>
 ## **Comparison Words: `is` and `has`**
@@ -4118,7 +4147,7 @@ if (!(rock has Drawable)) { ... };
 #import <standard.idk>;
 using standard::io::console;
 
-trait Drawable { def draw() -> void; };
+object trait Drawable { def draw() -> void; };
 
 Drawable object Circle
 {
@@ -4352,8 +4381,8 @@ Inside a method body, `A -> B` is checked before `B : A`. If a call is explicitl
 #### Full example
 
 ```
-trait Queryable   { def query(byte* sql) -> byte*; };
-trait Connectable { def connect() -> bool; };
+object trait Queryable   { def query(byte* sql) -> byte*; };
+object trait Connectable { def connect() -> bool; };
 
 interface Database(A: Connectable, B: Queryable)
 {
@@ -4507,7 +4536,7 @@ object Lock
 
     password(byte* pass) -> void
     {
-        if (pass !== this.password) println("Bad password.");
+        if (pass != this.password) println("Bad password.");
 
         this.unlock() if (this.locked == true) else ->;
     };
@@ -4843,8 +4872,8 @@ using standard::io::console;
 
 contract NonZero(a,b)
 {
-    assert(a !== 0, "a must be nonzero");
-    assert(b !== 0, "b must be nonzero");
+    assert(a != 0, "a must be nonzero");
+    assert(b != 0, "b must be nonzero");
 };
 
 operator(int x, i32 y)[+] -> int : NonZero(x,y)
@@ -4896,7 +4925,7 @@ def bar(myStru<int> a, int b) -> int
 
 macro macNZ(x)
 {
-    x !== 0
+    x != 0
 };
 
 contract ctNonZero(a,b)
@@ -5257,6 +5286,7 @@ vectorcall{}* someSIMDfunc() -> u64*;
 
 <a id="stringification-with"></a>
 ## Stringification with `$`:
+The stringify operator `$` turns a name into a string literal holding that name's spelling. It is resolved at compile time, so `$Hello` costs the same as writing `"Hello"` by hand, and unlike the hand-written string it follows the name when you rename it.
 ```
 #import <standard.idk>;
 
@@ -5273,9 +5303,61 @@ def main() -> int
 Result:
 `Hello`
 
+### What can be stringified
+The operand must be a name the compiler knows. Naming something that does not exist is a compile error, which makes `$` safer than a typed string for diagnostics and logging.
+
+| Form | Result |
+| --- | --- |
+| `$x` | `x`, for a local or global variable (the value is not read) |
+| `$P` | `P`, for a struct, object, enum or union type name |
+| `$obj.member` | `obj.member`, a variable and a member joined with a dot |
+| `$Colors.Red` | `Colors.Red`, an enum and one of its members |
+| `$int`, `$float`, `$double`, `$bool`, `$byte`, `$uint`, `$long`, `$ulong` | the keyword's spelling: `int`, `float`, and so on |
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+struct P { int x; int y; };
+enum Colors { Red, Green };
+
+def main() -> int
+{
+    P pt;
+
+    println($pt);          // pt
+    println($pt.x);        // pt.x
+    println($P);           // P
+    println($Colors.Red);  // Colors.Red
+    println($int);         // int
+    return 0;
+};
+```
+Stringification does not apply to functions: `$add` for a function `add` is an error, because the operand has to be a variable, a type or an enum.
+
+A stringified name is an ordinary string literal, so it can be used anywhere one can, including inside an f-string:
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    int Hello = 5;
+
+    println(f"{$Hello} = {Hello}");
+    return 0;
+};
+```
+Result:
+`Hello = 5`
+
+Inside a [variadic operator](#variadic-operators) body `$##` stringifies the operator's own symbol.
+
 <a id="codification"></a>
 ## Codification:
-Codification is the inverse of stringification, using the codify operator `~$`
+Codification is the inverse of stringification, using the codify operator `~$`. Where `$` turns code into text, `~$` turns text back into code: the text is parsed and spliced into the program at the point where the `~$` appears, as if you had typed it there.
 ```
 #import <standard.idk>;
 
@@ -5293,6 +5375,118 @@ def main() -> int
 };
 ```
 Result: `5`
+
+Codification happens while the program is being parsed, before any code runs. Nothing is evaluated at run time, and no interpreter is involved: the spliced text compiles exactly like source you wrote yourself.
+
+### Where the text comes from
+`~$` accepts four sources:
+
+| Form | Text that is spliced |
+| --- | --- |
+| `~$"int x = 5;";` | the string literal itself |
+| `~$name;` | the string literal that `name` was declared with |
+| `~$f"int {name} = 7;";` | the f-string, with each `{name}` replaced by the string `name` was declared with |
+| `~$i"{} {} = 4;":{a; b;};` | the i-string, with each `{}` replaced in order by the strings the listed identifiers were declared with |
+
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    byte* ty = "int";
+    byte* nm = "k";
+
+    ~$f"{ty} {nm} = 12;";
+
+    println(k);
+    return 0;
+};
+```
+Result: `12`
+
+The text may hold more than one statement or declaration, so `~$"int a = 1; int b = 2;";` declares both. Whatever it declares is visible from that point on in the enclosing scope, and a `~$` at file scope can declare globals and functions.
+
+### Which variables can be codified
+A name used with `~$` has to be a `byte*` variable that is declared with a string literal initializer:
+```
+byte* name = "...";
+```
+This is what makes codification resolvable at parse time. The value the compiler uses is the literal in the declaration. Assigning to the variable later does not change what `~$` sees, and a variable initialized from another variable or from a function call has no known value. The variable is a normal run-time string as well, so it can still be printed or passed around. Both locals and globals work.
+
+Anything else is a compile error:
+```
+int q;
+~$q;
+```
+```
+~$: 'q' is not a compile-time-known byte* string literal. Only variables declared as 'byte* name = "...";' are supported.
+```
+A `{name}` inside an f-string or i-string given to a `~$` statement has to be an identifier of this kind. Putting an expression there is an error, and so is an unknown name.
+
+### Codify in other positions
+Besides statements, `~$` can supply a name or a type where one is expected. In these positions the resolved text is used in place of the identifier.
+
+A type, for example in a parameter list or a cast:
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+byte* ty = "int";
+
+def f(~$ty a) -> int { return a + 1; };
+
+def main() -> int
+{
+    println(f(4));
+    return 0;
+};
+```
+Result: `5`
+
+A function name, through an f-string name:
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+byte* nm = "hello";
+
+def f"{nm}"() -> int { return 3; };
+
+def main() -> int
+{
+    println(hello());
+    return 0;
+};
+```
+Result: `3`
+
+A statement that begins with `~$` is always read as a codify statement. To declare a variable whose type comes from a string, splice the whole declaration: `~$f"{ty} v = 9;";`.
+
+### Combining `$` and `~$`
+`$~$name` stringifies the result of a codification. It yields the text `name` resolves to, as a string literal:
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    byte* nm = "foo";
+
+    println($~$nm);
+    return 0;
+};
+```
+Result: `foo`
+
+### Notes
+- Codification and stringification are both compile-time. Neither can see values computed while the program runs.
+- Spliced text is parsed as source, so a syntax error in it is reported like any other syntax error.
+- For larger code generation, with loops and logic deciding what is emitted, use [`comptime`](#compile-time-execution-with-comptime) and `emitideka`.
 
 ---
 
@@ -5481,7 +5675,7 @@ comptime
 {
     byte*[NUM_OPS] op_names = ["add", "sub", "mul", "div"];
 
-    // Step 1: open the function and switch, then exit emitideka with }#;
+    // Step 1: open the function and switch, then exit emitideka with }#
     emitideka
     {
         def dispatch(int id, int a, int b) -> int
@@ -5837,7 +6031,7 @@ def main() -> int
     fill(@table[0], 512, 1024);       // disjoint ranges, no conflict
     i64 lo = sum_range(@table[0], 0, 512);     // waits for fill
     i64 hi = sum_range(@table[0], 512, 1024);
-    return (int)(lo + hi !== (i64)524800);      // joins at first use of lo and hi
+    return (int)(lo + hi != (i64)524800);      // joins at first use of lo and hi
 };
 ```
 
@@ -6804,17 +6998,17 @@ Result:
 | Operator | Name | Meaning |
 |---|---|---|
 | `==` | equal | true when both sides are equal |
-| `!===` | not equal | true when the sides differ |
+| `!==` | not equal | true when the sides differ |
 | `<` | less than | |
 | `<=` | less or equal | |
 | `>` | greater than | |
 | `>=` | greater or equal | |
 
-`!===` is the inequality comparison. `!==` is not a comparison, it is the not-assign operator (see [Assignment operators](#operators-assignment)).
+`!==` is the inequality comparison. `!=` is not a comparison, it is the not-assign operator (see [Assignment operators](#operators-assignment)).
 
 ```
 bool e  = a == b;   // false
-bool n  = a !=== b;  // true
+bool n  = a !== b;  // true
 bool l  = a < b;    // true
 bool le = a <= 3;   // true
 bool g  = a > b;    // false
@@ -6869,7 +7063,7 @@ int r3 = a `^| b;    // 6
 int r4 = `!a;        // -13
 int r5 = a `!& b;    // -9
 int r6 = a `!| b;    // -15
-int r7 = a `^|!| b;  // -7
+int r7 = a `^!| b;  // -7
 ```
 
 <a id="operators-shift"></a>
@@ -6892,8 +7086,8 @@ int s2 = a >> 1;   // 6
 | Operator | Name | Meaning |
 |---|---|---|
 | `=` | assign | store the right value in the left operand |
-| `!==` | not-assign | `x !== y` stores `!y` in `x` (logical not) |
-| `` `!== `` | bitwise not-assign | `` x `!== y `` stores `` `!y `` in `x` |
+| `!=` | not-assign | `x != y` stores `!y` in `x` (logical not) |
+| `` `!= `` | bitwise not-assign | `` x `!= y `` stores `` `!y `` in `x` |
 | `+=` `-=` `*=` `/=` `%=` `^=` | arithmetic compound | `x op= y` is `x = x op y` |
 | `&=` `\|=` `^\|=` | logical compound | `x op= y` is `x = x op y` for the logical operator |
 | `` `&= `` `` `\|= `` `` `^\|= `` | bitwise compound | `x op= y` is `x = x op y` for the bitwise operator |
@@ -6902,7 +7096,7 @@ int s2 = a >> 1;   // 6
 | `@=` | address-assign | rebinds a pointer, see [Pointer operators](#operators-pointer) |
 | `?=` | assign if null | stores the right value only when the left operand is null (zero) |
 
-`!==` is an assignment, not a comparison. `x = !y;` and `x !== y;` mean the same thing.
+`!=` is an assignment, not a comparison. `x = !y;` and `x != y;` mean the same thing.
 
 ```
 int a = 10;
@@ -6922,9 +7116,9 @@ k <<= 2;          // 12
 int l = 12;
 l >>= 2;          // 3
 int m = 7;
-m !== 3;           // 0
+m != 3;           // 0
 int n = 2;
-n `!== 0;          // -1
+n `!= 0;          // -1
 ```
 
 <a id="operators-pointer"></a>
@@ -7071,7 +7265,7 @@ GREATER_THAN = ">"
 GREATER_EQUAL = ">="
 # Assignment
 ASSIGN = "="
-NOT_ASSIGN = "!=="
+NOT_ASSIGN = "!="
 PLUS_ASSIGN = "+="
 MINUS_ASSIGN = "-="
 MULTIPLY_ASSIGN = "*="
@@ -7088,23 +7282,19 @@ BITNOR = "`!|"
 BITXOR = "`^|"
 BITXNOT = "`^|!"
 BITXNAND = "`^|!&"
-BITXNOR = "`^|!|"
+BITXNOR = "`^!|"
 # Assignment
 AND_ASSIGN = "&="
 OR_ASSIGN = "|="
-NOT_ASSIGN = "!="
-NAND_ASSIGN = "!&=""
-NOR_ASSIGN = "!|="
 XOR_ASSIGN = "^|="
 BITAND_ASSIGN = "`&="
 BITOR_ASSIGN = "`|="
-BITNOT_ASSIGN = "`!="
 BITNAND_ASSIGN = "`!&="
 BITNOR_ASSIGN = "`!|="
 BITXOR_ASSIGN = "`^|="
-BITXNOT_ASSIGN = "`^|!=="
+BITXNOT_ASSIGN = "`^|!="
 BITXNAND_ASSIGN = "`^|!&="
-BITXNOR_ASSIGN = "`^|!|="
+BITXNOR_ASSIGN = "`^!|="
 
 # Ternary operators / Null-oriented operators
 TERN_ASSIGN = "?="  // Assign if LHS is null
@@ -7156,7 +7346,7 @@ IDEKA's operators bind in the following order, from **loosest** (evaluated last)
 
 | Level | Operators | Associativity |
 |---|---|---|
-| 1 | `=` `+=` `-=` `*=` `/=` `%=` `^=` `&=` `\|=` `!==` `^\|=` `` `&= `` `` `\|= `` `` `!&= `` `` `!\|= `` `` `^\|!== `` `<<=` `>>=` `@=` `?=` | right |
+| 1 | `=` `+=` `-=` `*=` `/=` `%=` `^=` `&=` `\|=` `!=` `^\|=` `` `&= `` `` `\|= `` `` `!&= `` `` `!\|= `` `` `^\|!= `` `<<=` `>>=` `@=` `?=` | right |
 | 2 | `?:` (ternary) | right |
 | 3 | `??` (null-coalesce) | right |
 | 4 | `or` / `\|` | left |
@@ -7165,7 +7355,7 @@ IDEKA's operators bind in the following order, from **loosest** (evaluated last)
 | 7 | `` `\| `` `` `!\| `` (bitwise or / nor) | left |
 | 8 | `` `& `` `` `!& `` (bitwise and / nand) | left |
 | 9 | `` `^\| ``, `` `^\|! `` and `` `^\|!\| `` (bitwise xor / xnot / xnor) | left |
-| 10 | `==` `!===` `is` `in` | left |
+| 10 | `==` `!==` `is` `in` | left |
 | 11 | `<-` (chain arrow) | right |
 | 12 | `<` `<=` `>` `>=` | left |
 | 13 | `<<` `>>` (shift) | left |
@@ -7184,7 +7374,7 @@ otherwise resembles:
   evaluated left to right.** `2 * 3 ^ 2` is `(2 * 3) ^ 2`, not `2 * (3 ^ 2)`. If you want
   exponentiation to bind tighter than multiplication, parenthesize explicitly.
 - **Bitwise `` `& ``, `` `\| ``, and `` `^| `` bind tighter than the comparison operators**
-  (`==`, `!===`, `<`, `<=`, `>`, `>=`). `a == b `&` c` means `a == (b `&` c)`. This is the opposite
+  (`==`, `!==`, `<`, `<=`, `>`, `>=`). `a == b `&` c` means `a == (b `&` c)`. This is the opposite
   of C, where bitwise operators are notoriously looser than comparisons - in IDEKA you do not
   need extra parentheses to get the intuitive reading.
 - `xor`/`^|` is a **logical** connective, sitting with `and`/`or` above the bitwise tier. It is

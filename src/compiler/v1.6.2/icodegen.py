@@ -46,7 +46,7 @@ _BUILTIN_OP_SYMBOL_MANGLE: dict = {
 def _mangle_builtin_op(symbol: str) -> str:
     """Reproduce the parser's _mangle_op_symbol logic for built-in operator names."""
     multi = sorted(
-        ['^|!&', '^|!|', '^|!', '^|', '!&', '!|', '<=', '>=', '==', '!=',
+        ['^|!&', '^!|', '^|!', '^|', '!&', '!|', '<=', '>=', '==', '!=',
          '++', '--', '<<', '>>', '`!&', '`!|', '`^|'],
         key=len, reverse=True)
     parts = []

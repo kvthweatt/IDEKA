@@ -199,7 +199,7 @@ class TokenType(Enum):
     BITXOR_OP = auto()      # `^|
     BITXNOT = auto()        # `^|!
     BITXNAND = auto()       # `^|!&
-    BITXNOR = auto()        # `^|!|
+    BITXNOR = auto()        # `^!|
     # Assignment
     AND_ASSIGN = auto()      # &=
     OR_ASSIGN = auto()       # |=
@@ -211,7 +211,7 @@ class TokenType(Enum):
     BITXOR_ASSIGN = auto()   # `^|=
     BITXNOT_ASSIGN = auto()  # `^|!=
     BITXNAND_ASSIGN = auto() # `^|!&=
-    BITXNOR_ASSIGN = auto()  # `^|!|=
+    BITXNOR_ASSIGN = auto()  # `^!|=
 
     
     # Shift
@@ -270,12 +270,12 @@ class TokenType(Enum):
 
 sextuple_binary_tokens = {
     "`^|!&=": TokenType.BITXNAND_ASSIGN,
-    "`^|!|=": TokenType.BITXNOR_ASSIGN
+    "`^!|=": TokenType.BITXNOR_ASSIGN
 }
 
 quintuple_binary_tokens = {
     "`^|!&": TokenType.BITXNAND,
-    "`^|!|": TokenType.BITXNOR,
+    "`^!|": TokenType.BITXNOR,
     "`^|!=": TokenType.BITXNOT_ASSIGN
 }
 

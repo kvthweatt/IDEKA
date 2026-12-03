@@ -98,7 +98,7 @@ _TOKEN_SYMBOL_MAP = {
     TokenType.BITNAND_OP:         '`!&',
     TokenType.BITNOR_OP:          '`!|',
     TokenType.BITXNAND:           '`^|!&',
-    TokenType.BITXNOR:            '`^|!|',
+    TokenType.BITXNOR:            '`^!|',
     # Punctuation / delimiters
     TokenType.LEFT_PAREN:         '(',
     TokenType.RIGHT_PAREN:        ')',
@@ -1635,6 +1635,8 @@ class IDEKAParser:
             if self.peek() and self.peek().type == TokenType.MULTIPLY:
                 # object pointer variable declaration: object* or object*[]
                 return self.variable_declaration_statement()
+            elif self.peek() and self.peek().type == TokenType.TRAIT:
+                return self.trait_def()
             else:
                 return self.object_def()
         elif self.expect(TokenType.TRAIT):
@@ -4285,6 +4287,8 @@ class IDEKAParser:
                    | 'trait' IDENTIFIER '=' IDENTIFIER ('&' IDENTIFIER)* ';'
         """
         tok = self.current_token
+        if self.expect(TokenType.OBJECT):
+            self.consume(TokenType.OBJECT)
         self.consume(TokenType.TRAIT)
         name = self.consume(TokenType.IDENTIFIER).value
 
@@ -5479,6 +5483,8 @@ class IDEKAParser:
                     qualified_name = f"{current_namespace}__{struct_result.name}"
                     self.symbol_table.define(qualified_name, SymbolKind.TYPE)
                     self.symbol_table.define(struct_result.name, SymbolKind.TYPE)
+            elif self.expect(TokenType.OBJECT) and self.peek() and self.peek().type == TokenType.TRAIT:
+                objects.append(self.trait_def())
             elif self.expect(TokenType.OBJECT):
                 obj_result = self.object_def()
                 # object_def() returns None for template objects (deferred instantiation).
@@ -8521,7 +8527,7 @@ class IDEKAParser:
 
     def bitwise_xor_expression(self) -> Expression:
         """
-        bitwise_xor_expression -> bitwise_and_expression (('`^|' | '`^|!|') bitwise_and_expression)*
+        bitwise_xor_expression -> bitwise_and_expression (('`^|' | '`^!|') bitwise_and_expression)*
         """
         expr = self.bitwise_and_expression()
         
@@ -8742,7 +8748,7 @@ class IDEKAParser:
     
     def unary_expression(self) -> Expression:
         """
-        unary_expression -> ('is' 'not' | '-' | '+' | '*' | '@' | '++' | '--' | '`!' | '`^|!' | '`^|!&' | '`^|!|') unary_expression
+        unary_expression -> ('is' 'not' | '-' | '+' | '*' | '@' | '++' | '--' | '`!' | '`^|!' | '`^|!&' | '`^!|') unary_expression
                          | postfix_expression
         """
         if self.expect(TokenType.IS):

@@ -122,7 +122,7 @@ class Operator(Enum):
     BITXOR = "`^|" #
     BITXNOT = "`^|!" #
     BITXNAND = "`^|!&" #
-    BITXNOR = "`^|!|" #
+    BITXNOR = "`^!|" #
     # Assignment
     AND_ASSIGN = "&=" #
     OR_ASSIGN = "|=" #
@@ -134,7 +134,7 @@ class Operator(Enum):
     BITXOR_ASSIGN = "`^|=" #
     BITXNOT_ASSIGN = "`^|!=" #
     BITXNAND_ASSIGN = "`^|!&=" #
-    BITXNOR_ASSIGN = "`^|!|=" #
+    BITXNOR_ASSIGN = "`^!|=" #
 
     # Shift
     BITSHIFT_LEFT = "<<"
