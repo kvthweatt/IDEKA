@@ -4,7 +4,7 @@
 import os
 import sys
 
-OLD = "^!|"
+OLD = "^|!|"
 NEW = "^!|"
 SKIP_DIRS = {".git", ".svn", ".hg", "node_modules", "__pycache__", "build", "dist"}
 SKIP_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".pdf",
