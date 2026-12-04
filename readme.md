@@ -1,4 +1,4 @@
-<h1 align="center">IDEKA v2 "Dangling Ditto"</h1>
+<h1 align="center">IDEKA v2.4.2 "Adamantine Acrobat"</h1>
 
 <p align="center">
     <img width="512" height="512" alt="IDEKA Logo" src="https://github.com/user-attachments/assets/58da57a7-1924-48a2-ba29-c2040d9343eb" />
@@ -8,7 +8,8 @@
   <a href="https://discord.gg/Y9RhdWThmB">Discord</a> ·
   <a href="https://IDEKAspl.org/ide">Online Compiler</a> ·
   <a href="docs/Specs/language_specification.md">Language Specification</a> ·
-  <a href="docs/learn_IDEKA_intro.md">Getting Started</a>
+  <a href="docs/learn_IDEKA_intro.md">Getting Started</a> ·
+  <a href="about.md">About</a>
 </p>
 
 ---
