@@ -40,7 +40,7 @@ struct NetworkPacket {
 NetworkPacket pkt = (NetworkPacket)fileData[0:14];  // Instant, no copying
 ```
 
-The cast doesn't parse or validate—it's a compile-time assertion that "these bits match this layout." Runtime undefined behavior if they don't.
+The cast doesn't parse or validate-it's a compile-time assertion that "these bits match this layout." Runtime undefined behavior if they don't.
 
 ---
 

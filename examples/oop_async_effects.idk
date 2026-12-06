@@ -1,0 +1,255 @@
+// oop_async_effects.idk
+//
+// Every async interaction of the specification against the effect system, with the async
+// functions written as object methods.
+//
+//   launch positions     statement, initializer, assignment launch; argument, operand and
+//                        condition are synchronous calls
+//   joins                first use of the result, end of the block (through defer)
+//   relations            # disjoint, ~ commute, ! exclusive, > after
+//   tag forms            this, a named target, several clauses, a tag with two parameters
+//   effects              declared on a task, attenuated by a task, user effects with
+//                        constraints, Pure
+//
+//   SHOULD PASS        no effect violation expected
+//   SHOULD FAIL (N)    N violations expected
+
+#import <standard.idk>, <atomics.idk>, <threading.idk>;
+
+using standard::io::console;
+
+effect ExclusiveIO { IO.Console ^| IO.File };
+effect Quiet       { !IO & !Alloc & !Sync & !Process & !Deferral };
+
+async Disjoint(a) { a # a; };
+async Commute(a)  { a ~ a; };
+async Exclusive(a) { a ! a; };
+async After(a, b) { b > a; };
+async Apart(a, b) { a # b; };
+async Fenced(a, b) { a ! b; };
+
+leaf_io() -> void { ->; } # effect {*IO.Console};
+leaf_file() -> void { ->; } # effect {*IO.File};
+leaf_heap() -> void* { -> (void*)0; } # effect {*Alloc.Heap};
+leaf_lock() -> void { ->; } # effect {*Sync.Lock};
+
+// ---------------------------------------------------------------------------
+// The object under test
+// ---------------------------------------------------------------------------
+
+object Pool
+{
+    i32 base;
+
+    def __init(i32 b) -> this { this.base = b; return this; };
+    def __exit() -> void { return; };
+    def __expr() -> i32 { return this.base; };
+
+    // no effects of its own, one tag per relation
+    async fill_d(i32* t, i32 lo, i32 hi) -> void
+    {
+        i32 i = lo;
+        while (i < hi) { t[i] = i + 1; i++; };
+    } #<Disjoint>(this);
+
+    async fill_c(i32* t, i32 lo, i32 hi) -> void
+    {
+        i32 i = lo;
+        while (i < hi) { atomic_add(@t[i], 1); i++; };
+    } #<Commute>(this);
+
+    async fill_x(i32* t, i32 lo, i32 hi) -> void
+    {
+        i32 i = lo;
+        while (i < hi) { t[i] = i + 1; i++; };
+    } #<Exclusive>(this);
+
+    // a task with a result
+    async total(i32* t, i32 lo, i32 hi) -> i64
+    {
+        i64 s;
+        i32 i = lo;
+        while (i < hi) { s = s + (i64)t[i]; i++; };
+        return s;
+    } #<After>(this, fill_d);
+
+    // two tasks that hold one mutex
+    async fenced_a(i32* t) -> void { t[0] = 1; } #<Fenced>(this, fenced_b);
+    async fenced_b(i32* t) -> void { t[1] = 2; } #<Fenced>(this, fenced_a);
+
+    // two tasks stated disjoint from each other
+    async apart_a(i32* t) -> void { t[0] = 1; } #<Apart>(this, apart_b);
+    async apart_b(i32* t) -> void { t[1] = 2; } #<Apart>(this, apart_a);
+
+    // several clauses on one task
+    async multi(i32* t, i32 lo, i32 hi) -> void
+    {
+        i32 i = lo;
+        while (i < hi) { t[i] = i + 1; i++; };
+    } #<Disjoint>(this) #<After>(this, fill_d);
+
+    // tasks with effects of their own
+    async io_task(i32* t) -> void { leaf_io(); t[0] = 1; } # effect {*IO.Console} #<Disjoint>(this);
+    async file_task(i32* t) -> void { leaf_file(); t[1] = 1; } # effect {*IO.File} #<Disjoint>(this);
+    async heap_task(i32* t) -> void { leaf_heap(); t[2] = 1; } # effect {*Alloc.Heap} #<Disjoint>(this);
+    async lock_task(i32* t) -> void { leaf_lock(); t[3] = 1; } # effect {*Sync.Lock} #<Disjoint>(this);
+
+    // a task that attenuates what it does
+    async hushed_task(i32* t) -> void { leaf_io(); t[0] = 1; } # attenuate {IO} #<Disjoint>(this);
+
+    // a Pure task
+    async pure_task(i32* t, i32 lo, i32 hi) -> i64
+    {
+        i64 s;
+        i32 i = lo;
+        while (i < hi) { s = s + (i64)t[i]; i++; };
+        return s;
+    } # effect {Pure} #<Disjoint>(this);
+
+    // a plain method that launches
+    def kick(i32* t) -> void { this.fill_d(t, 0, 4); };
+
+    // a plain method that calls a task in a position that does not launch
+    def sync_inside(i32* t) -> i64 { return this.total(t, 0, 4) + (i64)1; };
+};
+
+// ---------------------------------------------------------------------------
+// Launch positions
+// ---------------------------------------------------------------------------
+
+// SHOULD FAIL (1): a statement expression launches.
+p_stmt() -> void { Pool p(1); i32[8] t; p.fill_d(@t[0], 0, 4); } # effect {!Sync};
+
+// SHOULD FAIL (1): a variable initializer launches.
+p_init() -> void { Pool p(1); i32[8] t; i64 s = p.total(@t[0], 0, 4); (void)s; } # effect {!Process.Spawn};
+
+// SHOULD FAIL (1): the right-hand side of an assignment launches.
+p_assign() -> void { Pool p(1); i32[8] t; i64 s; s = p.total(@t[0], 0, 4); (void)s; } # effect {!Alloc.Heap};
+
+// SHOULD PASS: a call used as an argument is synchronous.
+p_arg() -> void { Pool p(1); i32[8] t; i64 s = (i64)0; print(p.total(@t[0], 0, 4)); (void)s; } # effect {!Sync & !Process & !Deferral};
+
+// SHOULD PASS: a call used as an operand is synchronous.
+p_operand() -> i64 { Pool p(1); i32[8] t; return p.total(@t[0], 0, 4) + (i64)1; } # effect {!Sync & !Process & !Deferral};
+
+// SHOULD PASS: a call used as a condition is synchronous.
+p_cond() -> void { Pool p(1); i32[8] t; if (p.total(@t[0], 0, 4) > (i64)0) { return; }; } # effect {!Sync & !Process & !Deferral};
+
+// SHOULD PASS: a plain method that calls a task as an operand does not launch.
+p_via_sync() -> void { Pool p(1); i32[8] t; i64 s = p.sync_inside(@t[0]); (void)s; } # effect {!Sync & !Process & !Deferral};
+
+// SHOULD FAIL (1): a plain method that launches.
+p_via_kick() -> void { Pool p(1); i32[8] t; p.kick(@t[0]); } # effect {!Deferral};
+
+// ---------------------------------------------------------------------------
+// Joins
+// ---------------------------------------------------------------------------
+
+// SHOULD FAIL (1): joined at the first use of the result, which waits.
+p_join_use() -> void { Pool p(1); i32[8] t; i64 s = p.total(@t[0], 0, 4); print(s); } # effect {!Sync.Wait};
+
+// SHOULD FAIL (1): void task joined at the end of the block through defer.
+p_join_end() -> void { Pool p(1); i32[8] t; { p.fill_d(@t[0], 0, 4); }; } # effect {!Deferral};
+
+// ---------------------------------------------------------------------------
+// One task per relation, each caller excludes Sync
+// ---------------------------------------------------------------------------
+
+// SHOULD FAIL (1): # disjoint.
+r_disjoint() -> void { Pool p(1); i32[8] t; p.fill_d(@t[0], 0, 4); } # effect {!Sync};
+
+// SHOULD FAIL (1): ~ commute.
+r_commute() -> void { Pool p(1); i32[8] t; p.fill_c(@t[0], 0, 4); } # effect {!Sync};
+
+// SHOULD FAIL (2): ! exclusive, one for the launch (Sync.Wait) and one for the mutex the task holds (Sync.Lock).
+r_exclusive() -> void { Pool p(1); i32[8] t; p.fill_x(@t[0], 0, 4); } # effect {!Sync};
+
+// SHOULD FAIL (1): > after, a join is inserted before the call.
+r_after() -> void { Pool p(1); i32[8] t; p.fill_d(@t[0], 0, 4); i64 s = p.total(@t[0], 0, 4); (void)s; } # effect {!Sync.Wait};
+
+// SHOULD FAIL (1): ! creates a global Mutex that the task holds, which introduces Sync.Lock.
+r_exclusive_lock() -> void { Pool p(1); i32[8] t; p.fill_x(@t[0], 0, 4); } # effect {!Sync.Lock};
+
+// SHOULD FAIL (1): both tasks of the group hold the mutex, reported once per excluded effect.
+r_fenced_lock() -> void { Pool p(1); i32[8] t; p.fenced_a(@t[0]); p.fenced_b(@t[0]); } # effect {!Sync.Lock};
+
+// SHOULD FAIL (1): a relation between two methods, still a launch.
+r_apart() -> void { Pool p(1); i32[8] t; p.apart_a(@t[0]); p.apart_b(@t[0]); } # effect {!Process.Spawn};
+
+// SHOULD FAIL (1): a task with several clauses.
+r_multi() -> void { Pool p(1); i32[8] t; p.multi(@t[0], 0, 4); } # effect {!Deferral};
+
+// SHOULD PASS: a sibling exclusion does not match any of the launch effects.
+r_sibling() -> void { Pool p(1); i32[8] t; p.fill_d(@t[0], 0, 4); } # effect {!Alloc.Pool & !Process.Kill & !Sync.Lock & !Sync.Atomic};
+
+// ---------------------------------------------------------------------------
+// Effects of the task itself
+// ---------------------------------------------------------------------------
+
+// SHOULD FAIL (1): the task does console IO.
+e_io() -> void { Pool p(1); i32[8] t; p.io_task(@t[0]); } # effect {!IO};
+
+// SHOULD FAIL (1): the task allocates; the launch allocates too, one violation per excluded effect.
+e_heap() -> void { Pool p(1); i32[8] t; p.heap_task(@t[0]); } # effect {!Alloc};
+
+// SHOULD FAIL (1): the task takes a lock.
+e_lock() -> void { Pool p(1); i32[8] t; p.lock_task(@t[0]); } # effect {!Sync.Lock};
+
+// SHOULD PASS: the task attenuates IO, so its caller sees no IO.
+e_atten() -> void { Pool p(1); i32[8] t; p.hushed_task(@t[0]); } # effect {!IO};
+
+// SHOULD FAIL (1): attenuating IO does not hide the launch.
+e_atten_launch() -> void { Pool p(1); i32[8] t; p.hushed_task(@t[0]); } # effect {!Alloc.Heap};
+
+// SHOULD FAIL (1): two tasks, one console and one file, under an exclusive-or effect.
+e_xor() -> void { Pool p(1); i32[8] t; p.io_task(@t[0]); p.file_task(@t[0]); } # effect {ExclusiveIO};
+
+// SHOULD PASS: one side of the exclusive-or effect only.
+e_xor_one() -> void { Pool p(1); i32[8] t; p.io_task(@t[0]); } # effect {ExclusiveIO};
+
+// SHOULD FAIL (1): a Pure caller launches.
+e_pure_caller() -> void { Pool p(1); i32[8] t; p.fill_d(@t[0], 0, 4); } # effect {Pure};
+
+// SHOULD PASS: a Pure task called as an operand, no launch, no effect.
+e_pure_task_sync() -> i64 { Pool p(1); i32[8] t; return p.pure_task(@t[0], 0, 4) + (i64)1; } # effect {Pure};
+
+// SHOULD FAIL (1): a Pure task launched from a Pure caller.
+e_pure_task_launch() -> void { Pool p(1); i32[8] t; i64 s = p.pure_task(@t[0], 0, 4); (void)s; } # effect {Pure};
+
+// SHOULD FAIL (1): the Quiet effect excludes everything a launch introduces; one per excluded effect.
+e_quiet() -> void { Pool p(1); i32[8] t; p.fill_d(@t[0], 0, 4); } # effect {Quiet};
+
+main() -> int
+{
+    p_stmt();
+    p_init();
+    p_assign();
+    p_arg();
+    p_cond();
+    p_via_sync();
+    p_via_kick();
+    p_join_use();
+    p_join_end();
+    r_disjoint();
+    r_commute();
+    r_exclusive();
+    r_after();
+    r_exclusive_lock();
+    r_fenced_lock();
+    r_apart();
+    r_multi();
+    r_sibling();
+    e_io();
+    e_heap();
+    e_lock();
+    e_atten();
+    e_atten_launch();
+    e_xor();
+    e_xor_one();
+    e_pure_caller();
+    e_pure_task_launch();
+    e_quiet();
+    i32 q = (i32)p_operand();
+    i32 q2 = (i32)e_pure_task_sync();
+    return q + q2;
+};

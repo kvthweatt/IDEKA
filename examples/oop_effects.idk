@@ -1,0 +1,275 @@
+// oop_effects.idk
+//
+// Stress test for effects and async on objects. Mirrors async_effects.idk, but every
+// interaction goes through an object method: declared effects on methods, transitive
+// effects through method chains, a task launch by calling an async method, resolution by
+// receiver type, inheritance, attenuation and Pure.
+//
+//   SHOULD PASS        no effect violation expected
+//   SHOULD FAIL (N)    N violations expected
+
+#import <standard.idk>, <atomics.idk>, <threading.idk>;
+
+using standard::io::console;
+
+async Disjoint(a)
+{
+    a # a;
+};
+
+// ---------------------------------------------------------------------------
+// Leaves
+// ---------------------------------------------------------------------------
+
+leaf_io() -> void { ->; } # effect {*IO.Console};
+leaf_heap() -> void* { -> (void*)0; } # effect {*Alloc.Heap};
+leaf_ptr(void* p) -> byte { -> 0; } # effect {*Unsafe.Ptr};
+leaf_lock() -> void { ->; } # effect {*Sync.Lock};
+
+async fa(i32* t) -> void
+{
+    t[0] = 9;
+} #<Disjoint>(this);
+
+// ---------------------------------------------------------------------------
+// Objects
+// ---------------------------------------------------------------------------
+
+// Declared effects on methods, methods that call methods, and a plain method.
+object A
+{
+    i32 v;
+
+    def __init(i32 b) -> this { this.v = b; return this; };
+    def __exit() -> void { return; };
+    def __expr() -> i32 { return this.v; };
+
+    def quiet() -> void { this.v = this.v + 1; };
+
+    def go() -> void { leaf_io(); } # effect {*IO.Console};
+
+    def inner() -> void { leaf_heap(); } # effect {*Alloc.Heap};
+    def mid() -> void { this.inner(); };
+    def outer() -> void { this.mid(); };
+
+    def pure_ok() -> i32 { return this.v; } # effect {Pure};
+    // SHOULD FAIL (1): a Pure method that allocates, reported at the method.
+    def pure_bad() -> void { leaf_heap(); } # effect {Pure};
+
+    def hushed() -> void { leaf_io(); } # attenuate {IO};
+};
+
+// The same method name as A.go with no effect: resolution must follow the receiver type.
+object B
+{
+    i32 v;
+
+    def __init(i32 b) -> this { this.v = b; return this; };
+    def __exit() -> void { return; };
+    def __expr() -> i32 { return this.v; };
+
+    def go() -> void { this.v = 0; };
+    def calls_a(A* a) -> void { a.go(); };
+};
+
+// Async methods.
+object W
+{
+    i32 base;
+
+    def __init(i32 b) -> this { this.base = b; return this; };
+    def __exit() -> void { return; };
+    def __expr() -> i32 { return this.base; };
+
+    async run(i32* t) -> void
+    {
+        t[0] = this.base + 1;
+    } #<Disjoint>(this);
+
+    // a plain method that launches
+    def kick(i32* t) -> void { this.run(t); };
+
+    // an async method that launches a free async function
+    async run_free(i32* t) -> void
+    {
+        fa(t);
+    } #<Disjoint>(this);
+
+    // an async method that launches another async method
+    async run_method(i32* t) -> void
+    {
+        this.run(t);
+    } #<Disjoint>(this);
+
+    // an async method with an effect of its own
+    async run_io(i32* t) -> void
+    {
+        leaf_io();
+    } # effect {*IO.Console} #<Disjoint>(this);
+};
+
+// Inheritance.
+object Base
+{
+    i32 v;
+
+    def __init() -> this { return this; };
+    def __exit() -> void { return; };
+    def __expr() -> i32 { return this.v; };
+
+    def act() -> void { this.v = 1; };
+    def hurt() -> void { leaf_io(); } # effect {*IO.Console};
+};
+
+object Derived : Base
+{
+    def __init() -> this { return this; };
+    def __exit() -> void { return; };
+    def __expr() -> i32 { return this.v; };
+
+    def act() -> void { leaf_io(); } # effect {*IO.Console};
+};
+
+// An object that holds another object.
+object Holder
+{
+    A inner;
+
+    def __init() -> this { return this; };
+    def __exit() -> void { return; };
+    def __expr() -> i32 { return 0; };
+
+    def poke() -> void { this.inner.go(); };
+};
+
+// Constructor and destructor effects.
+object Ctor
+{
+    i32 v;
+
+    def __init(i32 b) -> this { leaf_heap(); this.v = b; return this; } # effect {*Alloc.Heap};
+    def __exit() -> void { leaf_io(); } # effect {*IO.Console};
+    def __expr() -> i32 { return this.v; };
+};
+
+// ---------------------------------------------------------------------------
+// Declared effects on methods
+// ---------------------------------------------------------------------------
+
+// SHOULD FAIL (1): A.go introduces IO.Console.
+c_direct_fail() -> void { A a(1); a.go(); } # effect {!IO};
+
+// SHOULD PASS: A.quiet has no effects.
+c_direct_pass() -> void { A a(1); a.quiet(); } # effect {!IO & !Alloc & !Sync & !Process & !Deferral};
+
+// SHOULD FAIL (1): three methods deep, the effect comes from the innermost.
+c_chain_fail() -> void { A a(1); a.outer(); } # effect {!Alloc.Heap};
+
+// SHOULD PASS: sibling exclusions do not match Alloc.Heap.
+c_chain_sibling() -> void { A a(1); a.outer(); } # effect {!Alloc.Pool & !IO};
+
+// SHOULD FAIL (1): a free function wraps the method call.
+wrap_go(A* a) -> void { a.go(); };
+c_wrap_fail() -> void { A a(1); wrap_go(@a); } # effect {!IO.Console};
+
+// SHOULD FAIL (1): a method of another object calls A.go through a pointer.
+c_cross_fail() -> void { A a(1); B b(2); b.calls_a(@a); } # effect {!IO};
+
+// SHOULD PASS: attenuated inside the method.
+c_atten_pass() -> void { A a(1); a.hushed(); } # effect {!IO};
+
+// ---------------------------------------------------------------------------
+// Resolution by receiver type
+// ---------------------------------------------------------------------------
+
+// SHOULD PASS: B.go has no effects although A.go does.
+c_same_name_pass() -> void { B b(1); b.go(); } # effect {!IO};
+
+// SHOULD FAIL (1): A.go has IO.
+c_same_name_fail() -> void { A a(1); a.go(); } # effect {!IO};
+
+// SHOULD FAIL (1): the receiver is a member object.
+c_member_fail() -> void { Holder h(); h.poke(); } # effect {!IO};
+
+// ---------------------------------------------------------------------------
+// Task launch by calling an async method
+// ---------------------------------------------------------------------------
+
+// SHOULD FAIL (1): calling an async method is a launch.
+c_launch_sync() -> void { W w(1); i32[4] t; w.run(@t[0]); } # effect {!Sync};
+
+// SHOULD FAIL (1): the launch allocates the frame.
+c_launch_alloc() -> void { W w(1); i32[4] t; w.run(@t[0]); } # effect {!Alloc.Heap};
+
+// SHOULD FAIL (1): a plain method that launches introduces the launch to its callers.
+c_kick_fail() -> void { W w(1); i32[4] t; w.kick(@t[0]); } # effect {!Process.Spawn};
+
+// SHOULD FAIL (1): a task that launches a free async function.
+c_run_free_fail() -> void { W w(1); i32[4] t; w.run_free(@t[0]); } # effect {!Process};
+
+// SHOULD FAIL (1): a task that launches an async method.
+c_run_method_fail() -> void { W w(1); i32[4] t; w.run_method(@t[0]); } # effect {!Deferral};
+
+// SHOULD FAIL (1): an async method with an effect of its own.
+c_run_io_fail() -> void { W w(1); i32[4] t; w.run_io(@t[0]); } # effect {!IO};
+
+// SHOULD PASS: a sibling effect does not match the launch.
+c_launch_sibling() -> void { W w(1); i32[4] t; w.run(@t[0]); } # effect {!Alloc.Pool & !Process.Kill & !Sync.Lock};
+
+// ---------------------------------------------------------------------------
+// Inheritance
+// ---------------------------------------------------------------------------
+
+// SHOULD PASS: Base.act has no effects.
+c_base_pass() -> void { Base b(); b.act(); } # effect {!IO};
+
+// SHOULD FAIL (1): Derived.act overrides it with IO.Console.
+c_override_fail() -> void { Derived d(); d.act(); } # effect {!IO};
+
+// SHOULD FAIL (1): hurt is inherited from Base and has IO.Console.
+c_inherited_fail() -> void { Derived d(); d.hurt(); } # effect {!IO};
+
+// ---------------------------------------------------------------------------
+// Pure
+// ---------------------------------------------------------------------------
+
+// SHOULD PASS: A.pure_ok is Pure and only reads.
+c_pure_ok() -> i32 { A a(1); return a.pure_ok(); } # effect {Pure};
+
+// ---------------------------------------------------------------------------
+// Constructor and destructor
+// ---------------------------------------------------------------------------
+
+// SHOULD FAIL (1): the declaration calls Ctor.__init, which allocates.
+c_ctor_fail() -> void { Ctor c(1); } # effect {!Alloc.Heap};
+
+// SHOULD FAIL (1): the end of the scope calls Ctor.__exit, which does IO. No call is written.
+c_dtor_fail() -> void { Ctor c(1); } # effect {!IO};
+
+main() -> int
+{
+    c_direct_fail();
+    c_direct_pass();
+    c_chain_fail();
+    c_chain_sibling();
+    c_wrap_fail();
+    c_cross_fail();
+    c_atten_pass();
+    c_same_name_pass();
+    c_same_name_fail();
+    c_member_fail();
+    c_launch_sync();
+    c_launch_alloc();
+    c_kick_fail();
+    c_run_free_fail();
+    c_run_method_fail();
+    c_run_io_fail();
+    c_launch_sibling();
+    c_base_pass();
+    c_override_fail();
+    c_inherited_fail();
+    c_pure_ok();
+    c_ctor_fail();
+    c_dtor_fail();
+    return 0;
+};

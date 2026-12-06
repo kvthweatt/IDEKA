@@ -280,7 +280,7 @@ def advect_band(int row_start, int row_end,
 ```
 
 Why This Matters for Performance
-Stack allocation is cheap — but not free.
+Stack allocation is cheap - but not free.
 
 Every declaration:
 - adjusts RSP,
@@ -426,7 +426,7 @@ u16 flags = raw `& 0x00FF;                          // bitwise
 
 ### XOR
 
-Use `^|` for bitwise XOR of values. Never use `^` for XOR — `^` is
+Use `^|` for bitwise XOR of values. Never use `^` for XOR - `^` is
 exponentiation in IDEKA:
 
 ```
@@ -522,7 +522,7 @@ or `malloc` / `free` from the C runtime when interfacing with Win32 APIs that
 expect C-heap pointers. Do not mix the two for the same allocation.
 
 Byte counts passed to `fmalloc` are computed explicitly. Remember that
-`sizeof` returns bits — divide by 8 to get bytes, or by `sizeof(byte)` for guarnteed accuracy.
+`sizeof` returns bits - divide by 8 to get bytes, or by `sizeof(byte)` for guarnteed accuracy.
 
 ```
 field_bytes = (size_t)(SIM_W * SIM_H * 8);     // 8 bytes per double

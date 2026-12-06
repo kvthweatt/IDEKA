@@ -1,5 +1,10 @@
 // Author: Karac V. Thweatt
 //
+// Contributors:
+//
+//     Dave Glogowski
+//     
+//
 // idkc.idk - IDEKA compiler entrypoint (bootstrap stage 1: lexer only)
 //
 // Usage:
@@ -9,11 +14,12 @@
 //     idkc file.idk --lex -v -c    both
 //
 
-module IDEKA_Virtual_Machine_Entrypoint from "ivm_main.idk";
+module IDEKA_VM_EP from "idkvm_main.idk";
 
-module IDEKA_Compiler_Entrypoint
+module IDEKA_MEP
 {
     #import <standard.idk>;
+    #import <filesystem.idk>;
     #import <runtime/ffifio.idk>;
     #import "src/compiler/ilexer.idk";
     #import "src/compiler/ipreprocess.idk";
@@ -26,7 +32,9 @@ module IDEKA_Compiler_Entrypoint
     #import "src/compiler/i_llvmir.idk";
     #import "src/compiler/icodegen.idk";
     #import "src/compiler/idce.idk";
+    #import "src/compiler/itypetrait.idk";
     #import "src/compiler/iunused.idk";
+    #import "src/compiler/ipedantic.idk";
     #import "src/compiler/iborrow.idk";
     #import "src/compiler/iasync.idk";
     #import "src/compiler/ieffects.idk";
@@ -36,6 +44,8 @@ module IDEKA_Compiler_Entrypoint
     #import "src/compiler/iasm_a64.idk";
     #import "src/compiler/ilink_elf.idk";
     #import "src/compiler/ilink_pe.idk";
+    #import "src/compiler/ilink_macho.idk";
+    #import "src/compiler/iasm_macho.idk";
 
     using standard::io::console;
     using standard::io::file;
@@ -84,10 +94,10 @@ module IDEKA_Compiler_Entrypoint
         println("  --abi <name>      x64 backend calling convention and object format: sysv (ELF) or win64 (COFF), default is the host\0");
         print();
         println("Additional:\0");
-        println("  --effects           Check the program's effects");
-        println("  --effects-warn      Emit errors as warnings, permits compilation\0");
         println("  --borrowcheck       Borrow check the program\0");
         println("  --borrowcheck-warn  Emit errors as warnings, permits compilation\0");
+        println("  --pedantic-rwx [N|-N]  --pedantic, then offers to rewrite what it can (originals kept as *.idk.bak) and recompile; N shows the first N messages, -N the last N\0");
+        println("  --pedantic          Every warning is an error, the borrow checker is on, plus style checks: !(a | b) should be a !| b, !(a & b) should be a !& b\0");
         ->;
     };
 
@@ -235,17 +245,18 @@ module IDEKA_Compiler_Entrypoint
     // [TAG] [component] sym msg, component may be null, sym is 0 or a print_sym symbol
     log_line(byte* color, byte* tag, byte* comp, int sym, byte* msg) -> void
     {
+        IDEKA::errors::diag_flush();
         if (!LOG_ON) { ->; };
         log_begin(color);
         print(tag);
         print(" \0");
-        if (comp != (byte*)0)
+        if (comp!?)
         {
             print("[\0");
             print(comp);
             print("] \0");
         };
-        if (sym != 0) { print_sym(sym); };
+        if (sym!?) { print_sym(sym); };
         print(msg);
         log_end();
         ->;
@@ -337,14 +348,14 @@ module IDEKA_Compiler_Entrypoint
     // Frees a heap string; a null pointer is allowed
     release(byte* p) -> void
     {
-        if (p != (byte*)0) { ffree(p); };
+        if (p!?) { ffree(p); };
         ->;
     };
 
     // Frees a copy of the program made for analysis; the program itself is left alone
     free_clone(Node* copy, Node* orig) -> void
     {
-        if (copy != orig) { node_free(copy); };
+        if (copy !== orig) { node_free(copy); };
         ->;
     };
 
@@ -381,7 +392,7 @@ module IDEKA_Compiler_Entrypoint
         bool r;
         lo.__init();
         defer lo.__exit();
-        while (v[i] != 0)
+        while (v[i]!?)
         {
             c = (int)v[i];
             if (c >= 'A' & c <= 'Z') { c = c + 32; };
@@ -399,12 +410,11 @@ module IDEKA_Compiler_Entrypoint
     put_hex4(Buf* b, int v) -> void
     {
         int d = 28;
-        int started = 0;
-        int n;
+        int started, n;
         while (d >= 0)
         {
-            n = (v >> d) & 15;
-            if (n > 0 | started != 0 | d <= 12)
+            n = (v >> d) `& 15;
+            if (n > 0 | started!? | d <= 12)
             {
                 started = 1;
                 if (n < 10) { b.put(48 + n); } else { b.put(55 + n); };
@@ -420,9 +430,9 @@ module IDEKA_Compiler_Entrypoint
     {
         bool tty;
         #ifdef __WINDOWS__
-        tty = _isatty(2) != 0;
+        tty = _isatty(2)!?;
         #else
-        tty = isatty(2) != 0;
+        tty = isatty(2) !== 0;
         #endif;
         -> diag_color_enabled(tty, getenv(g"NO_COLOR\0"), getenv(g"FORCE_COLOR\0"));
     };
@@ -431,14 +441,14 @@ module IDEKA_Compiler_Entrypoint
     // stdout is a terminal or FORCE_COLOR is 1
     log_color_enabled() -> bool
     {
-        byte* nc = getenv(g"IDEKA_LOG_NO_COLOR\0");
-        byte* fc = getenv(g"FORCE_COLOR\0");
-        if (nc != (byte*)0) { if (env_is_on(nc)) { -> false; }; };
-        if (fc != (byte*)0) { if (fc[0] == '1' & fc[1] == 0) { -> true; }; };
+        byte* nc = getenv(g"IDEKA_LOG_NO_COLOR\0"),
+              fc = getenv(g"FORCE_COLOR\0");
+        if (nc!?) { if (env_is_on(nc)) { -> false; }; };
+        if (fc!?) { if (fc[0] == '1' & fc[1] == 0) { -> true; }; };
         #ifdef __WINDOWS__
-        -> _isatty(1) != 0;
+        -> _isatty(1)!?;
         #else
-        -> isatty(1) != 0;
+        -> isatty(1) !== 0;
         #endif;
     };
 
@@ -458,42 +468,39 @@ module IDEKA_Compiler_Entrypoint
         pth.__init();
         defer pth.__exit();
         srcdir = getenv(g"IDEKA_SRCDIR\0");
-        if (srcdir != (byte*)0)
+        if (srcdir!?)
         {
             pth.put_str(srcdir);
             pth.put_str("/\0");
         };
         pth.put_str("config/IDEKA_config.cfg\0");
         CFG_TEXT = read_source(pth.mem, @len);
-        if (CFG_TEXT != (byte*)0) { len = normalize_newlines(CFG_TEXT, len); };
+        if (CFG_TEXT!?) { len = normalize_newlines(CFG_TEXT, len); };
         ->;
     };
 
     // Returns a heap copy of the value for key, or null when the key is not set
     cfg_get(byte* key) -> byte*
     {
-        int p = 0;
-        int ls, eq, ke, vs, ve;
-        int kn = 0;
-        int i;
+        int p, ls, eq, ke, vs, ve, kn, i;
         bool same;
         byte* r;
         cfg_load();
         if (CFG_TEXT == (byte*)0) { -> (byte*)0; };
-        while (key[kn] != 0) { kn++; };
-        while (CFG_TEXT[p] != 0)
+        while (key[kn]!?) { kn++; };
+        while (CFG_TEXT[p]!?)
         {
             ls = p;
-            while (CFG_TEXT[p] != 0 & CFG_TEXT[p] != 10) { p++; };
+            while (CFG_TEXT[p]!? & CFG_TEXT[p] !== 10) { p++; };
             // [ls, p) is one line
             i = ls;
             while (i < p & (CFG_TEXT[i] == ' ' | CFG_TEXT[i] == 9)) { i++; };
             if (i < p)
             {
-                if (CFG_TEXT[i] != ';')
+                if (CFG_TEXT[i] !== ';')
                 {
                     eq = i;
-                    while (eq < p & CFG_TEXT[eq] != '=') { eq++; };
+                    while (eq < p & CFG_TEXT[eq] !== '=') { eq++; };
                     if (eq < p)
                     {
                         ke = eq;
@@ -504,7 +511,7 @@ module IDEKA_Compiler_Entrypoint
                         {
                             vs = eq + 1;
                             ve = vs;
-                            while (ve < p & CFG_TEXT[ve] != ';') { ve++; };
+                            while (ve < p & CFG_TEXT[ve] !== ';') { ve++; };
                             while (vs < ve & (CFG_TEXT[vs] == ' ' | CFG_TEXT[vs] == 9)) { vs++; };
                             while (ve > vs & (CFG_TEXT[ve - 1] == ' ' | CFG_TEXT[ve - 1] == 9 | CFG_TEXT[ve - 1] == 13)) { ve--; };
                             r = (byte*)fmalloc((u64)(ve - vs + 1));
@@ -536,9 +543,8 @@ module IDEKA_Compiler_Entrypoint
     cfg_int(byte* key, int dflt) -> int
     {
         byte* v = cfg_get(key);
-        int i = 0;
-        int r = 0;
-        bool neg = false;
+        int i, r;
+        bool neg;
         if (v == (byte*)0) { -> dflt; };
         if (v[0] == '-')
         {
@@ -559,7 +565,7 @@ module IDEKA_Compiler_Entrypoint
     cfg_flag(byte* key) -> bool
     {
         byte* v = cfg_get(key);
-        bool r = false;
+        bool r;
         if (v == (byte*)0) { -> false; };
         if (bytes_eq(v, "true\0", 4) & v[4] == 0) { r = true; };
         if (bytes_eq(v, "yes\0", 3) & v[3] == 0) { r = true; };
@@ -597,15 +603,15 @@ module IDEKA_Compiler_Entrypoint
         byte* srcdir = getenv(g"IDEKA_SRCDIR\0");
         byte[1024] cwd;
         print("Working directory: \0");
-        if (srcdir != (byte*)0)
+        if (srcdir!?)
         {
             println(srcdir);
             ->;
         };
         #ifdef __WINDOWS__
-        if (_getcwd(@cwd[0], 1024) != (byte*)0) { println(@cwd[0]); ->; };
+        if (_getcwd(@cwd[0], 1024)!?) { println(@cwd[0]); ->; };
         #else
-        if (getcwd(@cwd[0], 1024) != (byte*)0) { println(@cwd[0]); ->; };
+        if (getcwd(@cwd[0], 1024) !== (byte*)0) { println(@cwd[0]); ->; };
         #endif;
         println(".\0");
         ->;
@@ -633,6 +639,10 @@ module IDEKA_Compiler_Entrypoint
         #ifdef __WINDOWS__
         println("Target platform: Windows\0");
         println("Module triple: x86_64-pc-windows-msvc\0");
+        #elif __MACOS__
+        println("Target platform: Darwin\0");
+        if (A64_BACKEND) { println("Module triple: arm64-apple-macosx11.0.0\0"); }
+        else { println("Module triple: x86_64-apple-macosx10.15.0\0"); };
         #else
         println("Target platform: Linux\0");
         if (A64_BACKEND) { println("Module triple: aarch64-unknown-linux-gnu\0"); }
@@ -653,18 +663,14 @@ module IDEKA_Compiler_Entrypoint
         Buf ex;
         if (i < 0 | i >= pp.map_line.len)
         {
-            out.put_str("[\0");
-            out.put_int(line);
-            out.put_str(":\0");
-            out.put_int(col);
-            out.put_str("]\0");
+            out.put_str(f"[{line}:{col}]\0");
             ->;
         };
         path = pp.map_path(i);
         ln = pp.map_lineno(i);
         base = path;
         k = 0;
-        while (path[k] != 0)
+        while (path[k]!?)
         {
             if (path[k] == '/' | path[k] == '\\') { base = path + k + 1; };
             k++;
@@ -672,13 +678,7 @@ module IDEKA_Compiler_Entrypoint
         text = read_source(path, @len);
         if (text == (byte*)0)
         {
-            out.put_str("[\0");
-            out.put_str(base);
-            out.put_str(":\0");
-            out.put_int(ln);
-            out.put_str(":\0");
-            out.put_int(col);
-            out.put_str("]\0");
+            out.put_str(f"[{base}:{ln}:{col}]\0");
             ->;
         };
         // The ln-th line of the file
@@ -690,7 +690,7 @@ module IDEKA_Compiler_Entrypoint
             ls++;
         };
         le = ls;
-        while (le < len & text[le] != 10 & text[le] != 13) { le++; };
+        while (le < len & text[le] !== 10 & text[le] !== 13) { le++; };
         // Tab expansion to stops of 4 and the visual column of col
         ex.__init();
         defer ex.__exit();
@@ -714,13 +714,7 @@ module IDEKA_Compiler_Entrypoint
             k++;
         };
         ex.put(0);
-        out.put_str("[\0");
-        out.put_str(base);
-        out.put_str(":\0");
-        out.put_int(ln);
-        out.put_str(":\0");
-        out.put_int(vcol);
-        out.put_str("]\n    \0");
+        out.put_str(f"[{base}:{ln}:{vcol}]\n    \0");
         wlen = 0;
         while (ex.mem[wlen] == 32) { wlen++; };
         out.put_str(ex.mem + wlen);
@@ -758,9 +752,7 @@ module IDEKA_Compiler_Entrypoint
         Buf w;
         w.__init();
         defer w.__exit();
-        w.put_str("\"\0");
-        w.put_str(c);
-        w.put_str("\"\0");
+        w.put_str(f"\"{c}\"\0");
         rc = system(w.mem);
         #else
         #ifdef __ARCH_X86_64__
@@ -784,11 +776,9 @@ module IDEKA_Compiler_Entrypoint
     // File name without directory and extension, as a new heap string
     path_stem(byte* path) -> byte*
     {
-        int n = 0;
-        int start = 0;
-        int end, i;
+        int n, start, end, i;
         byte* r;
-        while (path[n] != 0) { n++; };
+        while (path[n]!?) { n++; };
         end = n;
         i = 0;
         while (i < n)
@@ -828,34 +818,24 @@ module IDEKA_Compiler_Entrypoint
         if (!is_none(dir))
         {
             t.put_str(dir);
-            t.put_str("\\\0");
-            t.put_str(name);
-            t.put_str(".exe\0");
+            t.put_str(f"\\{name}.exe\0");
             if (can_open(t.mem))
             {
-                out.put_str("\"\0");
-                out.put_str(t.mem);
-                out.put_str("\"\0");
+                out.put_str(f"\"{t.mem}\"\0");
                 -> true;
             };
         };
-        probe.put_str("where \0");
-        probe.put_str(name);
-        probe.put_str(" >nul 2>&1\0");
+        probe.put_str(f"where {name} >nul 2>&1\0");
         if (run_cmd(probe.mem) == 0)
         {
             out.put_str(name);
             -> true;
         };
         t.clear();
-        t.put_str("C:\\Program Files\\LLVM\\bin\\\0");
-        t.put_str(name);
-        t.put_str(".exe\0");
+        t.put_str(f"C:\\Program Files\\LLVM\\bin\\{name}.exe\0");
         if (can_open(t.mem))
         {
-            out.put_str("\"\0");
-            out.put_str(t.mem);
-            out.put_str("\"\0");
+            out.put_str(f"\"{t.mem}\"\0");
             -> true;
         };
         -> false;
@@ -890,18 +870,18 @@ module IDEKA_Compiler_Entrypoint
         txt = read_source(errpath, @len);
         if (txt == (byte*)0) { ->; };
         len = normalize_newlines(txt, len);
-        if (rc != 0 | len > 0)
+        if (rc!? | len > 0)
         {
             m.__init();
             defer m.__exit();
-            switch (rc != 0)
+            switch (rc!?)
             {
                 case (true) { m.put_str("Linking failed: \0"); }
                 default { m.put_str("Linker stderr: \0"); };
             };
             m.put_str(txt);
             m.put(0);
-            switch (rc != 0)
+            switch (rc!?)
             {
                 case (true) { log_error("linker\0", m.mem); }
                 default { log_warn("linker\0", m.mem); };
@@ -916,13 +896,15 @@ module IDEKA_Compiler_Entrypoint
     bool BUILD_EXPECT_FAIL;
     // --asm-only: llc writes AT&T assembly to the output path and the chain stops before linking
     bool ASM_ONLY;
+    bool SHARED_OUT;    // --shared: the output is a shared library, every global symbol is exported and nothing is dead code
     int X64_ABI;           // 0 System V and ELF, 1 Win64 and COFF
     bool X64_BACKEND;      // --backend x64: x86_64 assembly through iasm instead of LLVM IR through llc
 
     // Assembles the x86_64 text the x64 backend emitted into an ELF or COFF object with iasm
     iasm_object(byte* text, int len, byte* dst) -> bool
     {
-        Asm* a;
+        ~Asm* a;
+        defer ffree((byte*)~a);
         if (X64_ABI == 1) { a = iasm_new_for(IA_FMT_COFF); }
         else { a = iasm_new_for(IA_FMT_ELF); };
         if (!iasm_assemble(a, text, len))
@@ -940,8 +922,18 @@ module IDEKA_Compiler_Entrypoint
             -> false;
         };
         bool wrote;
+        #ifdef __MACOS__
+        #ifndef IDEKA_NO_X64
+        wrote = iasm_write_macho(a, dst);
+        #else
+        // ARM64 hosts build without the x86 backend, so iasm_macho.idk leaves out iasm_write_macho
+        a.err = "x86-64 Mach-O output is not built into this compiler\0";
+        wrote = false;
+        #endif;
+        #else
         if (X64_ABI == 1) { wrote = iasm_write_coff(a, dst); }
         else { wrote = iasm_write_elf(a, dst); };
+        #endif;
         if (!wrote)
         {
             print("iasm: \0");
@@ -954,7 +946,8 @@ module IDEKA_Compiler_Entrypoint
     // Assembles the AArch64 text the a64 backend emitted into an ELF object with iasm
     iasm_object_a64(byte* text, int len, byte* dst) -> bool
     {
-        A6* a = a6_new();
+        ~A6* a = a6_new();
+        defer ffree((byte*)~a);
         if (!a6_assemble(a, text, len))
         {
             print("iasm: line \0");
@@ -963,7 +956,13 @@ module IDEKA_Compiler_Entrypoint
             println(a.err);
             -> false;
         };
-        if (!a6_write_elf(a, dst))
+        bool wrote64;
+        #ifdef __MACOS__
+        wrote64 = a6_write_macho(a, dst);
+        #else
+        wrote64 = a6_write_elf(a, dst);
+        #endif;
+        if (!wrote64)
         {
             print("iasm: \0");
             println(a.err);
@@ -976,31 +975,31 @@ module IDEKA_Compiler_Entrypoint
     // when they exist, else from the export tables of the DLLs in System32.
     native_link_pe(byte* obj, byte* exe, int* rc) -> void
     {
-        byte** objs = (byte**)fmalloc(8 * 2);
-        byte** libs = (byte**)fmalloc(8 * 24);
-        byte** dirs = (byte**)fmalloc(8 * 64);
-        int nd = 0;
-        int nl = 0;
-        int i, st, n, sub;
-        byte* env = getenv(g"LIB\0");
-        byte* sr = getenv(g"SystemRoot\0");
-        byte* d;
-        byte* lkerr;
+        ~byte** objs = (byte**)fmalloc(8 * 2);
+        defer ffree((byte*)~objs);
+        ~byte** libs = (byte**)fmalloc(8 * 24);
+        defer ffree((byte*)~libs);
+        ~byte** dirs = (byte**)fmalloc(8 * 64);
+        defer ffree((byte*)~dirs);
+        int nd, nl, i, st, n, sub;
+        byte* env = getenv(g"LIB\0"),
+              sr = getenv(g"SystemRoot\0");
+        byte* d, lkerr;
         objs[0] = obj;
-        if (env != (byte*)0)
+        if (env!?)
         {
             i = 0;
-            while (env[i] != 0 & nd < 60)
+            while (env[i]!? & nd < 60)
             {
                 st = i;
-                while (env[i] != 0 & env[i] != 59) { i++; };
+                while (env[i]!? & env[i] !== 59) { i++; };
                 n = i - st;
                 if (n > 0)
                 {
                     d = (byte*)fmalloc(n + 1);
                     st = st;
                     n = 0;
-                    while (env[st + n] != 0 & env[st + n] != 59) { d[n] = env[st + n]; n++; };
+                    while (env[st + n]!? & env[st + n] !== 59) { d[n] = env[st + n]; n++; };
                     d[n] = 0;
                     dirs[nd] = d;
                     nd++;
@@ -1008,10 +1007,10 @@ module IDEKA_Compiler_Entrypoint
                 if (env[i] == 59) { i++; };
             };
         };
-        if (sr != (byte*)0)
+        if (sr!?)
         {
             n = 0;
-            while (sr[n] != 0) { n++; };
+            while (sr[n]!?) { n++; };
             d = (byte*)fmalloc(n + 16);
             i = 0;
             while (i < n) { d[i] = sr[i]; i++; };
@@ -1019,28 +1018,32 @@ module IDEKA_Compiler_Entrypoint
             dirs[nd] = d;
             nd++;
         };
-        libs[nl] = "legacy_stdio_definitions.lib\0"; nl++;
-        libs[nl] = "kernel32.lib\0"; nl++;
-        libs[nl] = "ucrt.lib\0"; nl++;
-        libs[nl] = "opengl32.lib\0"; nl++;
-        libs[nl] = "Ws2_32.lib\0"; nl++;
-        libs[nl] = "shell32.lib\0"; nl++;
-        libs[nl] = "freetype.lib\0"; nl++;
-        libs[nl] = "ole32.lib\0"; nl++;
-        libs[nl] = "mmdevapi.lib\0"; nl++;
-        libs[nl] = "comdlg32.lib\0"; nl++;
-        libs[nl] = "d2d1.lib\0"; nl++;
-        libs[nl] = "dwrite.lib\0"; nl++;
-        libs[nl] = "user32.lib\0"; nl++;
-        libs[nl] = "gdi32.lib\0"; nl++;
-        libs[nl] = "secur32.lib\0"; nl++;
-        libs[nl] = "crypt32.lib\0"; nl++;
-        libs[nl] = "bcrypt.lib\0"; nl++;
-        libs[nl] = "ncrypt.lib\0"; nl++;
-        libs[nl] = "ntdll.lib\0"; nl++;
+        libs[nl++] = "legacy_stdio_definitions.lib\0";
+        #" = "kernel32.lib\0";
+        #" = "ucrt.lib\0";
+        #" = "opengl32.lib\0";
+        #" = "Ws2_32.lib\0";
+        #" = "shell32.lib\0";
+        #" = "freetype.lib\0";
+        #" = "ole32.lib\0";
+        #" = "mmdevapi.lib\0";
+        #" = "comdlg32.lib\0";
+        #" = "d2d1.lib\0";
+        #" = "dwrite.lib\0";
+        #" = "user32.lib\0";
+        #" = "gdi32.lib\0";
+        #" = "secur32.lib\0";
+        #" = "crypt32.lib\0";
+        #" = "bcrypt.lib\0";
+        #" = "ncrypt.lib\0";
+        #" = "ntdll.lib\0";
         sub = 3;
-        if (lk_streq(cfg_str("subsystem\0", "console\0"), "windows\0")) { sub = 2; };
-        lkerr = lk_pe_link(objs, 1, libs, nl, dirs, nd, cfg_str("entrypoint\0", "FRTStartup\0"), sub, 67108864, exe);
+        ~byte* subs = cfg_str("subsystem\0", "console\0");
+        defer ffree((byte*)~subs);
+        if (lk_streq(subs, "windows\0")) { sub = 2; };
+        ~byte* ent = cfg_str("entrypoint\0", "FRTStartup\0");
+        defer ffree((byte*)~ent);
+        lkerr = lk_pe_link(objs, 1, libs, nl, dirs, nd, ent, sub, 67108864, exe);
         if (lkerr == (byte*)0) { *rc = 0; }
         else
         {
@@ -1051,12 +1054,34 @@ module IDEKA_Compiler_Entrypoint
         ->;
     };
 
+    // Links one Mach-O object into a Darwin executable with ilink
+    native_link_macho(byte* obj, byte* exe, int* rc) -> void
+    {
+        byte** objs = (byte**)fmalloc(8 * 2);
+        byte* lkerr;
+        objs[0] = obj;
+        lkerr = lk_macho_link(objs, 1, "_start\0", exe);
+        if (lkerr == (byte*)0) { *rc = 0; }
+        else
+        {
+            *rc = 1;
+            print("ilink: \0");
+            println(lkerr);
+        };
+        ffree((byte*)objs);
+        ->;
+    };
+
     // Links one ELF object into an executable with ilink. The libc import library is the dynamic libc.
     native_link_elf(byte* obj, byte* exe, byte* errpath, int* rc) -> void
     {
-        byte** objs = (byte**)fmalloc(8 * 2);
-        byte** libs = (byte**)fmalloc(8 * 2);
-        byte** dirs = (byte**)fmalloc(8 * 5);
+        #ifdef __MACOS__
+        native_link_macho(obj, exe, rc);
+        ->;
+        #endif;
+        byte** objs = (byte**)fmalloc(8 * 2),
+               libs = (byte**)fmalloc(8 * 2),
+               dirs = (byte**)fmalloc(8 * 5);
         byte* lkerr;
         objs[0] = obj;
         libs[0] = "libc.so.6\0";
@@ -1065,7 +1090,8 @@ module IDEKA_Compiler_Entrypoint
         dirs[2] = "/lib64\0";
         dirs[3] = "/usr/lib\0";
         dirs[4] = "/lib\0";
-        lkerr = lk_elf_link(objs, 1, libs, 1, dirs, 5, "_start\0", "/lib64/ld-linux-x86-64.so.2\0", exe);
+        if (SHARED_OUT) { lkerr = lk_elf_link_shared(objs, 1, libs, 1, dirs, 5, "_init\0", exe); }
+        else { lkerr = lk_elf_link(objs, 1, libs, 1, dirs, 5, "_start\0", "/lib64/ld-linux-x86-64.so.2\0", exe); };
         if (lkerr == (byte*)0) { *rc = 0; }
         else
         {
@@ -1082,9 +1108,13 @@ module IDEKA_Compiler_Entrypoint
     // Links one AArch64 ELF object into an executable with ilink. musl or glibc is chosen by what the system has installed.
     native_link_elf_a64(byte* obj, byte* exe, byte* errpath, int* rc) -> void
     {
-        byte** objs = (byte**)fmalloc(8 * 2);
-        byte** libs = (byte**)fmalloc(8 * 2);
-        byte** dirs = (byte**)fmalloc(8 * 8);
+        #ifdef __MACOS__
+        native_link_macho(obj, exe, rc);
+        ->;
+        #endif;
+        byte** objs = (byte**)fmalloc(8 * 2),
+               libs = (byte**)fmalloc(8 * 2),
+               dirs = (byte**)fmalloc(8 * 8);
         byte* lkerr;
         int nd;
         objs[0] = obj;
@@ -1106,19 +1136,18 @@ module IDEKA_Compiler_Entrypoint
 
     build_output(byte* path, byte* ir_text, byte* outname, byte* layout) -> bool
     {
-        byte* stem = path_stem(path);
-        byte* ostem = stem;
+        byte* stem = path_stem(path),
+              ostem = stem;
         byte* tmp, march, mcpu;
         Buf cmd, ll, optll, obj, exe, tool, errp, msg;
         void* f;
-        int len = 0;
-        int rc, k;
+        int len, rc, k;
         bool opt_ok;
-        if (outname != (byte*)0) { ostem = path_stem(outname); };
+        if (outname!?) { ostem = path_stem(outname); };
         // A module build keeps every file in build/<name>/<Platform>/<Release|Debug>, named after the module
-        byte* bd_s = stem;
-        byte* ed_s = ostem;
-        if (layout != (byte*)0)
+        byte* bd_s = stem,
+              ed_s = ostem;
+        if (layout!?)
         {
             bd_s = layout;
             ed_s = layout;
@@ -1142,71 +1171,33 @@ module IDEKA_Compiler_Entrypoint
         defer msg.__exit();
 
         #ifdef __WINDOWS__
-        ll.put_str("build\\\0");
-        ll.put_str(bd_s);
-        ll.put_str("\\\0");
+        ll.put_str(f"build\\{bd_s}\\\0");
         ll.put_str(stem);
         if (X64_BACKEND) { ll.put_str(".s\0"); } else { ll.put_str(".ll\0"); };
-        optll.put_str("build\\\0");
-        optll.put_str(bd_s);
-        optll.put_str("\\\0");
-        optll.put_str(stem);
-        optll.put_str(".opt.ll\0");
-        obj.put_str("build\\\0");
-        obj.put_str(bd_s);
-        obj.put_str("\\\0");
-        obj.put_str(stem);
-        obj.put_str(".obj\0");
-        exe.put_str("build\\\0");
-        exe.put_str(ed_s);
-        exe.put_str("\\\0");
-        exe.put_str(ostem);
-        exe.put_str(".exe\0");
-        errp.put_str("build\\\0");
-        errp.put_str(ed_s);
-        errp.put_str("\\\0");
-        errp.put_str(ostem);
-        errp.put_str(".link.err\0");
-        cmd.put_str("if not exist build\\\0");
-        cmd.put_str(bd_s);
-        cmd.put_str(" mkdir build\\\0");
+        optll.put_str(f"build\\{bd_s}\\{stem}.opt.ll\0");
+        obj.put_str(f"build\\{bd_s}\\{stem}.obj\0");
+        exe.put_str(f"build\\{ed_s}\\{ostem}.exe\0");
+        errp.put_str(f"build\\{ed_s}\\{ostem}.link.err\0");
+        cmd.put_str(f"if not exist build\\{bd_s} mkdir build\\\0");
         cmd.put_str(bd_s);
         #else
-        ll.put_str("build/\0");
-        ll.put_str(bd_s);
-        ll.put_str("/\0");
+        ll.put_str(f"build/{bd_s}/\0");
         ll.put_str(stem);
         if (X64_BACKEND) { ll.put_str(".s\0"); } else { ll.put_str(".ll\0"); };
-        optll.put_str("build/\0");
-        optll.put_str(bd_s);
-        optll.put_str("/\0");
-        optll.put_str(stem);
-        optll.put_str(".opt.ll\0");
-        obj.put_str("build/\0");
-        obj.put_str(bd_s);
-        obj.put_str("/\0");
-        obj.put_str(stem);
-        obj.put_str(".o\0");
-        exe.put_str("build/\0");
-        exe.put_str(ed_s);
-        exe.put_str("/\0");
+        optll.put_str(f"build/{bd_s}/{stem}.opt.ll\0");
+        obj.put_str(f"build/{bd_s}/{stem}.o\0");
+        exe.put_str(f"build/{ed_s}/\0");
         exe.put_str(ostem);
-        errp.put_str("build/\0");
-        errp.put_str(ed_s);
-        errp.put_str("/\0");
-        errp.put_str(ostem);
-        errp.put_str(".link.err\0");
+        errp.put_str(f"build/{ed_s}/{ostem}.link.err\0");
         cmd.put_str("mkdir -p build/\0");
         cmd.put_str(bd_s);
         #endif;
         run_cmd(cmd.mem);
-        if (ostem != stem)
+        if (ostem !== stem)
         {
             cmd.clear();
             #ifdef __WINDOWS__
-            cmd.put_str("if not exist build\\\0");
-            cmd.put_str(ed_s);
-            cmd.put_str(" mkdir build\\\0");
+            cmd.put_str(f"if not exist build\\{ed_s} mkdir build\\\0");
             cmd.put_str(ed_s);
             #else
             cmd.put_str("mkdir -p build/\0");
@@ -1223,13 +1214,16 @@ module IDEKA_Compiler_Entrypoint
             ffree(stem);
             -> false;
         };
-        while (ir_text[len] != 0) { len++; };
+        while (ir_text[len]!?) { len++; };
         fwrite(ir_text, 1, len, f);
         fclose(f);
 
         #ifdef __WINDOWS__
         if (ASM_ONLY) { log_step("compiler\0", "Compiling to assembly (Windows)\0"); }
         else { log_step("compiler\0", "Compiling to object file (Windows)\0"); };
+        #elif __MACOS__
+        if (ASM_ONLY) { log_step("compiler\0", "Compiling to assembly (Darwin)\0"); }
+        else { log_step("compiler\0", "Compiling to object file (Darwin)\0"); };
         #else
         if (ASM_ONLY) { log_step("compiler\0", "Compiling to assembly (Linux)\0"); }
         else { log_step("compiler\0", "Compiling to object file (Linux)\0"); };
@@ -1272,9 +1266,7 @@ module IDEKA_Compiler_Entrypoint
                 {
                     // PATH probe, as `which` does in ic.py
                     cmd.clear();
-                    cmd.put_str("which \0");
-                    cmd.put_str(tool.mem);
-                    cmd.put_str(" >/dev/null 2>&1\0");
+                    cmd.put_str(f"which {tool.mem} >/dev/null 2>&1\0");
                     opt_ok = run_cmd(cmd.mem) == 0;
                 };
                 #endif;
@@ -1285,9 +1277,7 @@ module IDEKA_Compiler_Entrypoint
                 case (true) {
                 cmd.clear();
                 cmd.put_str(tool.mem);
-                cmd.put_str(" -passes=mem2reg,sroa,dce,simplifycfg -S \0");
-                cmd.put_str(ll.mem);
-                cmd.put_str(" -o \0");
+                cmd.put_str(f" -passes=mem2reg,sroa,dce,simplifycfg -S {ll.mem} -o \0");
                 cmd.put_str(optll.mem);
                 switch (run_cmd(cmd.mem) == 0)
                 {
@@ -1340,18 +1330,14 @@ module IDEKA_Compiler_Entrypoint
             cmd.put_str(" -o \0");
             if (ASM_ONLY)
             {
-                if (layout != (byte*)0)
+                if (layout!?)
                 {
                     // Module build: the assembly sits with the other build files, as <stem>.s
                     msg.clear();
                     #ifdef __WINDOWS__
-                    msg.put_str("build\\\0");
-                    msg.put_str(bd_s);
-                    msg.put_str("\\\0");
+                    msg.put_str(f"build\\{bd_s}\\\0");
                     #else
-                    msg.put_str("build/\0");
-                    msg.put_str(bd_s);
-                    msg.put_str("/\0");
+                    msg.put_str(f"build/{bd_s}/\0");
                     #endif;
                     msg.put_str(stem);
                     msg.put_str(".s\0");
@@ -1359,7 +1345,7 @@ module IDEKA_Compiler_Entrypoint
                 }
                 else
                 {
-                    if (outname != (byte*)0) { cmd.put_str(outname); }
+                    if (outname!?) { cmd.put_str(outname); }
                     else
                     {
                         cmd.put_str(stem);
@@ -1369,7 +1355,7 @@ module IDEKA_Compiler_Entrypoint
             }
             else { cmd.put_str(obj.mem); };
             rc = run_cmd(cmd.mem);
-            if (rc != 0)
+            if (rc!?)
             {
                 msg.put_str("llc failed with code \0");
                 msg.put_int(rc);
@@ -1420,12 +1406,12 @@ module IDEKA_Compiler_Entrypoint
         flag_if(@cmd, "comdat_folding\0", "/opt:icf\0");
         cmd.put_str(" /section:.text,ERW\0");
         flag_if(@cmd, "marge_data_and_code\0", "/merge:.data=.text\0");
-        if (cfg_int("memory_alignment\0", 0) != 0)
+        if (cfg_int("memory_alignment\0", 0)!?)
         {
             cmd.put_str(" /align:\0");
             cmd.put_int(cfg_int("memory_alignment\0", 0));
         };
-        if (cfg_int("bin_disk_alignment\0", 0) != 0)
+        if (cfg_int("bin_disk_alignment\0", 0)!?)
         {
             cmd.put_str(" /filealign:\0");
             cmd.put_int(cfg_int("bin_disk_alignment\0", 0));
@@ -1447,13 +1433,11 @@ module IDEKA_Compiler_Entrypoint
         put_win_libs(@cmd);
         // iasm objects carry no default library directives, so the native runtime imports (__chkstk, Rtl*) are named here
         if (X64_BACKEND) { cmd.put_str(" ntdll.lib\0"); };
-        cmd.put_str(" /out:\0");
-        cmd.put_str(exe.mem);
-        cmd.put_str(" 2>\0");
+        cmd.put_str(f" /out:{exe.mem} 2>\0");
         cmd.put_str(errp.mem);
         rc = run_cmd(cmd.mem);
         report_link(errp.mem, rc);
-        if (rc != 0)
+        if (rc!?)
         {
             log_step("linker\0", "Falling back to clang...\0");
             tool.clear();
@@ -1461,11 +1445,7 @@ module IDEKA_Compiler_Entrypoint
             {
                 cmd.clear();
                 cmd.put_str(tool.mem);
-                cmd.put_str(" \0");
-                cmd.put_str(obj.mem);
-                cmd.put_str(" -o \0");
-                cmd.put_str(exe.mem);
-                cmd.put_str(" -fuse-ld=lld-link -Os -flto -fvisibility=hidden -fmerge-all-constants -fno-unwind-tables -fno-asynchronous-unwind-tables -nodefaultlibs -Wl,/OPT:REF -Wl,/OPT:ICF -Wl,/DEBUG:NONE -Wl,/INCREMENTAL:NO -Wl,/LTCG -Wl,/MERGE:.rdata=.text -Wl,/ENTRY:\0");
+                cmd.put_str(f" {obj.mem} -o {exe.mem} -fuse-ld=lld-link -Os -flto -fvisibility=hidden -fmerge-all-constants -fno-unwind-tables -fno-asynchronous-unwind-tables -nodefaultlibs -Wl,/OPT:REF -Wl,/OPT:ICF -Wl,/DEBUG:NONE -Wl,/INCREMENTAL:NO -Wl,/LTCG -Wl,/MERGE:.rdata=.text -Wl,/ENTRY:\0");
                 cmd.put_str(cfg_str("entrypoint\0", "FRTStartup\0"));
                 cmd.put_str(" -Wl,/SUBSYSTEM:CONSOLE -Wl,/STACK:67108864 -lkernel32 -lntdll -ldwmapi -lucrt -lWs2_32 -luser32 -lgdi32 -lopengl32 -lcomdlg32 -lole32 -lmmdevapi -ld2d1 -ldwrite -lmsvcrt -lsecur32 -lcrypt32 -lbcrypt -lncrypt -llegacy_stdio_definitions\0");
                 rc = run_cmd(cmd.mem);
@@ -1485,22 +1465,16 @@ module IDEKA_Compiler_Entrypoint
         }
         else
         {
-        cmd.put_str("ld --gc-sections --as-needed --strip-all --build-id=none --no-eh-frame-hdr --no-ld-generated-unwind-info -z noseparate-code -z norelro -z now -z noexecstack -z max-page-size=0x1000 -z common-page-size=0x1000 -z defs --hash-style=gnu --sort-section=alignment --compress-debug-sections=none --fatal-warnings -Map \0");
-        cmd.put_str(exe.mem);
-        cmd.put_str(".map --orphan-handling=place -Ttext-segment=0x400000 \0");
+        cmd.put_str(f"ld --gc-sections --as-needed --strip-all --build-id=none --no-eh-frame-hdr --no-ld-generated-unwind-info -z noseparate-code -z norelro -z now -z noexecstack -z max-page-size=0x1000 -z common-page-size=0x1000 -z defs --hash-style=gnu --sort-section=alignment --compress-debug-sections=none --fatal-warnings -Map {exe.mem}.map --orphan-handling=place -Ttext-segment=0x400000 \0");
         // the llvm layout pins sections 1MB apart; native x64 code is larger than that, so ld places them
         if (!X64_BACKEND) { cmd.put_str("--section-start .rodata=0x500000 --section-start .data=0x600000 --section-start .bss=0x700000 \0"); };
-        cmd.put_str("-dynamic-linker /lib64/ld-linux-x86-64.so.2 -e _start \0");
-        cmd.put_str(obj.mem);
-        cmd.put_str(" -L/usr/lib/x86_64-linux-gnu -L/usr/lib -L/lib/x86_64-linux-gnu -L/lib --start-group -lc --end-group -o \0");
-        cmd.put_str(exe.mem);
-        cmd.put_str(" 2>\0");
+        cmd.put_str(f"-dynamic-linker /lib64/ld-linux-x86-64.so.2 -e _start {obj.mem} -L/usr/lib/x86_64-linux-gnu -L/usr/lib -L/lib/x86_64-linux-gnu -L/lib --start-group -lc --end-group -o {exe.mem} 2>\0");
         cmd.put_str(errp.mem);
         rc = run_cmd(cmd.mem);
         report_link(errp.mem, rc);
         };
         #endif;
-        if (rc != 0)
+        if (rc!?)
         {
             msg.clear();
             msg.put_str("Compilation failed: Linking failed with code \0");
@@ -1524,6 +1498,382 @@ module IDEKA_Compiler_Entrypoint
         };
         ffree(stem);
         -> true;
+    };
+
+    // Reads one line from stdin. y or Y answers true, anything else false. An empty line or the end
+    // of the input answers dflt.
+    ask_yes(byte* prompt, bool dflt) -> bool
+    {
+        char[256] line;
+        int n, k, first;
+        print(prompt);
+        n = input(line, 255);
+        first = 0;
+        k = 0;
+        while (k < n & k < 255)
+        {
+            if (first == 0 & (int)line[k] !== 32 & (int)line[k] !== 9 & (int)line[k] !== 13 & (int)line[k] !== 10) { first = (int)line[k]; };
+            k++;
+        };
+        if (first == 0) { -> dflt; };
+        -> first == 121 | first == 89;
+    };
+
+    // path with ins placed before a trailing .idk, or at the end when there is none
+    path_with_suffix(byte* path, byte* ins) -> byte*
+    {
+        Buf b;
+        int n;
+        byte* r;
+        b.__init();
+        defer b.__exit();
+        while (path[n]!?) { n++; };
+        if (n >= 4 & path[n - 4] == '.' & path[n - 3] == 'i' & path[n - 2] == 'd' & path[n - 1] == 'k')
+        {
+            b.put_n(path, n - 4);
+            b.put_str(ins);
+            b.put_str(".idk\0");
+        }
+        else
+        {
+            b.put_str(path);
+            b.put_str(ins);
+        };
+        b.put(0);
+        r = ts_dup(b.mem);
+        -> r;
+    };
+
+    // Moves a file over dst_p, replacing it
+    move_over(byte* src_p, byte* dst_p) -> bool
+    {
+        -> standard::fs::fs_rename(src_p, dst_p);
+    };
+
+    write_whole(byte* path, byte* bytes_p, int n) -> bool
+    {
+        void* f = fopen(path, "wb\0");
+        if (f == (void*)0) { -> false; };
+        fwrite(bytes_p, 1, n, f);
+        fclose(f);
+        -> true;
+    };
+
+    // Reads the answer to a prompt. Y is yes, n is no and, when allowed, a is audit. Anything else,
+    // an empty line and a lowercase y included, asks again so a yes is always deliberate.
+    ask_choice(byte* prompt, bool allow_audit) -> int
+    {
+        char[256] line;
+        int n, k, first;
+        while (true)
+        {
+            print(prompt);
+            n = input(line, 255);
+            first = 0;
+            k = 0;
+            while (k < n & k < 255)
+            {
+                if (first == 0 & (int)line[k] !== 32 & (int)line[k] !== 9 & (int)line[k] !== 13 & (int)line[k] !== 10) { first = (int)line[k]; };
+                k++;
+            };
+            if (first == 89) { -> 1; };
+            if (first == 110 | first == 78) { -> 2; };
+            if (allow_audit & (first == 97 | first == 65)) { -> 3; };
+        };
+        -> 2;
+    };
+
+    // The rewrite of one file from the records that belong to it. Returns the rewrites applied, 0 when it cannot be read.
+    pd_dry_file(PtrVec* rw, byte* nm, PtrVec* files, PtrVec* outs) -> int
+    {
+        ~PtrVec* recs = pv_new();
+        defer pv_free(~recs);
+        IDEKA::unused::RwRec* r;
+        Buf* ob;
+        byte* text;
+        int tlen, j, applied;
+        j = 0;
+        while (j < rw.len)
+        {
+            r = (IDEKA::unused::RwRec*)rw.items[j];
+            if (cstr_eq(r.file, nm)) { pv_push(recs, (void*)r); };
+            j++;
+        };
+        tlen = 0;
+        text = read_source(nm, @tlen);
+        if (text == (byte*)0)
+        {
+            print("Cannot read \0");
+            println(nm);
+            -> 0;
+        };
+        ob = (Buf*)fmalloc((u64)((sizeof(Buf) + 7) / 8));
+        ob.__init();
+        applied = IDEKA::pedantic::pedantic_rewrite_file(text, tlen, recs, ob);
+        ffree(text);
+        if (applied > 0)
+        {
+            pv_push(files, (void*)nm);
+            pv_push(outs, (void*)ob);
+        };
+        -> applied;
+    };
+
+    // The files the records belong to and what each one becomes. Returns the number of rewrites applied.
+    pd_dry_run(PtrVec* rw, PtrVec* files, PtrVec* outs) -> int
+    {
+        PtrVec* uniq = pv_new();
+        IDEKA::unused::RwRec* r;
+        byte* nm;
+        int i, j, total;
+        bool seen;
+        // the distinct files
+        i = 0;
+        while (i < rw.len)
+        {
+            r = (IDEKA::unused::RwRec*)rw.items[i];
+            i++;
+            seen = false;
+            j = 0;
+            while (j < uniq.len)
+            {
+                if (cstr_eq((byte*)uniq.items[j], r.file)) { seen = true; };
+                j++;
+            };
+            if (!seen) { pv_push(uniq, (void*)r.file); };
+        };
+        // dry run: the rewritten text of every file
+        i = 0;
+        while (i < uniq.len)
+        {
+            nm = (byte*)uniq.items[i];
+            i++;
+            total = total + pd_dry_file(rw, nm, files, outs);
+        };
+        pv_free(uniq);
+        -> total;
+    };
+
+    // True when the record alone can be rewritten
+    pd_can_rewrite(IDEKA::unused::RwRec* r) -> bool
+    {
+        PtrVec* one = pv_new();
+        Buf ob;
+        byte* text;
+        int tlen, applied;
+        text = read_source(r.file, @tlen);
+        if (text == (byte*)0) { pv_free(one); -> false; };
+        pv_push(one, (void*)r);
+        ob.__init();
+        applied = IDEKA::pedantic::pedantic_rewrite_file(text, tlen, one, @ob);
+        ob.__exit();
+        ffree(text);
+        pv_free(one);
+        -> applied > 0;
+    };
+
+    // Number in the form N or -N, for --pedantic-rwx
+    parse_limit(byte* s, int* out) -> bool
+    {
+        int k, v;
+        bool neg;
+        if (s == (byte*)0) { -> false; };
+        if (s[0] == '-') { neg = true; k = 1; };
+        if (s[k] == 0) { -> false; };
+        while (s[k]!?)
+        {
+            if (s[k] < '0' | s[k] > '9') { -> false; };
+            v = v * 10 + ((int)s[k] - 48);
+            k++;
+        };
+        if (neg) { v = 0 - v; };
+        out[0] = v;
+        -> true;
+    };
+
+    // The compiler's own command line, with --pedantic-rwx replaced by --pedantic
+    pedantic_recompile(int argc, byte** argv) -> int
+    {
+        Buf cmd;
+        int k, rc;
+        cmd.__init();
+        defer cmd.__exit();
+        int lim;
+        while (k < argc)
+        {
+            if (k > 0) { cmd.put(32); };
+            cmd.put(34);
+            if (arg_eq(argv[k], "--pedantic-rwx\0", 14))
+            {
+                cmd.put_str("--pedantic\0");
+                // the N or -N that may follow it is not passed on
+                if (k + 1 < argc) { if (parse_limit(argv[k + 1], @lim)) { k++; }; };
+            }
+            else { cmd.put_str(argv[k]); };
+            cmd.put(34);
+            k++;
+        };
+        cmd.put(0);
+        rc = run_cmd(cmd.mem);
+        if (rc!?) { -> 1; };
+        -> 0;
+    };
+
+    // Audit: the rewrites are confirmed one by one, in the order the messages were shown. Fills files and outs with
+    // the chosen ones and returns the number of rewrites applied, 0 when none were chosen or none can be applied.
+    pd_audit(PtrVec* rw, PtrVec* files, PtrVec* outs) -> int
+    {
+        ~PtrVec* sorted = pv_new();
+        defer pv_free(~sorted);
+        ~PtrVec* chosen = pv_new();
+        defer pv_free(~chosen);
+        IDEKA::unused::RwRec* ra, rb;
+        int i, j;
+        i = 0;
+        while (i < rw.len) { pv_push(sorted, rw.items[i]); i++; };
+        i = 1;
+        while (i < sorted.len)
+        {
+            ra = (IDEKA::unused::RwRec*)sorted.items[i];
+            j = i - 1;
+            while (j >= 0)
+            {
+                rb = (IDEKA::unused::RwRec*)sorted.items[j];
+                if (rb.msg > ra.msg) { sorted.items[j + 1] = sorted.items[j]; j--; }
+                else { break; };
+            };
+            sorted.items[j + 1] = (void*)ra;
+            i++;
+        };
+        i = 0;
+        while (i < sorted.len)
+        {
+            ra = (IDEKA::unused::RwRec*)sorted.items[i];
+            i++;
+            if (!pd_can_rewrite(ra)) { continue; };
+            if (ra.msg >= 0 & ra.msg < IDEKA::errors::DIAG_N) { println(IDEKA::errors::DIAG_T[ra.msg]); };
+            if (ask_choice("This can be rewritten. Rewrite? [Y/n] \0", false) == 1)
+            {
+                println("Rewritten.\0");
+                pv_push(chosen, (void*)ra);
+            };
+        };
+        if (chosen.len == 0) { -> 0; };
+        files.len = 0;
+        outs.len = 0;
+        -> pd_dry_run(chosen, files, outs);
+    };
+
+    // --pedantic-rwx: offers to rewrite every location the pedantic check found and can rewrite.
+    // Each target file is written as *_pedantic.idk, the original is renamed to *.idk.bak, and the
+    // rewritten file takes the original name. The program is compiled again as --pedantic and the
+    // rewrite is kept or undone by the answer.
+    pedantic_rwx(PtrVec* rw, byte* main_path, int argc, byte** argv) -> int
+    {
+        ~PtrVec* files = pv_new();
+        defer pv_free(~files);
+        ~PtrVec* outs = pv_new();
+        defer pv_free(~outs);
+        ~PtrVec* pnames = pv_new();
+        defer pv_free(~pnames);
+        ~PtrVec* bnames = pv_new();
+        defer pv_free(~bnames);
+        Buf* ob;
+        byte* nm;
+        int i, j, total, rc, choice;
+        Buf m;
+        total = pd_dry_run(rw, files, outs);
+        if (total == 0)
+        {
+            log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
+            -> 1;
+        };
+        m.__init();
+        defer m.__exit();
+        m.put_str(f"{total} location(s) in {files.len} file(s) can be rewritten.\0");
+        m.put(0);
+        println(m.mem);
+        choice = ask_choice("Rewrite them? (Yes, No, Audit) [Y/n/a] \0", true);
+        if (choice == 2)
+        {
+            log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
+            -> 1;
+        };
+        if (choice == 3)
+        {
+            total = pd_audit(rw, files, outs);
+            if (total == 0)
+            {
+                log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
+                -> 1;
+            };
+        };
+        // write every *_pedantic.idk
+        i = 0;
+        while (i < files.len)
+        {
+            nm = path_with_suffix((byte*)files.items[i], "_pedantic\0");
+            ob = (Buf*)outs.items[i];
+            if (!write_whole(nm, ob.mem, ob.len))
+            {
+                print("Cannot write \0");
+                println(nm);
+                // nothing has been renamed yet, remove what was written
+                j = 0;
+                while (j < pnames.len) { standard::fs::fs_remove((byte*)pnames.items[j]); j++; };
+                log_error("pedantic\0", "Rewrite failed, no file was changed.\0");
+                -> 1;
+            };
+            pv_push(pnames, (void*)nm);
+            i++;
+        };
+        // originals become *.idk.bak
+        i = 0;
+        while (i < files.len)
+        {
+            m.clear();
+            m.put_str((byte*)files.items[i]);
+            m.put_str(".bak\0");
+            m.put(0);
+            nm = ts_dup(m.mem);
+            pv_push(bnames, (void*)nm);
+            if (!move_over((byte*)files.items[i], nm))
+            {
+                print("Cannot rename \0");
+                println((byte*)files.items[i]);
+                log_error("pedantic\0", "Rewrite failed, run the files in *.idk.bak back by hand if any were renamed.\0");
+                -> 1;
+            };
+            i++;
+        };
+        // the rewritten files take the original names
+        i = 0;
+        while (i < files.len)
+        {
+            if (!move_over((byte*)pnames.items[i], (byte*)files.items[i]))
+            {
+                print("Cannot rename \0");
+                println((byte*)pnames.items[i]);
+                log_error("pedantic\0", "Rewrite failed, the originals are in *.idk.bak.\0");
+                -> 1;
+            };
+            i++;
+        };
+        m.clear();
+        m.put_str(f"Rewrote {total} location(s) in {files.len} file(s), the originals are saved as *.idk.bak\0");
+        m.put(0);
+        log_step("pedantic\0", m.mem);
+        rc = pedantic_recompile(argc, argv);
+        if (ask_yes("Completed, would you like to keep your changes? [Y/n] \0", true)) { -> rc; };
+        // restore the originals
+        i = 0;
+        while (i < files.len)
+        {
+            move_over((byte*)bnames.items[i], (byte*)files.items[i]);
+            i++;
+        };
+        log_step("pedantic\0", "Changes undone, the originals are restored\0");
+        -> pedantic_recompile(argc, argv);
     };
 
     idkc_run(int argc, byte** argv) -> int
@@ -1550,9 +1900,16 @@ module IDEKA_Compiler_Entrypoint
         #ifdef __WINDOWS__
         X64_BACKEND = true;
         #endif;
+        #ifdef __MACOS__
+        X64_BACKEND = true;
+        #endif;
         #endif;
         #ifdef __ARCH_ARM64__
         #ifdef __LINUX__
+        X64_BACKEND = true;
+        A64_BACKEND = true;
+        #endif;
+        #ifdef __MACOS__
         X64_BACKEND = true;
         A64_BACKEND = true;
         #endif;
@@ -1560,13 +1917,14 @@ module IDEKA_Compiler_Entrypoint
         #ifdef __WINDOWS__
         X64_ABI = 1;
         #endif;
-        bool lex_mode, pp_mode, parse_mode, check_mode, dump_mode, verbose, show_count, emit_mode, full_mode, borrow_mode, borrow_warn, effects_mode, effects_warn, warn_as_error;
+        bool lex_mode, pp_mode, parse_mode, check_mode, dump_mode, verbose, show_count, emit_mode, full_mode, borrow_mode, borrow_warn, warn_as_error, pedantic_mode, rwx_mode;
+        int rwx_limit;
         bool want_x64, want_a64, host_x64;
-        byte* entry_name = (byte*)0;
-        byte* module_sel;
-        byte* path = (byte*)0;
-        byte* outname = (byte*)0;
-        byte* a;
+        byte* entry_name = (byte*)0,
+              module_sel = (byte*)0,
+              path = (byte*)0,
+              outname = (byte*)0,
+              a = (byte*)0;
         int i = 1;
         while (i < argc)
         {
@@ -1640,7 +1998,7 @@ module IDEKA_Compiler_Entrypoint
                     X64_TARGET = true;
                 };
                 // a processor other than the one the compiler runs on cannot be asked what it has: baseline only
-                if (want_x64 != host_x64)
+                if (want_x64 !== host_x64)
                 {
                     #ifndef IDEKA_NO_X64
                     x64_set_march(1);
@@ -1662,9 +2020,18 @@ module IDEKA_Compiler_Entrypoint
                 -> 1;
             };
             if (arg_eq(a, "--asm-only", 10)) { ASM_ONLY = true; i++; continue; };
+            if (arg_eq(a, "--shared", 8)) { SHARED_OUT = true; i++; continue; };
+            if (arg_eq(a, "--pedantic-rwx", 14))
+            {
+                pedantic_mode = true; rwx_mode = true; warn_as_error = true; IDEKA::errors::WARN_SHOW_AS_ERROR = true; borrow_mode = true; borrow_warn = false;
+                IDEKA::errors::DIAG_CAPTURE = true;
+                i++;
+                // an optional N (the first N messages) or -N (the last N)
+                if (i < argc) { if (parse_limit(argv[i], @rwx_limit)) { i++; }; };
+                continue;
+            };
+            if (arg_eq(a, "--pedantic", 10)) { IDEKA::errors::DIAG_BATCH = true; pedantic_mode = true; warn_as_error = true; IDEKA::errors::WARN_SHOW_AS_ERROR = true; borrow_mode = true; borrow_warn = false; i++; continue; };
             if (arg_eq(a, "--warn-as-error", 15)) { warn_as_error = true; i++; continue; };
-            if (arg_eq(a, "--effects-warn", 14)) { effects_mode = true; effects_warn = true; i++; continue; };
-            if (arg_eq(a, "--effects", 9)) { effects_mode = true; i++; continue; };
             if (arg_eq(a, "--borrowcheck-warn", 18)) { borrow_mode = true; borrow_warn = true; i++; continue; };
             if (arg_eq(a, "--borrowcheck", 13)) { borrow_mode = true; i++; continue; };
             if (arg_eq(a, "--module", 8))
@@ -1823,7 +2190,7 @@ module IDEKA_Compiler_Entrypoint
         defer pp.__exit();
         pp.verbose = verbose & pp_mode;
         byte* srcdir = getenv(g"IDEKA_SRCDIR\0");
-        if (srcdir != (byte*)0) { pp.set_srcdir(srcdir); };
+        if (srcdir!?) { pp.set_srcdir(srcdir); };
         if (pp_mode | parse_mode) { pp.add_default_macros(); };
         if (A64_BACKEND) { pp.set_arch_arm64(); };
         if (X64_TARGET) { pp.set_arch_x86_64(); };
@@ -1903,11 +2270,13 @@ module IDEKA_Compiler_Entrypoint
             log_step("parser\0", "AST generated.\0");
             // Modules: pull every module reachable through '#[requires]' into this compilation unit,
             // resolve each module's build settings and flatten the bodies into the program.
-            ModUnit* munit;
-            ModMap* mmap;
+            ModUnit* munit = (ModUnit*)0;
+            ModMap* mmap = (ModMap*)0;
             defer mm_free(mmap);
             defer mu_free(munit);
-            byte* layout, merr, ltmp;
+            byte* layout = (byte*)0,
+                  merr = (byte*)0,
+                  ltmp = (byte*)0;
             // The text the unused variable warnings display lines from: the root file's, followed
             // by the regions of the module files (see mu_flatten)
             Buf csrc;
@@ -1916,14 +2285,14 @@ module IDEKA_Compiler_Entrypoint
             byte* usrc = ps.lx.src;
             int ulen = ps.lx.length;
             defer release(merr);
-            byte* build_name = outname;
-            byte* entry_heap;
+            byte* build_name = outname,
+                  entry_heap = (byte*)0;
             defer release(entry_heap);
             defer release(layout);
             if (mu_has_modules(prog))
             {
                 munit = mu_load(prog, path, module_sel, "main\0", srcdir);
-                if (munit.err != (byte*)0)
+                if (munit.err!?)
                 {
                     log_error3("modules\0", "Module error: \0", munit.err, "\0");
                     -> 1;
@@ -1931,18 +2300,20 @@ module IDEKA_Compiler_Entrypoint
                 mu_register(munit, path, ps.lx.src, ps.lx.length, ps.lmap, ps.lmapn, ps.lfiles);
                 #ifdef __WINDOWS__
                 byte* plat_name = "Windows\0";
+                #elif __MACOS__
+                byte* plat_name = "Darwin\0";
                 #else
                 byte* plat_name = "Linux\0";
                 #endif;
-                merr = mu_resolve_settings(munit, borrow_mode, effects_mode, plat_name);
-                if (merr != (byte*)0)
+                merr = mu_resolve_settings(munit, borrow_mode, plat_name);
+                if (merr!?)
                 {
                     log_error3("modules\0", "Module error: \0", merr, "\0");
                     -> 1;
                 };
-                if (!(module_sel == (byte*)0 & munit.programs.len > 1))
+                if ((module_sel == (byte*)0) !& (munit.programs.len > 1))
                 {
-                    if (munit.entry != (ModInfo*)0) { BUILD_EXPECT_FAIL = munit.entry.expect_build_fail; };
+                    if (munit.entry!?) { BUILD_EXPECT_FAIL = munit.entry.expect_build_fail; };
                 };
                 if (module_sel == (byte*)0 & munit.programs.len > 1)
                 {
@@ -1959,7 +2330,7 @@ module IDEKA_Compiler_Entrypoint
                         {
                             qt = false;
                             ci = 0;
-                            while (argv[ai][ci] != 0)
+                            while (argv[ai][ci]!?)
                             {
                                 if (argv[ai][ci] == ' ') { qt = true; };
                                 ci++;
@@ -1974,7 +2345,7 @@ module IDEKA_Compiler_Entrypoint
                         pc.put_str((byte*)munit.programs.items[pk]);
                         prc = run_cmd(pc.mem);
                         pc.__exit();
-                        if (prc != 0) { -> prc; };
+                        if (prc!?) { -> prc; };
                         pk++;
                     };
                     print_sym(2);
@@ -2023,13 +2394,88 @@ module IDEKA_Compiler_Entrypoint
                 #endif;
                 ffree(ltmp);
             };
-            IDEKA::unused::unused_warnings(prog, usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles, ps.diag_color);
+            ~PtrVec* pd_rw = (PtrVec*)0;
+            defer pv_free(~pd_rw);
+            if (rwx_mode) { pd_rw = pv_new(); };
+            IDEKA::unused::unused_warnings(prog, usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles, ps.diag_color, pd_rw, path);
+            if (rwx_mode)
+            {
+                // the declarations the parser warned about inside loop bodies
+                int ldk, ldj;
+                bool ldup;
+                IDEKA::unused::RwRec* lr, ex;
+                int ldm;
+                byte* ldf;
+                int ldq, ldc, ldl;
+                while (ldk + 2 < IDEKA::errors::LD_N)
+                {
+                    ldl = IDEKA::errors::LD_REC[ldk];
+                    ldc = IDEKA::errors::LD_REC[ldk + 1];
+                    ldq = IDEKA::errors::LD_REC[ldk + 2];
+                    ldk = ldk + 3;
+                    if (ldl < 1 | ldl > ps.lmapn) { continue; };
+                    ldf = path;
+                    if (ps.lfiles!?) { if (ps.lfiles[ldl - 1]!?) { ldf = ps.lfiles[ldl - 1]; }; };
+                    ldm = ps.lmap[ldl - 1];
+                    ldup = false;
+                    ldj = 0;
+                    while (ldj < pd_rw.len)
+                    {
+                        ex = (IDEKA::unused::RwRec*)pd_rw.items[ldj];
+                        if (ex.kind == 2 & ex.line == ldm & ex.col == ldc & cstr_eq(ex.file, ldf)) { ldup = true; };
+                        ldj++;
+                    };
+                    if (ldup) { continue; };
+                    lr = (IDEKA::unused::RwRec*)fmalloc((u64)((sizeof(IDEKA::unused::RwRec) + 7) / 8));
+                    lr.file = ts_dup(ldf);
+                    lr.line = ldm;
+                    lr.col = ldc;
+                    lr.kind = 2;
+                    lr.opch = 0;
+                    lr.bit = 0;
+                    lr.name = (byte*)0;
+                    lr.msg = ldq;
+                    pv_push(pd_rw, (void*)lr);
+                };
+            };
+            bool pd_fail;
+            if (pedantic_mode)
+            {
+                // every finding is shown before anything stops the build
+                int pd_n = IDEKA::pedantic::pedantic_check_program(prog, usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles, ps.diag_color, pd_rw, path);
+                if (rwx_mode)
+                {
+                    // the queued messages: all of them, the first N or the last N, and only the rewrites for those
+                    int dq_lo;
+                    int dq_hi = IDEKA::errors::DIAG_N;
+                    int dq_i, dq_k;
+                    IDEKA::unused::RwRec* dq_r;
+                    if (rwx_limit > 0 & rwx_limit < dq_hi) { dq_hi = rwx_limit; };
+                    if (rwx_limit < 0 & 0 - rwx_limit < dq_hi) { dq_lo = dq_hi + rwx_limit; };
+                    dq_i = dq_lo;
+                    while (dq_i < dq_hi) { println(IDEKA::errors::DIAG_T[dq_i]); dq_i++; };
+                    IDEKA::errors::DIAG_CAPTURE = false;
+                    if (rwx_limit!?)
+                    {
+                        dq_i = 0;
+                        while (dq_i < pd_rw.len)
+                        {
+                            dq_r = (IDEKA::unused::RwRec*)pd_rw.items[dq_i];
+                            dq_i++;
+                            if (dq_r.msg >= dq_lo & dq_r.msg < dq_hi) { pd_rw.items[dq_k] = (void*)dq_r; dq_k++; };
+                        };
+                        pd_rw.len = dq_k;
+                    };
+                };
+                if (rwx_mode & pd_rw.len > 0) { -> pedantic_rwx(pd_rw, path, argc, argv); };
+                if (pd_n > 0) { pd_fail = true; };
+            };
             if (warn_as_error)
             {
                 // the warning-only checks become errors too
                 borrow_warn = false;
-                effects_warn = false;
-                if (IDEKA::errors::WARN_COUNT > 0)
+                if (IDEKA::errors::WARN_COUNT > 0 & pedantic_mode) { pd_fail = true; };
+                if (IDEKA::errors::WARN_COUNT > 0 & !pedantic_mode)
                 {
                     Buf wm;
                     wm.__init();
@@ -2041,7 +2487,16 @@ module IDEKA_Compiler_Entrypoint
                     -> 1;
                 };
             };
-            log_step("dce\0", "Dead code elimination\0");
+            IDEKA::typetrait::type_trait_set_source(usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles, ps.diag_color);
+            IDEKA::typetrait::TypeTraits ttr();
+            defer ttr.__exit();
+            if (ttr.check_exists(prog) > 0)
+            {
+                IDEKA::errors::diag_flush();
+                log_error("traits\0", "Union trait check failed -- compilation aborted.\0");
+                -> 1;
+            };
+            log_step("DCE\0", "Dead Code Elimination\0");
             if (entry_name == (byte*)0)
             {
                 entry_heap = cfg_get("entrypoint\0");
@@ -2050,11 +2505,12 @@ module IDEKA_Compiler_Entrypoint
             };
             // One DCE pass. A program that uses async keeps the runtime declarations the
             // lowering will reference.
+            if (SHARED_OUT) { entry_name = "_init\0"; };
             bool has_async = program_has_async(prog);
             int dce_n;
             PtrVec* droots;
             if (has_async) { droots = al_roots(); };
-            if (munit != (ModUnit*)0)
+            if (munit!?)
             {
                 PtrVec* mroots = mu_dce_roots(munit, mmap);
                 if (mroots.len > 0)
@@ -2068,9 +2524,36 @@ module IDEKA_Compiler_Entrypoint
                     };
                 };
             };
-            if (droots != (PtrVec*)0) { dce_n = eliminate_roots(prog, entry_name, droots); }
+            if (SHARED_OUT)
+            {
+                // a library keeps every function of its own source file, they are its exports
+                if (droots == (PtrVec*)0) { droots = pv_new(); };
+                int sri;
+                int src = node_count(prog, 0);
+                bool mine;
+                Node* srn;
+                while (sri < src)
+                {
+                    srn = node_child(prog, 0, sri);
+                    if (srn!?)
+                    {
+                        if (srn.kind == NodeKind.FUNCTION_DEF & srn.text!? & (srn.flags `& NF_PROTOTYPE) == 0)
+                        {
+                            mine = true;
+                            if (srn.line >= 1 & srn.line <= ps.lmapn & ps.lfiles!?)
+                            {
+                                if (ps.lfiles[srn.line - 1]!?) { mine = cstr_eq(ps.lfiles[srn.line - 1], path); };
+                            };
+                            if (mine) { pv_push(droots, (void*)srn.text); };
+                        };
+                    };
+                    sri++;
+                };
+            };
+            if (SHARED_OUT) { dce_n = eliminate_lib(prog, droots); }
+            elif (droots!?) { dce_n = eliminate_roots(prog, entry_name, droots); }
             else { dce_n = eliminate(prog, entry_name); };
-            if (droots != (PtrVec*)0) { pv_free(droots); };
+            if (droots!?) { pv_free(droots); };
             if (LOG_ON)
             {
                 switch (dce_n)
@@ -2087,25 +2570,49 @@ module IDEKA_Compiler_Entrypoint
                     };
                 };
             };
-            bool eff_on = effects_mode;
-            bool bc_on = borrow_mode;
-            if (munit != (ModUnit*)0)
+            if (ttr.check_used(prog) > 0)
             {
-                if (mmap.on_effect.count > 0) { eff_on = true; };
+                IDEKA::errors::diag_flush();
+                log_error("traits\0", "Union trait check failed -- compilation aborted.\0");
+                -> 1;
+            };
+            ttr.strip(prog);
+            bool bc_on = borrow_mode;
+            if (munit!?)
+            {
                 if (mmap.on_borrow.count > 0) { bc_on = true; };
             };
-            if (eff_on)
+            // Effect errors do not stop the later checks: async lowering and the borrow
+            // check still report, and the build is aborted once they have. Effects and
+            // async interact, so one pass should show everything that is wrong.
+            bool eff_abort;
+            // Effects Pass
+            Node* eprog = node_clone(prog);
+            defer free_clone(eprog, prog);
+            IDKC_SYMTABLE* fst = st_new();
+            defer st_free(fst);
+            // The effect check is part of the compiler: it always runs and its errors are
+            // always errors.
             {
                 log_step("effects\0", "Effect analysis\0");
                 int ef_n;
-                if (munit != (ModUnit*)0) { ef_n = effects_check_filtered(prog, !effects_warn, mmap.own, mmap.on_effect); }
-                else { ef_n = effects_check_program(prog, !effects_warn); };
+                // The effect pass reads what the type pass knows (method targets), so it
+                // analyses a typed copy. Diagnostics of that pass are shown by code generation.
+                Checker eck0(fst);
+                defer eck0.__exit();
+                ExprTyper ety0(fst);
+                defer ety0.__exit();
+                eck0.declare_program(eprog);
+                ety0.ck = @eck0;
+                ety0.null_term = cfg_int("null_terminate_strings\0", 0) == 1;
+                ety0.walk_program(eprog);
+                effects_set_source(usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles);
+                IDEKA::errors::diag_flush();
+                ef_n = effects_check_program(eprog, true);
                 if (ef_n < 0) { println("Effect pass error\0"); };
-                if (ef_n > 0 & !effects_warn)
-                {
-                    log_error("effects\0", "Effect check failed -- compilation aborted.\0");
-                    -> 1;
-                };
+                if (ef_n > 0) { eff_abort = true; };
+                effects_apply_nobranch(prog, eprog);
+                effects_forget_nobranch();
             };
             // The borrow check analyses a copy of the pruned program as written; the
             // lowering rewrites the original.
@@ -2114,14 +2621,35 @@ module IDEKA_Compiler_Entrypoint
             if (has_async)
             {
                 if (bc_on) { check_prog = node_clone(prog); };
-                log_step("async\0", "Async lowering\0");
-                int lw = lower_program(prog, entry_name, @pp, !bc_on);
-                if (lw < 0) { -> 1; };
+                log_step("async\0", "Async Lowering\0");
+                int lw = lower_program(prog, entry_name, @pp);
+                if (lw < 0)
+                {
+                    if (eff_abort) { log_error("effects\0", "Effect check failed -- compilation aborted.\0"); };
+                    -> 1;
+                };
+            };
+            // The borrow check reads what the type pass knows (tied this, method targets), so the
+            // program it analyses is a typed copy. The diagnostics of this pass are not shown, the
+            // pass in code generation reports them.
+            IDKC_SYMTABLE* bst = st_new();
+            defer st_free(bst);
+            Checker bck(bst);
+            defer bck.__exit();
+            ExprTyper bty(bst);
+            defer bty.__exit();
+            if (bc_on)
+            {
+                if (check_prog == prog) { check_prog = node_clone(prog); };
+                bck.declare_program(check_prog);
+                bty.ck = @bck;
+                bty.null_term = cfg_int("null_terminate_strings\0", 0) == 1;
+                bty.walk_program(check_prog);
             };
             if (bc_on)
             {
                 int bc_n;
-                if (munit != (ModUnit*)0)
+                if (munit!?)
                 {
                     NameMap* live = mu_live_modules(mmap, check_prog);
                     int lm;
@@ -2132,7 +2660,7 @@ module IDEKA_Compiler_Entrypoint
                         lm++;
                         if (nm_has(live, lmi.name) & nm_has(mmap.on_borrow, lmi.name))
                         {
-                            log_step3("FBC\0", "Borrow checking \0", lmi.name, "\0");
+                            log_step3("IBC\0", "Borrow checking \0", lmi.name, "\0");
                         };
                     };
                     bc_n = borrow_check_filtered(check_prog, @pp, entry_name, borrow_warn, mmap.own, mmap.on_borrow);
@@ -2140,14 +2668,26 @@ module IDEKA_Compiler_Entrypoint
                 }
                 else
                 {
-                    log_step("FBC\0", "Borrow checking\0");
+                    log_step("IBC\0", "Borrow checking\0");
                     bc_n = borrow_check_program(check_prog, @pp, entry_name, borrow_warn);
                 };
                 if (bc_n > 0 & !borrow_warn)
                 {
-                    log_error("FBC\0", "Borrow check failed -- compilation aborted.\0");
+                    log_error("IBC\0", "Borrow check failed -- compilation aborted.\0");
+                    if (eff_abort) { log_error("effects\0", "Effect check failed -- compilation aborted.\0"); };
                     -> 1;
                 };
+            };
+            // A full build keeps going so the backend can report its own branchless violations too
+            if (eff_abort & (emit_mode !& full_mode))
+            {
+                log_error("effects\0", "Effect check failed -- compilation aborted.\0");
+                -> 1;
+            };
+            if (pd_fail)
+            {
+                log_error("pedantic\0", "Pedantic check failed -- compilation aborted.\0");
+                -> 1;
             };
             if (!emit_mode)
             {
@@ -2213,22 +2753,39 @@ module IDEKA_Compiler_Entrypoint
                 ety.ck = @eck;
                 ety.null_term = cfg_int("null_terminate_strings\0", 0) == 1;
                 ety.walk_program(prog);
+                // the type check always runs, its errors always abort
+                eck.print_diags(path);
+                if (eck.errors > 0)
+                {
+                    log_error("typecheck\0", "Type check failed -- compilation aborted.\0");
+                    node_free(prog);
+                    -> 1;
+                };
                 cg.gen_program(prog);
                 Buf ob;
                 ob.__init();
                 defer ob.__exit();
                 cg.mod.emit(@ob);
+                Buf inl_eb;
+                inl_eb.__init();
+                defer inl_eb.__exit();
+                if (cg.mod.inline_error(@inl_eb))
+                {
+                    log_error("inline\0", inl_eb.mem);
+                    node_free(prog);
+                    -> 1;
+                };
                 if (full_mode)
                 {
                     int fk;
-                    while (fk < cg.skip_log.len)
+                    while (cg.err_msg == (byte*)0 & fk < cg.skip_log.len)
                     {
                         print("; left as declaration: \0");
                         println((byte*)cg.skip_log.items[fk]);
                         fk++;
                     };
                     int fu;
-                    while (fu < cg.ucounts.count)
+                    while (cg.err_msg == (byte*)0 & fu < cg.ucounts.count)
                     {
                         print("; not generated yet: \0");
                         print((byte*)cg.ucounts.keys[fu]);
@@ -2238,7 +2795,7 @@ module IDEKA_Compiler_Entrypoint
                     };
                     if (cg.nerrors > 0 | cg.nskipped > 0)
                     {
-                        switch (cg.err_msg != (byte*)0)
+                        switch (cg.err_msg!?)
                         {
                             case (true) { report_codegen_error(@pp, cg.err_msg, cg.err_line, cg.err_col); }
                             default {};
@@ -2270,6 +2827,13 @@ module IDEKA_Compiler_Entrypoint
                         print("x64 backend: \0");
                         print(cg.mod.unsupported());
                         println(" unsupported construct(s), not assembling.\0");
+                        if (eff_abort) { log_error("effects\0", "Effect check failed -- compilation aborted.\0"); };
+                        node_free(prog);
+                        -> 1;
+                    };
+                    if (eff_abort)
+                    {
+                        log_error("effects\0", "Effect check failed -- compilation aborted.\0");
                         node_free(prog);
                         -> 1;
                     };
@@ -2347,7 +2911,7 @@ module IDEKA_Compiler_Entrypoint
             k = 0;
             while (k < lx.count)
             {
-                if (lx.tokens[k].type != TokenType.EOF)
+                if (lx.tokens[k].type !== TokenType.EOF)
                 {
                     if (counts[lx.tokens[k].type] == 0) { types++; };
                     counts[lx.tokens[k].type] = counts[lx.tokens[k].type] + 1;
@@ -2367,7 +2931,7 @@ module IDEKA_Compiler_Entrypoint
             k = 0;
             while (k < 256)
             {
-                if (counts[k] != 0)
+                if (counts[k]!?)
                 {
                     print("  \0");
                     print(token_name(k));
@@ -2417,7 +2981,7 @@ module IDEKA_Compiler_Entrypoint
         int rc = idkc_run(argc, argv);
         if (BUILD_EXPECT_FAIL)
         {
-            if (rc != 0)
+            if (rc!?)
             {
                 if (LOG_COLOR)
                 {
@@ -2444,9 +3008,11 @@ module IDEKA_Compiler_Entrypoint
         u32 old_cp = GetConsoleOutputCP();
         SetConsoleOutputCP(65001);
         rc = idkc_main(argc, argv);
+        IDEKA::errors::diag_flush();
         SetConsoleOutputCP(old_cp);
         #else
         rc = idkc_main(argc, argv);
+        IDEKA::errors::diag_flush();
         #endif;
         -> rc;
     };
@@ -2454,5 +3020,5 @@ module IDEKA_Compiler_Entrypoint
 #build
 {
     #[name] = "idkc",
-    #[requires] = {IDEKA_Virtual_Machine_Entrypoint}
+    #[requires] = {IDEKA_VM_EP}
 };

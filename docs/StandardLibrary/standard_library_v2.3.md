@@ -773,7 +773,7 @@ free(buffer);
 
 ### allocators.idk
 
-**Purpose**: IDEKA custom allocators — heap, stack, pool, arena, and ring
+**Purpose**: IDEKA custom allocators - heap, stack, pool, arena, and ring
 
 **Namespace**: `standard::memory::allocators`
 
@@ -782,7 +782,7 @@ free(buffer);
 **Description**:  
 Provides five allocators under the `standard::memory::allocators` namespace. The primary heap allocator (`stdheap`) is automatically initialized by `FRTStartup()`. All others must be constructed manually.
 
-#### stdheap — Standard Heap Allocator
+#### stdheap - Standard Heap Allocator
 
 **Namespace**: `standard::memory::allocators::stdheap`
 
@@ -821,7 +821,7 @@ def stdheap::table_init() -> bool   // Called by FRTStartup()
 
 ---
 
-#### stdstack — Stack Allocator
+#### stdstack - Stack Allocator
 
 **Namespace**: `standard::memory::allocators::stdstack`
 
@@ -841,7 +841,7 @@ object StackAllocator
 
 ---
 
-#### stdpool — Pool Allocator
+#### stdpool - Pool Allocator
 
 **Namespace**: `standard::memory::allocators::stdpool`
 
@@ -861,11 +861,11 @@ object PoolAllocator
 
 ---
 
-#### stdarena — Arena Allocator
+#### stdarena - Arena Allocator
 
 **Namespace**: `standard::memory::allocators::stdarena`
 
-**Description**: Bump-pointer allocator over a linked chain of OS-backed chunks. Individual frees are unsupported by design — free everything at once with `arena_reset` or `arena_destroy`. Supports scope-level rewind via `arena_mark`/`arena_rewind`. All allocations are 8-byte aligned. Zero OS memory consumed until first `alloc` call.
+**Description**: Bump-pointer allocator over a linked chain of OS-backed chunks. Individual frees are unsupported by design - free everything at once with `arena_reset` or `arena_destroy`. Supports scope-level rewind via `arena_mark`/`arena_rewind`. All allocations are 8-byte aligned. Zero OS memory consumed until first `alloc` call.
 
 **Chunk growth**: 1 MB initial → doubles each chunk → 64 MB cap.
 
@@ -902,7 +902,7 @@ arena_destroy(@a);
 
 ---
 
-#### stdring — Ring Allocator
+#### stdring - Ring Allocator
 
 **Namespace**: `standard::memory::allocators::stdring`
 
@@ -2153,7 +2153,7 @@ def decimal_print_sci(Decimal* d) -> void  // Scientific notation
 
 ### net_windows.idk / socket_object_raw.idk
 
-**Purpose**: TCP/UDP networking (Windows Sockets API — Winsock2)
+**Purpose**: TCP/UDP networking (Windows Sockets API - Winsock2)
 
 **Namespace**: `standard::sockets`
 
@@ -3001,7 +3001,7 @@ Mirrors Mat3/Mat4 for 5×5 matrices. Construction, arithmetic, trace, determinan
 
 **Dependencies**: `types.idk`, `math.idk`, `memory.idk`
 
-**Note**: Requires a `Complex` struct (re/im double fields) to be defined before use — typically provided by `math.idk` or the calling module.
+**Note**: Requires a `Complex` struct (re/im double fields) to be defined before use - typically provided by `math.idk` or the calling module.
 
 #### Complex Number Helpers
 
@@ -3625,7 +3625,7 @@ ffree((u64)buf);
 **Dependencies**: `types.idk`, `windows.idk`
 
 **Description**:  
-Captures system audio output as PCM float32 samples by calling COM vtable methods directly. No C++ headers required — vtable slot offsets are fixed by the Windows ABI. Supports both `WAVE_FORMAT_IEEE_FLOAT` and `WAVE_FORMAT_PCM` mix formats.
+Captures system audio output as PCM float32 samples by calling COM vtable methods directly. No C++ headers required - vtable slot offsets are fixed by the Windows ABI. Supports both `WAVE_FORMAT_IEEE_FLOAT` and `WAVE_FORMAT_PCM` mix formats.
 
 #### Constants
 
@@ -3842,16 +3842,16 @@ All format functions write into a caller-supplied buffer and return the number o
 
 ```IDEKA
 def dt_format_iso(DateTime* dt, byte* buf, int cap)     -> int
-    // "YYYY-MM-DDTHH:MM:SS.mmmZ"  — requires cap >= 25
+    // "YYYY-MM-DDTHH:MM:SS.mmmZ"  - requires cap >= 25
 
 def dt_format_date(DateTime* dt, byte* buf, int cap)    -> int
-    // "YYYY-MM-DD"                 — requires cap >= 11
+    // "YYYY-MM-DD"                 - requires cap >= 11
 
 def dt_format_time(DateTime* dt, byte* buf, int cap)    -> int
-    // "HH:MM:SS.mmm"               — requires cap >= 13
+    // "HH:MM:SS.mmm"               - requires cap >= 13
 
 def dt_format_rfc1123(DateTime* dt, byte* buf, int cap) -> int
-    // "Mon, 02 Jan 2006 15:04:05 GMT" — requires cap >= 30
+    // "Mon, 02 Jan 2006 15:04:05 GMT" - requires cap >= 30
 ```
 
 #### Parsing
@@ -4438,7 +4438,7 @@ Define `IDEKA_SHADOW_STACK` before importing `standard.idk`. The runtime will au
 
 #### Design
 
-The shadow stack maintains a separately allocated, non-executable memory page holding `FSSFrame` records. Each record stores a saved return address (XOR'd with a per-process canary) and a canary value. Protection is opt-in per function via contracts — the compiler never injects code automatically.
+The shadow stack maintains a separately allocated, non-executable memory page holding `FSSFrame` records. Each record stores a saved return address (XOR'd with a per-process canary) and a canary value. Protection is opt-in per function via contracts - the compiler never injects code automatically.
 
 The canary is seeded at startup from two hardware entropy sources (RDTSC and `QueryPerformanceCounter`) XOR'd with a constant, ensuring a unique value every run.
 
@@ -4516,9 +4516,9 @@ def vulnerable(byte* buf, int len) -> void : FSS_Protect_Frame
 - Calls `fss_verify` to check the return address matches the saved shadow frame
 - Checks `__fss_canary_local == FSS_CANARY` to detect physical stack overflows
 - On success: calls `fss_pop()`
-- On failure: calls `fss_abort()` — process terminates immediately, no further execution
+- On failure: calls `fss_abort()` - process terminates immediately, no further execution
 
-Because `FSS_Protect_Frame` is a pre-contract, `__fss_canary_local` is declared before any user-defined locals in the function. On x86-64 where the stack grows downward and buffers overflow upward, the canary naturally sits above user buffers — a linear overflow will hit it before reaching the return address.
+Because `FSS_Protect_Frame` is a pre-contract, `__fss_canary_local` is declared before any user-defined locals in the function. On x86-64 where the stack grows downward and buffers overflow upward, the canary naturally sits above user buffers - a linear overflow will hit it before reaching the return address.
 
 #### Detection Vectors
 
@@ -4554,7 +4554,7 @@ def main() -> int
 - `IDEKA_SHADOW_STACK` must be defined before `#import <standard.idk>`
 - The shadow page holds up to 170 frames; deeply recursive protected functions will hit this limit
 - Windows x86-64 only; requires a frame pointer (`%rbp`) to be present
-- `FSS_CANARY` is a process-lifetime global — direct writes to it from any code path are also detected
+- `FSS_CANARY` is a process-lifetime global - direct writes to it from any code path are also detected
 - Future: per-call canary randomization via `fss_rdtsc() ^| FSS_CANARY` for stronger per-invocation protection
 
 ---
@@ -4631,7 +4631,7 @@ Preprocessor definitions set automatically at compile time:
 
 ### Memory Management
 
-1. **Prefer `fmalloc`/`ffree` for IDEKA programs** — the standard heap allocator is more efficient than `malloc`/`free` in most cases:
+1. **Prefer `fmalloc`/`ffree` for IDEKA programs** - the standard heap allocator is more efficient than `malloc`/`free` in most cases:
    ```IDEKA
    byte* buf = (byte*)fmalloc(256);
    // ... use buf ...
@@ -4647,13 +4647,13 @@ Preprocessor definitions set automatically at compile time:
    };
    ```
 
-3. **All locals are zero-initialized** — no need to manually zero freshly declared stack variables.
+3. **All locals are zero-initialized** - no need to manually zero freshly declared stack variables.
 
-4. **All allocations are stack-allocated by default** — do not declare variables inside loops unless you intend a stack overflow. Hoist loop-invariant declarations to the function top.
+4. **All allocations are stack-allocated by default** - do not declare variables inside loops unless you intend a stack overflow. Hoist loop-invariant declarations to the function top.
 
 ### String Handling
 
-1. **Always null-terminate strings** — the compiler does not do this automatically:
+1. **Always null-terminate strings** - the compiler does not do this automatically:
    ```IDEKA
    print("Hello, World!\0");
    ```

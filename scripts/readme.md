@@ -4,7 +4,7 @@ Two developer utilities for the [IDEKA language](https://IDEKA-lang.org): a diag
 
 ---
 
-## `flsp.py` — IDEKA Language Server
+## `flsp.py` - IDEKA Language Server
 
 A [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) server that provides real-time diagnostics for `.idk` files. It wraps the IDEKA parser (`fparser.py`) and surfaces parse errors directly in your editor as you type.
 
@@ -18,7 +18,7 @@ The server must be able to import `fparser.py` and `fmacros.py` from the IDEKA c
 
 ### Usage
 
-**stdio mode** (default — for editors):
+**stdio mode** (default - for editors):
 ```
 python flsp.py
 ```
@@ -177,7 +177,7 @@ All logging goes to `stderr` to avoid corrupting the stdio LSP stream.
 
 ---
 
-## `run_tests.py` — IDEKA Test Runner
+## `run_tests.py` - IDEKA Test Runner
 
 An automated test runner that compiles and executes every `.idk` file in the `tests/` directory (or `examples/` with `--examples`) and reports pass/fail results with timing information.
 
@@ -248,4 +248,4 @@ Total time: 0.90s
 ============================================================
 ```
 
-The process exits with code `0` if all tests pass, `1` otherwise — suitable for use in CI pipelines.
+The process exits with code `0` if all tests pass, `1` otherwise - suitable for use in CI pipelines.

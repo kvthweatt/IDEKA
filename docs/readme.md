@@ -41,7 +41,7 @@ But now think about it - When you're excited and asking a question:
 
 **"Really, buy 1 get 3 free!?"**
 
-You're asking a question specifically hoping its true.  
+You're asking a question specifically expecting its true.  
 Using `!?` is identical to `!= 0`, so you can do `if (pointer != 0)`
 
 ---
@@ -61,7 +61,7 @@ There are setup guides for [Windows](SetupGuides/windows_setup_guide.md) and [Li
 
 Every language needs a [style guide](https://github.com/kvthweatt/IDEKA/blob/main/docs/style_guide.md). This guide is a reflection of the standard library.
 
-Information on the [IDEKA Virtual Machine](https://github.com/kvthweatt/IDEKA/blob/main/docs/fvm.md) and [Borrow Checker](https://github.com/kvthweatt/IDEKA/blob/main/docs/fbc.md)
+Information on the [IDEKA Virtual Machine](https://github.com/kvthweatt/IDEKA/blob/main/docs/idkvm.md) and [Borrow Checker](https://github.com/kvthweatt/IDEKA/blob/main/docs/borrow_checker.md)
 
 ## Want to make a Discord bot?
 Check out [this guide](https://github.com/kvthweatt/IDEKA/blob/main/docs/discord.idk.md)!

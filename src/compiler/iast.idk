@@ -57,6 +57,22 @@
 #def NF_ASYNC 2097152;       // async function (definition or prototype)
 #def NF_NAKED 8388608;        // } # naked; no prologue or epilogue, body is inline asm only
 #def NF_BIT_ITER 4194304;     // for (`x in value): bit iteration
+#def NF_STR_RAW 67108864;     // s"" literal: global constant, never null terminated
+#def NF_TIED_THIS 33554432;   // method call whose callee has a tied this (-> ~T): it consumes its receiver
+#def NF_LEXT 1073741824;       // EXTERN_BLOCK written as lext: linked externally, the compiler emits the symbol (trap stub and pointer slot for a function, zeroed storage and pointer slot for a variable)
+#def NF_NOBRANCH 536870912;   // function whose effects exclude Control.Branch: the backend must emit no conditional jump (set after the effect pass)
+#def NF_LAUNCH_POS 134217728;  // call in a position that launches a task: statement, declaration initializer, assignment value (set by the effect pass)
+
+// Capability bits of an interface CAPS protocol (ival)
+#def IFC_READ 1;        // <:
+#def IFC_WRITE 2;       // >:
+#def IFC_ATOMIC 4;      // :*:
+#def IFC_CONSTRUCT 8;   // :+
+#def IFC_DESTRUCT 16;   // :-
+#def IFC_PTR 32;        // @
+#def IFC_NOPTR 64;      // !@
+#def IFC_STEAL 128;     // +~
+#def IFC_NOSTEAL 256;   // !~
 
 #def TS_SIGNED 1;
 #def TS_CONST 2;
@@ -125,7 +141,8 @@ namespace IDEKA
         {
             CALL_ON,
             PASS_INTO,
-            RETURN_TO
+            RETURN_TO,
+            CAPS
         };
 
         // Operator values follow iast.py ftypesys.Operator; operator_text gives the symbol.
@@ -252,6 +269,8 @@ namespace IDEKA
             DO_WHILE_LOOP,    // DoWhileLoop: b = body, a = condition
             FOR_LOOP,    // ForLoop: a = init, b = condition, c = update, d = body
             FOR_IN_LOOP,    // ForInLoop: l0 = variables (IDENTIFIER), a = iterable, b = body, NF_DESTRUCTURE, NF_BIT_ITER
+            SWITCH_ON_CASE,    // SwitchOnCase: switch case (l, s) { cases } inside a switch: a = l, b = s, l0 = cases (CASE). Stands for case (l) { switch (s) { cases }; }, one node: case_body() builds the block and switch the passes that lower it need
+            SWITCH_LOOP,    // SwitchLoop: for switch (x in y) { cases }: l0 = the one loop variable (IDENTIFIER), a = iterable, l1 = cases (CASE). One node, no body: loop_body() builds the block and switch the passes that lower it need
             RETURN_STATEMENT,    // ReturnStatement: a = value
             ERROR_RETURN_STATEMENT,    // ErrorReturnStatement: a = value
             BREAK_STATEMENT,    // BreakStatement: no slots
@@ -298,7 +317,7 @@ namespace IDEKA
             OBJECT_DEF,    // ObjectDef: text = name, l0 = members, l1 = methods, l2 = base_objects, l3 = nested_objects, l4 = nested_structs, l5 = traits, a = NODE_LIST super_calls, b = NODE_LIST virtual_calls, c = NODE_LIST virtual_instances, d = NODE_LIST template_params, e = NODE_LIST interfaces, NF_PROTOTYPE
             EXTERN_BLOCK,    // ExternBlock: l0 = declarations
             EXPORT_BLOCK,    // ExportBlock: l0 = definitions
-            NAMESPACE_DEF,    // NamespaceDef: text = name, l0 = functions, l1 = structs, l2 = objects, l3 = enums, l4 = unions, l5 = extern_blocks, a = NODE_LIST variables, b = NODE_LIST nested_namespaces, c = NODE_LIST base_namespaces
+            NAMESPACE_DEF,    // NamespaceDef: text = name, l0 = functions, l1 = structs, l2 = objects, l3 = enums, l4 = unions, l5 = extern_blocks, a = NODE_LIST variables, b = NODE_LIST nested_namespaces, c = NODE_LIST base_namespaces, d = EFFECT_ANNOTATION effects of every function of the namespace
             USING_STATEMENT,    // UsingStatement: text = namespace_path
             NOT_USING_STATEMENT,    // NotUsingStatement: text = namespace_path
             FUNCTION_DEF_STATEMENT,    // FunctionDefStatement: a = function_def
@@ -314,6 +333,9 @@ namespace IDEKA
             CONSTRA_DEF,    // ConstraDef: text = name, l0 = params (IDENTIFIER), l1 = CONSTRA_RELATION nodes
             TYPE_FUNC_DEF,    // TypeFuncDef: text = type_name, text2 = func_name, text3 = calling_conv, l0 = parameters, ts = return_type, a = body, ts2 = receiver_type_spec, NF_PROTOTYPE NF_CONST NF_VOLATILE NF_INLINE
             TYPE_FUNC_CALL,    // TypeFuncCall: a = receiver, text = type_name, text2 = func_name, l0 = arguments
+            TYPE_TRAIT_DEF,    // TypeTraitDef: text = union_name, l0 = TYPE_TRAIT_REQ nodes
+            TYPE_TRAIT_REQ,    // TypeTraitReq: text = function name, l0 = PARAMETER pattern (ts = type, or ival = 1 for a ',' wildcard slot), ts = return type (null when unconstrained)
+            ENUM_DOT,    // EnumDot: text = member name, a leading .NAME whose enum comes from context (a case of a switch on a tagged union tag)
             EMIT_IDEKA,    // EmitIDEKA: text = source_text
             COMPTIME_BLOCK,    // ComptimeBlock: text = name, l0 = body
             DICT_LITERAL_EXPR,    // DictLiteralExpr: l0 = keys, l1 = values
@@ -336,6 +358,7 @@ namespace IDEKA
 
         def node_free(Node* n) -> void;
         def node_clone(Node* n) -> Node*;
+        def node_restamp(Node* n, int line, int col) -> void;
         def typespec_copy(TypeSpec* t) -> TypeSpec*;
         def typespec_free(TypeSpec* t) -> void;
 
@@ -426,7 +449,7 @@ namespace IDEKA
                 node_free(v.items[i]);
                 i++;
             };
-            if (v.items != (Node**)0) { ffree((byte*)v.items); };
+            if (v.items!?) { ffree((byte*)v.items); };
             ffree((byte*)v);
             return;
         };
@@ -468,7 +491,7 @@ namespace IDEKA
             typespec_free(t.dict_key);
             typespec_free(t.dict_value);
             typespec_free(t.fp_ret);
-            if (t.fp_params != (TypeSpec**)0)
+            if (t.fp_params!?)
             {
                 while (i < t.fp_nparams)
                 {
@@ -579,6 +602,84 @@ namespace IDEKA
             return v.items[i];
         };
 
+        // ---- loops: what a pass asks of a loop, whatever its kind ----
+
+        // True for every loop node
+        def is_loop(int k) -> bool
+        {
+            return k == NodeKind.WHILE_LOOP | k == NodeKind.DO_LOOP | k == NodeKind.DO_WHILE_LOOP
+                | k == NodeKind.FOR_LOOP | k == NodeKind.FOR_IN_LOOP | k == NodeKind.SWITCH_LOOP;
+        };
+
+        // True for the loops that iterate a variable over an iterable (l0 = variables, a = iterable)
+        def is_forin(int k) -> bool
+        {
+            return k == NodeKind.FOR_IN_LOOP | k == NodeKind.SWITCH_LOOP;
+        };
+
+        // The iterable of a for-in loop
+        def loop_iter(Node* n) -> Node* -> n.a;
+
+        // The loop variables of a for-in loop
+        def loop_nvars(Node* n) -> int -> node_count(n, 0);
+        def loop_var(Node* n, int i) -> Node* -> node_child(n, 0, i);
+
+        // The body of a loop. A switch loop has none of its own: its body is a block holding a switch
+        // on the loop variable over its cases. The block is built once and kept here, outside the
+        // tree, so a pass that walks the tree reaches the cases once, and the passes that lower the
+        // loop share the same nodes.
+        Node* swl_tab;
+
+        def loop_body(Node* n) -> Node*
+        {
+            Node* b, sw, id, v;
+            int i;
+            if (n.kind == NodeKind.FOR_LOOP) { return n.d; };
+            if (n.kind !== NodeKind.SWITCH_LOOP) { return n.b; };
+            if (swl_tab == (Node*)0) { swl_tab = node_new(NodeKind.BLOCK, 0, 0); };
+            while (i < node_count(swl_tab, 0))
+            {
+                if (node_child(swl_tab, 0, i) == n) { return node_child(swl_tab, 1, i); };
+                i++;
+            };
+            v = loop_var(n, 0);
+            id = node_new(NodeKind.IDENTIFIER, v.line, v.col);
+            id.text = v.text;
+            sw = node_new(NodeKind.SWITCH_STATEMENT, n.line, n.col);
+            sw.a = id;
+            sw.l0 = n.l1;
+            b = node_new(NodeKind.BLOCK, n.line, n.col);
+            node_push(b, 0, sw);
+            node_push(swl_tab, 0, n);
+            node_push(swl_tab, 1, b);
+            return b;
+        };
+
+        // The body of a switch case. A switch-on-case has none of its own: its body is a block holding a
+        // switch on its subject expression (b) over its cases, built once and kept here outside the tree.
+        Node* soc_tab;
+
+        def case_body(Node* c) -> Node*
+        {
+            Node* b, sw;
+            int i;
+            if (c.kind !== NodeKind.SWITCH_ON_CASE) { return c.b; };
+            if (soc_tab == (Node*)0) { soc_tab = node_new(NodeKind.BLOCK, 0, 0); };
+            while (i < node_count(soc_tab, 0))
+            {
+                if (node_child(soc_tab, 0, i) == c) { return node_child(soc_tab, 1, i); };
+                i++;
+            };
+            sw = node_new(NodeKind.SWITCH_STATEMENT, c.line, c.col);
+            sw.a = c.b;
+            sw.l0 = c.l0;
+            b = node_new(NodeKind.BLOCK, c.line, c.col);
+            node_push(b, 0, sw);
+            node_push(soc_tab, 0, c);
+            node_push(soc_tab, 1, b);
+            return b;
+        };
+
         def node_free(Node* n) -> void
         {
             if (n == (Node*)0) { return; };
@@ -632,7 +733,7 @@ namespace IDEKA
             r.fp_nparams = t.fp_nparams;
             r.custom_typename = t.custom_typename;
             r.calling_conv = t.calling_conv;
-            if (t.array_dims != (NodeVec*)0)
+            if (t.array_dims!?)
             {
                 r.array_dims = nv_clone(t.array_dims);
                 if (r.array_dims.len > 0) { r.array_size = r.array_dims.items[0]; };
@@ -645,7 +746,7 @@ namespace IDEKA
             r.dict_key = typespec_copy(t.dict_key);
             r.dict_value = typespec_copy(t.dict_value);
             r.fp_ret = typespec_copy(t.fp_ret);
-            if (t.fp_params != (TypeSpec**)0)
+            if (t.fp_params!?)
             {
                 r.fp_params = (TypeSpec**)fmalloc((u64)(t.fp_nparams + 1) * (u64)(sizeof(TypeSpec*) / 8));
                 while (i < t.fp_nparams)
@@ -683,6 +784,40 @@ namespace IDEKA
             r.ts = typespec_copy(n.ts);
             r.ts2 = typespec_copy(n.ts2);
             return r;
+        };
+
+        // Moves every node of a tree to one source position. A cloned expression
+        // (ditto) sits where the ditto token is, so analyses that key on a
+        // position see it as a distinct expression.
+        def node_restamp_list(NodeVec* v, int line, int col) -> void
+        {
+            int i;
+            if (v == (NodeVec*)0) { return; };
+            while (i < v.len)
+            {
+                node_restamp(v.items[i], line, col);
+                i++;
+            };
+            return;
+        };
+
+        def node_restamp(Node* n, int line, int col) -> void
+        {
+            if (n == (Node*)0) { return; };
+            n.line = line;
+            n.col = col;
+            node_restamp(n.a, line, col);
+            node_restamp(n.b, line, col);
+            node_restamp(n.c, line, col);
+            node_restamp(n.d, line, col);
+            node_restamp(n.e, line, col);
+            node_restamp_list(n.l0, line, col);
+            node_restamp_list(n.l1, line, col);
+            node_restamp_list(n.l2, line, col);
+            node_restamp_list(n.l3, line, col);
+            node_restamp_list(n.l4, line, col);
+            node_restamp_list(n.l5, line, col);
+            return;
         };
 
         // ===== NAMES =====
@@ -742,6 +877,8 @@ namespace IDEKA
                 case (NodeKind.DO_WHILE_LOOP) { return g"DO_WHILE_LOOP\0"; }
                 case (NodeKind.FOR_LOOP) { return g"FOR_LOOP\0"; }
                 case (NodeKind.FOR_IN_LOOP) { return g"FOR_IN_LOOP\0"; }
+                case (NodeKind.SWITCH_LOOP) { return g"SWITCH_LOOP\0"; }
+                case (NodeKind.SWITCH_ON_CASE) { return g"SWITCH_ON_CASE\0"; }
                 case (NodeKind.RETURN_STATEMENT) { return g"RETURN_STATEMENT\0"; }
                 case (NodeKind.ERROR_RETURN_STATEMENT) { return g"ERROR_RETURN_STATEMENT\0"; }
                 case (NodeKind.BREAK_STATEMENT) { return g"BREAK_STATEMENT\0"; }
@@ -804,6 +941,9 @@ namespace IDEKA
                 case (NodeKind.CONSTRA_DEF) { return g"CONSTRA_DEF\0"; }
                 case (NodeKind.TYPE_FUNC_DEF) { return g"TYPE_FUNC_DEF\0"; }
                 case (NodeKind.TYPE_FUNC_CALL) { return g"TYPE_FUNC_CALL\0"; }
+                case (NodeKind.TYPE_TRAIT_DEF) { return g"TYPE_TRAIT_DEF\0"; }
+                case (NodeKind.TYPE_TRAIT_REQ) { return g"TYPE_TRAIT_REQ\0"; }
+                case (NodeKind.ENUM_DOT) { return g"ENUM_DOT\0"; }
                 case (NodeKind.EMIT_IDEKA) { return g"EMIT_IDEKA\0"; }
                 case (NodeKind.COMPTIME_BLOCK) { return g"COMPTIME_BLOCK\0"; }
                 case (NodeKind.DICT_LITERAL_EXPR) { return g"DICT_LITERAL_EXPR\0"; }
@@ -843,7 +983,7 @@ namespace IDEKA
                 case (Operator.NOR) { return g"!|\0"; }
                 case (Operator.XOR) { return g"^|\0"; }
                 case (Operator.EQUAL) { return g"==\0"; }
-                case (Operator.NOT_EQUAL) { return g"!=\0"; }
+                case (Operator.NOT_EQUAL) { return g"!==\0"; }
                 case (Operator.LESS_THAN) { return g"<\0"; }
                 case (Operator.LESS_EQUAL) { return g"<=\0"; }
                 case (Operator.GREATER_THAN) { return g">\0"; }

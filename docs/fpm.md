@@ -1,4 +1,4 @@
-# fpm — IDEKA Package Manager
+# fpm - IDEKA Package Manager
 
 `fpm` downloads and manages the IDEKA standard library and third-party packages, and comes included in the language.
 
