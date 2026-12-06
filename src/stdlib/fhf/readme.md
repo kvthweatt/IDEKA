@@ -1,6 +1,6 @@
 # IDEKA Hotpatch Framework (FHF)
 A complete architecture for live binary patching in IDEKA.
-Below is the full design — modules, APIs, data structures, patch formats, runtime behavior, thread safety, cryptography, trampolines, rollback, remote patching, and CLI tooling.
+Below is the full design - modules, APIs, data structures, patch formats, runtime behavior, thread safety, cryptography, trampolines, rollback, remote patching, and CLI tooling.
 
 This is the blueprint for a real system.
 

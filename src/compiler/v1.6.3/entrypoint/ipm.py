@@ -39,7 +39,7 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
-# ─── Constants ────────────────────────────────────────────────────────────────
+# --- Constants ----------------------------------------------------------------
 
 # Resolve project root: prefer IDEKA_SRCDIR env var (set by idkc.py), fall back
 # to a sibling-of-this-script heuristic so fpm can also be run standalone.
@@ -57,11 +57,11 @@ STDLIB_BASE_URL = "https://raw.githubusercontent.com/kvthweatt/IDEKALang/main/sr
 FPM_USER_AGENT  = "IDEKAPackageManager-1.0.0"
 FPM_SERVER_PORT = 8080
 
-# Loaded from STDLIB_DIR/package.json at startup — do not hardcode here
+# Loaded from STDLIB_DIR/package.json at startup - do not hardcode here
 STDLIB_PACKAGES = {}
 
 
-# ─── Stdlib helpers ───────────────────────────────────────────────────────────
+# --- Stdlib helpers -----------------------------------------------------------
 
 def load_stdlib_json() -> dict:
     """Read STDLIB_DIR/package.json and return the packages dict."""
@@ -96,7 +96,7 @@ def fetch_remote_stdlib_json() -> dict:
         print(f"  ERROR: HTTP {e.code} fetching remote stdlib package.json")
         return {}
     except urllib.error.URLError as e:
-        print(f"  ERROR: Could not reach GitHub — {e.reason}")
+        print(f"  ERROR: Could not reach GitHub - {e.reason}")
         return {}
 
 
@@ -133,7 +133,7 @@ def stdlib_installed_entry(name: str) -> dict:
     return rec
 
 
-# ─── Version constraint parsing ───────────────────────────────────────────────
+# --- Version constraint parsing -----------------------------------------------
 
 def parse_version(version_str: str) -> tuple:
     """Parse a version string like '1.2.3' into a comparable tuple."""
@@ -189,7 +189,7 @@ def check_version_constraint(installed_version: str, constraint: str) -> bool:
     return all(evaluate(p) for p in parts)
 
 
-# ─── HTTP helpers ─────────────────────────────────────────────────────────────
+# --- HTTP helpers -------------------------------------------------------------
 
 def require_https(url: str):
     """
@@ -215,11 +215,11 @@ def download_file(url: str, dest: Path) -> bool:
         print(f"  ERROR: HTTP {e.code} fetching {url}")
         return False
     except urllib.error.URLError as e:
-        print(f"  ERROR: Could not reach {url} — {e.reason}")
+        print(f"  ERROR: Could not reach {url} - {e.reason}")
         return False
 
 
-# ─── Installed package tracking ───────────────────────────────────────────────
+# --- Installed package tracking -----------------------------------------------
 
 def load_installed() -> dict:
     """Load installed.json and overlay stdlib packages so they are always known."""
@@ -234,13 +234,13 @@ def load_installed() -> dict:
 
 def save_installed(installed: dict):
     FPM_DIR.mkdir(parents=True, exist_ok=True)
-    # Don't persist stdlib entries — they are always regenerated from package.json
+    # Don't persist stdlib entries - they are always regenerated from package.json
     to_save = {k: v for k, v in installed.items() if v.get("source") != "stdlib"}
     with open(INSTALLED_FILE, "w") as f:
         json.dump(to_save, f, indent=2)
 
 
-# ─── Sources ──────────────────────────────────────────────────────────────────
+# --- Sources ------------------------------------------------------------------
 #
 # sources.json format:
 # {
@@ -260,7 +260,7 @@ def save_installed(installed: dict):
 # Each package.json URL points to an individual package manifest.
 
 def load_sources() -> dict:
-    """Load sources.json — dict of {name: {source-owner, source-url}}."""
+    """Load sources.json - dict of {name: {source-owner, source-url}}."""
     if SOURCES_FILE.exists():
         with open(SOURCES_FILE) as f:
             return json.load(f)
@@ -275,7 +275,7 @@ def save_sources(sources: dict):
 
 def fetch_packages_index(base_url: str) -> dict:
     """
-    Fetch <base_url>/packages.json — the index for a source.
+    Fetch <base_url>/packages.json - the index for a source.
     Returns {pkg_name: package_json_url} or {} on failure.
     """
     base_url = base_url.rstrip("/")
@@ -292,7 +292,7 @@ def fetch_packages_index(base_url: str) -> dict:
         print(f"  ERROR: HTTP {e.code} fetching {url}")
         return {}
     except urllib.error.URLError as e:
-        print(f"  ERROR: Could not reach {url} — {e.reason}")
+        print(f"  ERROR: Could not reach {url} - {e.reason}")
         return {}
 
 
@@ -306,7 +306,7 @@ def fetch_package_manifest(pkg_name: str, pkg_json_url: str, source_name: str) -
         with urllib.request.urlopen(urllib.request.Request(pkg_json_url, headers={"User-Agent": FPM_USER_AGENT}), timeout=15) as response:
             data = json.loads(response.read().decode("utf-8"))
         # package.json may be wrapped in {"packages": {name: {...}}} or be the
-        # metadata dict directly — handle both.
+        # metadata dict directly - handle both.
         if "packages" in data:
             inner = data["packages"]
             pkg = inner.get(pkg_name) or next(iter(inner.values()), None)
@@ -324,7 +324,7 @@ def fetch_package_manifest(pkg_name: str, pkg_json_url: str, source_name: str) -
         print(f"  ERROR: HTTP {e.code} fetching {pkg_json_url}")
         return None
     except urllib.error.URLError as e:
-        print(f"  ERROR: Could not reach {pkg_json_url} — {e.reason}")
+        print(f"  ERROR: Could not reach {pkg_json_url} - {e.reason}")
         return None
 
 
@@ -357,12 +357,12 @@ def fetch_source(source_name: str, source_info: dict) -> dict:
 
 def cmd_addsource(args, sources: dict):
     print("\n╔══════════════════════════════════════════╗")
-    print("║      fpm addsource — Source Wizard       ║")
+    print("║      fpm addsource - Source Wizard       ║")
     print("╚══════════════════════════════════════════╝")
     print("  Press Ctrl-C at any time to abort.\n")
 
-    # ── Step 1: Source name ───────────────────────────────────────────────────
-    _divider("Step 1 of 3 — Source Name")
+    # -- Step 1: Source name ---------------------------------------------------
+    _divider("Step 1 of 3 - Source Name")
     print("  A short identifier for this source (e.g. UTTCex, IDEKApacks).")
     print("  Used with 'fpm removesource <name>'.\n")
     name = ""
@@ -376,18 +376,18 @@ def cmd_addsource(args, sources: dict):
                 break
             name = ""
 
-    # ── Step 2: Owner ─────────────────────────────────────────────────────────
-    _divider("Step 2 of 3 — Owner")
+    # -- Step 2: Owner ---------------------------------------------------------
+    _divider("Step 2 of 3 - Owner")
     print("  The name of the person or organization hosting this source.")
     print("  This is displayed in 'fpm sources' so users know who to trust.\n")
     owner = ""
     while not owner:
         owner = _ask("Owner name", "")
         if not owner:
-            print("  Owner is required — source hosts must identify themselves.")
+            print("  Owner is required - source hosts must identify themselves.")
 
-    # ── Step 3: URL ───────────────────────────────────────────────────────────
-    _divider("Step 3 of 3 — Source URL")
+    # -- Step 3: URL -----------------------------------------------------------
+    _divider("Step 3 of 3 - Source URL")
     print("  The base URL of the source. fpm will fetch <url>/packages.json")
     print("  to verify the source before saving.\n")
     url = ""
@@ -411,7 +411,7 @@ def cmd_addsource(args, sources: dict):
         else:
             url = raw
 
-    # ── Confirm ───────────────────────────────────────────────────────────────
+    # -- Confirm ---------------------------------------------------------------
     _divider("Summary")
     print(f"  Name:     {name}")
     print(f"  Owner:    {owner}")
@@ -453,7 +453,7 @@ def cmd_listsources(sources: dict):
         print(f"  {name:<20} {url}{owner_str}")
 
 
-# ─── Registry ─────────────────────────────────────────────────────────────────
+# --- Registry -----------------------------------------------------------------
 
 def load_source_cache() -> dict:
     """Load the on-disk source cache, returning {} if missing or corrupt."""
@@ -509,7 +509,7 @@ def load_registry(refresh: bool = False) -> dict:
                 cache[source_name] = {"cached_at": now, "packages": pkgs}
                 cache_dirty = True
             else:
-                # Network failed — fall back to stale cache if available
+                # Network failed - fall back to stale cache if available
                 if "packages" in entry:
                     print(f"  WARNING: Could not reach source '{source_name}', using cached index.")
                     pkgs = entry["packages"]
@@ -526,7 +526,7 @@ def load_registry(refresh: bool = False) -> dict:
     return registry
 
 
-# ─── Dependency resolution ────────────────────────────────────────────────────
+# --- Dependency resolution ----------------------------------------------------
 
 def resolve_dependencies(package_name: str, registry: dict, installed: dict,
                           resolved: list = None, seen: set = None) -> list:
@@ -563,7 +563,7 @@ def resolve_dependencies(package_name: str, registry: dict, installed: dict,
     return resolved
 
 
-# ─── Core install/update logic ────────────────────────────────────────────────
+# --- Core install/update logic ------------------------------------------------
 
 def install_package(package_name: str, registry: dict, installed: dict,
                     force: bool = False) -> bool:
@@ -697,7 +697,7 @@ def update_stdlib_package(name: str, remote_pkg: dict, installed: dict) -> bool:
     return True
 
 
-# ─── Commands ─────────────────────────────────────────────────────────────────
+# --- Commands -----------------------------------------------------------------
 
 def cmd_install(args, registry: dict, installed: dict):
     force = getattr(args, "force", False)
@@ -764,7 +764,7 @@ def cmd_update(args, registry: dict, installed: dict):
     # registry was already loaded with refresh=True from main()
     remote_registry = registry
 
-    # ── Fetch remote stdlib if any stdlib targets ─────────────────────────────
+    # -- Fetch remote stdlib if any stdlib targets -----------------------------
     stdlib_targets = [n for n in targets if is_stdlib_package(n)]
     remote_stdlib: dict = {}
     if stdlib_targets:
@@ -773,7 +773,7 @@ def cmd_update(args, registry: dict, installed: dict):
         if not remote_stdlib:
             print("  WARNING: Could not fetch remote stdlib package.json.")
 
-    # ── Update each target ────────────────────────────────────────────────────
+    # -- Update each target ----------------------------------------------------
     success = 0
     skipped = 0
     failed  = 0
@@ -905,7 +905,7 @@ def cmd_info(args, registry: dict, installed: dict):
             print(f"  Status:       not installed")
 
 
-# ─── Dependency checker ──────────────────────────────────────────────────────
+# --- Dependency checker ------------------------------------------------------
 
 def cmd_check(args, registry: dict, installed: dict):
     """
@@ -922,10 +922,10 @@ def cmd_check(args, registry: dict, installed: dict):
         checked += 1
         pkg_deps = rec.get("dependencies", {})
 
-        # ── Dependency satisfaction ───────────────────────────────────────────
+        # -- Dependency satisfaction -------------------------------------------
         for dep_name, constraint in pkg_deps.items():
             if dep_name not in installed:
-                print(f"  MISSING DEP  {name}: requires '{dep_name}' ({constraint}) — not installed")
+                print(f"  MISSING DEP  {name}: requires '{dep_name}' ({constraint}) - not installed")
                 print(f"               Run: fpm install {dep_name}")
                 issues += 1
             elif not check_version_constraint(installed[dep_name]["version"], constraint):
@@ -935,7 +935,7 @@ def cmd_check(args, registry: dict, installed: dict):
                 print(f"               Run: fpm update {dep_name}")
                 issues += 1
 
-        # ── File presence ─────────────────────────────────────────────────────
+        # -- File presence -----------------------------------------------------
         files = rec.get("files", [])
         if rec.get("file") and not files:
             files = [rec["file"]]
@@ -952,7 +952,7 @@ def cmd_check(args, registry: dict, installed: dict):
         print(f"\n  {issues} issue(s) found across {checked} package(s).")
 
 
-# ─── Package creation wizard ──────────────────────────────────────────────────
+# --- Package creation wizard --------------------------------------------------
 
 def _ask(prompt: str, default: str = "") -> str:
     """Prompt the user for input, returning default if they press Enter."""
@@ -978,9 +978,9 @@ def _divider(title: str = ""):
     width = 60
     if title:
         pad = (width - len(title) - 2) // 2
-        print(f"\n{'─' * pad} {title} {'─' * (width - pad - len(title) - 2)}")
+        print(f"\n{'-' * pad} {title} {'-' * (width - pad - len(title) - 2)}")
     else:
-        print(f"\n{'─' * width}")
+        print(f"\n{'-' * width}")
 
 
 def _collect_entries(existing_registry: dict) -> tuple[bool, dict]:
@@ -1024,7 +1024,7 @@ def _collect_dependencies(registry: dict) -> dict:
         if not name:
             break
         if name not in registry and registry:
-            print(f"  WARNING: '{name}' is not in the current registry — adding anyway.")
+            print(f"  WARNING: '{name}' is not in the current registry - adding anyway.")
         constraint = _ask(f"  Version constraint for '{name}'", ">=1.0.0")
         deps[name] = constraint
     return deps
@@ -1072,10 +1072,10 @@ def _generate_boilerplate(pkg_name: str, description: str,
 def cmd_init(args, registry: dict):
     """
     Scaffold a package.json for an existing directory of .idk files.
-    Does not generate any source files — just the manifest.
+    Does not generate any source files - just the manifest.
     """
     print("\n╔════════════════════════════════════════════╗")
-    print("║        fpm init — Package Init Wizard         ║")
+    print("║        fpm init - Package Init Wizard         ║")
     print("╚════════════════════════════════════════════╝")
     print("  Creates a package.json for an existing project. Press Ctrl-C to abort.\n")
 
@@ -1150,12 +1150,12 @@ def cmd_init(args, registry: dict):
 def cmd_create(args, registry: dict):
     """Interactive wizard to scaffold a new IDEKA package."""
     print("\n╔══════════════════════════════════════════╗")
-    print("║       fpm create — Package Wizard        ║")
+    print("║       fpm create - Package Wizard        ║")
     print("╚══════════════════════════════════════════╝")
     print("  Press Ctrl-C at any time to abort.\n")
 
-    # ── Step 1: Basic metadata ────────────────────────────────────────────────
-    _divider("Step 1 of 5 — Basic Info")
+    # -- Step 1: Basic metadata ------------------------------------------------
+    _divider("Step 1 of 5 - Basic Info")
     name = ""
     while not name:
         name = _ask("Package name (lowercase, no spaces)", "")
@@ -1184,29 +1184,29 @@ def cmd_create(args, registry: dict):
     author     = _ask("Author name / email", "")
     license_   = _ask("License", "MIT")
 
-    # ── Step 2: Entry files ───────────────────────────────────────────────────
-    _divider("Step 2 of 5 — Entry Files")
+    # -- Step 2: Entry files ---------------------------------------------------
+    _divider("Step 2 of 5 - Entry Files")
     is_multi, entry_info = _collect_entries(registry)
 
-    # ── Step 3: Optional sub-path ─────────────────────────────────────────────
-    _divider("Step 3 of 5 — Package Path")
+    # -- Step 3: Optional sub-path ---------------------------------------------
+    _divider("Step 3 of 5 - Package Path")
     print("  If your package lives in a subdirectory (e.g. 'net/http'),")
     print("  enter it here. Leave blank for the package root.")
     sub_path = _ask("Sub-path", "")
 
-    # ── Step 4: Dependencies ──────────────────────────────────────────────────
-    _divider("Step 4 of 5 — Dependencies")
+    # -- Step 4: Dependencies --------------------------------------------------
+    _divider("Step 4 of 5 - Dependencies")
     deps = _collect_dependencies(registry)
 
-    # ── Step 5: Output location ───────────────────────────────────────────────
-    _divider("Step 5 of 5 — Output Location")
+    # -- Step 5: Output location -----------------------------------------------
+    _divider("Step 5 of 5 - Output Location")
     # Default to IDEKA_SRCDIR/.fpm/packages/<name> so the compiler can find
     # the package immediately without any extra configuration.
     default_out = str(PACKAGES_DIR / name)
     out_dir_str = _ask("Where to create the package directory", default_out)
     out_dir     = Path(out_dir_str).expanduser().resolve()
 
-    # ── Confirm ───────────────────────────────────────────────────────────────
+    # -- Confirm ---------------------------------------------------------------
     _divider("Summary")
     print(f"  Name:        {name}")
     print(f"  Version:     {version}")
@@ -1235,7 +1235,7 @@ def cmd_create(args, registry: dict):
         print("  Cancelled.")
         return
 
-    # ── Write files ───────────────────────────────────────────────────────────
+    # -- Write files -----------------------------------------------------------
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Build package.json entry
@@ -1297,7 +1297,7 @@ def cmd_create(args, registry: dict):
     print(f"     fpm addsource <url-to-your-package.json>")
 
 
-# ─── Publish ──────────────────────────────────────────────────────────────────
+# --- Publish ------------------------------------------------------------------
 
 def cmd_publish(args):
     """
@@ -1370,13 +1370,13 @@ def cmd_publish(args):
             print(f"  ERROR: HTTP {e.code} uploading {rel}")
             failed += 1
         except urllib.error.URLError as e:
-            print(f"  ERROR: Could not reach server — {e.reason}")
+            print(f"  ERROR: Could not reach server - {e.reason}")
             failed += 1
 
     print(f"\n  Done. {success} file(s) uploaded, {failed} failed.")
 
 
-# ─── Fix Dependencies ─────────────────────────────────────────────────────────
+# --- Fix Dependencies ---------------------------------------------------------
 
 def _scan_imports(fx_path: Path) -> list[str]:
     """
@@ -1454,7 +1454,7 @@ def cmd_fixdeps(args, registry: dict, installed: dict):
     """
     pack_name = args.pack_name  # e.g. "IDEKA-stdlib" or "IDEKA-hotpatch-framework"
 
-    # ── Locate package.json ───────────────────────────────────────────────────
+    # -- Locate package.json ---------------------------------------------------
 
     stdlib_json_path = STDLIB_DIR / "package.json"
     json_path = None
@@ -1532,7 +1532,7 @@ def cmd_fixdeps(args, registry: dict, installed: dict):
         print(f"  If the package is installed, try 'fpm list' to verify.")
         return
 
-    # ── Determine source root for .idk files ────────────────────────────────────────
+    # -- Determine source root for .idk files ----------------------------------------
     # stdlib packages live under STDLIB_DIR.
     # Third-party packages: .fpm/packages/<name>/ only holds the downloaded
     # manifest, not the source files. The actual .idk sources live in the
@@ -1545,7 +1545,7 @@ def cmd_fixdeps(args, registry: dict, installed: dict):
         is_stdlib = False
         src_root = json_path.parent  # PACKAGES_DIR/<path-subdir>
 
-    # ── Build filename → package-name reverse map ─────────────────────────────
+    # -- Build filename → package-name reverse map -----------------------------
     # Build reverse map from all known packages so cross-package imports resolve
     fn_to_pkg = _build_filename_to_package_map(packages)
     fn_to_pkg.update(_build_filename_to_package_map(registry))
@@ -1553,8 +1553,8 @@ def cmd_fixdeps(args, registry: dict, installed: dict):
     # Let local packages dict win (override registry/installed for same filenames)
     fn_to_pkg.update(_build_filename_to_package_map(packages))
 
-    # ── Scan each package ─────────────────────────────────────────────────────
-    print(f"\n  fixdeps — scanning packages in '{json_path}'\n")
+    # -- Scan each package -----------------------------------------------------
+    print(f"\n  fixdeps - scanning packages in '{json_path}'\n")
 
     changed_count = 0
     skipped_count = 0
@@ -1593,10 +1593,10 @@ def cmd_fixdeps(args, registry: dict, installed: dict):
                 print(f"  WARNING: Source file not found, skipping scan: {fx_path}")
 
         if not imported_filenames:
-            # No imports found — clear deps only if there were some before
+            # No imports found - clear deps only if there were some before
             old_deps = pkg.get("dependencies", {})
             if old_deps:
-                print(f"  {pkg_name}: no imports found — clearing {list(old_deps.keys())}")
+                print(f"  {pkg_name}: no imports found - clearing {list(old_deps.keys())}")
                 pkg["dependencies"] = {}
                 changed_count += 1
             else:
@@ -1657,7 +1657,7 @@ def cmd_fixdeps(args, registry: dict, installed: dict):
         pkg["dependencies"] = new_deps
         changed_count += 1
 
-    # ── Write back (or dry-run report) ───────────────────────────────────────
+    # -- Write back (or dry-run report) ---------------------------------------
     if changed_count == 0:
         print(f"  All {skipped_count} package(s) already up-to-date. Nothing to write.")
         return
@@ -1687,7 +1687,7 @@ def cmd_fixdeps(args, registry: dict, installed: dict):
     print(f"   Written to: {json_path}")
 
 
-# ─── Entry point ──────────────────────────────────────────────────────────────
+# --- Entry point --------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(
@@ -1771,7 +1771,7 @@ def main():
     FPM_DIR.mkdir(parents=True, exist_ok=True)
     PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Load stdlib from package.json — must happen before everything else
+    # Load stdlib from package.json - must happen before everything else
     STDLIB_PACKAGES.update(load_stdlib_json())
 
     sources   = load_sources()

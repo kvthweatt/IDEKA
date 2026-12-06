@@ -432,11 +432,15 @@ def main() -> int
 <a id="declaring-types"></a>
 ## **Declaring Types & the Type System**
 The Ideka type system is highly permissive and largely determines compatibility of types by their bit width.  
-If you have an array of 4 bytes, they can pack into a 32-bit integer; 8 bytes packs into a 64-bit integer. The type system will happily put data wherever and however you like. Type safety is achieved in a number of ways, including but not limited to [ownership and movement](#ownership-with-the-tie-operator), [object-to-object interfaces](#interfaces), [tagged unions](#tagged-unions) with [exhaustive switch](#switching), and more.
+If you have an array of 4 bytes, they can pack into a 32-bit integer; 8 bytes packs into a 64-bit integer. The type system will happily put data wherever and however you want. Type safety is achieved in a number of ways and through multiple layers of the language. Functions have effects in the classical sense, the difference from other effects systems is that Ideka's effects are composable, just like everything else in this language. The standard library is colorfully tagged with effects, giving any programs you write a rich effect graph that other parts of the language interact with. Some keywords themselves introduce effects - `asm` introduces `!@Unsafe.ASM`, `defer` introduces `Deferral`, branch producing constructs such as `if(x!==y)` or `return (a + b) & c;` introduce `!@Control.Branch`. The `!@` sigil means "not-attenuatable" and is on `Unsafe.ASM` as well as `Control.Branch` because they are facts of the code. `asm` ***usage can't be laundered***, neither can `extern` FFI or `Control.Branch`. You can define branchless code in terms of other effects with a generic label-based system `#effect Branchless {!Control.Branch};` then tag a function `# effect {Branchless}` and the compiler enforces branchless programming.
 
-Ideka is left-hand side (LHS) typed, like C. The only exception is with function signatures, and this is because of custom operators. It should be noted there are very few exceptions like this, and is not the rule for this language. Everything is pattern-based and once you understand the underlying perspective, it's very easy to reason about code.
+Ideka is left-hand side (LHS) typed, as C is. The only exception is with function signatures, and this is because of custom operators. It should be noted that there are very few exceptions of this nature - nearly none - and they are not the rule for this language. Ideka breaks nearly all C conventions that make one go insane. Everything is pattern-based. Once you understand the underlying perspective it's very easy to reason about code at a glance and very "DRY" (Don't Repeat Yourself) in nature. Attaching an interface to a pair of objects only needs to be done on one of the two, and both objects gain the `trait` requirements of the interface.
 
-The standard types found in `src/stdlib/types.idk` includes primitives that are built from the `data` keyword.
+The type system is more than just integers, floats, strings, pointers, arrays, structs, objects, enums, unions, functions, templates, and the like. There's traits governing types, interfaces as boundaries between objects, algebraic effects over code and data, static reflection with no runtime engine, effectful keywords and compositional effects over data for taint tracking, and more. The language looks different because it is different. Be fooled not by curly braces and semicolons.
+
+You do not need to use every part of the type system to write programs in Ideka. Think of all of the extra pieces as layers you add on top, not as learning requirements.
+
+The standard types found in `src/stdlib/types.idk` include primitive integer types that are built from the `data` keyword and a few structs.
 ```ideka
 namespace standard
 {
@@ -1690,6 +1694,15 @@ Unions are similar to structs, the difference is only one of its members can be 
 Initializing another member changes the actively initialized member.  
 Attempting to access an uninitialized member results in garbage data for that member.
 
+A union must have at least 2 members. A union with a single member is just that member, so it is a compile error:
+```
+union U
+{
+    int x;   // error: a union needs at least 2 members
+};
+```
+Members of the same type can share one declaration, each name being its own member: `int x, y, z;` declares three members.
+
 Example:
 
 ```
@@ -1738,6 +1751,21 @@ DCE never removes code inside a `switch` body. This is not a conservative optimi
 ### **Tagged unions**
 [Switch](#switching) is exhaustive for tagged unions.
 
+A tagged union has exactly one member per element of its tag enum. The union dictates the enum, so the enum has to match the union and the compiler never adds or drops members to fit it. A count that differs in either direction is a compile error.
+```
+enum E { RED, GREEN, BLUE };
+
+union Bad
+{
+    int x;           // error: 1 member, but E has 3 elements
+} # E;
+
+union Good
+{
+    int x, y, z;     // 1 member per enum element
+} # E;
+```
+
 ```
 #import <standard.idk>;
 
@@ -1745,7 +1773,6 @@ using standard::io::console;
 
 enum ErrorUnionEnum
 {
-    INACTIVE,
     INT_ACTIVE,
     LONG_ACTIVE,
     BOOL_ACTIVE,
@@ -6268,8 +6295,6 @@ without annotation. If `a` calls `b` calls `c`, and `c` introduces `Alloc.Heap`,
 then `a`'s transitive effect set includes `Alloc.Heap` even if `b` has no annotation.
 The compiler computes this through fixed-point propagation over the full call graph.
 
----
-
 <a id="effect-syntax"></a>
 ## Syntax
 
@@ -6319,19 +6344,6 @@ def foo() -> void
 } # effect {*IO.Console};
 ```
 
----
-
-<a id="effect-compiler-flags"></a>
-## Compiler Flags
-
-| Flag | Behavior |
-|------|----------|
-| *(default)* | Transparent -- annotations stored, no enforcement |
-| `--effects-warn` | Violations reported as warnings, compilation continues |
-| `--effects` | Violations are errors, compilation aborted |
-
----
-
 <a id="effect-operator-set"></a>
 ## Operator Set
 
@@ -6371,8 +6383,6 @@ All operators are only valid inside `effect {}` and `# attenuate {}` blocks.
 
 Parentheses `()` and brackets `[]` both group subexpressions and are interchangeable.
 
----
-
 <a id="propagation-rules"></a>
 ## Propagation Rules
 
@@ -6405,8 +6415,6 @@ Parentheses `()` and brackets `[]` both group subexpressions and are interchange
 12. Attenuation applies to transitive effects too. If `foo` calls `bar` which
     introduces `IO.Console`, and `foo` declares `# attenuate {IO}`, then callers
     of `foo` see no IO effect regardless of what `bar` does internally.
-
----
 
 <a id="conflict-detection"></a>
 ## Conflict Detection
@@ -6464,8 +6472,6 @@ def good() -> void
 };
 ```
 
----
-
 <a id="pure-enforcement"></a>
 ## Pure Enforcement
 
@@ -6484,8 +6490,6 @@ def bad() -> int
     -> 0;
 } # effect {Pure};
 ```
-
----
 
 <a id="built-in-effects"></a>
 ## Built-in Effects
@@ -6674,8 +6678,6 @@ Writing a global means assigning to it or to a member or element of it, a compou
 
 `Deferral` is flat: it has no children. It propagates through the call graph like any other effect, so `# effect {!Deferral}` states a function in which no call leaves deferred work behind.
 
----
-
 <a id="built-in-implication-rules"></a>
 ## Built-in Implication Rules
 
@@ -6690,8 +6692,6 @@ applied transitively by the compiler without requiring explicit annotation.
 | `Hook.Vtable` | `Hook`, `Mem.Write` |
 | `Process.Inject` | `Process`, `Alloc.Virtual`, `Mem.Write.Exec`, `Hook`, `Unsafe` |
 | `Crypto.Key` | `Crypto` |
-
----
 
 <a id="primitive-effect-sources"></a>
 ## Primitive Effect Sources
@@ -6728,9 +6728,9 @@ annotation. The compiler seeds these into the call graph automatically.
 The statement effects are introduced on the function that contains the statement. The last two rows are introduced on the caller. See [Effects given to callers](#effects-given-to-callers).
 
 
-### Branchless guarantee
+### Branchless Guarantee
 
-A function that excludes `Control.Branch` is branchless itself, not only in the functions it calls. The guarantee is checked twice, on the source and on the machine code.
+A function that excludes `Control.Branch` is branchless itself, not only in the functions it calls. The guarantee is checked twice, on the source and on the machine code. This is not by any means a guarantee of constant-time execution, merely branchless.
 
 **Source.** Any construct written directly in the function that introduces `Control.Branch` is an effect error: `if`, `elif`, `else`, the `if` expression, the ternary `?:`, the null coalesce `??`, and the logical `&`, `|`, `!&`, `!|`. The function has to say what it means without them, with arithmetic and the bitwise operators `` `& ``, `` `| ``, `` `^| ``. This holds even where the compiler could have lowered the construct without a jump.
 
@@ -6939,11 +6939,11 @@ volatile, while, xor
 - `compiler.import.local(filename)`
 - `compiler.fpm.package(package-name)`
 
-- `compiler.fvm.trace.begin()`
-- `compiler.fvm.trace.end()`
+- `compiler.ivm.trace.begin()`
+- `compiler.ivm.trace.end()`
 
-- `compiler.fvm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
-- `compiler.fvm.dump(path)`
+- `compiler.ivm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
+- `compiler.ivm.dump(path)`
 
 
 <a id="operators"></a>
@@ -7063,7 +7063,7 @@ int r3 = a `^| b;    // 6
 int r4 = `!a;        // -13
 int r5 = a `!& b;    // -9
 int r6 = a `!| b;    // -15
-int r7 = a `^!| b;  // -7
+int r7 = a `^|!| b;  // -7
 ```
 
 <a id="operators-shift"></a>

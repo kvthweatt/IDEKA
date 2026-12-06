@@ -361,7 +361,7 @@ FOOTER_HTML = '''<footer>
 </footer>'''
 
 DOC_CSS = '''
-/* ── Doc page layout ─────────────────────────────────────────────────── */
+/* -- Doc page layout --------------------------------------------------- */
 .doc-layout {
     display: flex;
     min-height: calc(100vh - 64px);
@@ -421,7 +421,7 @@ DOC_CSS = '''
     max-width: 860px;
 }
 
-/* ── Doc typography ──────────────────────────────────────────────────── */
+/* -- Doc typography ---------------------------------------------------- */
 .doc-h1 {
     font-family: var(--display);
     font-size: clamp(26px, 4vw, 36px);
@@ -529,7 +529,7 @@ DOC_CSS = '''
 }
 .doc-table tr:nth-child(even) td { background: var(--dark); }
 
-/* ── Code blocks ─────────────────────────────────────────────────────── */
+/* -- Code blocks ------------------------------------------------------- */
 .doc-code-wrap {
     background: var(--panel);
     border: 1px solid var(--border2);
@@ -569,7 +569,7 @@ DOC_CSS = '''
 }
 .doc-pre code { background: none; padding: 0; color: inherit; font-size: inherit; }
 
-/* ── Syntax highlight spans ──────────────────────────────────────────── */
+/* -- Syntax highlight spans -------------------------------------------- */
 .ck-kw  { color: #00aaff; font-weight: 700; }
 .ck-ty  { color: #68c4e8; }
 .ck-str { color: #7ec68a; }
@@ -577,7 +577,7 @@ DOC_CSS = '''
 .ck-cmt { color: #3a4a5a; font-style: italic; }
 .ck-pp  { color: #a07bd0; }
 
-/* ── Doc index page ──────────────────────────────────────────────────── */
+/* -- Doc index page ---------------------------------------------------- */
 .doc-index-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
@@ -633,7 +633,7 @@ DOC_CSS = '''
 }
 .doc-index-card:hover .doc-index-card-arrow { opacity: 1; }
 
-/* ── Responsive ──────────────────────────────────────────────────────── */
+/* -- Responsive -------------------------------------------------------- */
 @media (max-width: 900px) {
     .doc-sidebar { display: none; }
     .doc-content { padding: 24px 0 60px; }

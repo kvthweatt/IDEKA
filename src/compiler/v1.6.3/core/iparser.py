@@ -98,7 +98,7 @@ _TOKEN_SYMBOL_MAP = {
     TokenType.BITNAND_OP:         '`!&',
     TokenType.BITNOR_OP:          '`!|',
     TokenType.BITXNAND:           '`^|!&',
-    TokenType.BITXNOR:            '`^!|',
+    TokenType.BITXNOR:            '`^|!|',
     # Punctuation / delimiters
     TokenType.LEFT_PAREN:         '(',
     TokenType.RIGHT_PAREN:        ')',
@@ -6336,6 +6336,10 @@ class IDEKAParser:
                     parts.append(val)
                 else:
                     return str(node)  # unresolvable
+            elif (isinstance(part, Literal) and isinstance(part.value, int)
+                  and not isinstance(part.value, bool) and 0 <= part.value <= 2147483647
+                  and part.type in (DataType.SINT, DataType.UINT, DataType.SLONG, DataType.ULONG)):
+                parts.append(str(part.value))  # {1}: decimal digits
             else:
                 return str(node)  # unresolvable
         return ''.join(parts)
@@ -8527,7 +8531,7 @@ class IDEKAParser:
 
     def bitwise_xor_expression(self) -> Expression:
         """
-        bitwise_xor_expression -> bitwise_and_expression (('`^|' | '`^!|') bitwise_and_expression)*
+        bitwise_xor_expression -> bitwise_and_expression (('`^|' | '`^|!|') bitwise_and_expression)*
         """
         expr = self.bitwise_and_expression()
         
@@ -8748,7 +8752,7 @@ class IDEKAParser:
     
     def unary_expression(self) -> Expression:
         """
-        unary_expression -> ('is' 'not' | '-' | '+' | '*' | '@' | '++' | '--' | '`!' | '`^|!' | '`^|!&' | '`^!|') unary_expression
+        unary_expression -> ('is' 'not' | '-' | '+' | '*' | '@' | '++' | '--' | '`!' | '`^|!' | '`^|!&' | '`^|!|') unary_expression
                          | postfix_expression
         """
         if self.expect(TokenType.IS):

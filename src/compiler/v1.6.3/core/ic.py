@@ -1400,7 +1400,7 @@ class IDEKACompiler:
             self.logger.section(f"COMPILING {filename.upper()} AS SHARED LIBRARY", LogLevel.INFO)
             base_name = Path(filename).stem
 
-            # ── Steps 1–4: preprocess / lex / parse / codegen ──────────────────
+            # -- Steps 1–4: preprocess / lex / parse / codegen ------------------
             # Reuse compile_file's pipeline up to the object file by setting
             # compile_only, then immediately clearing it so we can do our own link.
             self.compile_only = True
@@ -1411,7 +1411,7 @@ class IDEKACompiler:
 
             obj_file = Path(obj_path)
 
-            # ── Determine output name ───────────────────────────────────────────
+            # -- Determine output name -------------------------------------------
             if self.platform == "Windows":
                 out_name = output_bin or f"{base_name}.dll"
                 if not out_name.endswith(".dll"):
@@ -1429,7 +1429,7 @@ class IDEKACompiler:
             output_dir.mkdir(parents=True, exist_ok=True)
             out_path = output_dir / out_name
 
-            # ── Link ────────────────────────────────────────────────────────────
+            # -- Link ------------------------------------------------------------
             self.logger.step(f"Linking shared library: {out_name}", LogLevel.INFO, "linker")
 
             if self.platform == "Windows":

@@ -118,7 +118,7 @@ class FXPreprocessor:
         while i < n:
             c = content[i]
 
-            # ── String literal tracking ───────────────────────────────────────
+            # -- String literal tracking ---------------------------------------
             if in_string:
                 result.append(c)
                 if c == '\\' and i + 1 < n:
@@ -144,7 +144,7 @@ class FXPreprocessor:
                 i += 1
                 continue
 
-            # ── Block comment: /// ... /// ────────────────────────────────────
+            # -- Block comment: /// ... /// ------------------------------------
             if i + 2 < n and c == '/' and content[i+1] == '/' and content[i+2] == '/':
                 i += 3
                 while i < n:
@@ -156,13 +156,13 @@ class FXPreprocessor:
                     i += 1
                 continue
 
-            # ── Line comment: // ──────────────────────────────────────────────
+            # -- Line comment: // ----------------------------------------------
             if i + 1 < n and c == '/' and content[i+1] == '/':
                 while i < n and content[i] != '\n':
                     i += 1
                 continue
 
-            # ── Regular character ─────────────────────────────────────────────
+            # -- Regular character ---------------------------------------------
             result.append(c)
             i += 1
 

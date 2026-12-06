@@ -1,6 +1,6 @@
-# `compiler.symbol_table` — Compile-Time Reflection API
+# `compiler.symbol_table` - Compile-Time Reflection API
 
-`compiler.symbol_table` is a compile-time intrinsic available inside `comptime` blocks. It exposes the compiler's symbol table as queryable IDEKA structs, allowing programs to inspect their own structure at compile time. All access is zero runtime cost — everything is erased before codegen.
+`compiler.symbol_table` is a compile-time intrinsic available inside `comptime` blocks. It exposes the compiler's symbol table as queryable IDEKA structs, allowing programs to inspect their own structure at compile time. All access is zero runtime cost - everything is erased before codegen.
 
 Requires `#import <runtime.idk>` (or `compiler.import.stdlib("runtime.idk")` inside comptime) to bring the struct definitions into scope.
 
@@ -138,7 +138,7 @@ IDKC_FUNCINFO fi2 = compiler.symbol_table.funcinfo(e.name);
 
 ## Snapshot timing
 
-The symbol table is snapshotted at the point the `comptime` block begins executing. It reflects the state of the program as parsed up to that point — including all `#import`ed files. Definitions that appear after the `comptime` block in source order are not visible to it.
+The symbol table is snapshotted at the point the `comptime` block begins executing. It reflects the state of the program as parsed up to that point - including all `#import`ed files. Definitions that appear after the `comptime` block in source order are not visible to it.
 
 ---
 
@@ -224,7 +224,7 @@ comptime
 
 ---
 
-# `compiler.target` — Compile-Time Target Information
+# `compiler.target` - Compile-Time Target Information
 
 `compiler.target` exposes platform and hardware information at compile time inside `comptime` blocks. All properties are resolved when the comptime block executes. Zero runtime cost.
 

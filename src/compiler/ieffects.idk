@@ -300,6 +300,7 @@ namespace IDEKA
             NameMap* perm;         // permanent effect names
             NameMap* implies;      // name -> PtrVec* of byte*
             OMap* builtins;        // all built in names
+            PtrVec* tags;          // ETag* keyword tags
             int depth;
             bool failed;
         };
@@ -325,11 +326,96 @@ namespace IDEKA
             return;
         };
 
+        // One more child of a parent, the parent is made if it has none yet
+        def er_declare(EReg* r, byte* name, byte* parent) -> void
+        {
+            PtrVec* v = (PtrVec*)nm_get(r.children, parent);
+            byte* nm = ts_dup(name);
+            if (v == (PtrVec*)0)
+            {
+                v = pv_new();
+                nm_put(r.children, parent, (void*)v);
+            };
+            pv_push(v, (void*)nm);
+            nm_put(r.parent, nm, (void*)parent);
+            ss_add(r.builtins, parent);
+            ss_add(r.builtins, nm);
+            return;
+        };
+
+        // A built in effect that belongs to no family
+        def er_effect(EReg* r, byte* name) -> void
+        {
+            ss_add(r.builtins, name);
+            return;
+        };
+
+        // Effects that can never be stripped, a space separated list
+        def er_perm(EReg* r, byte* list) -> void
+        {
+            PtrVec* pv = ef_split(list);
+            int i;
+            while (i < pv.len)
+            {
+                nm_put(r.perm, (byte*)pv.items[i], (void*)1);
+                ffree((byte*)pv.items[i]);
+                i++;
+            };
+            pv_free(pv);
+            return;
+        };
+
+        // ------------------------------------------------------------------
+        // Keyword tags: a node kind that introduces an effect
+        // ------------------------------------------------------------------
+
+        // phase 0: seed, every function whose body holds the node gains the effect
+        // phase 1: scan, ef_kw_scan adds the effect when it reaches the node
+        struct ETag
+        {
+            int kind;
+            byte* eff;
+            int phase;
+        };
+
+        // A tag names an effect that is registered. An unregistered name is reported and fails the pass.
+        def er_tag(EReg* r, int kind, byte* ename, int phase) -> void
+        {
+            ETag* t;
+            if (!ss_has(r.builtins, ename))
+            {
+                print(g"[effects] keyword tag names the unregistered effect \0");
+                println(ename);
+                r.failed = true;
+                return;
+            };
+            t = (ETag*)fmalloc((u64)((sizeof(ETag) + 7) / 8));
+            t.kind = kind;
+            t.eff = ename;
+            t.phase = phase;
+            pv_push(r.tags, (void*)t);
+            return;
+        };
+
+        def er_tag_seed(EReg* r, int kind, byte* ename) -> void
+        {
+            er_tag(r, kind, ename, 0);
+            return;
+        };
+
+        def er_tag_scan(EReg* r, int kind, byte* ename) -> void
+        {
+            er_tag(r, kind, ename, 1);
+            return;
+        };
+
+        // The declarations are in ieffects_table.idk
+        def er_register_builtins(EReg* r) -> void;
+        def er_register_tags(EReg* r) -> void;
+
         def er_new() -> EReg*
         {
             EReg* r = (EReg*)fmalloc((u64)((sizeof(EReg) + 7) / 8));
-            PtrVec* pv;
-            int i;
             r.user = om_new();
             r.cache = om_new();
             r.fe = om_new();
@@ -339,48 +425,11 @@ namespace IDEKA
             r.perm = nm_new();
             r.implies = nm_new();
             r.builtins = ss_new();
+            r.tags = pv_new();
             r.depth = 0;
             r.failed = false;
-            er_hier(r, g"IO\0", g"IO.Console IO.File IO.Socket IO.Pipe IO.Device IO.Serial IO.USB IO.GPU\0");
-            er_hier(r, g"Alloc\0", g"Alloc.Heap Alloc.Pool Alloc.Stack Alloc.Virtual Alloc.Shared\0");
-            er_hier(r, g"Unsafe\0", g"Unsafe.Ptr Unsafe.Cast Unsafe.ASM Unsafe.FFI Unsafe.Uninit\0");
-            er_hier(r, g"Mem\0", g"Mem.Read Mem.Write Mem.Exec Mem.Volatile\0");
-            er_hier(r, g"Mem.Read\0", g"Mem.Read.Process Mem.Read.Kernel Mem.Read.Mapped\0");
-            er_hier(r, g"Mem.Write\0", g"Mem.Write.Process Mem.Write.Kernel Mem.Write.Exec Mem.Write.Mapped\0");
-            er_hier(r, g"Mem.Exec\0", g"Mem.Exec.JIT Mem.Exec.Shellcode\0");
-            er_hier(r, g"Sync\0", g"Sync.Lock Sync.Atomic Sync.Signal Sync.Wait Sync.Disjoint\0");
-            er_hier(r, g"Sync.Disjoint\0", g"Sync.Disjoint.Partition\0");
-            er_hier(r, g"Control\0", g"Control.Jump Control.Branch Control.Loop Control.JumpTable Control.Diverge\0");
-            er_hier(r, g"Control.Branch\0", g"Control.Branch.Indirection\0");
-            er_hier(r, g"Control.Loop\0", g"Control.Loop.For Control.Loop.While Control.Loop.Switch\0");
-            er_hier(r, g"State\0", g"State.Global\0");
-            er_hier(r, g"State.Global\0", g"State.Global.Read State.Global.Write\0");
-            er_hier(r, g"Crypto\0", g"Crypto.Hash Crypto.Encrypt Crypto.Decrypt Crypto.Random Crypto.Key\0");
-            er_hier(r, g"Process\0", g"Process.Spawn Process.Kill Process.Inject Process.Suspend Process.Token\0");
-            er_hier(r, g"Hook\0", g"Hook.Detour Hook.IAT Hook.SSDT Hook.Vtable Hook.Exception\0");
-            er_hier(r, g"Privilege\0", g"Privilege.Elevate Privilege.Drop Privilege.Check\0");
-            er_hier(r, g"Time\0", g"Time.RealTime Time.Sleep Time.Timer\0");
-            ss_add(r.builtins, g"Pure\0");
-            ss_add(r.builtins, g"Throw\0");
-            ss_add(r.builtins, g"Deferral\0");
-            ss_add(r.builtins, g"Assertion\0");
-            ss_add(r.builtins, g"Inline\0");
-            ss_add(r.builtins, g"Deprecated\0");
-            pv = ef_split(g"Unsafe Unsafe.Ptr Unsafe.Cast Unsafe.ASM Unsafe.FFI Unsafe.Uninit\0");
-            i = 0;
-            while (i < pv.len)
-            {
-                nm_put(r.perm, (byte*)pv.items[i], (void*)1);
-                ffree((byte*)pv.items[i]);
-                i++;
-            };
-            pv_free(pv);
-            er_impl(r, g"Hook.Detour\0", g"Hook Unsafe Mem.Write.Exec\0");
-            er_impl(r, g"Hook.IAT\0", g"Hook Mem.Write\0");
-            er_impl(r, g"Hook.SSDT\0", g"Hook Privilege Mem.Write.Kernel Unsafe\0");
-            er_impl(r, g"Hook.Vtable\0", g"Hook Mem.Write\0");
-            er_impl(r, g"Process.Inject\0", g"Process Alloc.Virtual Mem.Write.Exec Hook Unsafe\0");
-            er_impl(r, g"Crypto.Key\0", g"Crypto\0");
+            er_register_builtins(r);
+            er_register_tags(r);
             return r;
         };
 
@@ -863,9 +912,11 @@ namespace IDEKA
 
 
         // The line of code at line:col followed by a line of dashes and a caret under col, like the other diagnostics
-        def ef_src_line(Buf* o, bool color, int line, int col) -> void
+        def ef_src_line(Buf* o, bool color, int line, int col, byte* name) -> void
         {
-            int ls, le, rn, vis, dash, k;
+            int ls, le, rn, vis, dash, k, m, nl, at;
+            int found = -1;
+            byte* bare;
             Buf ex;
             if (ef_src == (byte*)0 | line <= 0) { return; };
             if (!IDEKA::errors::line_bounds(ef_src, ef_srcn, line, @ls, @le)) { return; };
@@ -875,6 +926,50 @@ namespace IDEKA
             vis = IDEKA::errors::expand_tabs(@ex, ef_src + ls, rn, col);
             if (col > rn) { dash = ex.len; } else { dash = vis - 1; };
             if (dash < 0) { dash = 0; };
+            // the position of a call is not where the call starts: the marker goes under the start of
+            // the called name, the last occurrence of it at or before the position
+            if (name!?)
+            {
+                bare = ef_rsplit_last(name);
+                nl = bc_len(bare);
+                at = -1;
+                k = 0;
+                while (k + nl < ex.len & k <= dash)
+                {
+                    m = 0;
+                    while (m < nl)
+                    {
+                        if (ex.mem[k + m] !== bare[m]) { break; };
+                        m++;
+                    };
+                    if (m == nl)
+                    {
+                        if (ex.mem[k + nl] == '(')
+                        {
+                            at = k;
+                            if (k > 0)
+                            {
+                                vis = ex.mem[k - 1];
+                                if ((vis >= 'a' & vis <= 'z') | (vis >= 'A' & vis <= 'Z') | (vis >= '0' & vis <= '9') | vis == '_') { at = -1; };
+                            };
+                            if (at >= 0) { found = at; };
+                        };
+                    };
+                    k++;
+                };
+                ffree(bare);
+                if (found >= 0)
+                {
+                    k = found;
+                    while (k >= 1)
+                    {
+                        vis = ex.mem[k - 1];
+                        if ((vis >= 'a' & vis <= 'z') | (vis >= 'A' & vis <= 'Z') | (vis >= '0' & vis <= '9') | vis == '_' | vis == ':' | vis == '.') { k--; }
+                        else { break; };
+                    };
+                    dash = k;
+                };
+            };
             o.put_n(ex.mem, ex.len);
             o.put(10);
             ef_sgr(o, color, g"2\0");
@@ -973,7 +1068,7 @@ namespace IDEKA
                         ef_sgr(@o, color, g"0\0");
                         o.put(10);
                     };
-                    if ((v.kind == 0 | v.kind == 4 | v.kind == 5) & v.line!?) { ef_src_line(@o, color, v.line, v.col); };
+                    if ((v.kind == 0 | v.kind == 4 | v.kind == 5) & v.line!?) { if (v.kind == 0) { ef_src_line(@o, color, v.line, v.col, v.s2); } else { ef_src_line(@o, color, v.line, v.col, (byte*)0); }; };
                 }
                 else
                 {
@@ -1100,16 +1195,64 @@ namespace IDEKA
         // ns is the enclosing namespace path joined with __, null at file scope. The methods of an
         // object are listed as functions named Object.method, the key the type pass records on
         // a method call.
-        def ef_walk_item(PtrVec* out, Node* s0, byte* ns) -> void
+        // Functions that gain the effects of the namespaces around them: the function nodes and the
+        // effect expression of each. The AST is not changed, a function can sit in a nested namespace.
+        PtrVec* ef_nsfx_fn;
+        PtrVec* ef_nsfx_ex;
+
+        def ef_nsfx_note(Node* f, Node* ae) -> void
+        {
+            if (ae == (Node*)0) { return; };
+            if (ef_nsfx_fn == (PtrVec*)0)
+            {
+                ef_nsfx_fn = pv_new();
+                ef_nsfx_ex = pv_new();
+            };
+            pv_push(ef_nsfx_fn, (void*)f);
+            pv_push(ef_nsfx_ex, (void*)ae);
+            return;
+        };
+
+        def ef_nsfx_of(Node* f) -> Node*
+        {
+            int i;
+            if (ef_nsfx_fn == (PtrVec*)0) { return (Node*)0; };
+            while (i < ef_nsfx_fn.len)
+            {
+                if ((Node*)ef_nsfx_fn.items[i] == f) { return (Node*)ef_nsfx_ex.items[i]; };
+                i++;
+            };
+            return (Node*)0;
+        };
+
+        def ef_walk_item(PtrVec* out, Node* s0, byte* ns, Node* ae) -> void
         {
             Node* s = ef_unwrap(s0);
             Node* m;
             byte* ns2, objkey, mk;
+            Node* ae2;
             int c, i;
             if (s == (Node*)0) { return; };
             if (s.kind == NodeKind.FUNCTION_DEF | s.kind == NodeKind.INTERFACE_DEF | s.kind == NodeKind.EFFECT_DEF)
             {
+                if (s.kind == NodeKind.FUNCTION_DEF) { ef_nsfx_note(s, ae); };
                 pv_push(out, (void*)s);
+                return;
+            };
+            if (s.kind == NodeKind.EXTERN_BLOCK)
+            {
+                // the prototypes of an extern block carry the effects the function is declared with
+                c = bc_count(s, 0);
+                i = 0;
+                while (i < c)
+                {
+                    m = ef_unwrap(node_child(s, 0, i));
+                    i++;
+                    if (m == (Node*)0) { continue; };
+                    if (m.kind !== NodeKind.FUNCTION_DEF) { continue; };
+                    ef_nsfx_note(m, ae);
+                    pv_push(out, (void*)m);
+                };
                 return;
             };
             if (s.kind == NodeKind.OBJECT_DEF)
@@ -1136,13 +1279,15 @@ namespace IDEKA
             if (s.kind == NodeKind.NAMESPACE_DEF)
             {
                 ~byte* own = (byte*)0;
-                if (ns == (byte*)0) { ns2 = s.text; }
-                else { own = join3(ns, g"__\0", s.text); ns2 = own; };
+                // the effects of a namespace are the effects of each function declared directly in it.
+                // A nested namespace does not inherit them, it has to be tagged itself.
+                ae2 = (Node*)0;
+                if (s.d!?) { ae2 = s.d.a; };
                 c = bc_count(s, 0);
                 i = 0;
                 while (i < c)
                 {
-                    ef_walk_item(out, node_child(s, 0, i), ns2);
+                    ef_walk_item(out, node_child(s, 0, i), ns2, ae2);
                     i++;
                 };
                 if (s.b!?)
@@ -1151,7 +1296,7 @@ namespace IDEKA
                     i = 0;
                     while (i < c)
                     {
-                        ef_walk_item(out, node_child(s.b, 0, i), ns2);
+                        ef_walk_item(out, node_child(s.b, 0, i), ns2, ae2);
                         i++;
                     };
                 };
@@ -1196,13 +1341,66 @@ namespace IDEKA
         };
 
         // All FUNCTION_CALL nodes below n, pre order
+        // The function registry of the running pass: its keys are the names functions were declared
+        // with, which carry no namespace prefix.
+        OMap* ef_fnkeys;
+        OMap* ef_basync;
+        OMap* ef_bsync;
+
+        // A call written with a scope path reaches the pass as standard__io__console__print, while the
+        // function is registered as print. When the full name is not registered and its last segment
+        // is, the call is looked up under the last segment, the same way a call resolved through
+        // 'using' is. The call node is copied so the AST is not changed.
+        def ef_scoped_call(Node* n) -> Node*
+        {
+            byte* bare;
+            Node* c;
+            if (n.text == (byte*)0) { return n; };
+            if (ef_fnkeys == (OMap*)0) { return n; };
+            if (om_has(ef_fnkeys, n.text)) { return n; };
+            bare = ef_rsplit_last(n.text);
+            if (!om_has(ef_fnkeys, bare))
+            {
+                ffree(bare);
+                return n;
+            };
+            // an async and a plain function share this name: the registry cannot tell which one
+            // the scoped call reaches, so it is left as written
+            if (ss_has(ef_basync, bare) & ss_has(ef_bsync, bare))
+            {
+                ffree(bare);
+                return n;
+            };
+            c = node_new(n.kind, n.line, n.col);
+            c.op = n.op;
+            c.flags = n.flags;
+            c.ival = n.ival;
+            c.fval = n.fval;
+            c.text = bare;
+            c.text2 = n.text2;
+            c.text3 = n.text3;
+            c.a = n.a;
+            c.b = n.b;
+            c.c = n.c;
+            c.d = n.d;
+            c.e = n.e;
+            c.l0 = n.l0;
+            c.l1 = n.l1;
+            c.l2 = n.l2;
+            c.l3 = n.l3;
+            c.l4 = n.l4;
+            c.l5 = n.l5;
+            c.ts = n.ts;
+            return c;
+        };
+
         def ef_collect_calls(Node* n, PtrVec* out) -> void
         {
             Node* dc;
             int s, c, i;
             ef_mark_launches(n);
             if (n == (Node*)0) { return; };
-            if (n.kind == NodeKind.FUNCTION_CALL) { pv_push(out, (void*)n); };
+            if (n.kind == NodeKind.FUNCTION_CALL) { pv_push(out, (void*)ef_scoped_call(n)); };
             if (n.kind == NodeKind.VARIABLE_DECLARATION)
             {
                 // the type pass records Object.__exit on a local object value: the destructor
@@ -1243,16 +1441,17 @@ namespace IDEKA
             return;
         };
 
-        def ef_has_asm(Node* n) -> bool
+        // True when the node or anything under it is of this kind
+        def ef_has_kind(Node* n, int kind) -> bool
         {
             int s, c, i;
             if (n == (Node*)0) { return false; };
-            if (n.kind == NodeKind.INLINE_ASM) { return true; };
-            if (ef_has_asm(n.a)) { return true; };
-            if (ef_has_asm(n.b)) { return true; };
-            if (ef_has_asm(n.c)) { return true; };
-            if (ef_has_asm(n.d)) { return true; };
-            if (ef_has_asm(n.e)) { return true; };
+            if (n.kind == kind) { return true; };
+            if (ef_has_kind(n.a, kind)) { return true; };
+            if (ef_has_kind(n.b, kind)) { return true; };
+            if (ef_has_kind(n.c, kind)) { return true; };
+            if (ef_has_kind(n.d, kind)) { return true; };
+            if (ef_has_kind(n.e, kind)) { return true; };
             s = 0;
             while (s < 6)
             {
@@ -1260,7 +1459,7 @@ namespace IDEKA
                 i = 0;
                 while (i < c)
                 {
-                    if (ef_has_asm(node_child(n, s, i))) { return true; };
+                    if (ef_has_kind(node_child(n, s, i), kind)) { return true; };
                     i++;
                 };
                 s++;
@@ -1268,29 +1467,20 @@ namespace IDEKA
             return false;
         };
 
-        def ef_has_defer(Node* n) -> bool
+        // The tags of phase 1 for a node kind, added to out. Set by the pass from the registry.
+        PtrVec* ef_scan_tags;
+        def ef_tags_scan(int kind, OMap* out) -> void
         {
-            int s, c, i;
-            if (n == (Node*)0) { return false; };
-            if (n.kind == NodeKind.DEFER_STATEMENT) { return true; };
-            if (ef_has_defer(n.a)) { return true; };
-            if (ef_has_defer(n.b)) { return true; };
-            if (ef_has_defer(n.c)) { return true; };
-            if (ef_has_defer(n.d)) { return true; };
-            if (ef_has_defer(n.e)) { return true; };
-            s = 0;
-            while (s < 6)
+            ETag* t;
+            int i;
+            if (ef_scan_tags == (PtrVec*)0) { return; };
+            while (i < ef_scan_tags.len)
             {
-                c = bc_count(n, s);
-                i = 0;
-                while (i < c)
-                {
-                    if (ef_has_defer(node_child(n, s, i))) { return true; };
-                    i++;
-                };
-                s++;
+                t = (ETag*)ef_scan_tags.items[i];
+                i++;
+                if (t.phase == 1 & t.kind == kind) { ss_add(out, t.eff); };
             };
-            return false;
+            return;
         };
 
         // ----- keyword effects: what the statements of a function body introduce -----
@@ -1327,13 +1517,13 @@ namespace IDEKA
                 if (n.text!?) { ss_add(lc, n.text); };
                 if (n.text2!?) { ss_add(lc, n.text2); };
             };
-            if (n.kind == NodeKind.FOR_IN_LOOP)
+            if (is_forin(n.kind))
             {
-                c = bc_count(n, 0);
+                c = loop_nvars(n);
                 i = 0;
                 while (i < c)
                 {
-                    v = node_child(n, 0, i);
+                    v = loop_var(n, i);
                     i++;
                     if (v!?) { if (v.text!?) { ss_add(lc, v.text); }; };
                 };
@@ -1424,30 +1614,16 @@ namespace IDEKA
             Node* rt, sk2;
             if (n == (Node*)0) { return; };
             k = n.kind;
-            if (k == NodeKind.IF_STATEMENT | k == NodeKind.IF_EXPRESSION | k == NodeKind.TERNARY_OP | k == NodeKind.TERNARY_ASSIGN | k == NodeKind.NULL_COALESCE)
-            {
-                ss_add(out, g"Control.Branch\0");
-            };
+            ef_tags_scan(k, out);
             if (k == NodeKind.BINARY_OP)
             {
                 if (n.op == Operator.AND | n.op == Operator.OR | n.op == Operator.NAND | n.op == Operator.NOR) { ss_add(out, g"Control.Branch\0"); };
             };
-            if (k == NodeKind.WHILE_LOOP | k == NodeKind.DO_LOOP | k == NodeKind.DO_WHILE_LOOP) { ss_add(out, g"Control.Loop.While\0"); };
-            if (k == NodeKind.FOR_LOOP) { ss_add(out, g"Control.Loop.For\0"); };
-            if (k == NodeKind.FOR_IN_LOOP)
-            {
-                if ((n.flags `& NF_SWITCH_LOOP) !== 0) { ss_add(out, g"Control.Loop.Switch\0"); }
-                else { ss_add(out, g"Control.Loop.For\0"); };
-            };
-            if (k == NodeKind.GOTO_STATEMENT | k == NodeKind.JUMP_STATEMENT) { ss_add(out, g"Control.Jump\0"); };
-            if (k == NodeKind.SWITCH_STATEMENT) { ss_add(out, g"Control.JumpTable\0"); };
-            if (k == NodeKind.NORETURN_STATEMENT) { ss_add(out, g"Control.Diverge\0"); };
-            if (k == NodeKind.FUNCTION_POINTER_CALL) { ss_add(out, g"Control.Branch.Indirection\0"); };
+            if (k == NodeKind.FOR_IN_LOOP) { ss_add(out, g"Control.Loop.For\0"); };
             if (k == NodeKind.FUNCTION_CALL)
             {
                 if (n.text!?) { if (ss_has(fp, n.text)) { ss_add(out, g"Control.Branch.Indirection\0"); }; };
             };
-            if (k == NodeKind.ASSERT_STATEMENT) { ss_add(out, g"Assertion\0"); };
             if (k == NodeKind.INLINE_ASM)
             {
                 if ((n.flags `& NF_VOLATILE) !== 0) { ss_add(out, g"Mem.Volatile\0"); };
@@ -1927,6 +2103,18 @@ namespace IDEKA
             return false;
         };
 
+        // True when att names a dotted ancestor of eff: attenuating IO also contains IO.Console.Output
+        def ef_att_covers(OMap* att, byte* eff) -> bool
+        {
+            int i;
+            while (i < att.ks.len)
+            {
+                if (ef_dotted_anc_eq(eff, ss_key(att, i))) { return true; };
+                i++;
+            };
+            return false;
+        };
+
         // The effects of a callee that are visible to its caller: its set without what the callee
         // attenuates, and without the static children of the attenuated names
         def ep_fill_visible(EReg* r, OMap* visible, OMap* ct, OMap* callee_att) -> void
@@ -1935,7 +2123,7 @@ namespace IDEKA
             int i, j;
             while (i < ct.ks.len)
             {
-                if (!ss_has(callee_att, ss_key(ct, i))) { ss_add(visible, ss_key(ct, i)); };
+                if (!ss_has(callee_att, ss_key(ct, i)) & !er_parent_in(r, callee_att, ss_key(ct, i)) & !ef_att_covers(callee_att, ss_key(ct, i))) { ss_add(visible, ss_key(ct, i)); };
                 i++;
             };
             i = 0;
@@ -2050,6 +2238,21 @@ namespace IDEKA
             return;
         };
 
+        // The effects of the phase 0 tags whose construct the body of a function holds
+        def ef_seed_tags(EReg* r, Node* f) -> void
+        {
+            ETag* t;
+            int i;
+            while (i < r.tags.len)
+            {
+                t = (ETag*)r.tags.items[i];
+                i++;
+                if (t.phase!?) { continue; };
+                if (ef_has_kind(f.a, t.kind)) { ef_add_direct(r, f.text, t.eff); };
+            };
+            return;
+        };
+
         // True when this name is an async function
         def ep_is_async(EPass* p, byte* name) -> bool
         {
@@ -2062,17 +2265,17 @@ namespace IDEKA
             return r;
         };
 
-        // The effects of a task launch: the frame is allocated on the heap (Alloc.Heap), the
+        // The effects of a task launch: the frame is allocated on the heap (Alloc.Heap.Allocator), the
         // thread is created (Process.Spawn), the task is joined (Sync.Wait) and the join and
         // free are deferred (Deferral). The static ancestors are included.
         def ep_launch_set(EReg* r) -> OMap*
         {
             OMap* l = ss_new();
-            ss_add(l, g"Alloc.Heap\0");
+            ss_add(l, g"Alloc.Heap.Allocator\0");
             ss_add(l, g"Process.Spawn\0");
             ss_add(l, g"Sync.Wait\0");
             ss_add(l, g"Deferral\0");
-            er_add_parents(r, l, g"Alloc.Heap\0");
+            er_add_parents(r, l, g"Alloc.Heap.Allocator\0");
             er_add_parents(r, l, g"Process.Spawn\0");
             er_add_parents(r, l, g"Sync.Wait\0");
             return l;
@@ -2608,6 +2811,7 @@ namespace IDEKA
                 k++;
                 if (ss_has(att, eff)) { continue; };
                 if (er_parent_in(r, att, eff)) { continue; };
+                if (ef_att_covers(att, eff)) { continue; };
                 ss_add(t, eff);
             };
             return;
@@ -2854,11 +3058,14 @@ namespace IDEKA
             defer om_free(proto_a);
             OMap* es, cset, all_funcs, t, att, ce, ad, ls, lset, cx;
             Node* it, ann, prot, meth;
-            EEntry* e;
             byte* nm, bare;
             int i, j, k, m, c, old;
             bool changed;
+            Node* nae, prev, mg;
+            OMap* nes;
             p.reg = r;
+            ef_fnkeys = r.fe;
+            ef_scan_tags = r.tags;
             p.vios = pv_new();
             p.strict = strict;
             p.transitive = om_new();
@@ -2866,6 +3073,8 @@ namespace IDEKA
             p.asyncs = ss_new();
             p.basync = ss_new();
             p.bsync = ss_new();
+            ef_basync = p.basync;
+            ef_bsync = p.bsync;
             p.lcalls = om_new();
             p.cfx = om_new();
             p.bcfx = om_new();
@@ -2877,11 +3086,13 @@ namespace IDEKA
             p.failed = false;
             defer ep_free(@p);
 
+            ef_nsfx_fn = (PtrVec*)0;
+            ef_nsfx_ex = (PtrVec*)0;
             c = bc_count(prog, 0);
             i = 0;
             while (i < c)
             {
-                ef_walk_item(items, node_child(prog, 0, i), (byte*)0);
+                ef_walk_item(items, node_child(prog, 0, i), (byte*)0, (Node*)0);
                 i++;
             };
 
@@ -2893,7 +3104,26 @@ namespace IDEKA
                 i++;
                 if (it.kind == NodeKind.EFFECT_DEF)
                 {
-                    om_put(r.user, it.text, (void*)it);
+                    // an effect declared again gains the definition of the new declaration, the way a
+                    // namespace gains the members of its next block
+                    prev = (Node*)om_get(r.user, it.text);
+                    if (prev!?)
+                    {
+                        mg = node_new(NodeKind.EFFECT_DEF, it.line, it.col);
+                        mg.text = it.text;
+                        mg.flags = it.flags;
+                        if (prev.a == (Node*)0) { mg.a = it.a; }
+                        elif (it.a == (Node*)0) { mg.a = prev.a; }
+                        else
+                        {
+                            mg.a = node_new(NodeKind.EFFECT_EXPR, it.line, it.col);
+                            mg.a.text = g"&\0";
+                            mg.a.a = prev.a;
+                            mg.a.b = it.a;
+                        };
+                        om_put(r.user, it.text, (void*)mg);
+                    }
+                    else { om_put(r.user, it.text, (void*)it); };
                     om_del(r.cache, it.text);
                 };
             };
@@ -2954,7 +3184,7 @@ namespace IDEKA
                 };
             };
 
-            // Pass 2b: inline assembly implies Unsafe.ASM and Unsafe
+            // Pass 2a: the effects of a namespace are the effects of each function in it
             i = 0;
             while (i < items.len)
             {
@@ -2962,28 +3192,21 @@ namespace IDEKA
                 i++;
                 if (it.kind == NodeKind.FUNCTION_DEF)
                 {
-                    if (!bc_is_proto(it))
+                    nae = ef_nsfx_of(it);
+                    if (nae!?)
                     {
-                        if (it.a!?)
-                        {
-                            if (ef_has_asm(it.a))
-                            {
-                                es = (OMap*)om_get(r.fe, it.text);
-                                if (es == (OMap*)0) { es = es_new(); };
-                                e = ee_new(g"Unsafe.ASM\0", true);
-                                e.req = true;
-                                es_add(es, e);
-                                e = ee_new(g"Unsafe\0", true);
-                                e.req = true;
-                                es_add(es, e);
-                                om_put(r.fe, it.text, (void*)es);
-                            };
-                        };
+                        nes = er_eval(r, nae);
+                        es = (OMap*)om_get(r.fe, it.text);
+                        if (es == (OMap*)0) { es = es_new(); };
+                        es_merge(es, nes);
+                        om_put(r.fe, it.text, (void*)es);
+                        om_free(nes);
                     };
                 };
             };
 
-            // Pass 2c: a defer statement implies Deferral
+            // Pass 2b: seed tags. A function whose body holds a tagged construct (inline assembly,
+            // defer) gains the tag's effect. The tags are declared in ieffects_table.idk.
             i = 0;
             while (i < items.len)
             {
@@ -2993,18 +3216,7 @@ namespace IDEKA
                 {
                     if (!bc_is_proto(it))
                     {
-                        if (it.a!?)
-                        {
-                            if (ef_has_defer(it.a))
-                            {
-                                es = (OMap*)om_get(r.fe, it.text);
-                                if (es == (OMap*)0) { es = es_new(); };
-                                e = ee_new(g"Deferral\0", true);
-                                e.req = true;
-                                es_add(es, e);
-                                om_put(r.fe, it.text, (void*)es);
-                            };
-                        };
+                        if (it.a!?) { ef_seed_tags(r, it); };
                     };
                 };
             };
@@ -3239,6 +3451,24 @@ namespace IDEKA
 
             if (r.failed) { return -1; };
 
+            // Pass 2e: publish what allocates and what releases. The borrow check reads these classes,
+            // so allocation and release are decided by the effects a function is declared with.
+            bc_ac_clear();
+            i = 0;
+            while (i < r.fe.ks.len)
+            {
+                es = (OMap*)r.fe.vs.items[i];
+                m = 0;
+                if (es!?)
+                {
+                    if (es_has(es, g"Alloc.Heap.Allocator\0") | es_has(es, g"Alloc.Virtual.Allocator\0")) { m = m `| BC_AC_ALLOC; };
+                    if (es_has(es, g"Alloc.Heap.Free\0") | es_has(es, g"Alloc.Virtual.Free\0")) { m = m `| BC_AC_FREE; };
+                    if (es_has(es, g"Alloc.Virtual.Allocator\0") | es_has(es, g"Alloc.Virtual.Free\0")) { m = m `| BC_AC_VIRT; };
+                };
+                bc_ac_set((byte*)r.fe.ks.items[i], m);
+                i++;
+            };
+
             // Pass 3: call graph (definitions only)
             i = 0;
             while (i < items.len)
@@ -3454,5 +3684,7 @@ namespace IDEKA
         };
     };
 };
+
+#import g"ieffects_table.idk";
 
 #endif;

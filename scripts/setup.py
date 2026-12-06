@@ -1398,7 +1398,7 @@ class InstallPage(tk.Frame):
         self.after(0, lambda: self.app._btn_next.config(state="normal"))
         self._log_msg("\nAll steps finished. Click Next -> to complete setup.")
 
-    # ── Individual step implementations ──────────────────────────────────────
+    # -- Individual step implementations --------------------------------------
 
     def _download_and_run(self, url: str, label: str, args: list[str] = None):
         self._log_msg(f"  Downloading {label}…")

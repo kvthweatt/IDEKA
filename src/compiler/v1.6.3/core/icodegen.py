@@ -4311,7 +4311,7 @@ class CodegenVisitor:
                     return member_ptr
             loaded = builder.load(member_ptr)
             # Directly stamp _IDEKA_type_spec from _struct_member_type_specs using
-            # the struct type's own name — bypasses get_struct_name_from_type's
+            # the struct type's own name - bypasses get_struct_name_from_type's
             # identity comparison which can fail for bitcast-derived pointers.
             struct_name = getattr(struct_type, 'name', None)
             if struct_name and hasattr(module, '_struct_member_type_specs'):
@@ -4637,7 +4637,7 @@ class CodegenVisitor:
                 from iast import Parameter, FunctionDef
                 orig_node, orig_params = module.type_func_ast[mangled]
                 # Use the original (unsized) receiver type spec so the LLVM
-                # parameter type stays MyStru* — matching what the call site
+                # parameter type stays MyStru* - matching what the call site
                 # passes (a GEP-decayed pointer).  Attach the concrete sized
                 # spec separately so visit_FunctionDef can stamp it onto the
                 # alloca's _IDEKA_type_spec, making sizeof(_) return 128.
@@ -4660,7 +4660,7 @@ class CodegenVisitor:
                 )
                 specialized.source_line = orig_node.source_line
                 specialized.source_col  = orig_node.source_col
-                # Save the caller's insert point — visit_FunctionDef creates a
+                # Save the caller's insert point - visit_FunctionDef creates a
                 # new ir.Function and repositions the builder, which would corrupt
                 # the current function's basic block if not restored afterwards.
                 saved_block = builder.block
@@ -4668,7 +4668,7 @@ class CodegenVisitor:
                 # Restore the caller's insert point so codegen continues correctly.
                 builder.position_at_end(saved_block)
                 # no_mangle=True means the key in module.globals is exactly
-                # specialized_mangled — direct lookup is sufficient.
+                # specialized_mangled - direct lookup is sufficient.
                 func = module.globals.get(specialized_mangled)
             if func is not None:
                 mangled = specialized_mangled
@@ -7453,7 +7453,7 @@ class CodegenVisitor:
             builder.cbranch(cmp, case_block, next_check)
             builder.position_at_start(next_check)
         else:
-            # Fell through all cases — jump to default
+            # Fell through all cases - jump to default
             builder.branch(default_block)
 
         # Emit case bodies

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-imacros.py — IDEKA predefined macro table
+imacros.py - IDEKA predefined macro table
 =========================================
 Single source of truth for the compiler_macros dict that is passed to
 FXPreprocessor (via IDEKAParser.from_file).  Both ic.py and flsp.py import
@@ -113,7 +113,7 @@ def build_compiler_macros(
         "__OPTIMIZE__": _cfg.get("optimization_level", "0"),
     }
 
-    # ── Platform-specific flags ────────────────────────────────────────────
+    # -- Platform-specific flags --------------------------------------------
     if sys_name == "Windows":
         macros.update({
             "__WINDOWS__": "1",
@@ -144,7 +144,7 @@ def build_compiler_macros(
             "__gnu_linux__":   "1",
         })
 
-    # ── Architecture flags ─────────────────────────────────────────────────
+    # -- Architecture flags -------------------------------------------------
     if "x86_64" in triple or "amd64" in triple:
         macros.update({
             "__ARCH_X86_64__": "1",

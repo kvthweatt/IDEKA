@@ -850,7 +850,7 @@ class TypeResolver:
                                     types_match = False
                                     break
                             # char and byte are both i8 but semantically distinct.
-                            # Reject a candidate if exactly one side is CHAR —
+                            # Reject a candidate if exactly one side is CHAR -
                             # keeping the check narrow avoids breaking other same-
                             # width pairings (e.g. uint vs int) that rely on the
                             # existing is_signed path above.
@@ -877,7 +877,7 @@ class TypeResolver:
                 return None
             return matching_count  # first param-count match, or None
 
-        # No arg_vals — return first overload
+        # No arg_vals - return first overload
         return overloads[0]['function']
 
     @staticmethod
@@ -1255,7 +1255,7 @@ class TypeSystem:
         elif isinstance(llvm_type, ir.PointerType):
             return ir.Constant(llvm_type, None)
         elif isinstance(llvm_type, (ir.ArrayType, ir.LiteralStructType, ir.IdentifiedStructType)):
-            # Use zeroinitializer for all aggregates — emits a single token in IR
+            # Use zeroinitializer for all aggregates - emits a single token in IR
             # instead of recursively materializing every element as an explicit constant,
             # which produces enormous IR for large structs (e.g. [64 x ArgDef]).
             return ir.Constant(llvm_type, None)
@@ -1399,7 +1399,7 @@ class TypeSystem:
                 ir.IntType(32)
             ])
         elif type_spec.base_type == DataType.THIS:
-            # 'this' return type — resolve to a pointer to the enclosing object's struct type.
+            # 'this' return type - resolve to a pointer to the enclosing object's struct type.
             # create_method_signature handles the authoritative THIS->struct* conversion;
             # here we just need to not crash. Fall back to i8* when context is unavailable.
             obj_name = getattr(module, '_current_object_name', None)
@@ -2367,7 +2367,7 @@ class VariableTypeHandler:
         # Handle type mismatch
         if init_val.type != llvm_type:
             # Array-widening assignment: smaller array pointer -> larger array local.
-            # e.g. noopstr [12 x i8]* -> byte[256] ([256 x i8]) — zero-fill the rest.
+            # e.g. noopstr [12 x i8]* -> byte[256] ([256 x i8]) - zero-fill the rest.
             if (isinstance(init_val.type, ir.PointerType) and
                     isinstance(init_val.type.pointee, ir.ArrayType) and
                     isinstance(llvm_type, ir.ArrayType) and
@@ -2891,7 +2891,7 @@ class ArrayTypeHandler:
                 char_values.append(ir.Constant(ir.IntType(8), 0))
             return ir.Constant(llvm_type, char_values)
 
-        # byte* / i8* target — create a string array global and return a GEP to it.
+        # byte* / i8* target - create a string array global and return a GEP to it.
         if (isinstance(llvm_type, ir.PointerType) and
                 isinstance(llvm_type.pointee, ir.IntType) and
                 llvm_type.pointee.width == 8 and
@@ -3580,7 +3580,7 @@ class ArrayTypeHandler:
         elif isinstance(source_val.type, (ir.FloatType, ir.DoubleType)):
             packed = builder.bitcast(source_val, int_type, name="float_to_bits")
         elif isinstance(source_val.type, ir.PointerType):
-            # Pointer or function pointer — ptrtoint to a native integer, then resize
+            # Pointer or function pointer - ptrtoint to a native integer, then resize
             ptr_int = builder.ptrtoint(source_val, ir.IntType(64), name="ptr_to_int")
             if ptr_int.type.width == total_bits:
                 packed = ptr_int
@@ -4282,7 +4282,7 @@ class ObjectTypeHandler:
                     bit_width = 64 * member_type.count
                     alignment = 64
                 else:
-                    # pointers, structs — each element is 64 bits
+                    # pointers, structs - each element is 64 bits
                     bit_width = 64 * member_type.count
                     alignment = 64
             elif isinstance(member_type, (ir.IdentifiedStructType, ir.LiteralStructType)):
@@ -4549,7 +4549,7 @@ class FunctionTypeHandler:
             return builder.bitcast(arg_val, expected_type, name=f"arg{arg_index}_dict_ptr_cast")
 
         # Struct pointer to struct value: auto-load when passing a struct member by value.
-        # e.g. a.position yields Vec3* but the parameter expects Vec3 — load it.
+        # e.g. a.position yields Vec3* but the parameter expects Vec3 - load it.
         if (isinstance(arg_val.type, ir.PointerType) and
                 arg_val.type.pointee == expected_type and
                 isinstance(expected_type, (ir.LiteralStructType, ir.IdentifiedStructType))):
@@ -4807,7 +4807,7 @@ class AssignmentTypeHandler:
             return val
 
         # Structural pointer equality check: same string representation means same type
-        # from different llvmlite instances — bitcast to unify them.
+        # from different llvmlite instances - bitcast to unify them.
         if (isinstance(val.type, ir.PointerType) and isinstance(target_type, ir.PointerType)
                 and str(val.type) == str(target_type)):
             return builder.bitcast(val, target_type, name="ptr_structural_compat")
@@ -4842,7 +4842,7 @@ class AssignmentTypeHandler:
                     zero = ir.Constant(ir.IntType(32), 0)
                     return builder.gep(val, [zero, zero], name="array_to_elem_ptr")
                 # If target is pointer to an array of the same count (but different element type),
-                # bitcast — e.g. assigning [1 x i8*]* to [1 x i8]* for glShaderSource-style params
+                # bitcast - e.g. assigning [1 x i8*]* to [1 x i8]* for glShaderSource-style params
                 if (isinstance(target_type.pointee, ir.ArrayType) and
                         target_type.pointee.count == val.type.pointee.count):
                     return builder.bitcast(val, target_type, name="array_ptr_bitcast")
@@ -4850,7 +4850,7 @@ class AssignmentTypeHandler:
                 zero = ir.Constant(ir.IntType(32), 0)
                 array_ptr = builder.gep(val, [zero, zero], name="array_to_ptr")
                 return array_ptr
-            # Target is the array type itself (not a pointer) — load the aggregate value
+            # Target is the array type itself (not a pointer) - load the aggregate value
             if target_type == val.type.pointee or str(target_type) == str(val.type.pointee):
                 return builder.load(val, name="array_load")
 
@@ -5356,7 +5356,7 @@ class AssignmentTypeHandler:
             # ended up as T (e.g. i8) but val is actually a pointer (e.g. i8*).
             # Bitcast elem_ptr to val.type* so the store matches.
             # Guard: do NOT fire when val is a pointer-to-element-type (e.g. RCSprite* being
-            # assigned into an RCSprite* array — val needs to be loaded, not elem_ptr bitcast).
+            # assigned into an RCSprite* array - val needs to be loaded, not elem_ptr bitcast).
             if (isinstance(val.type, ir.PointerType) and not isinstance(element_type, ir.PointerType)
                     and str(val.type.pointee) != str(element_type)):
                 elem_ptr = builder.bitcast(elem_ptr, ir.PointerType(val.type), name="void_arr_elem_ptr")
@@ -6065,7 +6065,7 @@ class StructTypeHandler:
         
         # Zero-copy pointer path: source is already a raw pointer into the buffer
         # (e.g. an i8* from a GEP into the source array).  Bitcast to Target* and
-        # return the pointer — no load, no alloca, no copy.
+        # return the pointer - no load, no alloca, no copy.
         if isinstance(source_value.type, ir.PointerType):
             if source_value.type.pointee == llvm_target_type:
                 return source_value  # already the right pointer type
@@ -6139,7 +6139,7 @@ class StructTypeHandler:
                     break
 
         if source_vtable is None:
-            # Cannot identify source struct — fall back to memory reinterpret
+            # Cannot identify source struct - fall back to memory reinterpret
             src_alloca = builder.alloca(actual_source.type, name="recast_src")
             builder.store(actual_source, src_alloca)
             casted_ptr = builder.bitcast(
@@ -6156,7 +6156,7 @@ class StructTypeHandler:
             field_idx = [f[0] for f in source_vtable.fields].index(field_name)
             field_val = builder.extract_value(actual_source, field_idx,
                                               name=f"src_field_{field_name}")
-            # Widen to the full integer — float/double must be bitcast to int first
+            # Widen to the full integer - float/double must be bitcast to int first
             if isinstance(field_val.type, (ir.FloatType, ir.DoubleType)):
                 field_val = builder.bitcast(field_val, ir.IntType(bit_width),
                                             name=f"src_bits_{field_name}")

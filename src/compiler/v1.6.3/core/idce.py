@@ -161,14 +161,14 @@ class _RefCollector:
                 if isinstance(_t, str) and _t:
                     self._add(_t)
 
-        # ── Identifier ───────────────────────────────────────────────────
+        # -- Identifier ---------------------------------------------------
         if cls == 'Identifier':
             name = getattr(node, 'name', None)
             if isinstance(name, str):
                 self._add(name)
             return
 
-        # ── TypeSystem ───────────────────────────────────────────────────
+        # -- TypeSystem ---------------------------------------------------
         # TypeSystem nodes carry struct/object type names in custom_typename.
         # These are strings so the generic dataclass walker skips them; we
         # must collect them explicitly so named types (RECT, POINT, etc.) are
@@ -183,7 +183,7 @@ class _RefCollector:
             self._walk(getattr(node, 'array_element_type', None))
             return
 
-        # ── FunctionCall ──────────────────────────────────────────────────
+        # -- FunctionCall --------------------------------------------------
         if cls == 'FunctionCall':
             name = getattr(node, 'name', None)
             if isinstance(name, str):
@@ -204,7 +204,7 @@ class _RefCollector:
             self._walk(getattr(node, 'type_args', None))
             return
 
-        # ── MethodCall ────────────────────────────────────────────────────
+        # -- MethodCall ----------------------------------------------------
         # MethodCall represents  obj.method(args)  *and* namespaced calls
         # like  helpers::compare_ignore_case(x, y)  which the parser may
         # represent as MethodCall(object=Identifier("helpers"),
@@ -235,7 +235,7 @@ class _RefCollector:
             self._walk(getattr(node, 'args', None))
             return
 
-        # ── FStringLiteral ────────────────────────────────────────────────
+        # -- FStringLiteral ------------------------------------------------
         # fstr_append overloads are chosen by fcodegen at IR emission time
         # based on the runtime type of each interpolated value. DCE cannot
         # know which overloads will be needed, so seed them all whenever any
@@ -259,7 +259,7 @@ class _RefCollector:
             self._walk(getattr(node, 'parts', None))
             return
 
-        # ── MemberAccess / StructFieldAccess ──────────────────────────────
+        # -- MemberAccess / StructFieldAccess ------------------------------
         if cls in ('MemberAccess', 'StructFieldAccess'):
             self._walk(getattr(node, 'obj', None))
             self._walk(getattr(node, 'object', None))
@@ -267,7 +267,7 @@ class _RefCollector:
             self._walk(getattr(node, 'args', None))
             return
 
-        # ── TypeSpec / TypeSystem ─────────────────────────────────────────
+        # -- TypeSpec / TypeSystem -----------------------------------------
         if cls in ('TypeSpec', 'TypeSystem'):
             type_name = getattr(node, 'name', None)
             if isinstance(type_name, str):
@@ -275,12 +275,12 @@ class _RefCollector:
             self._walk_all_fields(node)
             return
 
-        # ── Generic dataclass / AST object ───────────────────────────────
+        # -- Generic dataclass / AST object -------------------------------
         if hasattr(node, '__dataclass_fields__'):
             self._walk_all_fields(node)
             return
 
-        # ── Fallback ──────────────────────────────────────────────────────
+        # -- Fallback ------------------------------------------------------
         if hasattr(node, '__dict__'):
             for v in vars(node).values():
                 self._walk(v)

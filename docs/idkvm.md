@@ -1,4 +1,4 @@
-# IDEKA Virtual Machine (FVM) — Complete Reference
+# IDEKA Virtual Machine (FVM) - Complete Reference
 
 **Source file:** `fvm.py`  
 **Copyright:** 2026 Karac V. Thweatt  
@@ -24,7 +24,7 @@
 14. [Foreign Function Interface (FFI)](#14-foreign-function-interface-ffi)
 15. [Inline Assembly (INLINE_ASM)](#15-inline-assembly-inline_asm)
 16. [Compiler Built-ins](#16-compiler-built-ins)
-17. [Boundary Crossing — Emit Operations](#17-boundary-crossing--emit-operations)
+17. [Boundary Crossing - Emit Operations](#17-boundary-crossing--emit-operations)
 18. [String Operations](#18-string-operations)
 19. [Type Conversion](#19-type-conversion)
 20. [Diagnostics](#20-diagnostics)
@@ -37,40 +37,40 @@
 
 ## 1. Overview
 
-The IDEKA Virtual Machine (FVM) is a stack-based bytecode interpreter that executes **comptime** (compile-time) code for the IDEKA programming language. It is not a general-purpose runtime — it runs during the compiler's compilation phase to evaluate constant expressions, generate code fragments, perform metaprogramming, and interact with the host system (file I/O, FFI, inline assembly) before the final program is emitted.
+The IDEKA Virtual Machine (FVM) is a stack-based bytecode interpreter that executes **comptime** (compile-time) code for the IDEKA programming language. It is not a general-purpose runtime - it runs during the compiler's compilation phase to evaluate constant expressions, generate code fragments, perform metaprogramming, and interact with the host system (file I/O, FFI, inline assembly) before the final program is emitted.
 
 **Key characteristics:**
 
-- **Stack-based** — all operand passing and results use a value stack.
-- **Typed values** — every value on the stack carries a type tag (`TTag`).
-- **Comptime only** — the VM is invoked by the compiler, not at program runtime.
-- **Boundary crossing** — instructions like `EMIT_CONST`, `EMIT_GLOBAL`, `EMITIDEKA` pass computed values back to the compiler's code-generation layer.
-- **FFI and inline ASM** — comptime code can load native libraries and execute x86-64 AT&T assembly snippets at compile time.
-- **Watchdog** — a 5-minute execution timeout prevents infinite comptime loops from hanging the compiler.
-- **16 MB heap** — a private bump-allocator heap is available for comptime memory operations.
+- **Stack-based** - all operand passing and results use a value stack.
+- **Typed values** - every value on the stack carries a type tag (`TTag`).
+- **Comptime only** - the VM is invoked by the compiler, not at program runtime.
+- **Boundary crossing** - instructions like `EMIT_CONST`, `EMIT_GLOBAL`, `EMITIDEKA` pass computed values back to the compiler's code-generation layer.
+- **FFI and inline ASM** - comptime code can load native libraries and execute x86-64 AT&T assembly snippets at compile time.
+- **Watchdog** - a 5-minute execution timeout prevents infinite comptime loops from hanging the compiler.
+- **16 MB heap** - a private bump-allocator heap is available for comptime memory operations.
 
 ---
 
 ## 2. Architecture
 
 ```
-┌──────────────────────────────────────────────────────────┐
+┌----------------------------------------------------------┐
 │                       IDEKAVM                             │
 │                                                          │
-│  ┌─────────┐  ┌──────────────┐  ┌────────────────────┐  │
+│  ┌---------┐  ┌--------------┐  ┌--------------------┐  │
 │  │  Stack  │  │  Call Frames │  │  VMHeap (16 MB)    │  │
 │  │ List[Val│  │ List[CallFrm]│  │  bump + free-list  │  │
-│  └─────────┘  └──────────────┘  └────────────────────┘  │
+│  └---------┘  └--------------┘  └--------------------┘  │
 │                                                          │
-│  ┌──────────────────┐  ┌──────────────────────────────┐  │
+│  ┌------------------┐  ┌------------------------------┐  │
 │  │  _functions dict │  │  _globals dict               │  │
 │  │  name->List[Instr│  │  cross-frame comptime vars   │  │
-│  └──────────────────┘  └──────────────────────────────┘  │
+│  └------------------┘  └------------------------------┘  │
 │                                                          │
-│  ┌──────────────────────────────────────────────────┐    │
+│  ┌--------------------------------------------------┐    │
 │  │  emit_results  [ ('const', val), ('IDEKA', src) ] │    │
-│  └──────────────────────────────────────────────────┘    │
-└──────────────────────────────────────────────────────────┘
+│  └--------------------------------------------------┘    │
+└----------------------------------------------------------┘
          ↑  parse_fvm_source()
          │
     .fvm text file
@@ -80,9 +80,9 @@ The IDEKA Virtual Machine (FVM) is a stack-based bytecode interpreter that execu
 
 | Class | Purpose |
 |---|---|
-| `IDEKAVM` | The interpreter — holds stack, heap, frames, and all execution logic. |
+| `IDEKAVM` | The interpreter - holds stack, heap, frames, and all execution logic. |
 | `VMHeap` | 16 MB bump-allocator with a type-tag map and a free list. |
-| `CallFrame` | A function activation record — instruction pointer, locals array, exception handler stack. |
+| `CallFrame` | A function activation record - instruction pointer, locals array, exception handler stack. |
 | `Val` | A typed value on the VM stack (tag + data + optional meta dict). |
 | `Instr` | A single decoded instruction (opcode + operand list + source line). |
 | `StructLayout` | Cached field layout for a IDEKA struct type (names, tags, byte offsets, sizes). |
@@ -128,8 +128,8 @@ for entry in vm.emit_results:
 
 The CLI auto-detects and loads two optional companion modules:
 
-- **`fvmcodegen`** — provides `FVMCodegen`, injected as `vm._codegen_class` for `compiler.import.*` operations.
-- **`fmacros`** — provides `build_compiler_macros()`, populating `vm._compiler_constants` with preprocessor `#def` constants.
+- **`fvmcodegen`** - provides `FVMCodegen`, injected as `vm._codegen_class` for `compiler.import.*` operations.
+- **`fmacros`** - provides `build_compiler_macros()`, populating `vm._compiler_constants` with preprocessor `#def` constants.
 
 ---
 
@@ -267,13 +267,13 @@ The `meta` dict carries optional auxiliary information:
 | Key | Used by | Meaning |
 |---|---|---|
 | `struct_type` | STRUCT | Name of the IDEKA struct type |
-| `fields` | STRUCT | `dict[str, Val]` — field values |
+| `fields` | STRUCT | `dict[str, Val]` - field values |
 | `stack_slot` | PTR | Flag: pointer addresses a frame local slot |
-| `field_bit_offsets` | PTR/STRUCT | `dict[str, int]` — bit offsets of fields |
+| `field_bit_offsets` | PTR/STRUCT | `dict[str, int]` - bit offsets of fields |
 | `elem_type` | ARRAY/PTR | Element type name string |
 | `count` | ARRAY/PTR | Number of elements |
 | `elem_size` | ARRAY | Size of each element in bytes |
-| `elements` | ARRAY | `list[Val]` — element values |
+| `elements` | ARRAY | `list[Val]` - element values |
 | `sym_name` | FFI_SYM | Symbol name string |
 
 ---
@@ -355,9 +355,9 @@ All comparisons pop two values and push a `BOOL` (1 or 0).
 
 The FVM has two memory spaces:
 
-**1. VM Heap** — a private 16 MB `bytearray` managed by `VMHeap`. Allocations use a bump-pointer with a free list for reuse. Pointer values into this heap are small integers (byte offsets). The null pointer is offset 0; allocations start at offset 8.
+**1. VM Heap** - a private 16 MB `bytearray` managed by `VMHeap`. Allocations use a bump-pointer with a free list for reuse. Pointer values into this heap are small integers (byte offsets). The null pointer is offset 0; allocations start at offset 8.
 
-**2. OS memory** — native addresses from `extern` calls (e.g. `malloc`), FFI, or pinned BYTES buffers. These are tracked in `_os_ptrs` and accessed via `ctypes`.
+**2. OS memory** - native addresses from `extern` calls (e.g. `malloc`), FFI, or pinned BYTES buffers. These are tracked in `_os_ptrs` and accessed via `ctypes`.
 
 ### Memory Instructions
 
@@ -369,9 +369,9 @@ The FVM has two memory spaces:
 | `STORE` | `ttag byte_size` | `val ptr --` | Pop a pointer and a value, serialise the value to `byte_size` bytes, and write to memory. |
 | `OFFSET` | | `ptr n -- ptr+n` | Add integer `n` to pointer `ptr` (pointer arithmetic). |
 
-**`LOCAL_DEREF`** — pop a `PTR(slot)` or OS address, push the value it points to. If the address is an OS pointer, reads one byte. If it is a slot index, returns `locals[slot]`.
+**`LOCAL_DEREF`** - pop a `PTR(slot)` or OS address, push the value it points to. If the address is an OS pointer, reads one byte. If it is a slot index, returns `locals[slot]`.
 
-**`LOCAL_DEREF_SET`** — pop a value and a pointer, store the value at the pointer location.
+**`LOCAL_DEREF_SET`** - pop a value and a pointer, store the value at the pointer location.
 
 ---
 
@@ -558,16 +558,16 @@ Calls to `malloc` via `CALL malloc 1` will then dispatch through `ctypes`.
 INLINE_ASM "body" "constraints" n_inputs n_outputs [output_names...]
 ```
 
-- **`body`** — AT&T-syntax x86-64 assembly, with `$N` operand placeholders.
-- **`constraints`** — currently unused (reserved for future GCC-style constraint strings).
-- **`n_inputs`** — number of input values to pop from the stack.
-- **`n_outputs`** — number of output values to push (currently 0 or 1; output always comes from `%rax`).
-- **`output_names`** — optional list of global variable names to also store the result into.
+- **`body`** - AT&T-syntax x86-64 assembly, with `$N` operand placeholders.
+- **`constraints`** - currently unused (reserved for future GCC-style constraint strings).
+- **`n_inputs`** - number of input values to pop from the stack.
+- **`n_outputs`** - number of output values to push (currently 0 or 1; output always comes from `%rax`).
+- **`output_names`** - optional list of global variable names to also store the result into.
 
 ### Operand placeholders
 
-- `$0` through `$n_outputs-1` — output operands (mapped to `%rax`).
-- `$n_outputs` through `$n_outputs+n_inputs-1` — input operands.
+- `$0` through `$n_outputs-1` - output operands (mapped to `%rax`).
+- `$n_outputs` through `$n_outputs+n_inputs-1` - input operands.
 
 Input values are loaded into scratch registers (`%r10`–`%r15`) via `movabsq` immediates before the user body runs. The register size is inferred from the instruction mnemonic suffix (`l`→32-bit, `w`→16-bit, `b`→8-bit, else 64-bit).
 
@@ -627,7 +627,7 @@ These opcodes implement the `compiler.*` namespace that IDEKA comptime code uses
 
 ---
 
-## 17. Boundary Crossing — Emit Operations
+## 17. Boundary Crossing - Emit Operations
 
 These opcodes pass comptime-computed values back to the compiler's code-generation layer. Results are accumulated in `vm.emit_results` as a list of tuples.
 
