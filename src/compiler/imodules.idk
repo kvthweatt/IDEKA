@@ -122,6 +122,7 @@ namespace IDEKA
             ModInfo* entry;
             byte* err;            // set when a pass failed
             byte* lerr;           // message of the last failed mu_lookup
+            Node* parsed;         // the program the last successful mu_parse_file produced
             PtrVec* warnings;     // byte* non-fatal notes for the driver to print
             NameMap* unbuilt;     // function name to the module declaring it, for modules not in this build
             byte* root_file, srcdir;
@@ -316,7 +317,8 @@ namespace IDEKA
 
         // Parses another source file. Returns the program, or null with *err set.
         // The lexer and parser data are never freed: the nodes borrow from them.
-        mu_parse_file(ModUnit* u, byte* path, byte* srcdir, byte** err) -> Node*
+        // Parses a file into u.parsed. Returns null, or the heap text of the error when it failed.
+        mu_parse_file(ModUnit* u, byte* path, byte* srcdir) -> byte*
         {
             Preprocessor pp(path);
             Node* prog;
@@ -325,19 +327,18 @@ namespace IDEKA
             pp.add_default_macros();
             if (!pp.process())
             {
-                *err = join3_f(g"from \"\0", path, join3(g"\": preprocessor error: \0", pp.err_text(), g"\0"), 4);
-                -> (Node*)0;
+                -> join3_f(g"from \"\0", path, join3(g"\": preprocessor error: \0", pp.err_text(), g"\0"), 4);
             };
             byte* src = pp.text_ptr();
             int len = pp.text_len();
             Lexer lx(src, len);
             if (!lx.tokenize())
             {
-                *err = join3(g"from \"\0", path, g"\": lexer error\0");
-                -> (Node*)0;
+                -> join3(g"from \"\0", path, g"\": lexer error\0");
             };
             Parser ps(@lx);
             ps.st = st_new();
+            defer st_free(ps.st);
             ps.lmap = pp.map_line.arr;
             ps.lmapn = pp.map_line.len;
             ps.lfiles = pp.line_files();
@@ -348,11 +349,11 @@ namespace IDEKA
                 perr.__init();
                 switch (ps.err_kind !== ParseErr.SILENT) { case (true) { ps.render_error(@perr); println(perr.mem); } default {}; };
                 perr.__exit();
-                *err = join3(g"from \"\0", path, g"\": parse error\0");
-                -> (Node*)0;
+                -> join3(g"from \"\0", path, g"\": parse error\0");
             };
             mu_register(u, path, src, len, pp.map_line.arr, pp.map_line.len, pp.line_files());
-            -> prog;
+            u.parsed = prog;
+            -> (byte*)0;
         };
 
         mu_new_info(Node* m, byte* file, bool imported) -> ModInfo*
@@ -427,14 +428,41 @@ namespace IDEKA
         // Loads the file named by the import imp of from_file (once per file) and returns the
         // module the import names. Null with u.lerr set when the file is missing, does not parse,
         // or does not declare the module.
-        mu_load_import(ModUnit* u, byte* from_file, Node* imp) -> ModInfo*
+        // Adds the modules a parsed file declares, recording their names. Returns null, or the heap
+        // text of the first error.
+        mu_add_all(ModUnit* u, Node* prog, byte* path, PtrVec* names) -> byte*
         {
             int j;
-            Node* prog, m;
-            byte* path, ferr;
+            Node* m;
+            byte* err;
+            while (j < node_count(prog, 0))
+            {
+                m = node_child(prog, 0, j);
+                j++;
+                if (m.kind !== NodeKind.MODULE_DEF) { continue; };
+                if (m.ival == 1)
+                {
+                    mu_note_import(u, path, m);
+                    continue;
+                };
+                err = mu_add(u, m, path, true);
+                if (err!?) { -> err; };
+                pv_push(names, (void*)m.text);
+            };
+            -> (byte*)0;
+        };
+
+        mu_load_import(ModUnit* u, byte* from_file, Node* imp) -> ModInfo*
+        {
+            Node* prog;
+            byte* path;
             bool kept;
             PtrVec* names;
             ModInfo* d;
+            ~byte* perr = (byte*)0;
+            ~byte* aerr = (byte*)0;
+            defer ffree((byte*)~perr);
+            defer ffree((byte*)~aerr);
             byte* name = imp.text;
             path = mu_resolve_path(node_child(imp, 1, 0).text, from_file);
             if (path == (byte*)0)
@@ -448,35 +476,22 @@ namespace IDEKA
             kept = false;
             if (!nm_has(u.files, path))
             {
-                ferr = (byte*)0;
-                prog = mu_parse_file(u, path, u.srcdir, @ferr);
-                if (prog == (Node*)0)
+                perr = mu_parse_file(u, path, u.srcdir);
+                if (perr!?)
                 {
                     ffree(path);
-                    u.lerr = ferr;
+                    u.lerr = (byte*)~perr;
                     -> (ModInfo*)0;
                 };
+                prog = u.parsed;
                 kept = true;
                 names = pv_new();
-                j = 0;
-                while (j < node_count(prog, 0))
+                aerr = mu_add_all(u, prog, path, names);
+                if (aerr!?)
                 {
-                    m = node_child(prog, 0, j);
-                    j++;
-                    if (m.kind !== NodeKind.MODULE_DEF) { continue; };
-                    if (m.ival == 1)
-                    {
-                        mu_note_import(u, path, m);
-                        continue;
-                    };
-                    ferr = mu_add(u, m, path, true);
-                    if (ferr!?)
-                    {
-                        pv_free(names);
-                        u.lerr = ferr;
-                        -> (ModInfo*)0;
-                    };
-                    pv_push(names, (void*)m.text);
+                    pv_free(names);
+                    u.lerr = (byte*)~aerr;
+                    -> (ModInfo*)0;
                 };
                 nm_put(u.files, path, (void*)names);
             };
@@ -516,7 +531,7 @@ namespace IDEKA
             {
                 if (cstr_eq(d.file, info.file))
                 {
-                    u.lerr = join3_f(join3(g"module '\0", name, g"' is both declared in and imported into \0"), info.file, g"\0", 1);
+                    u.lerr = join3_fa(join3(g"module '\0", name, g"' is both declared in and imported into \0"), info.file, g"\0");
                     -> (ModInfo*)0;
                 };
             };
@@ -1116,6 +1131,42 @@ namespace IDEKA
             ->;
         };
 
+        // Keeps the nodes of one module that no earlier module already contributed, as its body
+        mu_keep_nodes(ModInfo* mi, FileMap* fm, byte* entry_fn, NameMap* seen) -> void
+        {
+            ~NodeVec* kept = nv_new();
+            int j;
+            int c = node_count(mi.node, 0);
+            Node* s, f;
+            byte* key;
+            while (j < c)
+            {
+                s = node_child(mi.node, 0, j);
+                j++;
+                f = bc_unwrap_fn(s);
+                // only the entry module contributes the program's main
+                if (!mi.entry)
+                {
+                    // only the definition of main goes; the prototypes an import declares stay
+                    if (f.kind == NodeKind.FUNCTION_DEF & cstr_eq(f.text, entry_fn) & (f.flags `& NF_PROTOTYPE) == 0) { continue; };
+                };
+                key = mu_origin_key(fm, s);
+                if (key!?)
+                {
+                    if (nm_has(seen, key))
+                    {
+                        ffree(key);
+                        continue;
+                    };
+                    nm_put(seen, key, (void*)1);
+                    ffree(key);
+                };
+                nv_push(kept, s);
+            };
+            mi.node.l0 = ~kept;
+            ->;
+        };
+
         // Replaces the module declarations of the program by their contents, dependencies
         // first. Statements that are not modules (the root file's imports and globals) stay in
         // front. Each module's 'using' list becomes using statements in front of its body.
@@ -1142,7 +1193,6 @@ namespace IDEKA
             defer pv_free(~afiles);
             Buf asrc;
             NameMap* seen = nm_new();
-            byte* key;
             defer nm_free(seen);
 
             amap.__init();
@@ -1165,40 +1215,12 @@ namespace IDEKA
             if (cend > top) { top = cend; };
 
             i = 0;
-            NodeVec* kept;
             while (i < u.order.len)
             {
                 mi = (ModInfo*)u.order.items[i];
                 i++;
                 fm = mu_file_map(u, mi.file);
-                kept = nv_new();
-                j = 0;
-                c = node_count(mi.node, 0);
-                while (j < c)
-                {
-                    s = node_child(mi.node, 0, j);
-                    j++;
-                    f = bc_unwrap_fn(s);
-                    // only the entry module contributes the program's main
-                    if (!mi.entry)
-                    {
-                        // only the definition of main goes; the prototypes an import declares stay
-                        if (f.kind == NodeKind.FUNCTION_DEF & cstr_eq(f.text, entry_fn) & (f.flags `& NF_PROTOTYPE) == 0) { continue; };
-                    };
-                    key = mu_origin_key(fm, s);
-                    if (key!?)
-                    {
-                        if (nm_has(seen, key))
-                        {
-                            ffree(key);
-                            continue;
-                        };
-                        nm_put(seen, key, (void*)1);
-                        ffree(key);
-                    };
-                    nv_push(kept, s);
-                };
-                mi.node.l0 = kept;
+                mu_keep_nodes(mi, fm, entry_fn, seen);
                 mn = 2147483647;
                 mx = 0;
                 mu_line_range(mi.node, @mn, @mx);
@@ -1377,13 +1399,9 @@ namespace IDEKA
                 mi = (ModInfo*)u.order.items[i];
                 i++;
                 if (mi.borrow_check) { nm_put(mm.on_borrow, mi.name, (void*)1); };
+                // a program node that borrows the module's statements while the call graph reads them
                 tmp = node_new(NodeKind.PROGRAM, 1, 1);
-                j = 0;
-                while (j < node_count(mi.node, 0))
-                {
-                    node_push(tmp, 0, node_child(mi.node, 0, j));
-                    j++;
-                };
+                tmp.l0 = mi.node.l0;
                 cg.__init();
                 cg.collect(tmp);
                 j = 0;
@@ -1396,8 +1414,8 @@ namespace IDEKA
                     j++;
                 };
                 cg.__exit();
-                // the module's statements belong to the module, so only the list is released
-                if (tmp.l0!?) { tmp.l0.len = 0; };
+                // the module's statements belong to the module, so the program node lets go of them
+                tmp.l0 = (NodeVec*)0;
                 node_free(tmp);
             };
             -> mm;

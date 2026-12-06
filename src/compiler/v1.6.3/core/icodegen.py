@@ -46,7 +46,7 @@ _BUILTIN_OP_SYMBOL_MANGLE: dict = {
 def _mangle_builtin_op(symbol: str) -> str:
     """Reproduce the parser's _mangle_op_symbol logic for built-in operator names."""
     multi = sorted(
-        ['^|!&', '^!|', '^|!', '^|', '!&', '!|', '<=', '>=', '==', '!=',
+        ['^|!&', '^|!|', '^|!', '^|', '!&', '!|', '<=', '>=', '==', '!=',
          '++', '--', '<<', '>>', '`!&', '`!|', '`^|'],
         key=len, reverse=True)
     parts = []
@@ -670,6 +670,7 @@ class CodegenVisitor:
     # -- loop/switch control flow ----------------------------------------
 
     def visit_BreakStatement(self, node, builder, module):
+        builder._jump_cnt = getattr(builder, '_jump_cnt', 0) + 1
         if not hasattr(builder, 'break_block'):
             raise IDEKACodegenError(
                 f"'break' outside of loop or switch", node, module)
@@ -679,6 +680,7 @@ class CodegenVisitor:
         return None
 
     def visit_BreakSwitchStatement(self, node, builder, module):
+        builder._jump_cnt = getattr(builder, '_jump_cnt', 0) + 1
         if not hasattr(builder, 'switch_break_block') or builder.switch_break_block is None:
             raise IDEKACodegenError(
                 f"'break switch' outside of switch statement", node, module)
@@ -688,6 +690,7 @@ class CodegenVisitor:
         return None
 
     def visit_ContinueStatement(self, node, builder, module):
+        builder._jump_cnt = getattr(builder, '_jump_cnt', 0) + 1
         if not hasattr(builder, 'continue_block'):
             raise IDEKACodegenError(
                 f"'continue' outside of loop", node, module)
@@ -746,6 +749,7 @@ class CodegenVisitor:
         return None
 
     def visit_GotoStatement(self, node, builder, module):
+        builder._jump_cnt = getattr(builder, '_jump_cnt', 0) + 1
         if node.target not in builder._IDEKA_label_blocks:
             # Check if the target is a named comptime block -- goto to a
             # comptime block is only valid from inside another comptime block
@@ -766,6 +770,7 @@ class CodegenVisitor:
         return None
 
     def visit_JumpStatement(self, node, builder, module):
+        builder._jump_cnt = getattr(builder, '_jump_cnt', 0) + 1
         if builder.block.is_terminated:
             return None
         addr_val = self.visit(node.target, builder, module)
@@ -4311,7 +4316,7 @@ class CodegenVisitor:
                     return member_ptr
             loaded = builder.load(member_ptr)
             # Directly stamp _IDEKA_type_spec from _struct_member_type_specs using
-            # the struct type's own name - bypasses get_struct_name_from_type's
+            # the struct type's own name — bypasses get_struct_name_from_type's
             # identity comparison which can fail for bitcast-derived pointers.
             struct_name = getattr(struct_type, 'name', None)
             if struct_name and hasattr(module, '_struct_member_type_specs'):
@@ -4637,7 +4642,7 @@ class CodegenVisitor:
                 from iast import Parameter, FunctionDef
                 orig_node, orig_params = module.type_func_ast[mangled]
                 # Use the original (unsized) receiver type spec so the LLVM
-                # parameter type stays MyStru* - matching what the call site
+                # parameter type stays MyStru* — matching what the call site
                 # passes (a GEP-decayed pointer).  Attach the concrete sized
                 # spec separately so visit_FunctionDef can stamp it onto the
                 # alloca's _IDEKA_type_spec, making sizeof(_) return 128.
@@ -4660,7 +4665,7 @@ class CodegenVisitor:
                 )
                 specialized.source_line = orig_node.source_line
                 specialized.source_col  = orig_node.source_col
-                # Save the caller's insert point - visit_FunctionDef creates a
+                # Save the caller's insert point — visit_FunctionDef creates a
                 # new ir.Function and repositions the builder, which would corrupt
                 # the current function's basic block if not restored afterwards.
                 saved_block = builder.block
@@ -4668,7 +4673,7 @@ class CodegenVisitor:
                 # Restore the caller's insert point so codegen continues correctly.
                 builder.position_at_end(saved_block)
                 # no_mangle=True means the key in module.globals is exactly
-                # specialized_mangled - direct lookup is sufficient.
+                # specialized_mangled — direct lookup is sufficient.
                 func = module.globals.get(specialized_mangled)
             if func is not None:
                 mangled = specialized_mangled
@@ -6010,16 +6015,47 @@ class CodegenVisitor:
                         raise IDEKACodegenError(f"Error in statement {stmt_i} ({type(stmt).__name__}){loc}: {e}", stmt, module) from e
 
             if builder._IDEKA_defer_stack and not builder.block.is_terminated:
-                for deferred in reversed(builder._IDEKA_defer_stack):
-                    if isinstance(deferred, list):
-                        for stmt in reversed(deferred):
-                            self.visit(stmt, builder, module)
-                    else:
-                        self.visit(deferred, builder, module)
+                self._run_defer_stack(builder, module)
         finally:
             builder._IDEKA_defer_stack = outer_defer_stack if outer_defer_stack is not None else []
 
         return result
+
+    # A variable moved by ~ is moved from that point on, along the paths that reach it. Each arm of a
+    # branch starts from the state before the branch; afterwards the state is the union of the arms that
+    # can continue. An arm that ends in a return and has no break, continue or goto in it never reaches
+    # the code after the branch, so what it moved is dropped.
+    def _untie_snapshot(self, builder):
+        return (set(getattr(builder, '_untied_vars', set())), getattr(builder, '_jump_cnt', 0), [])
+
+    def _untie_arm_begin(self, builder, snap):
+        builder._untied_vars = set(snap[0])
+
+    def _untie_arm_end(self, builder, snap):
+        live = (not builder.block.is_terminated) or getattr(builder, '_jump_cnt', 0) != snap[1]
+        if live:
+            snap[2].append(set(getattr(builder, '_untied_vars', set())))
+        builder._untied_vars = set(snap[0])
+
+    def _untie_merge(self, builder, snap):
+        out = set(snap[0])
+        for st in snap[2]:
+            out |= st
+        builder._untied_vars = out
+
+    def _run_defer_stack(self, builder, module):
+        # The moved state is read at the exit being emitted; a release of a moved variable frees what
+        # the move left in its slot, null
+        builder._in_defer = getattr(builder, '_in_defer', 0) + 1
+        try:
+            for deferred in reversed(builder._IDEKA_defer_stack):
+                if isinstance(deferred, list):
+                    for stmt in reversed(deferred):
+                        self.visit(stmt, builder, module)
+                else:
+                    self.visit(deferred, builder, module)
+        finally:
+            builder._in_defer -= 1
 
     def visit_IfStatement(self, node, builder, module):
         if builder.block is None:
@@ -6043,8 +6079,10 @@ class CodegenVisitor:
         cond_val = _coerce_to_bool(builder, cond_val)
         builder.cbranch(cond_val, then_block, else_block)
 
+        _usnap = self._untie_snapshot(builder)
         builder.position_at_start(then_block)
         self.visit(node.then_block, builder, module)
+        self._untie_arm_end(builder, _usnap)
         if not builder.block.is_terminated:
             builder.branch(merge_block)
 
@@ -6060,6 +6098,7 @@ class CodegenVisitor:
             builder.cbranch(elif_cond_val, elif_then, elif_else)
             builder.position_at_start(elif_then)
             self.visit(elif_body, builder, module)
+            self._untie_arm_end(builder, _usnap)
             if not builder.block.is_terminated:
                 builder.branch(merge_block)
             builder.position_at_start(elif_else)
@@ -6067,7 +6106,9 @@ class CodegenVisitor:
 
         if node.else_block:
             self.visit(node.else_block, builder, module)
+            self._untie_arm_end(builder, _usnap)
 
+        self._untie_merge(builder, _usnap)
         if not builder.block.is_terminated:
             builder.branch(merge_block)
 
@@ -7204,12 +7245,7 @@ class CodegenVisitor:
                 self._in_member_access = False
 
         if hasattr(builder, '_IDEKA_defer_stack') and builder._IDEKA_defer_stack:
-            for deferred in reversed(builder._IDEKA_defer_stack):
-                if isinstance(deferred, list):
-                    for stmt in reversed(deferred):
-                        self.visit(stmt, builder, module)
-                else:
-                    self.visit(deferred, builder, module)
+            self._run_defer_stack(builder, module)
 
         self._fstr_release(builder, module, node.value)
 
@@ -7309,12 +7345,7 @@ class CodegenVisitor:
         s1 = builder.insert_value(s0, err_val, 1, name='dr_err')
         s2 = builder.insert_value(s1, ir.Constant(ir.IntType(1), 1), 2, name='dr_flag')
         if hasattr(builder, '_IDEKA_defer_stack') and builder._IDEKA_defer_stack:
-            for deferred in reversed(builder._IDEKA_defer_stack):
-                if isinstance(deferred, list):
-                    for stmt in reversed(deferred):
-                        self.visit(stmt, builder, module)
-                else:
-                    self.visit(deferred, builder, module)
+            self._run_defer_stack(builder, module)
         self._fstr_release(builder, module, node.value)
         builder.ret(s2)
         return None
@@ -7453,7 +7484,7 @@ class CodegenVisitor:
             builder.cbranch(cmp, case_block, next_check)
             builder.position_at_start(next_check)
         else:
-            # Fell through all cases - jump to default
+            # Fell through all cases — jump to default
             builder.branch(default_block)
 
         # Emit case bodies
@@ -7562,6 +7593,7 @@ class CodegenVisitor:
                         case_const = ir.Constant(switch_val.type, int(case_const.constant))
                 switch.add_case(case_const, block)
 
+        _usnap = self._untie_snapshot(builder)
         for i, (value, case_block) in enumerate(case_blocks):
             builder.position_at_start(case_block)
 
@@ -7574,11 +7606,13 @@ class CodegenVisitor:
             self.visit(node.cases[i].body, builder, module)
 
             builder._switch_case_alloca_block = outer_alloca_block
+            self._untie_arm_end(builder, _usnap)
 
             if not builder.block.is_terminated:
                 builder.branch(merge_block)
                 merge_reachable = True
 
+        self._untie_merge(builder, _usnap)
         builder.position_at_start(merge_block)
         if not merge_reachable:
             # Every case terminates and a default exists: nothing can reach the merge block

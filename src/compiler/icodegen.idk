@@ -537,7 +537,10 @@ namespace IDEKA
             NameMap* ucounts;   // construct name to count of bodies it stopped
             NameMap* gvars;     // mangled global name to its LVar
             NameMap* labels;    // label name to its block in the current function
-            NameMap* untied;    // variables moved out by ~ in the current function
+            NameMap* untied;    // variables moved out by ~ at the current point of the function body
+            PtrVec* untied_log; // names added to untied in order, so a branch can take its own moves back
+            int jump_cnt;       // break, continue and goto statements visited so far
+            int in_defer;       // above zero while deferred statements are being emitted
             NameMap* dicts;     // DictInfo by variable name (module._dict_types)
             PtrVec* inited_unions;   // union variables assigned in the current function
             bool gmv_full;           // global_member_value text already carries its type
@@ -653,6 +656,7 @@ namespace IDEKA
                 this.ucounts = nm_new();
                 this.gvars = nm_new();
                 this.untied = nm_new();
+                this.untied_log = pv_new();
                 this.dicts = nm_new();
                 this.labels = nm_new();
                 this.inited_unions = pv_new();
@@ -755,6 +759,7 @@ namespace IDEKA
                 pv_free(this.al_idx);
                 pv_free(this.scopes);
                 pv_free(this.inited_unions);
+                pv_free(this.untied_log);
                 ffree(this.cur_ns);
                 this.mod.__exit();
                 ffree((byte*)this.mod);
@@ -7380,7 +7385,7 @@ namespace IDEKA
                 }
                     default
                     {
-                        switch (nm_get(this.untied, n.a.text)!?)
+                        switch (nm_get(this.untied, n.a.text)!? & this.in_defer == 0)
                         {
                             case (true) {
                             this.sc.clear();
@@ -7403,7 +7408,7 @@ namespace IDEKA
                                         this.sc.clear();
                                         this.sc.put_str(f"{n.a.text}_tied\0");
                                         tied = this.mod.load(lv.ptr, this.sc.mem);
-                                        nm_put(this.untied, n.a.text, (void*)1);
+                                        this.untie_mark(n.a.text);
                                         pt = lv.ptr.ty.elem;
                                         switch (pt.kind == LK.PTR | pt.kind == LK.INT | pt.kind == LK.FLOAT | pt.kind == LK.DOUBLE |
                                                 pt.kind == LK.STRUCT | pt.kind == LK.ISTRUCT | pt.kind == LK.ARRAY)
@@ -8533,7 +8538,7 @@ namespace IDEKA
                         ptr = lv.ptr;
                         ts = lv.ts;
                         // Use after untie, checked for locals only
-                        switch (nm_get(this.untied, n.text)!? & this.find_local(n.text)!?)
+                        switch (nm_get(this.untied, n.text)!? & this.find_local(n.text)!? & this.in_defer == 0)
                         {
                             case (true) {
                             this.sc.clear();
@@ -12955,7 +12960,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                 TypeSpec* mts = (TypeSpec*)nm_get(this.frspec, f.name);
                                                 if (mcr!? & mts!?) { mcr.spec = mts; };
                                                 // a tied this is moved into the call, the receiver name is dead after it
-                                                if ((n.flags `& NF_TIED_THIS) !== 0 & vname!?) { nm_put(this.untied, vname, (void*)1); };
+                                                if ((n.flags `& NF_TIED_THIS) !== 0 & vname!?) { this.untie_mark(vname); };
                                                 -> mcr;
                                             };
                                         };
@@ -15264,7 +15269,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
 
             release_gen(SInfo* si, bool blk) -> IRFunc*
             {
-                IRFunc* f, sf;
+                IRFunc* subf, f, sf;
                 IRBlock* sb, se, eb, body, done, fb, nb;
                 IRType** ps;
                 IRType* pt;
@@ -15305,8 +15310,9 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         sub = this.sinfo_of(si.ftys[i]);
                         if (this.si_owns(sub))
                         {
+                            subf = this.members_fn(sub);
                             this.mod.ia[0] = this.mod.gep_field(p, i, true, g"own_in\0");
-                            this.mod.call(this.members_fn(sub).self, this.mod.ia, 1, (byte*)0);
+                            this.mod.call(subf.self, this.mod.ia, 1, (byte*)0);
                         };
                     };
                     if (si.specs[i]!? & si.ftys[i].kind == LK.PTR)
@@ -15323,8 +15329,9 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                             sub = this.owner_of(fv);
                             if (sub!?)
                             {
+                                subf = this.release_fn(sub);
                                 this.mod.ia[0] = fv;
-                                this.mod.call(this.release_fn(sub).self, this.mod.ia, 1, (byte*)0);
+                                this.mod.call(subf.self, this.mod.ia, 1, (byte*)0);
                             }
                             else { this.emit_ffree(fv, g"own\0"); };
                             this.mod.br(nb);
@@ -15349,9 +15356,11 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             emit_release(IRValue* p, byte* name) -> void
             {
                 SInfo* si = this.owner_of(p);
+                IRFunc* rf;
                 if (si == (SInfo*)0) { this.emit_ffree(p, name); ->; };
+                rf = this.release_fn(si);
                 this.mod.ia[0] = p;
-                this.mod.call(this.release_fn(si).self, this.mod.ia, 1, (byte*)0);
+                this.mod.call(rf.self, this.mod.ia, 1, (byte*)0);
                 ->;
             };
 
@@ -17097,6 +17106,14 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             // Emits the deferred statements of the current block in reverse order
             run_defers() -> void
             {
+                this.in_defer++;
+                this.run_defers_in();
+                this.in_defer--;
+                ->;
+            };
+
+            run_defers_in() -> void
+            {
                 int i, j;
                 Node* d;
                 switch (this.defers == (PtrVec*)0)
@@ -17317,6 +17334,46 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
             };
 
+            // A variable moved by ~ is moved from that point on, along the paths that reach it
+            untie_mark(byte* name) -> void
+            {
+                switch (nm_get(this.untied, name) == (void*)0)
+                {
+                    case (true) {
+                    nm_put(this.untied, name, (void*)1);
+                    pv_push(this.untied_log, (void*)name);
+                }
+                    default {};
+                };
+            };
+
+            // The end of a branch arm: what the arm moved is taken back so the next arm starts from the state
+            // before the branch, and is kept in acc when control leaves the arm to the code after the branch.
+            // An arm that ends in a return and has no break, continue or goto in it never reaches that code.
+            untie_arm_end(int base, PtrVec* acc, int jumps) -> void
+            {
+                int i = base;
+                bool live = !this.mod.is_terminated() | this.jump_cnt !== jumps;
+                while (i < this.untied_log.len)
+                {
+                    if (live) { pv_push(acc, this.untied_log.items[i]); };
+                    nm_del(this.untied, (byte*)this.untied_log.items[i]);
+                    i++;
+                };
+                this.untied_log.len = base;
+            };
+
+            untie_merge(PtrVec* acc) -> void
+            {
+                int i;
+                while (i < acc.len)
+                {
+                    this.untie_mark((byte*)acc.items[i]);
+                    i++;
+                };
+                pv_free(acc);
+            };
+
             // A union variable assigned in one branch of an if is not assigned in the others: each branch
             // starts from the state before the if, and afterwards the union of what the branches assigned
             union_branch_end(int base, PtrVec* acc) -> void
@@ -17350,6 +17407,9 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 int ne = node_count(n, 0),
                     ub = this.inited_unions.len;
                 PtrVec* ua = pv_new();
+                int tb = this.untied_log.len,
+                    tj = this.jump_cnt;
+                PtrVec* ta = pv_new();
                 cv = this.cond_value(n.a);
                 switch (this.bad)
                 {
@@ -17363,6 +17423,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         this.mod.position(this.fn, then_b);
                         this.visit(n.b);
                         this.union_branch_end(ub, ua);
+                        this.untie_arm_end(tb, ta, tj);
                         switch (this.bad)
                         {
                             case (true) { ->; }
@@ -17392,6 +17453,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                             this.mod.position(this.fn, et);
                                             this.visit(node_child(n, 1, i));
                                             this.union_branch_end(ub, ua);
+                                            this.untie_arm_end(tb, ta, tj);
                                             switch (this.bad)
                                             {
                                                 case (true) { ->; }
@@ -17414,6 +17476,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                     case (true) {
                                     this.visit(n.c);
                                     this.union_branch_end(ub, ua);
+                                    this.untie_arm_end(tb, ta, tj);
                                     switch (this.bad)
                                     {
                                         case (true) { ->; }
@@ -17428,6 +17491,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                     default {};
                                 };
                                 this.union_branch_merge(ub, ua);
+                                this.untie_merge(ta);
                                 -> this.mod.position(this.fn, merge_b);
                             };
                         };
@@ -18207,6 +18271,9 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 IRBlock* osw;
                 bool osu;
                 bool merge_reach = dflt_b == merge_b;
+                int tb = this.untied_log.len,
+                    tj = this.jump_cnt;
+                PtrVec* ta = pv_new();
                 osw = this.sw_brk;
                 osu = this.sw_used;
                 this.sw_brk = merge_b;
@@ -18217,6 +18284,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     c = node_child(n, 0, i);
                     this.mod.position(this.fn, bodies[i]);
                     this.visit(case_body(c));
+                    this.untie_arm_end(tb, ta, tj);
                     switch (this.bad)
                     {
                         case (true) { ->; }
@@ -18232,6 +18300,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     };
                 };
                 if (this.sw_used) { merge_reach = true; };
+                this.untie_merge(ta);
                 this.sw_brk = osw;
                 this.sw_used = osu;
                 this.mod.position(this.fn, merge_b);
@@ -21031,6 +21100,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 LVar* lv;
                 IRType* pt;
                 SInfo* sinf;
+                IRFunc* mf;
                 IRValue* ev;
                 int i;
                 switch (e.kind == NodeKind.IDENTIFIER)
@@ -21105,8 +21175,9 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         switch (this.si_owns(sinf))
                         {
                             case (true) {
+                            mf = this.members_fn(sinf);
                             this.mod.ia[0] = lv.ptr;
-                            this.mod.call(this.members_fn(sinf).self, this.mod.ia, 1, (byte*)0);
+                            this.mod.call(mf.self, this.mod.ia, 1, (byte*)0);
                         }
                             default {};
                         };
@@ -25441,6 +25512,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                             default
                             {
                                 k = n.kind;
+                                if (k == NodeKind.BREAK_STATEMENT | k == NodeKind.BREAK_SWITCH_STATEMENT | k == NodeKind.CONTINUE_STATEMENT | k == NodeKind.GOTO_STATEMENT | k == NodeKind.JUMP_STATEMENT) { this.jump_cnt++; };
                                 if (k == NodeKind.ERROR_RETURN_STATEMENT) { this.s_error_return(n); -> (IRValue*)0; };
                                 if (k == NodeKind.DUAL_ASSIGN_DECLARATION) { this.s_dual_assign(n); -> (IRValue*)0; };
                                 if (k == NodeKind.BIT_POINTER_DEREF) { -> this.x_bitptr_deref(n); };
@@ -26062,6 +26134,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         this.labels = nm_new();
                         nm_free(this.untied);
                         this.untied = nm_new();
+                        this.untied_log.len = 0;
                         nm_put(this.labels, this.mod.own(g"entry\0"), (void*)ebk);
                         this.collect_labels(fd.a, f);
                         this.push_scope();
