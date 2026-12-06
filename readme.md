@@ -1,8 +1,6 @@
 <h1 align="center">IDEKA v2.4.2 "Adamantine Acrobat"</h1>
 
-<p align="center">
-    <img width="512" height="512" alt="IDEKA Logo" src="https://github.com/user-attachments/assets/58da57a7-1924-48a2-ba29-c2040d9343eb" />
-</p>
+I'm fucking homeless. I'm fucking tired of trying to reword this damn thing to get people to read further.
 
 <p align="center">
   <a href="https://discord.gg/Y9RhdWThmB">Discord</a> ·
@@ -12,7 +10,7 @@
   <a href="about.md">About</a>
 </p>
 
----
+## Working in this checkout
 
 IDEKA ("I Don't Even Know Anymore") is a compiled, statically typed systems programming language with the performance of C and a type system that goes further than C in every direction that matters. It is multi-paradigm, but primarily what may be an entirely new paradigm of Architectural Programming.
 
