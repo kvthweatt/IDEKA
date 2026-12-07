@@ -148,8 +148,8 @@
   - [Compile-Time Execution with `comptime`](#compile-time-execution-with-comptime)
   - [`emitideka` - Compile-Time Code Generation](#emitideka)
     - [Splice terminators](#splice-terminators)
-    - [`}#` - exit emitideka, stay in comptime](#exit-emitideka-stay-in-comptime)
-    - [`#}` - close a brace inside emitideka without ending it](#close-a-brace-inside-emitideka-without-ending-it)
+    - [`}#;` - exit emitideka, stay in comptime](#exit-emitideka-stay-in-comptime)
+    - [`#};` - close a brace inside emitideka without ending it](#close-a-brace-inside-emitideka-without-ending-it)
     - [How to tell them apart](#how-to-tell-them-apart)
     - [Spliced code generation example](#spliced-code-generation-example)
     - [`comptime` Execution Order](#copmtime-execution-order)
@@ -199,7 +199,6 @@
     - [Pure Enforcement](#pure-enforcement)
     - [Built-in Effects](#built-in-effects)
       - [IO family](#io-family)
-      - [Alloc family](#alloc-family)
       - [Unsafe family](#unsafe-family)
       - [Mem family](#mem-family)
       - [Sync family](#sync-family)
@@ -432,15 +431,11 @@ def main() -> int
 <a id="declaring-types"></a>
 ## **Declaring Types & the Type System**
 The Ideka type system is highly permissive and largely determines compatibility of types by their bit width.  
-If you have an array of 4 bytes, they can pack into a 32-bit integer; 8 bytes packs into a 64-bit integer. The type system will happily put data wherever and however you want. Type safety is achieved in a number of ways and through multiple layers of the language. Functions have effects in the classical sense, the difference from other effects systems is that Ideka's effects are composable, just like everything else in this language. The standard library is colorfully tagged with effects, giving any programs you write a rich effect graph that other parts of the language interact with. Some keywords themselves introduce effects - `asm` introduces `!@Unsafe.ASM`, `defer` introduces `Deferral`, branch producing constructs such as `if(x!==y)` or `return (a + b) & c;` introduce `!@Control.Branch`. The `!@` sigil means "not-attenuatable" and is on `Unsafe.ASM` as well as `Control.Branch` because they are facts of the code. `asm` ***usage can't be laundered***, neither can `extern` FFI or `Control.Branch`. You can define branchless code in terms of other effects with a generic label-based system `#effect Branchless {!Control.Branch};` then tag a function `# effect {Branchless}` and the compiler enforces branchless programming.
+If you have an array of 4 bytes, they can pack into a 32-bit integer; 8 bytes packs into a 64-bit integer. The type system will happily put data wherever and however you like. Type safety is achieved in a number of ways, including but not limited to [ownership and movement](#ownership-with-the-tie-operator), [object-to-object interfaces](#interfaces), [tagged unions](#tagged-unions) with [exhaustive switch](#switching), and more.
 
-Ideka is left-hand side (LHS) typed, as C is. The only exception is with function signatures, and this is because of custom operators. It should be noted that there are very few exceptions of this nature - nearly none - and they are not the rule for this language. Ideka breaks nearly all C conventions that make one go insane. Everything is pattern-based. Once you understand the underlying perspective it's very easy to reason about code at a glance and very "DRY" (Don't Repeat Yourself) in nature. Attaching an interface to a pair of objects only needs to be done on one of the two, and both objects gain the `trait` requirements of the interface.
+Ideka is left-hand side (LHS) typed, like C. The only exception is with function signatures, and this is because of custom operators. It should be noted there are very few exceptions like this, and is not the rule for this language. Everything is pattern-based and once you understand the underlying perspective, it's very easy to reason about code.
 
-The type system is more than just integers, floats, strings, pointers, arrays, structs, objects, enums, unions, functions, templates, and the like. There's traits governing types, interfaces as boundaries between objects, algebraic effects over code and data, static reflection with no runtime engine, effectful keywords and compositional effects over data for taint tracking, and more. The language looks different because it is different. Be fooled not by curly braces and semicolons.
-
-You do not need to use every part of the type system to write programs in Ideka. Think of all of the extra pieces as layers you add on top, not as learning requirements.
-
-The standard types found in `src/stdlib/types.idk` include primitive integer types that are built from the `data` keyword and a few structs.
+The standard types found in `src/stdlib/types.idk` includes primitives that are built from the `data` keyword.
 ```ideka
 namespace standard
 {
@@ -1796,8 +1791,7 @@ def foo() -> ErrorUnion
 {
     ErrorUnion err;
 
-    err.bRval = false; // Set bool to active element
-    err.# = ErrorUnionEnum.BOOL_ACTIVE;
+    err.bRval = false; // Set bool to active element, the tag becomes BOOL_ACTIVE
 
     return err;
 };
@@ -1825,6 +1819,37 @@ def main() -> int
     return 0;
 };
 ```
+
+Writing a member of a tagged union sets its tag. Member number k of the union selects element number k of the tag enum, counting from the first, so in the example above writing `iRval` makes the tag `INT_ACTIVE` and writing `bRval` makes it `BOOL_ACTIVE`. There is no need to set the tag by hand, though `err.# = ErrorUnionEnum.BOOL_ACTIVE;` is still allowed.
+```
+enum Colors { RED, GREEN, BLUE };
+
+union UX
+{
+    int red;
+    bool green;
+    char blue;
+} # Colors;
+
+def main() -> int
+{
+    UX ux;
+    ux.green = 10;     // the tag is now Colors.GREEN
+    return 0;
+};
+```
+
+#### Enum context in a case
+A switch on a tag already knows which enum the tag belongs to, so its cases can leave the enum name off and write only `.NAME`:
+```
+switch (ux.#)
+{
+    case (.RED)   { println("Red active!"); }
+    case (.GREEN) { println("Green active!"); }
+    case (.BLUE)  { println("Blue active!"); }
+};
+```
+`.RED` here means `Colors.RED`. The qualified form is still accepted and the two can be mixed. A leading `.NAME` anywhere other than a case of a switch on a tag is a compile error, because there is no enum to take it from.
 
 ---
 
@@ -5669,14 +5694,14 @@ def main() -> int
 By default the closing `};` of an `emitideka` block ends emission and returns control to the surrounding `comptime` context. Two special terminators allow you to interleave comptime logic with emitted code - splicing a single logical construct across multiple `emitideka` calls:
 
 <a id="exit-emitideka-stay-in-comptime"></a>
-### `}#` - exit emitideka, stay in comptime
+### `}#;` - exit emitideka, stay in comptime
 
-`}#` terminates the current `emitideka` block and returns to the surrounding `comptime` context, leaving the emitted construct open. This lets you run arbitrary comptime code (loops, conditionals, I/O) between emitted chunks.
+`}#;` terminates the current `emitideka` block and returns to the surrounding `comptime` context, leaving the emitted construct open. This lets you run arbitrary comptime code (loops, conditionals, I/O) between emitted chunks.
 
 <a id="close-a-brace-inside-emitideka-without-ending-it"></a>
-### `#}` - close a brace inside emitideka without ending it
+### `#};` - close a brace inside emitideka without ending it
 
-`#}` emits a closing brace into the generated IDEKA source without being interpreted as the closing brace of the `emitideka` block itself. Use this to close `switch`, `if`, function bodies, or any other braced construct inside emitted code when the bare `}` would prematurely end the `emitideka`.
+`#};` emits a closing brace into the generated IDEKA source without being interpreted as the closing brace of the `emitideka` block itself. Use this to close `switch`, `if`, function bodies, or any other braced construct inside emitted code when the bare `}` would prematurely end the `emitideka`.
 
 <a id="how-to-tell-them-apart"></a>
 ### How to tell them apart
@@ -5702,7 +5727,7 @@ comptime
 {
     byte*[NUM_OPS] op_names = ["add", "sub", "mul", "div"];
 
-    // Step 1: open the function and switch, then exit emitideka with }#
+    // Step 1: open the function and switch, then exit emitideka with }#;
     emitideka
     {
         def dispatch(int id, int a, int b) -> int
@@ -6005,7 +6030,7 @@ Async work introduces effects, so it can be tracked and excluded like any other 
 
 | Effect | Because |
 |--------|---------|
-| `Alloc.Heap` | the frame is allocated with `fmalloc` |
+| `Mem.Heap` | the frame is allocated with `fmalloc` |
 | `Process.Spawn` | the task is a thread |
 | `Sync.Wait` | the task is joined |
 | `Deferral` | the join and the free are emitted as `defer` |
@@ -6291,9 +6316,11 @@ There are two annotation sites: origin and boundary.
 escape a function's interface.
 
 Everything in between is inferred. Effects propagate transitively up the call chain
-without annotation. If `a` calls `b` calls `c`, and `c` introduces `Alloc.Heap`,
-then `a`'s transitive effect set includes `Alloc.Heap` even if `b` has no annotation.
+without annotation. If `a` calls `b` calls `c`, and `c` introduces `Mem.Heap`,
+then `a`'s transitive effect set includes `Mem.Heap` even if `b` has no annotation.
 The compiler computes this through fixed-point propagation over the full call graph.
+
+---
 
 <a id="effect-syntax"></a>
 ## Syntax
@@ -6311,8 +6338,8 @@ Effect names may be dot-separated to express namespacing. User-defined effects
 compose on top of built-in effects.
 
 ```
-effect ShadowStack { *Hook & !@Unsafe & !Alloc };
-effect RealTime    { !Alloc & !IO & !Throw };
+effect ShadowStack { *Hook & !@Unsafe & !Mem.Heap };
+effect RealTime    { !Mem.Heap & !IO & !Throw };
 effect NetworkIO   { *IO.Socket & [Mem.Write | Mem.Read] };
 ```
 
@@ -6331,7 +6358,7 @@ definition site.
 Tags may be chained in any order after contracts:
 
 ```
-def foo() -> void : SomeContract # effect {*Alloc.Heap} # attenuate {IO};
+def foo() -> void : SomeContract # effect {*Mem.Heap} # attenuate {IO};
 def foo() -> void { ... };
 ```
 
@@ -6343,6 +6370,19 @@ def foo() -> void
     ...
 } # effect {*IO.Console};
 ```
+
+---
+
+<a id="effect-compiler-flags"></a>
+## Compiler Flags
+
+| Flag | Behavior |
+|------|----------|
+| *(default)* | Transparent -- annotations stored, no enforcement |
+| `--effects-warn` | Violations reported as warnings, compilation continues |
+| `--effects` | Violations are errors, compilation aborted |
+
+---
 
 <a id="effect-operator-set"></a>
 ## Operator Set
@@ -6383,6 +6423,8 @@ All operators are only valid inside `effect {}` and `# attenuate {}` blocks.
 
 Parentheses `()` and brackets `[]` both group subexpressions and are interchangeable.
 
+---
+
 <a id="propagation-rules"></a>
 ## Propagation Rules
 
@@ -6415,6 +6457,8 @@ Parentheses `()` and brackets `[]` both group subexpressions and are interchange
 12. Attenuation applies to transitive effects too. If `foo` calls `bar` which
     introduces `IO.Console`, and `foo` declares `# attenuate {IO}`, then callers
     of `foo` see no IO effect regardless of what `bar` does internally.
+
+---
 
 <a id="conflict-detection"></a>
 ## Conflict Detection
@@ -6472,24 +6516,28 @@ def good() -> void
 };
 ```
 
+---
+
 <a id="pure-enforcement"></a>
 ## Pure Enforcement
 
 `Pure` is a special anchor effect. A function declaring `Pure` must not
-transitively introduce any of: `IO`, `Alloc`, `Mem.Write`, `Throw`, `State.Global.Write`. The compiler
+transitively introduce any of: `IO`, allocation (`Mem.Heap`, `Mem.Pool`, `Mem.Stack`, `Mem.Virtual`, `Mem.Shared`), `Mem.Write`, `Throw`, `State.Global.Write`. The compiler
 verifies this against the full transitive call graph.
 
 ```
 // OK: only calls other Pure functions.
 def add(int a, int b) -> int { -> a + b; } # effect {Pure};
 
-// Violation: calls heap allocator, which introduces Alloc.Heap.
+// Violation: calls heap allocator, which introduces Mem.Heap.
 def bad() -> int
 {
     void* p = allocate_something();
     -> 0;
 } # effect {Pure};
 ```
+
+---
 
 <a id="built-in-effects"></a>
 ## Built-in Effects
@@ -6512,18 +6560,6 @@ effect namespaces from code namespaces (`IO.Socket` vs `standard::io::socket`).
 | `IO.Serial` | Serial port |
 | `IO.USB` | USB device IO |
 | `IO.GPU` | GPU command submission |
-
-<a id="alloc-family"></a>
-### Alloc family
-
-| Effect | Description |
-|--------|-------------|
-| `Alloc` | Any allocation |
-| `Alloc.Heap` | Standard heap allocation |
-| `Alloc.Pool` | Pool or arena allocator |
-| `Alloc.Stack` | Stack allocation (VLAs etc.) |
-| `Alloc.Virtual` | VirtualAlloc / mmap -- page-level |
-| `Alloc.Shared` | Shared memory allocation |
 
 <a id="unsafe-family"></a>
 ### Unsafe family
@@ -6558,6 +6594,17 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Mem.Exec.JIT` | JIT-compiled execution |
 | `Mem.Exec.Shellcode` | Raw shellcode execution |
 | `Mem.Volatile` | A [`volatile asm`](#volatile-asm) block |
+| `Mem.Heap` | Standard heap allocation |
+| `Mem.Heap.Allocator` | Returns a fresh allocation that must be released (read by the borrow checker) |
+| `Mem.Heap.Deallocator` | Releases the pointer it is given. Both tags on one function make a reallocation |
+| `Mem.Pool` | Pool or arena allocator |
+| `Mem.Stack` | Stack allocation (VLAs etc.) |
+| `Mem.Stack.Allocator` / `Mem.Stack.Deallocator` | Roles for stack allocators |
+| `Mem.Virtual` | VirtualAlloc / mmap, page-level |
+| `Mem.Virtual.Allocator` / `Mem.Virtual.Deallocator` | Roles for page-based allocators |
+| `Mem.Shared` | Shared memory allocation |
+
+There is no separate allocation family: everything that allocates or releases memory lives under `Mem`. The borrow checker decides what allocates and what releases from the `.Allocator` and `.Deallocator` labels, not from function names, so a function you tag as an allocator is tracked for leaks, double free, and use after free.
 
 <a id="sync-family"></a>
 ### Sync family
@@ -6669,7 +6716,7 @@ Writing a global means assigning to it or to a member or element of it, a compou
 
 | Effect | Description |
 |--------|-------------|
-| `Pure` | No side effects -- implies `!IO & !Alloc & !Mem.Write & !Throw & !State.Global.Write` |
+| `Pure` | No side effects -- implies `!IO & !Mem.Heap & !Mem.Write & !Throw & !State.Global.Write` |
 | `Throw` | Can raise exceptions |
 | `Deferral` | Defers work to scope exit: `defer` statements, and the join and free of an async launch |
 | `Assertion` | Can abort on a failed [`assert`](#assertion-with-assert) |
@@ -6677,6 +6724,8 @@ Writing a global means assigning to it or to a member or element of it, a compou
 | `Deprecated` | Calls a function tagged `# deprecate`. See [Effects given to callers](#effects-given-to-callers) |
 
 `Deferral` is flat: it has no children. It propagates through the call graph like any other effect, so `# effect {!Deferral}` states a function in which no call leaves deferred work behind.
+
+---
 
 <a id="built-in-implication-rules"></a>
 ## Built-in Implication Rules
@@ -6690,8 +6739,10 @@ applied transitively by the compiler without requiring explicit annotation.
 | `Hook.IAT` | `Hook`, `Mem.Write` |
 | `Hook.SSDT` | `Hook`, `Privilege`, `Mem.Write.Kernel`, `Unsafe` |
 | `Hook.Vtable` | `Hook`, `Mem.Write` |
-| `Process.Inject` | `Process`, `Alloc.Virtual`, `Mem.Write.Exec`, `Hook`, `Unsafe` |
+| `Process.Inject` | `Process`, `Mem.Virtual`, `Mem.Write.Exec`, `Hook`, `Unsafe` |
 | `Crypto.Key` | `Crypto` |
+
+---
 
 <a id="primitive-effect-sources"></a>
 ## Primitive Effect Sources
@@ -6701,7 +6752,7 @@ annotation. The compiler seeds these into the call graph automatically.
 
 | Source | Effect introduced |
 |--------|------------------|
-| `heap` allocation | `Alloc.Heap` |
+| `heap` allocation | `Mem.Heap` |
 | Inline `asm` block | `Unsafe.ASM` |
 | Raw pointer dereference | `Unsafe.Ptr` |
 | `throw` statement | `Throw` |
@@ -6720,7 +6771,7 @@ annotation. The compiler seeds these into the call graph automatically.
 | `noreturn` | `Control.Diverge` |
 | Reading a global variable | `State.Global.Read` |
 | Writing a global variable | `State.Global.Write` |
-| Async task launch | `Alloc.Heap`, `Process.Spawn`, `Sync.Wait`, `Deferral` |
+| Async task launch | `Mem.Heap`, `Process.Spawn`, `Sync.Wait`, `Deferral` |
 | Async relation (`#`, `~`, `!`, `>`) | `Sync.Disjoint.Partition`, `Sync.Atomic`, `Sync.Lock`, `Sync.Wait` |
 | Call to an `inline` function | `Inline` |
 | Call to a function tagged `# deprecate` | `Deprecated` |
@@ -6728,9 +6779,9 @@ annotation. The compiler seeds these into the call graph automatically.
 The statement effects are introduced on the function that contains the statement. The last two rows are introduced on the caller. See [Effects given to callers](#effects-given-to-callers).
 
 
-### Branchless Guarantee
+### Branchless guarantee
 
-A function that excludes `Control.Branch` is branchless itself, not only in the functions it calls. The guarantee is checked twice, on the source and on the machine code. This is not by any means a guarantee of constant-time execution, merely branchless.
+A function that excludes `Control.Branch` is branchless itself, not only in the functions it calls. The guarantee is checked twice, on the source and on the machine code.
 
 **Source.** Any construct written directly in the function that introduces `Control.Branch` is an effect error: `if`, `elif`, `else`, the `if` expression, the ternary `?:`, the null coalesce `??`, and the logical `&`, `|`, `!&`, `!|`. The function has to say what it means without them, with arithmetic and the bitwise operators `` `& ``, `` `| ``, `` `^| ``. This holds even where the compiler could have lowered the construct without a jump.
 
@@ -6762,10 +6813,10 @@ A counted loop whose start, step and bound are constants is written out once per
 
 ```
 // Real-time constraint: no allocation, no IO, no exceptions.
-effect RealTime { !Alloc & !IO & !Throw };
+effect RealTime { !Mem.Heap & !IO & !Throw };
 
 // Shadow stack: uses hooks, permanent Unsafe, no allocation.
-effect ShadowStack { *Hook & !@Unsafe & !Alloc };
+effect ShadowStack { *Hook & !@Unsafe & !Mem.Heap };
 
 // Pure math -- no side effects.
 def dot_product(float* a, float* b, uint n) -> float # effect {Pure};
@@ -6826,7 +6877,7 @@ Known limits: a function pointer is recognized by its `def{}*` declaration, whic
 
 The effect system is purely compile-time. Nothing is emitted. Effects disappear
 before codegen. The binary is affected only indirectly -- through what the effect
-system proves, which feeds optimizer signals like `Pure` and `!Alloc`.
+system proves, which feeds optimizer signals like `Pure` and `!Mem.Heap`.
 
 ---
 
@@ -6939,11 +6990,11 @@ volatile, while, xor
 - `compiler.import.local(filename)`
 - `compiler.fpm.package(package-name)`
 
-- `compiler.ivm.trace.begin()`
-- `compiler.ivm.trace.end()`
+- `compiler.fvm.trace.begin()`
+- `compiler.fvm.trace.end()`
 
-- `compiler.ivm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
-- `compiler.ivm.dump(path)`
+- `compiler.fvm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
+- `compiler.fvm.dump(path)`
 
 
 <a id="operators"></a>
@@ -7282,7 +7333,7 @@ BITNOR = "`!|"
 BITXOR = "`^|"
 BITXNOT = "`^|!"
 BITXNAND = "`^|!&"
-BITXNOR = "`^!|"
+BITXNOR = "`^|!|"
 # Assignment
 AND_ASSIGN = "&="
 OR_ASSIGN = "|="
@@ -7294,7 +7345,7 @@ BITNOR_ASSIGN = "`!|="
 BITXOR_ASSIGN = "`^|="
 BITXNOT_ASSIGN = "`^|!="
 BITXNAND_ASSIGN = "`^|!&="
-BITXNOR_ASSIGN = "`^!|="
+BITXNOR_ASSIGN = "`^|!|="
 
 # Ternary operators / Null-oriented operators
 TERN_ASSIGN = "?="  // Assign if LHS is null

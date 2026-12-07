@@ -107,9 +107,11 @@ class EffectSet:
 
 _BUILTIN_CHILDREN: Dict[str, Set[str]] = {
     'IO':           {'IO.Console', 'IO.File', 'IO.Socket', 'IO.Pipe', 'IO.Device', 'IO.Serial', 'IO.USB', 'IO.GPU'},
-    'Alloc':        {'Alloc.Heap', 'Alloc.Pool', 'Alloc.Stack', 'Alloc.Virtual', 'Alloc.Shared'},
     'Unsafe':       {'Unsafe.Ptr', 'Unsafe.Cast', 'Unsafe.ASM', 'Unsafe.FFI', 'Unsafe.Uninit'},
-    'Mem':          {'Mem.Read', 'Mem.Write', 'Mem.Exec'},
+    'Mem':          {'Mem.Read', 'Mem.Write', 'Mem.Exec', 'Mem.Heap', 'Mem.Pool', 'Mem.Stack', 'Mem.Virtual', 'Mem.Shared'},
+    'Mem.Heap':     {'Mem.Heap.Allocator', 'Mem.Heap.Deallocator'},
+    'Mem.Stack':    {'Mem.Stack.Allocator', 'Mem.Stack.Deallocator'},
+    'Mem.Virtual':  {'Mem.Virtual.Allocator', 'Mem.Virtual.Deallocator'},
     'Mem.Read':     {'Mem.Read.Process', 'Mem.Read.Kernel', 'Mem.Read.Mapped'},
     'Mem.Write':    {'Mem.Write.Process', 'Mem.Write.Kernel', 'Mem.Write.Exec', 'Mem.Write.Mapped'},
     'Mem.Exec':     {'Mem.Exec.JIT', 'Mem.Exec.Shellcode'},
@@ -138,7 +140,7 @@ _BUILTIN_IMPLIES: Dict[str, List[str]] = {
     'Hook.IAT':       ['Hook', 'Mem.Write'],
     'Hook.SSDT':      ['Hook', 'Privilege', 'Mem.Write.Kernel', 'Unsafe'],
     'Hook.Vtable':    ['Hook', 'Mem.Write'],
-    'Process.Inject': ['Process', 'Alloc.Virtual', 'Mem.Write.Exec', 'Hook', 'Unsafe'],
+    'Process.Inject': ['Process', 'Mem.Virtual', 'Mem.Write.Exec', 'Hook', 'Unsafe'],
     'Crypto.Key':     ['Crypto'],
     'Time.RealTime':  [],
     # Pure is handled specially (exclusive anchor)
@@ -146,7 +148,7 @@ _BUILTIN_IMPLIES: Dict[str, List[str]] = {
 }
 
 # Pure implies exclusion of these
-_PURE_EXCLUDES: Set[str] = {'IO', 'Alloc', 'Mem.Write', 'Throw'}
+_PURE_EXCLUDES: Set[str] = {'IO', 'Mem.Heap', 'Mem.Pool', 'Mem.Stack', 'Mem.Virtual', 'Mem.Shared', 'Mem.Write', 'Throw'}
 
 # All known built-in effect names (flat)
 _ALL_BUILTINS: Set[str] = set(_BUILTIN_CHILDREN.keys()) | set(_BUILTIN_PARENT.keys())
@@ -1131,9 +1133,9 @@ def run_effect_pass(
     # Pass 7: Pure enforcement.
     #
     # Any function declaring Pure must not transitively introduce any of the
-    # anchor exclusions: IO, Alloc, Mem.Write, Throw.
+    # anchor exclusions: IO, Mem.Heap, Mem.Pool, Mem.Stack, Mem.Virtual, Mem.Shared, Mem.Write, Throw.
     # -------------------------------------------------------------------------
-    _PURE_FORBIDDEN: Set[str] = {'IO', 'Alloc', 'Mem.Write', 'Throw'}
+    _PURE_FORBIDDEN: Set[str] = {'IO', 'Mem.Heap', 'Mem.Pool', 'Mem.Stack', 'Mem.Virtual', 'Mem.Shared', 'Mem.Write', 'Throw'}
     # Expand to children too
     _PURE_FORBIDDEN_EXPANDED: Set[str] = set(_PURE_FORBIDDEN)
     for _pf in list(_PURE_FORBIDDEN):

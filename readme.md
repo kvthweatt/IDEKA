@@ -1,4 +1,4 @@
-<h1 align="center">IDEKA v2.4.2 "Adamantine Acrobat"</h1>
+<h1 align="center">IDEKA v2 "Dangling Ditto"</h1>
 
 <p align="center">
     <img width="512" height="512" alt="IDEKA Logo" src="https://github.com/user-attachments/assets/58da57a7-1924-48a2-ba29-c2040d9343eb" />
@@ -6,23 +6,34 @@
 
 <p align="center">
   <a href="https://discord.gg/Y9RhdWThmB">Discord</a> ·
-  <a href="https://IDEKAspl.org/ide">Online Compiler</a> ·
+  <a href="https://fluxspl.org/ide">Online Compiler</a> ·
   <a href="docs/Specs/language_specification.md">Language Specification</a> ·
-  <a href="docs/learn_IDEKA_intro.md">Getting Started</a> ·
-  <a href="about.md">About</a>
+  <a href="docs/learn_IDEKA_intro.md">Getting Started</a>
 </p>
 
 ---
 
-IDEKA ("I Don't Even Know Anymore") is a compiled, statically typed systems programming language with the performance of C and a type system that goes further than C in every direction that matters. It is multi-paradigm, but primarily what may be an entirely new paradigm of Architectural Programming.
+IDEKA ("I Don't Even Know Anymore") is a compiled, statically typed systems programming language with the performance of C and a type system that goes further than C in every direction that matters.
+
+**At a glance**
+
+- Source files use the `.idk` extension and the compiler is `idkc`. The compiler is written in IDEKA and is self-hosted, with its own backend, assembler, and linkers (ELF, PE, Mach-O), targeting x86-64 and ARM64.
+- Memory is stack-first. Everything lives on the stack unless you ask for `heap`, there is no garbage collector, and there is no runtime.
+- Memory safety is opt-in. The borrow checker runs when you pass `--borrowcheck` (errors), `--borrowcheck-warn` (warnings), or `--pedantic`. Ownership is opt-in per variable with the tie operator `~`.
+- Effects drive the borrow checker. What allocates and what frees is not a hard-coded list of names, it is read from the effects a function is tagged with. Write your own allocator, tag it `# effect {*Mem.Heap.Allocator}`, tag its release function `# effect {*Mem.Heap.Deallocator}`, and the borrow checker reports leaks, double frees, and use after free for pointers from your allocator exactly as it does for the standard one.
+- It was previously called Flux. The old `.fx` extension and the Flux name are retired.
+
+**Features**
 
 - **Endianness as a type property:** The compiler can catch a big-endian typed value passed to a little-endian typed parameter and convert values on assignments crossing an endianness-barrier, totally eliminating entire classes of functions and footguns where you forget to swap bytes.
 - **Bits are first class.** Bits can be sliced, iterated over, indexed from a value, and you can take slices of slices. You can snip out a run of bits from the middle of a struct, across member boundaries, or from any starting position with bit pointers. This eliminates the headache of bit shifting and masking boilerplate which we've all gotten used to by writing wrappers over our operations.
 - **Compile-time code generation.** A built-in VM runs IDEKA at compile time and `emitideka` writes new definitions into your program. Write regular loops, emit regular code.
 - **There is no token parsing exposed** so the language can't be changed per domain. This eliminates the ability to change the language in unexpected ways. Ideka's grammar and syntax was very deliberately designed, allowing arbitrary token parsing via some kind of macro hook would totally ruin that. You never have to wonder what context you're in or if someone's token parser has an edge case.
 - **Interfaces** that govern which objects may call, feed, and be called from which other objects, enforced by the compiler. More than just a list of "what this one thing can do". It's a data flow protocol between two or more objects. Calling a function is not passing data, passing data by parameter is calling a function. Returning data is passing data, but not by parameter. The relationships are asymmetrical, with more in development.
-- **A module system** with per-module build settings, declared dependencies, and overrides, and the ability to lock build settings from being overridden by other modules. An example is the borrow check flag - some module X can lock this as true, and any other module using X cannot turn the borrow checker off for X. Libraries with modules can carry their own safety with them.
-- **Effects:** Instead of hard-coded compiler knowledge of IO and other effects found in most languages with them, Ideka effects are inert labels - the active parts doing the work are the operators which relate effects together. `!@` means not-attenuatable, meaning this effect propagates up to callers and cannot be laundered away. For example, the functions `print()` and `println()` have `#effect {!@IO}`, meaning functions calling `print` and `println` will have `IO` in their effect set, and `# attenuate {IO}` on the parent function will be a compiler error. You can even enforce a function and all code it calls into are non-branching by using `# effect {!Control.Branch}`, verified at the language level and at the machine level, guaranteeing branchless code.
+- **A borrow checker and opt-in ownership.** `--borrowcheck` checks aliasing, use after free, double free, leaks, and async tasks. The tie operator `~` marks a value as owned: a tied value must be untied on use (`consume(~x)`), can be used once, and moves only into tied parameters and variables. Using `x` again after `consume(~x)` is a compile error.
+- **A borrow checker that learns your allocator.** The checker does not know `fmalloc` by name. It reads effects. Any function tagged `# effect {*Mem.Heap.Allocator}` is an allocator, any function tagged `# effect {*Mem.Heap.Deallocator}` releases memory, and a function with both reallocates. Bump allocators, pools, slabs, arenas, and externs from a C library all work, with or without a body, and the checker then tracks their pointers for leaks, double free, and use after free across branches, loops, `defer`, and function calls. Leave the tags off and the same code is invisible to the checker. See [Teach the borrow checker your allocator](#teach-the-borrow-checker-your-allocator).
+- **A module system** with per-module build settings, declared dependencies, and overrides, and the ability to lock build settings from being overridden by other modules. The module system only controls where the checks apply. For example, a module can lock the `borrow_check` build setting to true so any module using it cannot turn the checker off for that module. Libraries with modules can carry their own safety with them.
+- **Effects:** Instead of hard-coded compiler knowledge of IO and other effects found in most languages with them, Ideka effects are inert labels - the active parts doing the work are the operators which relate effects together. `!@` means not-attenuatable, meaning this effect propagates up to callers and cannot be laundered away. For example, the functions `print()` and `println()` have `#effect {!@IO}`, meaning functions calling `print` and `println` will have `IO` in their effect set, and `# attenuate {IO}` on the parent function will be a compiler error. 
 - **Recursive C-to-IDEKA translation (cit.py):** The repo includes cit.py, a libclang-based translator that doesn't just convert a single C file - it recursively walks `#includes` and translates the transitive include graph (including CRT/system headers when `cstdlib.output_root` is configured) into `.idk` files, handling cstruct layouts, bitwise/pointer rewrites, sizeof bit-width scaling, switch fallthrough/goto lowering, and hoisting conditional assignments.
 
 It is not a C derivative, and it is not a safe language in the Rust sense. It is a high-trust language that gives you sharp tools and expects you to use them correctly. It is dense, with a high learning curve and a high skill ceiling. Most languages give you some form of type safety, IDEKA lets you create your own.
@@ -87,9 +98,9 @@ operator (int L, int R) [<=>] -> int
 };
 
 // A new operator made of a word
-operator (int L, int R) [bnand] -> int
+operator (int L, int R) [NAND] -> int
 {
-    -> L `!& R;
+    -> L !& R;
 };
 
 // Operators take any type: here, two Vec2 pointers
@@ -105,7 +116,7 @@ def main() -> int
 
     println(f"{pa DOT pb}");                       // 11.0
     println(f"{7 <=> 3} {3 <=> 7} {5 <=> 5}");     // 1 -1 0
-    println(f"{6 bnand 1} {6 bnand 2}");           // -1 -3  (bitwise: `! is complement on integers)
+    println(f"{6 NAND 1} {6 NAND 2}");             // -1 -3  (bitwise: `! is complement on integers)
     return 0;
 };
 ```
@@ -350,8 +361,8 @@ def parse(byte* buf) -> void
 An interface says how objects may interact, and the compiler holds them to it. `A : B` lists the methods an `A` may call on a `B`. Call anything else and the program does not compile. Two more forms control which return values may be passed across the boundary (`B(A)`) and which methods may be called from inside the other object's methods (`A -> B`).
 
 ```
-trait Queryable  { def query(byte* sql) -> byte*; };
-trait Connectable { def connect() -> bool, disconnect() -> bool; };
+object trait Queryable  { def query(byte* sql) -> byte*; };
+object trait Connectable { def connect() -> bool, disconnect() -> bool; };
 
 interface Database(A: Connectable, B: Queryable)
 {
@@ -669,6 +680,57 @@ def serialize<T: int, :{NoNarrowing}>(T x) -> byte -> return 5 + x;   // Compile
 
 `!`<` is not a predicate on a concrete type. The compiler walks the instantiated function body and finds the actual narrowing. Template constraints express relationships between types, not just properties of a single type.
 
+### Teach the borrow checker your allocator
+
+Most languages hard-code which functions allocate. In IDEKA the borrow checker reads effects instead, so an allocator is whatever you tag as one. This is a complete bump allocator that never calls `fmalloc`:
+
+```
+byte[4096] arena;
+int top = 0;
+
+def bump_get(int n) -> byte* # effect {*Mem.Heap.Allocator}
+{
+    byte* p = @arena[top];
+    top += n;
+    -> p;
+};
+
+def bump_put(byte* p) -> void # effect {*Mem.Heap.Deallocator}
+{
+    ->;
+};
+
+def main() -> int
+{
+    byte* a = bump_get(16);
+    a[0] = 1;
+    -> 0;                  // --borrowcheck: heap_leak, a was never released
+};
+```
+
+Add `bump_put(a);` and it passes. Add it twice and you get `double_free`. Use `a[0]` after it and you get `use_after_free`. Remove the two tags and the checker sees nothing at all, because as far as it knows `bump_get` is an ordinary function that returns a pointer.
+
+The tags are:
+
+| Tag | Meaning to the borrow checker |
+|---|---|
+| `# effect {*Mem.Heap.Allocator}` | Returns a fresh allocation that must be released |
+| `# effect {*Mem.Heap.Deallocator}` | Releases the pointer it is given |
+| both | Reallocates: releases the old pointer, returns a new one |
+| `Mem.Virtual.*` | Same roles for page-based allocators (`VirtualAlloc`, `mmap`) |
+
+It works on declarations too, so you can teach the checker about a C allocator you link against:
+
+```
+extern
+{
+    def !!slab_get(int) -> byte*  # effect {*Mem.Heap.Allocator};
+    def !!slab_put(byte*) -> void # effect {*Mem.Heap.Deallocator};
+};
+```
+
+The standard library does exactly this for `fmalloc` and `ffree` in `src/stdlib/runtime/memory.idk`. There is nothing special about them.
+
 ### Opt-in ownership
 
 ```
@@ -744,17 +806,16 @@ fp();
 The syntax and grammar are stable and will not change. The compiler works. Real programs run. The standard library is the current focus of development.
 
 **What exists:**
-- Base Compiler (custom native backend including custom native assembler & linker)
-- Bootstrapped compiler source
+- Self-hosted native compiler (bootstrapped through Python and LLVM)
+- Compiler source in IDEKA
 - Language Server Protocol (LSP)
-- Package Manager (IPM)
-- [Online Compiler / IDE](https://IDEKAspl.org/ide)
+- Package Manager (FPM)
+- [Online Compiler / IDE](https://fluxspl.org/ide)
 - [Language Specification](docs/Specs/language_specification.md)
 - [Beginner Tutorial](docs/learn_IDEKA_intro.md) and [Adept Tutorial](docs/learn_IDEKA_adept.md)
 - Style Guide, Keyword Reference
 - Windows, Linux, and macOS setup guides
-- C->IDEKA mass-translation utility in `scripts\`
-- Easy Setup utility in `scripts\`
+- C->IDEKA translation utility
 
 **In progress:**
 - Standard library expansion
@@ -765,19 +826,15 @@ The syntax and grammar are stable and will not change. The compiler works. Real 
 
 ## Requirements
 
-### For initial bootstrap:
-- Python 3.12+
-- LLVM 21+
-
-### After initial bootstrap:
-- Python and LLVM can be removed if desired and are no longer required.
+- Python 3.12+ (can be removed once you bootstrap IDEKA)
+- LLVM 21+ (only for the first bootstrap)
 
 ---
 
 ## Get involved
 
-- **Discord:** [discord.gg/Y9RhdWThmB](https://discord.gg/Y9RhdWThmB)
-- **Online IDE:** [IDEKAspl.org/ide](https://IDEKAspl.org/ide)
+- **Discord:** [discord.gg/wVAm2E6ymf](https://discord.gg/Y9RhdWThmB)
+- **Online IDE:** [fluxspl.org/ide](https://fluxspl.org/ide)
 - **GitHub:** [github.com/kvthweatt/IDEKA](https://github.com/kvthweatt/IDEKA)
 
 ---
@@ -788,4 +845,4 @@ The syntax and grammar are stable and will not change. The compiler works. Real 
 
 ---
 
-*Copyright (C) 2024-2026 Karac Von Thweatt. All rights reserved.*
+*Copyright (C) 2024 Karac Von Thweatt. All rights reserved.*
