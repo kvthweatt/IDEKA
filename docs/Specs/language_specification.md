@@ -3,6 +3,7 @@
 - [IDEKA](#IDEKA)
   - [The Preprocessor](#the-preprocessor)
     - [Importing with `#import`](#importing-with-import)
+      - [Code segments: `#segment` and `#endsegment`](#code-segments)
     - [Importing with `#package`](#importing-with-package)
     - [`#def`, `#dir`, `#warn`, and `#stop`](#def-dir-warn-and-stop)
       - [Parameterized Substitution: `#psub`](#parameterized-substitution)
@@ -319,6 +320,66 @@ def main() -> int
 ```
 Output:  
 `10`
+
+<a id="code-segments"></a>
+### Code segments: `#segment` and `#endsegment`
+
+A file can mark named ranges of lines, and an import can take only the ranges it needs instead of the whole file. An import with a selector behaves exactly like any other import: the chosen lines take the place of the import statement, and errors still report the original file and line.
+
+```
+a;
+#segment Base1
+b;
+#segment Seg1
+c;
+#segment Seg1_Sub1_overlap
+d;
+#endsegment Seg1;
+e;
+#endsegment Seg1_Sub1_overlap;
+f;
+#endsegment;
+g;
+#segment Base2
+h;
+#endsegment;
+```
+
+- `#segment NAME` opens a segment. It takes no semicolon. The name is an identifier.
+- `#endsegment;` closes the most recently opened segment that is still open. `#endsegment NAME;` closes `NAME` specifically. It ends with a semicolon.
+- Segments may overlap. A line belongs to every segment that is open when it appears. The directive lines themselves are never part of any segment and never reach the output.
+- A segment name may be used once per file. A duplicate name, a segment that is never closed, and an `#endsegment` with nothing to close are preprocessor errors.
+
+#### Import selectors
+
+A selector follows a single `:` in an import entry. An entry has at most one `:`. Several entries in one `#import` are separated by commas, inside `""` and `<>` alike, and each entry has its own selector.
+
+| Import | Lines taken from the file above |
+| --- | --- |
+| `#import "file_a.idk";` | `a b c d e f g h` (the whole file) |
+| `#import "file_a.idk:Base1";` | `b c d e f` |
+| `#import "file_a.idk:Seg1";` | `c d` |
+| `#import "file_a.idk:Seg1_Sub1_overlap";` | `d e` |
+| `#import "file_a.idk:Base1+Base2";` | `b c d e f h` |
+| `#import "file_a.idk : Base1 & Base2";` | `b c d e f h` |
+| `#import "file_a.idk:!";` | `a g` (every segment line dropped) |
+| `#import "file_a.idk:!Base1";` | `a g h` |
+| `#import "file_a.idk:!Seg1";` | `a b f g h` |
+| `#import "file_a.idk:^Seg1";` | `a b d e f g h` |
+| `#import "file_a.idk:!Base1 & !Base2";` | `a g` |
+| `#import "file_a.idk:Base1, other.idk:SomeBase";` | `Base1` of `file_a.idk`, then `SomeBase` of `other.idk` |
+
+- `NAME` selects the lines of that segment. `+` and `&` are the same: they join terms, and the selected lines are the union.
+- `!NAME` drops `NAME` and every segment that partly overlaps it. Two segments partly overlap when they share lines and neither contains the other. Above, `Seg1` and `Seg1_Sub1_overlap` partly overlap, so `!Seg1` drops both.
+- `^NAME` drops `NAME` but keeps the lines it shares with a segment that partly overlaps it. `^Seg1` drops only `c`, because `d` is shared with `Seg1_Sub1_overlap`.
+- A lone `!` drops every segment line.
+- `!` and `^` apply to the one name that follows them. To drop two segments, write `!Base1 & !Base2`.
+- When a selector has no plain `NAME` term, the whole file is the starting point and the `!` and `^` terms are removed from it. When it has plain terms, those are taken first and the `!` and `^` terms are removed from them.
+- `!^`, `^!`, `!!` and `^^` are preprocessor errors. An unknown segment name, an empty selector or term, and a second `:` in one entry are preprocessor errors too.
+
+A file is remembered by its path together with its selector, so the same selection is read once however many times it is imported. Importing a whole file and also one of its segments reads those lines twice.
+
+Dropped lines and directive lines become empty lines, so every other line keeps its number.
 
 <a id="importing-with-package"></a>
 ## **Importing with `#package`**

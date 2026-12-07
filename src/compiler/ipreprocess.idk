@@ -185,6 +185,44 @@ namespace IDEKA
 
         inline pp_is_word(int c) -> bool -> (c >= 'a' & c <= 'z') | (c >= 'A' & c <= 'Z') | (c >= '0' & c <= '9') | c == '_';
 
+        // True when t[lo, hi) is a non-empty identifier (segment names)
+        pp_is_ident(byte* t, int lo, int hi) -> bool
+        {
+            int i = lo + 1;
+            if (hi <= lo) { -> false; };
+            if (!pp_is_alpha_us((int)t[lo])) { -> false; };
+            while (i < hi)
+            {
+                if (!pp_is_word((int)t[i])) { -> false; };
+                i++;
+            };
+            -> true;
+        };
+
+        // Compares two NUL terminated strings: below 0, 0 or above 0
+        pp_cmp0(byte* a, byte* b) -> int
+        {
+            int i;
+            while (a[i]!? & a[i] == b[i]) { i++; };
+            -> (int)a[i] - (int)b[i];
+        };
+
+        // Segment membership matrix m (one row of n bytes per segment): true when
+        // rows a and b share a line and neither row contains the other.
+        pp_partial(byte* m, int n, int a, int b) -> bool
+        {
+            int l;
+            bool both, a_only, b_only;
+            while (l < n)
+            {
+                if (m[a * n + l] == 1 & m[b * n + l] == 1) { both = true; };
+                if (m[a * n + l] == 1 & m[b * n + l] == 0) { a_only = true; };
+                if (m[a * n + l] == 0 & m[b * n + l] == 1) { b_only = true; };
+                l++;
+            };
+            -> both & a_only & b_only;
+        };
+
         // Characters that end a token in _substitute_constants
         inline pp_is_delim(int c) -> bool -> c == '.' | c == ',' | c == ';' | c == ':' | c == '(' | c == ')' | c == '[' | c == ']' | c == '{' | c == '}' | c == '+' | c == '-' | c == '*' | c == '/' | c == '%' | c == '=' | c == '!' | c == '<' | c == '>' | c == '|' | c == '&' | c == '^' | c == '~' | c == '`' | c == '?' | c == '@';
 
@@ -2756,7 +2794,7 @@ namespace IDEKA
                                                                                 this.dir_stack.push(pk);
                                                                                 this.x2.clear();
                                                                                 this.x2.put_n(this.rbuf.mem, this.rbuf.len);
-                                                                                switch (!this.process_file(this.x2.mem, this.x2.len, 1))
+                                                                                switch (!this.process_file(this.x2.mem, this.x2.len, 1, (byte*)0, 0))
                                                                                 {
                                                                                     case (true) { -> false; }
                                                                                     default
@@ -2785,16 +2823,516 @@ namespace IDEKA
 
             // ===== FILES =====
 
+            // ===== SEGMENTS =====
+            // #segment NAME ... #endsegment; delimit named line ranges of a file. An import
+            // entry "file.idk:SELECTOR" keeps only the lines the selector picks.
+            //   NAME        the lines of NAME (terms joined with + or & are unioned)
+            //   !NAME       drop NAME and every segment that partly overlaps it
+            //   ^NAME       drop NAME, but keep the lines shared with a partly overlapping segment
+            //   !           drop every segment line
+            // With no NAME term the whole file is the starting point.
+            // A parsed selector is a list of NUL terminated records: the operator byte
+            // ('+' select, '!' or '^' discard) followed by the segment name.
+
+            // Writes "[PREPROCESSOR] a nm b fp" and " at line ln" when ln >= 0. Always false.
+            seg_err(byte* a, byte* nm, int nmn, byte* b, byte* fp, int fpn, int ln) -> bool
+            {
+                this.e_begin(PPError.SYNTAX);
+                this.errb.put_str(g"[PREPROCESSOR] \0");
+                this.errb.put_str(a);
+                this.errb.put_n(nm, nmn);
+                this.errb.put_str(b);
+                this.errb.put_n(fp, fpn);
+                if (ln >= 0)
+                {
+                    this.errb.put_str(g" at line \0");
+                    this.errb.put_int(ln);
+                };
+                -> false;
+            };
+
+            // Same as seg_err for an import entry: "[PREPROCESSOR] a nm b 'ent' at line ln"
+            sel_err(byte* a, byte* nm, int nmn, byte* b, byte* ent, int entn, int ln) -> bool
+            {
+                this.e_begin(PPError.SYNTAX);
+                this.errb.put_str(g"[PREPROCESSOR] \0");
+                this.errb.put_str(a);
+                this.errb.put_n(nm, nmn);
+                this.errb.put_str(b);
+                this.errb.put_n(ent, entn);
+                this.errb.put_str(g"' at line \0");
+                this.errb.put_int(ln);
+                -> false;
+            };
+
+            // Parses the selector t[lo, hi) of import entry ent into out (see above)
+            sel_parse(byte* t, int lo, int hi, byte* ent, int entn, int ln, Buf* out) -> bool
+            {
+                int a, b, pe, c, nx, op;
+                a = lo;
+                b = hi;
+                pp_trim(t, @a, @b);
+                if (b <= a) { -> this.sel_err(g"empty segment selector in import '\0", g"\0", 0, g"\0", ent, entn, ln); };
+                if (b - a == 1 & (int)t[a] == '!')
+                {
+                    out.put('!');
+                    out.put(0);
+                    -> true;
+                };
+                hi = b;
+                while (true)
+                {
+                    pe = a;
+                    while (pe < hi & (int)t[pe] !== '&' & (int)t[pe] !== '+') { pe++; };
+                    b = pe;
+                    pp_trim(t, @a, @b);
+                    if (b <= a) { -> this.sel_err(g"empty term in segment selector of import '\0", g"\0", 0, g"\0", ent, entn, ln); };
+                    c = (int)t[a];
+                    if (b - a >= 2)
+                    {
+                        nx = (int)t[a + 1];
+                        if ((c == '!' & nx == '^') | (c == '^' & nx == '!'))
+                        {
+                            -> this.sel_err(g"'!^' cannot be combined in segment selector of import '\0", g"\0", 0, g"\0", ent, entn, ln);
+                        };
+                        if ((c == '!' & nx == '!') | (c == '^' & nx == '^'))
+                        {
+                            -> this.sel_err(g"'!' and '^' do not stack in segment selector of import '\0", g"\0", 0, g"\0", ent, entn, ln);
+                        };
+                    };
+                    op = '+';
+                    if (c == '!' | c == '^')
+                    {
+                        op = c;
+                        a++;
+                        pp_trim(t, @a, @b);
+                    };
+                    if (!pp_is_ident(t, a, b))
+                    {
+                        -> this.sel_err(g"bad segment name '\0", t + a, b - a, g"' in selector of import '\0", ent, entn, ln);
+                    };
+                    out.put(op);
+                    out.put_n(t + a, b - a);
+                    out.put(0);
+                    if (pe >= hi) { break; };
+                    a = pe + 1;
+                };
+                -> true;
+            };
+
+            // Appends the canonical (sorted, comma separated) form of selector sel to out.
+            // Part of the key a file is remembered by, so each distinct selection is processed once.
+            sel_key(byte* sel, int n, Buf* out) -> void
+            {
+                IntVec ro();
+                defer ro.__exit();
+                int i, j, t;
+                while (i < n)
+                {
+                    ro.push(i);
+                    i = i + pp_cstrlen(sel + i) + 1;
+                };
+                i = 1;
+                while (i < ro.len)
+                {
+                    t = ro.arr[i];
+                    j = i - 1;
+                    while (j >= 0)
+                    {
+                        if (pp_cmp0(sel + ro.arr[j], sel + t) > 0)
+                        {
+                            ro.arr[j + 1] = ro.arr[j];
+                            j--;
+                        }
+                        else
+                        {
+                            break;
+                        };
+                    };
+                    ro.arr[j + 1] = t;
+                    i++;
+                };
+                i = 0;
+                while (i < ro.len)
+                {
+                    out.put_str(sel + ro.arr[i]);
+                    out.put(',');
+                    i++;
+                };
+                ->;
+            };
+
+            // One entry of an import list: "file", or "file : selector" (one ':' at most).
+            // resolver: 1 local, 2 stdlib.
+            import_entry(byte* text, int ts, int te, int resolver, int ln) -> bool
+            {
+                Buf sel();
+                defer sel.__exit();
+                int a = ts,
+                    b = te;
+                int k, cnt, colon, pa, pe;
+                pp_trim(text, @a, @b);
+                k = a;
+                colon = -1;
+                while (k < b)
+                {
+                    if ((int)text[k] == ':')
+                    {
+                        if (cnt == 0) { colon = k; };
+                        cnt++;
+                    };
+                    k++;
+                };
+                if (cnt > 1)
+                {
+                    this.e_begin(PPError.SYNTAX);
+                    this.errb.put_str(g"[PREPROCESSOR] import entry '\0");
+                    this.errb.put_n(text + a, b - a);
+                    this.errb.put_str(g"' at line \0");
+                    this.errb.put_int(ln);
+                    this.errb.put_str(g" has more than one ':'; one ':' separates the file from its segment selector\0");
+                    -> false;
+                };
+                pa = a;
+                pe = b;
+                if (cnt == 1) { pe = colon; };
+                pp_trim(text, @pa, @pe);
+                if (pe <= pa)
+                {
+                    if (cnt == 1)
+                    {
+                        this.e_begin(PPError.SYNTAX);
+                        this.errb.put_str(g"[PREPROCESSOR] import entry '\0");
+                        this.errb.put_n(text + a, b - a);
+                        this.errb.put_str(g"' at line \0");
+                        this.errb.put_int(ln);
+                        this.errb.put_str(g" has a selector but no file\0");
+                        -> false;
+                    };
+                    -> true;
+                };
+                if (cnt == 1)
+                {
+                    if (!this.sel_parse(text, colon + 1, b, text + a, b - a, ln, @sel)) { -> false; };
+                };
+                if (this.verbose)
+                {
+                    if (resolver == 2) { this.vline(g"[PREPROCESSOR] Stdlib import: \0", text + pa, pe - pa, g"\0"); }
+                    else { this.vline(g"[PREPROCESSOR] Local import: \0", text + pa, pe - pa, g"\0"); };
+                };
+                -> this.process_file(text + pa, pe - pa, resolver, sel.mem, sel.len);
+            };
+
+            // Finds every #segment / #endsegment of the file in ll, checks them, and blanks
+            // the directive lines and every line the selector drops (line numbers stay).
+            // fp is the file path for messages, sel the parsed selector (seln 0 for none).
+            apply_segments(LineList* ll, byte* fp, int fpn, byte* sel, int seln) -> bool
+            {
+                Buf names();
+                Buf mat();
+                Buf dirl();
+                Buf keep();
+                Buf rem();
+                Buf pov();
+                IntVec noff();
+                IntVec first();
+                IntVec open();
+                IntVec rseg();
+                IntVec rop();
+                defer names.__exit();
+                defer mat.__exit();
+                defer dirl.__exit();
+                defer keep.__exit();
+                defer rem.__exit();
+                defer pov.__exit();
+                defer noff.__exit();
+                defer first.__exit();
+                defer open.__exit();
+                defer rseg.__exit();
+                defer rop.__exit();
+                byte* text = ll.text;
+                int n = ll.n;
+                int idx, lo, hi, a, b, k, s, o, l, nseg, ndir, c, ln, p, rn, npos;
+                bool hit;
+
+                while (k < n) { dirl.put(0); k++; };
+
+                while (idx < n)
+                {
+                    lo = ll.off[idx];
+                    hi = lo + ll.len[idx];
+                    pp_trim(text, @lo, @hi);
+                    ln = idx + 1;
+                    if (pp_starts(text, lo, hi, g"#segment\0", 8) & (hi - lo == 8 | (int)text[lo + 8] == 32 | (int)text[lo + 8] == 9))
+                    {
+                        a = lo + 8;
+                        b = hi;
+                        pp_trim(text, @a, @b);
+                        if (b > a)
+                        {
+                            if ((int)text[b - 1] == ';')
+                            {
+                                -> this.seg_err(g"#segment takes no semicolon in \0", g"\0", 0, g"\0", fp, fpn, ln);
+                            };
+                        };
+                        if (!pp_is_ident(text, a, b))
+                        {
+                            -> this.seg_err(g"#segment needs a name in \0", g"\0", 0, g"\0", fp, fpn, ln);
+                        };
+                        s = 0;
+                        while (s < nseg)
+                        {
+                            if (pp_cstrlen(names.mem + noff.arr[s]) == b - a & pp_eq(names.mem + noff.arr[s], text + a, b - a))
+                            {
+                                this.seg_err(g"duplicate segment '\0", text + a, b - a, g"' in \0", fp, fpn, ln);
+                                this.errb.put_str(g" (first at line \0");
+                                this.errb.put_int(first.arr[s]);
+                                this.errb.put(')');
+                                -> false;
+                            };
+                            s++;
+                        };
+                        noff.push(names.len);
+                        names.put_n(text + a, b - a);
+                        names.put(0);
+                        first.push(ln);
+                        open.push(nseg);
+                        k = 0;
+                        while (k < n) { mat.put(0); k++; };
+                        nseg++;
+                        ndir++;
+                        dirl.mem[idx] = 1;
+                    }
+                    elif (pp_starts(text, lo, hi, g"#endsegment\0", 11) & (hi - lo == 11 | (int)text[lo + 11] == 32 | (int)text[lo + 11] == 9 | (int)text[lo + 11] == 59))
+                    {
+                        a = lo + 11;
+                        b = hi;
+                        pp_trim(text, @a, @b);
+                        if (b <= a)
+                        {
+                            -> this.seg_err(g"#endsegment directive missing semicolon in \0", g"\0", 0, g"\0", fp, fpn, ln);
+                        };
+                        if ((int)text[b - 1] !== ';')
+                        {
+                            -> this.seg_err(g"#endsegment directive missing semicolon in \0", g"\0", 0, g"\0", fp, fpn, ln);
+                        };
+                        b--;
+                        pp_trim(text, @a, @b);
+                        if (b <= a)
+                        {
+                            if (open.len == 0)
+                            {
+                                -> this.seg_err(g"#endsegment with no open segment in \0", g"\0", 0, g"\0", fp, fpn, ln);
+                            };
+                            open.pop();
+                        }
+                        else
+                        {
+                            if (!pp_is_ident(text, a, b))
+                            {
+                                -> this.seg_err(g"bad segment name '\0", text + a, b - a, g"' in #endsegment in \0", fp, fpn, ln);
+                            };
+                            o = -1;
+                            k = 0;
+                            while (k < open.len)
+                            {
+                                s = open.arr[k];
+                                if (pp_cstrlen(names.mem + noff.arr[s]) == b - a & pp_eq(names.mem + noff.arr[s], text + a, b - a)) { o = k; };
+                                k++;
+                            };
+                            if (o < 0)
+                            {
+                                -> this.seg_err(g"#endsegment \0", text + a, b - a, g": segment is not open in \0", fp, fpn, ln);
+                            };
+                            while (o + 1 < open.len)
+                            {
+                                open.arr[o] = open.arr[o + 1];
+                                o++;
+                            };
+                            open.pop();
+                        };
+                        ndir++;
+                        dirl.mem[idx] = 1;
+                    }
+                    else
+                    {
+                        k = 0;
+                        while (k < open.len)
+                        {
+                            mat.mem[open.arr[k] * n + idx] = 1;
+                            k++;
+                        };
+                    };
+                    idx++;
+                };
+
+                if (open.len > 0)
+                {
+                    s = open.arr[open.len - 1];
+                    this.seg_err(g"segment '\0", names.mem + noff.arr[s], pp_cstrlen(names.mem + noff.arr[s]), g"' is never closed in \0", fp, fpn, -1);
+                    this.errb.put_str(g" (opened at line \0");
+                    this.errb.put_int(first.arr[s]);
+                    this.errb.put(')');
+                    -> false;
+                };
+                if (ndir == 0 & seln == 0) { -> true; };
+
+                // Resolve the selector records to segment indices
+                npos = 0;
+                p = 0;
+                while (p < seln)
+                {
+                    rn = pp_cstrlen(sel + p);
+                    rop.push((int)sel[p]);
+                    s = -1;
+                    if (rn > 1)
+                    {
+                        k = 0;
+                        while (k < nseg)
+                        {
+                            if (pp_cstrlen(names.mem + noff.arr[k]) == rn - 1 & pp_eq(names.mem + noff.arr[k], sel + p + 1, rn - 1)) { s = k; };
+                            k++;
+                        };
+                        if (s < 0)
+                        {
+                            -> this.seg_err(g"unknown segment '\0", sel + p + 1, rn - 1, g"' in \0", fp, fpn, -1);
+                        };
+                    };
+                    rseg.push(s);
+                    if ((int)sel[p] == '+') { npos++; };
+                    p = p + rn + 1;
+                };
+
+                // keep: the starting set
+                l = 0;
+                while (l < n)
+                {
+                    keep.put(0);
+                    rem.put(0);
+                    l++;
+                };
+                if (npos > 0)
+                {
+                    k = 0;
+                    while (k < rop.len)
+                    {
+                        if (rop.arr[k] == '+')
+                        {
+                            l = 0;
+                            while (l < n)
+                            {
+                                if (mat.mem[rseg.arr[k] * n + l] == 1) { keep.mem[l] = 1; };
+                                l++;
+                            };
+                        };
+                        k++;
+                    };
+                }
+                else
+                {
+                    l = 0;
+                    while (l < n)
+                    {
+                        if (dirl.mem[l] == 0) { keep.mem[l] = 1; };
+                        l++;
+                    };
+                };
+
+                // rem: the lines the discard terms take away
+                k = 0;
+                while (k < rop.len)
+                {
+                    c = rop.arr[k];
+                    s = rseg.arr[k];
+                    if (c == '!' & s < 0)
+                    {
+                        o = 0;
+                        while (o < nseg)
+                        {
+                            l = 0;
+                            while (l < n)
+                            {
+                                if (mat.mem[o * n + l] == 1) { rem.mem[l] = 1; };
+                                l++;
+                            };
+                            o++;
+                        };
+                    }
+                    elif (c == '!' | c == '^')
+                    {
+                        pov.clear();
+                        o = 0;
+                        while (o < nseg)
+                        {
+                            if (o !== s & pp_partial(mat.mem, n, s, o)) { pov.put(1); } else { pov.put(0); };
+                            o++;
+                        };
+                        l = 0;
+                        while (l < n)
+                        {
+                            if (mat.mem[s * n + l] == 1)
+                            {
+                                if (c == '!')
+                                {
+                                    rem.mem[l] = 1;
+                                }
+                                else
+                                {
+                                    hit = false;
+                                    o = 0;
+                                    while (o < nseg)
+                                    {
+                                        if (pov.mem[o] == 1 & mat.mem[o * n + l] == 1) { hit = true; };
+                                        o++;
+                                    };
+                                    if (!hit) { rem.mem[l] = 1; };
+                                };
+                            };
+                            l++;
+                        };
+                        if (c == '!')
+                        {
+                            o = 0;
+                            while (o < nseg)
+                            {
+                                if (pov.mem[o] == 1)
+                                {
+                                    l = 0;
+                                    while (l < n)
+                                    {
+                                        if (mat.mem[o * n + l] == 1) { rem.mem[l] = 1; };
+                                        l++;
+                                    };
+                                };
+                                o++;
+                            };
+                        };
+                    };
+                    k++;
+                };
+
+                l = 0;
+                while (l < n)
+                {
+                    if (keep.mem[l] == 0 | rem.mem[l] == 1) { ll.len[l] = 0; };
+                    l++;
+                };
+                -> true;
+            };
+
             // FXPreprocessor._process_file. resolver: 0 default, 1 local, 2 stdlib.
-            // fp_in must not point into the pool.
-            process_file(byte* fp_in, int fp_n, int resolver) -> bool
+            // fp_in must not point into the pool. sel is a parsed segment selector of
+            // sel_n bytes (sel_n 0 for the whole file).
+            process_file(byte* fp_in, int fp_n, int resolver, byte* sel, int sel_n) -> bool
             {
                 Buf raw();
                 Buf content();
+                Buf keyb();
                 IntVec loff();
                 IntVec llen();
                 defer raw.__exit();
                 defer content.__exit();
+                defer keyb.__exit();
                 defer loff.__exit();
                 defer llen.__exit();
                 LineList ll;
@@ -2849,12 +3387,19 @@ namespace IDEKA
                 }
                     default
                     {
-                        switch (this.processed.find(this.rbuf.mem, this.rbuf.len) >= 0)
+                        // A file is remembered by its path and its segment selector
+                        keyb.put_n(this.rbuf.mem, this.rbuf.len);
+                        if (sel_n > 0)
+                        {
+                            keyb.put(0);
+                            this.sel_key(sel, sel_n, @keyb);
+                        };
+                        switch (this.processed.find(keyb.mem, keyb.len) >= 0)
                         {
                             case (true) { -> true; }
                             default
                             {
-                                this.processed.intern(this.rbuf.mem, this.rbuf.len);
+                                this.processed.intern(keyb.mem, keyb.len);
                                 fid = this.files.len;
                                 path_off = this.pool_add(this.rbuf.mem, this.rbuf.len);
                                 this.files.push(path_off);
@@ -2910,6 +3455,12 @@ namespace IDEKA
                                                 ll.off = loff.arr;
                                                 ll.len = llen.arr;
                                                 ll.n = loff.len;
+
+                                                switch (!this.apply_segments(@ll, this.pool.mem + fp_off, fp_n, sel, sel_n))
+                                                {
+                                                    case (true) { -> false; }
+                                                    default {};
+                                                };
 
                                                 // Directives must end with a semicolon
                                                 while (q < ll.n)
@@ -3601,23 +4152,9 @@ namespace IDEKA
                                             pc = pp_find(text, pa, q2, ',');
                                             pe = q2;
                                             switch (pc !== -1) { case (true) { pe = pc; } default {}; };
-                                            ts = pa;
-                                            te = pe;
-                                            pp_trim(text, @ts, @te);
-                                            switch (te > ts)
+                                            switch (!this.import_entry(text, pa, pe, 2, i + 1))
                                             {
-                                                case (true) {
-                                                    switch (this.verbose)
-                                                    {
-                                                        case (true) { this.vline(g"[PREPROCESSOR] Stdlib import: \0", text + ts, te - ts, g"\0"); }
-                                                        default {};
-                                                    };
-                                                    switch (!this.process_file(text + ts, te - ts, 2))
-                                                    {
-                                                        case (true) { -> -1; }
-                                                        default {};
-                                                    };
-                                                }
+                                                case (true) { -> -1; }
                                                 default {};
                                             };
                                             switch (pc == -1) { case (true) { break; } default {}; };
@@ -3646,24 +4183,9 @@ namespace IDEKA
                                                                             pc = pp_find(text, pa, q2, ',');
                                                                             pe = q2;
                                                                             switch (pc !== -1) { case (true) { pe = pc; } default {}; };
-                                                                            ts = pa;
-                                                                            te = pe;
-                                                                            pp_trim(text, @ts, @te);
-                                                                            switch (te > ts)
+                                                                            switch (!this.import_entry(text, pa, pe, 1, i + 1))
                                                                             {
-                                                                                case (true)
-                                                                                {
-                                                                                    switch (this.verbose)
-                                                                                    {
-                                                                                        case (true) { this.vline(g"[PREPROCESSOR] Local import: \0", text + ts, te - ts, g"\0"); }
-                                                                                        default {};
-                                                                                    };
-                                                                                    switch (!this.process_file(text + ts, te - ts, 1))
-                                                                                    {
-                                                                                        case (true) { -> -1; }
-                                                                                        default {};
-                                                                                    };
-                                                                                }
+                                                                                case (true) { -> -1; }
                                                                                 default {};
                                                                             };
                                                                             switch (pc == -1) { case (true) { break; } default {}; };
@@ -4832,7 +5354,7 @@ namespace IDEKA
                         };
                         };
 
-                        switch (!this.process_file(this.srcpath.mem, this.srcpath.len, 0))
+                        switch (!this.process_file(this.srcpath.mem, this.srcpath.len, 0, (byte*)0, 0))
                         {
                             case (true) { -> false; }
                             default

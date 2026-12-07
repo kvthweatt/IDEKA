@@ -283,9 +283,168 @@ class FXPreprocessor:
         self._process_file(str(entrypoint_path), resolver=self._resolve_path_local)
         self._dir_stack.pop()
 
-    def _process_file(self, filepath: str, resolver=None):
+    # ------------------------------------------------------------------
+    # Segments: #segment NAME ... #endsegment; and import selectors
+    #
+    #   #segment NAME          opens a segment (no semicolon)
+    #   #endsegment;           closes the most recently opened segment still open
+    #   #endsegment NAME;      closes NAME, whatever else is open (segments may overlap)
+    #
+    # A line belongs to every segment open when it appears. The directive lines
+    # themselves are always blanked, so line numbers never move.
+    #
+    # An import entry is FILE or FILE:SELECTOR. A selector is one or more terms
+    # joined with & (or +):  NAME  !NAME  ^NAME, or a lone !
+    #   NAME   the lines of that segment
+    #   !NAME  everything except NAME and every segment that partly overlaps it
+    #   ^NAME  everything except NAME, but lines shared with a partly overlapping
+    #          segment stay
+    #   !      everything except all segment lines
+    # Positive terms are unioned. With no positive term the whole file is the
+    # starting point. !NAME and ^NAME terms are then removed from that.
+    # ------------------------------------------------------------------
+
+    def _scan_segments(self, lines: List[str], filepath: str):
+        """Find every #segment / #endsegment in lines.
+        Returns (segs, directive_lines). segs maps a segment name to the set of
+        line indices it covers; directive_lines is the set of directive line
+        indices. Raises SyntaxError on a bad directive, a duplicate name, an end
+        that closes nothing, or a segment that is never closed."""
+        segs: Dict[str, set] = {}
+        first_line: Dict[str, int] = {}
+        directive_lines = set()
+        open_names: List[str] = []
+        for idx, raw in enumerate(lines):
+            s = raw.strip()
+            lineno = idx + 1
+            if s.startswith('#segment') and (len(s) == 8 or s[8] in ' \t'):
+                name = s[8:].strip()
+                if name.endswith(';'):
+                    raise SyntaxError(f"[PREPROCESSOR] #segment takes no semicolon in {filepath} at line {lineno}")
+                if not name.isidentifier():
+                    raise SyntaxError(f"[PREPROCESSOR] #segment needs a name in {filepath} at line {lineno}")
+                if name in segs:
+                    raise SyntaxError(f"[PREPROCESSOR] duplicate segment '{name}' in {filepath} at line {lineno} (first at line {first_line[name]})")
+                segs[name] = set()
+                first_line[name] = lineno
+                open_names.append(name)
+                directive_lines.add(idx)
+                continue
+            if s.startswith('#endsegment') and (len(s) == 11 or s[11] in ' \t;'):
+                rest = s[11:].strip()
+                if not rest.endswith(';'):
+                    raise SyntaxError(f"[PREPROCESSOR] #endsegment directive missing semicolon in {filepath} at line {lineno}")
+                name = rest[:-1].strip()
+                if name == '':
+                    if not open_names:
+                        raise SyntaxError(f"[PREPROCESSOR] #endsegment with no open segment in {filepath} at line {lineno}")
+                    open_names.pop()
+                else:
+                    if not name.isidentifier():
+                        raise SyntaxError(f"[PREPROCESSOR] bad segment name '{name}' in #endsegment in {filepath} at line {lineno}")
+                    if name not in open_names:
+                        raise SyntaxError(f"[PREPROCESSOR] #endsegment {name}: segment is not open in {filepath} at line {lineno}")
+                    open_names.remove(name)
+                directive_lines.add(idx)
+                continue
+            for name in open_names:
+                segs[name].add(idx)
+        if open_names:
+            name = open_names[-1]
+            raise SyntaxError(f"[PREPROCESSOR] segment '{name}' is never closed in {filepath} (opened at line {first_line[name]})")
+        return segs, directive_lines
+
+    @staticmethod
+    def _parse_selector(text: str, entry: str, lineno: int):
+        """Parse the selector after the ':' of an import entry into a list of
+        (op, name). op is '' (select), '!' (discard with overlaps) or '^'
+        (discard, keep overlaps). A lone '!' is [('!', None)]."""
+        t = text.strip()
+        if t == '':
+            raise SyntaxError(f"[PREPROCESSOR] empty segment selector in import '{entry}' at line {lineno}")
+        if t == '!':
+            return [('!', None)]
+        terms = []
+        for part in t.replace('+', '&').split('&'):
+            p = part.strip()
+            if p == '':
+                raise SyntaxError(f"[PREPROCESSOR] empty term in segment selector of import '{entry}' at line {lineno}")
+            if p.startswith('!^') or p.startswith('^!'):
+                raise SyntaxError(f"[PREPROCESSOR] '!^' cannot be combined in segment selector of import '{entry}' at line {lineno}")
+            if p.startswith('!!') or p.startswith('^^'):
+                raise SyntaxError(f"[PREPROCESSOR] '!' and '^' do not stack in segment selector of import '{entry}' at line {lineno}")
+            op = ''
+            if p[0] in '!^':
+                op = p[0]
+                p = p[1:].strip()
+            if not p.isidentifier():
+                raise SyntaxError(f"[PREPROCESSOR] bad segment name '{p}' in selector of import '{entry}' at line {lineno}")
+            terms.append((op, p))
+        return terms
+
+    def _parse_import_entry(self, entry: str, lineno: int):
+        """Split one import entry into (path, terms). terms is None when there
+        is no selector. At most one ':' is allowed in an entry."""
+        e = entry.strip()
+        count = e.count(':')
+        if count == 0:
+            return e, None
+        if count > 1:
+            raise SyntaxError(f"[PREPROCESSOR] import entry '{e}' at line {lineno} has more than one ':'; one ':' separates the file from its segment selector")
+        path, sel = e.split(':', 1)
+        path = path.strip()
+        if path == '':
+            raise SyntaxError(f"[PREPROCESSOR] import entry '{e}' at line {lineno} has a selector but no file")
+        return path, self._parse_selector(sel, e, lineno)
+
+    @staticmethod
+    def _partial_overlap(a: set, b: set) -> bool:
+        """True when a and b share lines and neither contains the other."""
+        return bool(a & b) and not (a <= b) and not (b <= a)
+
+    def _select_lines(self, segs, directive_lines, nlines: int, terms, filepath: str):
+        """The set of line indices a selector keeps."""
+        for op, name in terms:
+            if name is not None and name not in segs:
+                raise SyntaxError(f"[PREPROCESSOR] unknown segment '{name}' in {filepath}")
+        positives = [name for op, name in terms if op == '']
+        if positives:
+            keep = set()
+            for name in positives:
+                keep |= segs[name]
+        else:
+            keep = set(range(nlines)) - directive_lines
+        removed = set()
+        for op, name in terms:
+            if op == '!' and name is None:
+                for lines_of in segs.values():
+                    removed |= lines_of
+            elif op == '!':
+                removed |= segs[name]
+                for other, lines_of in segs.items():
+                    if other != name and self._partial_overlap(segs[name], lines_of):
+                        removed |= lines_of
+            elif op == '^':
+                shared = set()
+                for other, lines_of in segs.items():
+                    if other != name and self._partial_overlap(segs[name], lines_of):
+                        shared |= segs[name] & lines_of
+                removed |= segs[name] - shared
+        return keep - removed
+
+    def _apply_segments(self, content: str, filepath: str, terms) -> str:
+        """Blank the segment directive lines and every line the selector drops."""
+        lines = content.splitlines()
+        segs, directive_lines = self._scan_segments(lines, filepath)
+        if not directive_lines and terms is None:
+            return content
+        selected = self._select_lines(segs, directive_lines, len(lines), terms or [], filepath)
+        return '\n'.join(lines[i] if i in selected else '' for i in range(len(lines)))
+
+    def _process_file(self, filepath: str, resolver=None, selector=None):
         """Process a file and its imports.
         resolver: callable(filepath)->Optional[Path] to use instead of _resolve_path.
+        selector: parsed segment selector (see _parse_selector) or None for the whole file.
         """
         if resolver is None:
             resolver = self._resolve_path
@@ -306,10 +465,15 @@ class FXPreprocessor:
         
         # Avoid circular imports
         abs_path = str(resolved_path.resolve())
-        if abs_path in self.processed_files:
+        # A file imported with a selector is a different import than the whole file
+        # or than another selection of it, so the selector is part of the key.
+        seg_key = abs_path
+        if selector is not None:
+            seg_key = abs_path + '\0' + ','.join(sorted(f"{op}{name or ''}" for op, name in selector))
+        if seg_key in self.processed_files:
             return
         
-        self.processed_files.add(abs_path)
+        self.processed_files.add(seg_key)
         if self.verbose:
             print(f"[PREPROCESSOR] Processing: {filepath}")
         
@@ -318,7 +482,10 @@ class FXPreprocessor:
         
         # Strip all comments before processing
         file_content = self._strip_comments(file_content)
-        
+
+        # Resolve #segment / #endsegment and this import's selector
+        file_content = self._apply_segments(file_content, filepath, selector)
+
         # Enforce semicolons on directives before processing
         for lineno, raw_line in enumerate(file_content.splitlines(), start=1):
             s = raw_line.strip()
@@ -501,10 +668,14 @@ class FXPreprocessor:
                     end = rest.find('>', j)
                     if end == -1:
                         raise SyntaxError(f"[PREPROCESSOR] Unterminated <> in #import at line {i + 1}")
-                    std_path = rest[j:end].strip()
-                    if self.verbose:
-                        print(f"[PREPROCESSOR] Stdlib import: {std_path}")
-                    self._process_file(std_path, resolver=self._resolve_path_stdlib)
+                    # <a.idk, b.idk:Seg> imports every listed entry
+                    for entry in rest[j:end].split(','):
+                        if entry.strip() == '':
+                            continue
+                        std_path, sel = self._parse_import_entry(entry, i + 1)
+                        if self.verbose:
+                            print(f"[PREPROCESSOR] Stdlib import: {std_path}")
+                        self._process_file(std_path, resolver=self._resolve_path_stdlib, selector=sel)
                     j = end + 1
 
                 # Local import: "..."
@@ -513,10 +684,14 @@ class FXPreprocessor:
                     end = rest.find('"', j)
                     if end == -1:
                         raise SyntaxError(f"[PREPROCESSOR] Unterminated \"\" in #import at line {i + 1}")
-                    local_path = rest[j:end].strip()
-                    if self.verbose:
-                        print(f"[PREPROCESSOR] Local import: {local_path}")
-                    self._process_file(local_path, resolver=self._resolve_path_local)
+                    # "a.idk, b.idk:Seg" imports every listed entry
+                    for entry in rest[j:end].split(','):
+                        if entry.strip() == '':
+                            continue
+                        local_path, sel = self._parse_import_entry(entry, i + 1)
+                        if self.verbose:
+                            print(f"[PREPROCESSOR] Local import: {local_path}")
+                        self._process_file(local_path, resolver=self._resolve_path_local, selector=sel)
                     j = end + 1
 
                 else:
