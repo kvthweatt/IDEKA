@@ -1,4 +1,4 @@
-<h1 align="center">IDEKA v2 "Dangling Ditto"</h1>
+<h1 align="center">IDEKA v2.4.4 "Masterful Marauder"</h1>
 
 <p align="center">
     <img width="512" height="512" alt="IDEKA Logo" src="https://github.com/user-attachments/assets/58da57a7-1924-48a2-ba29-c2040d9343eb" />
