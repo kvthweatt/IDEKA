@@ -8,7 +8,8 @@
   <a href="https://discord.gg/Y9RhdWThmB">Discord</a> ·
   <a href="https://fluxspl.org/ide">Online Compiler</a> ·
   <a href="docs/Specs/language_specification.md">Language Specification</a> ·
-  <a href="docs/learn_IDEKA_intro.md">Getting Started</a>
+  <a href="docs/learn_IDEKA_intro.md">Getting Started</a> ·
+  <a href="about.md">About</a>
 </p>
 
 ---
