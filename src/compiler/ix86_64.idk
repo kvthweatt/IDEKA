@@ -249,7 +249,6 @@ struct MI
 #def SSA_OPT_CALLBOOL 1;   // bool call results feeding only a branch skip the zero extension
 #def SSA_OPT_SHRINK 1;     // the frame is set up only in the blocks that need it
 #def SSA_OPT_NOFP 1;       // leaf functions without a frame pointer
-#def SSA_OPT_SWCHAIN 1;    // switches of up to four cases as compare and branch
 #def SSA_OPT_ROTATE 1;     // a jump back to a plain compare and branch repeats the test in place
 #def SSA_OPT_LAYOUT 1;     // blocks are placed so the likely successor follows
 #def SSA_OPT_STMERGE 1;    // stores of constant bytes to neighbouring addresses become wider stores
@@ -7557,7 +7556,7 @@ struct MI
                 ->;
             };
 
-            // A switch of up to four cases compares in order, any other is a jump table over the range of its case values, the holes go to the default
+            // Every switch is a jump table over the range of its case values, the holes go to the default. A range too wide for one table is nested byte tables, still a table dispatch
             s_isel_switch(SI* x) -> void
             {
                 IRType* t = x.a.ty;
@@ -7565,8 +7564,6 @@ struct MI
                 MI* m;
                 IRValue* cv;
                 u64 lo, hi, c;
-                i64 sv;
-                bool ok;
                 int* tab;
                 if (t.kind !== LK.INT | t.width > 64) { this.s_fail(g"switch type\0"); ->; };
                 if (x.n < 1) { this.s_mi1(M_JMP, 0, this.s_mo_blk(x.f.id)); ->; };
@@ -7583,53 +7580,15 @@ struct MI
                     if (i == 0 | c > hi) { hi = c; };
                     i++;
                 };
-                if (SSA_OPT_SWCHAIN == 1 & x.n <= 4 & (t.width == 8 | t.width == 16 | t.width == 32 | t.width == 64))
-                {
-                    // few cases: compare and branch in order, the first equal case wins
-                    ok = true;
-                    i = 0;
-                    while (i < x.n)
-                    {
-                        cv = this.s_res(x.args[i]);
-                        this.s_isc(cv);
-                        sv = this.s_sx((u64)this.scv, t.width);
-                        if (sv < (i64)0 - (i64)2147483648 | sv > (i64)2147483647) { ok = false; };
-                        i++;
-                    };
-                    if (ok)
-                    {
-                        r = this.s_reg(x.a);
-                        i = 0;
-                        while (i < x.n)
-                        {
-                            cv = this.s_res(x.args[i]);
-                            this.s_isc(cv);
-                            sv = this.s_sx((u64)this.scv, t.width);
-                            if (sv == (i64)0)
-                            {
-                                this.s_mi2(M_TEST, sz, this.s_mo_r(r, sz), this.s_mo_r(r, sz));
-                            }
-                            else
-                            {
-                                this.s_mi2(M_CMP, sz, this.s_mo_r(r, sz), this.s_mo_i(sv));
-                            };
-                            m = this.s_mi1(M_JCC, 0, this.s_mo_blk(x.blks[i].id));
-                            m.cc = C_E;
-                            i++;
-                        };
-                        this.s_mi1(M_JMP, 0, this.s_mo_blk(x.f.id));
-                        ->;
-                    };
-                };
-                if (t.width <= 8)
+                if (t.width < 8 | (t.width == 8 & x.n >= 32))
                 {
                     // the table covers every value of the type, so no value can leave it
                     lo = (u64)0;
                     hi = ((u64)1 << (u64)t.width) - (u64)1;
                 };
-                if (hi - lo >= (u64)16777216)
+                if (hi - lo >= (u64)16777216 | (hi - lo >= (u64)1024 & (hi - lo) / (u64)16 > (u64)x.n))
                 {
-                    // sparse values: nested tables indexed by one byte of the value at a time
+                    // sparse values, a flat table over the range would be mostly holes: nested tables indexed by one byte of the value at a time
                     tab = (int*)this.s_ar(16 * x.n + 16);
                     i = 0;
                     while (i < x.n)
@@ -7661,7 +7620,9 @@ struct MI
                     i--;
                 };
                 r = this.s_reg(x.a);
-                if (sz < 4) { r = this.s_ext(r, sz, false, 4); };
+                // the index is the whole 64 bit register: zero extended from the width of the value, so no upper bit decides the entry
+                if (sz < 8) { r = this.s_ext(r, sz, false, 8); };
+                if (t.width < 8) { this.s_mi3c(M_ALU, 4, this.s_mo_r(r, 4), this.s_mo_i((i64)((1 << t.width) - 1)), this.s_mo_r(r, 4), A_AND); };
                 m = this.s_mi1(M_JTAB, sz, this.s_mo_r(r, 8));
                 m.o1 = this.s_mo_i((i64)lo);
                 m.o2 = this.s_mo_blk(x.f.id);

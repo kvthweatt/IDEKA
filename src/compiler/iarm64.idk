@@ -3121,26 +3121,7 @@ object A64Module
                     if (i == 0 | c > hi) { hi = c; };
                     i++;
                 };
-                if (x.n <= 4)
-                {
-                    i = 0;
-                    while (i < x.n)
-                    {
-                        cv = this.s_res(x.args[i]);
-                        this.s_cint(cv);
-                        m = this.s_mi(A_CMP, 8);
-                        m.a = r;
-                        m.imm = this.scv;
-                        m = this.s_mi(A_BC, 0);
-                        m.cc = CC_EQ;
-                        m.tgt = x.blks[i].id;
-                        i++;
-                    };
-                    m = this.s_mi(A_B, 0);
-                    m.tgt = x.f.id;
-                    ->;
-                };
-                if (hi - lo < (u64)65536 & (hi - lo) / (u64)8 < (u64)x.n + (u64)8)
+                if (!(hi - lo >= (u64)16777216 | (hi - lo >= (u64)1024 & (hi - lo) / (u64)16 > (u64)x.n)))
                 {
                     cnt = (int)(hi - lo) + 1;
                     tab = (int*)this.s_ar(4 * (cnt + 1));
@@ -3194,6 +3175,7 @@ object A64Module
                 m.a = r;
                 m.text = (byte*)tab;
                 m.k = n;
+                m.cc = (w + 7) / 8;
                 m.tgt = x.f.id;
                 ->;
             };
@@ -5722,48 +5704,91 @@ object A64Module
                 ->;
             };
 
-            // Binary search over the sorted case values of m between lo and hi (exclusive), x0 holds the value
-            e_search(Buf* o, AI* m, int lo, int hi, int r) -> void
+            // Dispatch on one byte of a sparse switch value: the byte selects an entry of table nid, x0.. holds the value in register r
+            e_rdisp(Buf* o, int r, int shift, int nid) -> void
+            {
+                if (shift > 0)
+                {
+                    o.put_str(f"\tlsr x16, \0");
+                    this.e_r(o, r, 8);
+                    o.put_str(f", #{shift}\n\tand x16, x16, #255\n\0");
+                }
+                else
+                {
+                    o.put_str(g"\tand x16, \0");
+                    this.e_r(o, r, 8);
+                    o.put_str(g", #255\n\0");
+                };
+                o.put_str(f"\tadr x17, .LJ{nid}\n\tldrsw x16, [x17, x16, lsl #2]\n\tadd x17, x17, x16\n\tbr x17\n\0");
+                ->;
+            };
+
+            // Builds the table of one level for the cases listed in sel, returns its number. The table and the
+            // code that reaches the next level are written to jb.
+            e_rnode(AI* m, int r, int* sel, int nsel, int level, int w) -> int
             {
                 int n = m.k;
-                int i, mid, l1;
-                u64 val;
-                if (hi - lo <= 3)
+                int* ids = ((int*)m.text) + 2 * n;
+                int* ent = (int*)this.s_ar(4 * 256);
+                int* sub = (int*)this.s_ar(4 * (nsel + 1));
+                int nid, b, i, ns, shift, c;
+                u64 v;
+                Buf* jb = @this.jb;
+                this.nlab++;
+                nid = this.nlab;
+                shift = 8 * (w - 1 - level);
+                b = 0;
+                while (b < 256)
                 {
-                    i = lo;
-                    while (i < hi)
+                    ns = 0;
+                    i = 0;
+                    while (i < nsel)
                     {
-                        val = ((u64*)m.text)[i];
-                        this.e_movi(o, 17, (i64)val, 8);
-                        o.put_str(g"\tcmp \0");
-                        this.e_r(o, r, 8);
-                        o.put_str(g", x17\n\tb.eq \0");
-                        this.e_label(o, ((int*)m.text)[2 * n + i]);
-                        o.put(10);
+                        v = ((u64*)m.text)[sel[i]];
+                        if ((int)((v >> (u64)shift) `& (u64)255) == b) { sub[ns] = sel[i]; ns++; };
                         i++;
                     };
-                    o.put_str(g"\tb \0");
-                    this.e_label(o, m.tgt);
-                    o.put(10);
-                    ->;
+                    ent[b] = m.tgt * 2;
+                    if (ns > 0)
+                    {
+                        if (level == w - 1) { ent[b] = ids[sub[0]] * 2; }
+                        else
+                        {
+                            c = this.e_rnode(m, r, sub, ns, level + 1, w);
+                            ent[b] = c * 2 + 1;
+                        };
+                    };
+                    b++;
                 };
-                mid = (lo + hi) / 2;
-                val = ((u64*)m.text)[mid];
-                this.e_movi(o, 17, (i64)val, 8);
-                o.put_str(g"\tcmp \0");
-                this.e_r(o, r, 8);
-                o.put_str(g", x17\n\tb.eq \0");
-                this.e_label(o, ((int*)m.text)[2 * n + mid]);
-                o.put(10);
-                this.nlab++;
-                l1 = this.nlab;
-                o.put_str(g"\tb.lo \0");
-                this.e_ll(o, l1);
-                o.put(10);
-                this.e_search(o, m, mid + 1, hi, r);
-                this.e_ll(o, l1);
-                o.put_str(g":\n\0");
-                this.e_search(o, m, lo, mid, r);
+                if (level > 0)
+                {
+                    jb.put_str(f".LT{nid}:\n\0");
+                    this.e_rdisp(jb, r, shift, nid);
+                };
+                jb.put_str(f"\t.p2align 2\n.LJ{nid}:\n\0");
+                b = 0;
+                while (b < 256)
+                {
+                    if ((ent[b] `& 1) !== 0) { jb.put_str(g"\t.word .LT\0"); } else { jb.put_str(g"\t.word .LB\0"); };
+                    jb.put_int(ent[b] >> 1);
+                    jb.put_str(g" - .LJ\0");
+                    jb.put_int(nid);
+                    jb.put(10);
+                    b++;
+                };
+                -> nid;
+            };
+
+            // Sparse switch: levels of 256 entry tables, one byte of the value per level, most significant first.
+            // m.cc is the width of the value in bytes.
+            e_radix(Buf* o, AI* m, int r) -> void
+            {
+                int* sel = (int*)this.s_ar(4 * (m.k + 1));
+                int i, nid;
+                i = 0;
+                while (i < m.k) { sel[i] = i; i++; };
+                nid = this.e_rnode(m, r, sel, m.k, 0, m.cc);
+                this.e_rdisp(o, r, 8 * (m.cc - 1), nid);
                 ->;
             };
 
@@ -6200,7 +6225,7 @@ object A64Module
                 };
                 if (op == A_SWBIN)
                 {
-                    this.e_search(o, m, 0, m.k, this.s_phys(m.a));
+                    this.e_radix(o, m, this.s_phys(m.a));
                     -> 0;
                 };
                 if (op == A_DALLOC)

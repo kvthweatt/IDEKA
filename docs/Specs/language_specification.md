@@ -148,8 +148,8 @@
   - [Compile-Time Execution with `comptime`](#compile-time-execution-with-comptime)
   - [`emitideka` - Compile-Time Code Generation](#emitideka)
     - [Splice terminators](#splice-terminators)
-    - [`}#;` - exit emitideka, stay in comptime](#exit-emitideka-stay-in-comptime)
-    - [`#};` - close a brace inside emitideka without ending it](#close-a-brace-inside-emitideka-without-ending-it)
+    - [`}#` - exit emitideka, stay in comptime](#exit-emitideka-stay-in-comptime)
+    - [`#}` - close a brace inside emitideka without ending it](#close-a-brace-inside-emitideka-without-ending-it)
     - [How to tell them apart](#how-to-tell-them-apart)
     - [Spliced code generation example](#spliced-code-generation-example)
     - [`comptime` Execution Order](#copmtime-execution-order)
@@ -199,6 +199,7 @@
     - [Pure Enforcement](#pure-enforcement)
     - [Built-in Effects](#built-in-effects)
       - [IO family](#io-family)
+      - [Mem family](#alloc-family)
       - [Unsafe family](#unsafe-family)
       - [Mem family](#mem-family)
       - [Sync family](#sync-family)
@@ -431,11 +432,15 @@ def main() -> int
 <a id="declaring-types"></a>
 ## **Declaring Types & the Type System**
 The Ideka type system is highly permissive and largely determines compatibility of types by their bit width.  
-If you have an array of 4 bytes, they can pack into a 32-bit integer; 8 bytes packs into a 64-bit integer. The type system will happily put data wherever and however you like. Type safety is achieved in a number of ways, including but not limited to [ownership and movement](#ownership-with-the-tie-operator), [object-to-object interfaces](#interfaces), [tagged unions](#tagged-unions) with [exhaustive switch](#switching), and more.
+If you have an array of 4 bytes, they can pack into a 32-bit integer; 8 bytes packs into a 64-bit integer. The type system will happily put data wherever and however you want. Type safety is achieved in a number of ways and through multiple layers of the language. Functions have effects in the classical sense, the difference from other effects systems is that Ideka's effects are composable, just like everything else in this language. The standard library is colorfully tagged with effects, giving any programs you write a rich effect graph that other parts of the language interact with. Some keywords themselves introduce effects - `asm` introduces `!@Unsafe.ASM`, `defer` introduces `Deferral`, branch producing constructs such as `if(x!==y)` or `return (a + b) & c;` introduce `!@Control.Branch`. The `!@` sigil means "not-attenuatable" and is on `Unsafe.ASM` as well as `Control.Branch` because they are facts of the code. `asm` ***usage can't be laundered***, neither can `extern` FFI or `Control.Branch`. You can define branchless code in terms of other effects with a generic label-based system `#effect Branchless {!Control.Branch};` then tag a function `# effect {Branchless}` and the compiler enforces branchless programming.
 
-Ideka is left-hand side (LHS) typed, like C. The only exception is with function signatures, and this is because of custom operators. It should be noted there are very few exceptions like this, and is not the rule for this language. Everything is pattern-based and once you understand the underlying perspective, it's very easy to reason about code.
+Ideka is left-hand side (LHS) typed, as C is. The only exception is with function signatures, and this is because of custom operators. It should be noted that there are very few exceptions of this nature - nearly none - and they are not the rule for this language. Ideka breaks nearly all C conventions that make one go insane. Everything is pattern-based. Once you understand the underlying perspective it's very easy to reason about code at a glance and very "DRY" (Don't Repeat Yourself) in nature. Attaching an interface to a pair of objects only needs to be done on one of the two, and both objects gain the `trait` requirements of the interface.
 
-The standard types found in `src/stdlib/types.idk` includes primitives that are built from the `data` keyword.
+The type system is more than just integers, floats, strings, pointers, arrays, structs, objects, enums, unions, functions, templates, and the like. There's traits governing types, interfaces as boundaries between objects, algebraic effects over code and data, static reflection with no runtime engine, effectful keywords and compositional effects over data for taint tracking, and more. The language looks different because it is different. Be fooled not by curly braces and semicolons.
+
+You do not need to use every part of the type system to write programs in Ideka. Think of all of the extra pieces as layers you add on top, not as learning requirements.
+
+The standard types found in `src/stdlib/types.idk` include primitive integer types that are built from the `data` keyword and a few structs.
 ```ideka
 namespace standard
 {
@@ -1739,6 +1744,11 @@ switch (e)
 
 If a case contains only one statement, the braces can be omitted, similar to a single-statement `if`.
 
+- Every switch is a jump table.
+There are no exceptions. A switch is never lowered to a chain of comparisons, never to a binary search, and a switch with one case is still a table. Case values form a table over their range and the holes go to `default`. A range too wide for one table is split into nested tables that each index by one byte of the value, which is still a table dispatch. The same holds on x86-64, ARM64 and in the IDKVM.
+- Every case label must be a constant integer.
+A switch that cannot be a jump table is a compile error: a case label that is not a constant integer, a switch on a string, and a `switch (typeof(...))` with a case that is not a `typeof`. Use `if` / `elif`, or a [dictionary](#dictionaries), for those.
+
 - Switch bodies are never optimized away.  
 DCE never removes code inside a `switch` body. This is not a conservative optimization setting you can turn off. It follows from how IDEKA values work. In IDEKA, a literal is a stack object with an address. `switch (5)` does not branch on the compile-time constant 5; it branches on whatever currently occupies the stack slot holding 5. The address of that slot can be taken with `@`, passed to a function, handed to another thread, and written through. Once anything else can reach that address, the value at the slot is no longer known to the compiler, regardless of what it was initialized to. Constant-folding a `switch` operand would therefore be unsound under IDEKA's pointer model, not merely aggressive. A `switch` body is a DCE root for the same reason volatile memory is: something outside the compiler's model may have written to the operand. The optimizer cannot prove a `case` is unreachable, so it does not pretend to.
 
@@ -1791,7 +1801,7 @@ def foo() -> ErrorUnion
 {
     ErrorUnion err;
 
-    err.bRval = false; // Set bool to active element, the tag becomes BOOL_ACTIVE
+    err.bRval = false; // Set bool to active element, tag becomes BOOL_ACTIVE automatically
 
     return err;
 };
@@ -1819,37 +1829,6 @@ def main() -> int
     return 0;
 };
 ```
-
-Writing a member of a tagged union sets its tag. Member number k of the union selects element number k of the tag enum, counting from the first, so in the example above writing `iRval` makes the tag `INT_ACTIVE` and writing `bRval` makes it `BOOL_ACTIVE`. There is no need to set the tag by hand, though `err.# = ErrorUnionEnum.BOOL_ACTIVE;` is still allowed.
-```
-enum Colors { RED, GREEN, BLUE };
-
-union UX
-{
-    int red;
-    bool green;
-    char blue;
-} # Colors;
-
-def main() -> int
-{
-    UX ux;
-    ux.green = 10;     // the tag is now Colors.GREEN
-    return 0;
-};
-```
-
-#### Enum context in a case
-A switch on a tag already knows which enum the tag belongs to, so its cases can leave the enum name off and write only `.NAME`:
-```
-switch (ux.#)
-{
-    case (.RED)   { println("Red active!"); }
-    case (.GREEN) { println("Green active!"); }
-    case (.BLUE)  { println("Blue active!"); }
-};
-```
-`.RED` here means `Colors.RED`. The qualified form is still accepted and the two can be mixed. A leading `.NAME` anywhere other than a case of a switch on a tag is a compile error, because there is no enum to take it from.
 
 ---
 
@@ -5694,14 +5673,14 @@ def main() -> int
 By default the closing `};` of an `emitideka` block ends emission and returns control to the surrounding `comptime` context. Two special terminators allow you to interleave comptime logic with emitted code - splicing a single logical construct across multiple `emitideka` calls:
 
 <a id="exit-emitideka-stay-in-comptime"></a>
-### `}#;` - exit emitideka, stay in comptime
+### `}#` - exit emitideka, stay in comptime
 
-`}#;` terminates the current `emitideka` block and returns to the surrounding `comptime` context, leaving the emitted construct open. This lets you run arbitrary comptime code (loops, conditionals, I/O) between emitted chunks.
+`}#` terminates the current `emitideka` block and returns to the surrounding `comptime` context, leaving the emitted construct open. This lets you run arbitrary comptime code (loops, conditionals, I/O) between emitted chunks.
 
 <a id="close-a-brace-inside-emitideka-without-ending-it"></a>
-### `#};` - close a brace inside emitideka without ending it
+### `#}` - close a brace inside emitideka without ending it
 
-`#};` emits a closing brace into the generated IDEKA source without being interpreted as the closing brace of the `emitideka` block itself. Use this to close `switch`, `if`, function bodies, or any other braced construct inside emitted code when the bare `}` would prematurely end the `emitideka`.
+`#}` emits a closing brace into the generated IDEKA source without being interpreted as the closing brace of the `emitideka` block itself. Use this to close `switch`, `if`, function bodies, or any other braced construct inside emitted code when the bare `}` would prematurely end the `emitideka`.
 
 <a id="how-to-tell-them-apart"></a>
 ### How to tell them apart
@@ -5727,7 +5706,7 @@ comptime
 {
     byte*[NUM_OPS] op_names = ["add", "sub", "mul", "div"];
 
-    // Step 1: open the function and switch, then exit emitideka with }#;
+    // Step 1: open the function and switch, then exit emitideka with }#
     emitideka
     {
         def dispatch(int id, int a, int b) -> int
@@ -6320,8 +6299,6 @@ without annotation. If `a` calls `b` calls `c`, and `c` introduces `Mem.Heap`,
 then `a`'s transitive effect set includes `Mem.Heap` even if `b` has no annotation.
 The compiler computes this through fixed-point propagation over the full call graph.
 
----
-
 <a id="effect-syntax"></a>
 ## Syntax
 
@@ -6371,19 +6348,6 @@ def foo() -> void
 } # effect {*IO.Console};
 ```
 
----
-
-<a id="effect-compiler-flags"></a>
-## Compiler Flags
-
-| Flag | Behavior |
-|------|----------|
-| *(default)* | Transparent -- annotations stored, no enforcement |
-| `--effects-warn` | Violations reported as warnings, compilation continues |
-| `--effects` | Violations are errors, compilation aborted |
-
----
-
 <a id="effect-operator-set"></a>
 ## Operator Set
 
@@ -6423,8 +6387,6 @@ All operators are only valid inside `effect {}` and `# attenuate {}` blocks.
 
 Parentheses `()` and brackets `[]` both group subexpressions and are interchangeable.
 
----
-
 <a id="propagation-rules"></a>
 ## Propagation Rules
 
@@ -6457,8 +6419,6 @@ Parentheses `()` and brackets `[]` both group subexpressions and are interchange
 12. Attenuation applies to transitive effects too. If `foo` calls `bar` which
     introduces `IO.Console`, and `foo` declares `# attenuate {IO}`, then callers
     of `foo` see no IO effect regardless of what `bar` does internally.
-
----
 
 <a id="conflict-detection"></a>
 ## Conflict Detection
@@ -6516,8 +6476,6 @@ def good() -> void
 };
 ```
 
----
-
 <a id="pure-enforcement"></a>
 ## Pure Enforcement
 
@@ -6536,8 +6494,6 @@ def bad() -> int
     -> 0;
 } # effect {Pure};
 ```
-
----
 
 <a id="built-in-effects"></a>
 ## Built-in Effects
@@ -6560,6 +6516,18 @@ effect namespaces from code namespaces (`IO.Socket` vs `standard::io::socket`).
 | `IO.Serial` | Serial port |
 | `IO.USB` | USB device IO |
 | `IO.GPU` | GPU command submission |
+
+<a id="alloc-family"></a>
+### Mem family
+
+| Effect | Description |
+|--------|-------------|
+| `Mem` | Any allocation |
+| `Mem.Heap` | Standard heap allocation |
+| `Mem.Pool` | Pool or arena allocator |
+| `Mem.Stack` | Stack allocation (VLAs etc.) |
+| `Mem.Virtual` | VirtualMem / mmap -- page-level |
+| `Mem.Shared` | Shared memory allocation |
 
 <a id="unsafe-family"></a>
 ### Unsafe family
@@ -6716,7 +6684,7 @@ Writing a global means assigning to it or to a member or element of it, a compou
 
 | Effect | Description |
 |--------|-------------|
-| `Pure` | No side effects -- implies `!IO & !Mem.Heap & !Mem.Write & !Throw & !State.Global.Write` |
+| `Pure` | No side effects -- implies `!IO & !Mem & !Mem.Write & !Throw & !State.Global.Write` |
 | `Throw` | Can raise exceptions |
 | `Deferral` | Defers work to scope exit: `defer` statements, and the join and free of an async launch |
 | `Assertion` | Can abort on a failed [`assert`](#assertion-with-assert) |
@@ -6724,8 +6692,6 @@ Writing a global means assigning to it or to a member or element of it, a compou
 | `Deprecated` | Calls a function tagged `# deprecate`. See [Effects given to callers](#effects-given-to-callers) |
 
 `Deferral` is flat: it has no children. It propagates through the call graph like any other effect, so `# effect {!Deferral}` states a function in which no call leaves deferred work behind.
-
----
 
 <a id="built-in-implication-rules"></a>
 ## Built-in Implication Rules
@@ -6741,8 +6707,6 @@ applied transitively by the compiler without requiring explicit annotation.
 | `Hook.Vtable` | `Hook`, `Mem.Write` |
 | `Process.Inject` | `Process`, `Mem.Virtual`, `Mem.Write.Exec`, `Hook`, `Unsafe` |
 | `Crypto.Key` | `Crypto` |
-
----
 
 <a id="primitive-effect-sources"></a>
 ## Primitive Effect Sources
@@ -6779,9 +6743,9 @@ annotation. The compiler seeds these into the call graph automatically.
 The statement effects are introduced on the function that contains the statement. The last two rows are introduced on the caller. See [Effects given to callers](#effects-given-to-callers).
 
 
-### Branchless guarantee
+### Branchless Guarantee
 
-A function that excludes `Control.Branch` is branchless itself, not only in the functions it calls. The guarantee is checked twice, on the source and on the machine code.
+A function that excludes `Control.Branch` is branchless itself, not only in the functions it calls. The guarantee is checked twice, on the source and on the machine code. This is not by any means a guarantee of constant-time execution, merely branchless.
 
 **Source.** Any construct written directly in the function that introduces `Control.Branch` is an effect error: `if`, `elif`, `else`, the `if` expression, the ternary `?:`, the null coalesce `??`, and the logical `&`, `|`, `!&`, `!|`. The function has to say what it means without them, with arithmetic and the bitwise operators `` `& ``, `` `| ``, `` `^| ``. This holds even where the compiler could have lowered the construct without a jump.
 
@@ -6877,7 +6841,7 @@ Known limits: a function pointer is recognized by its `def{}*` declaration, whic
 
 The effect system is purely compile-time. Nothing is emitted. Effects disappear
 before codegen. The binary is affected only indirectly -- through what the effect
-system proves, which feeds optimizer signals like `Pure` and `!Mem.Heap`.
+system proves, which feeds optimizer signals like `Pure` and `!Mem`.
 
 ---
 
@@ -6990,11 +6954,11 @@ volatile, while, xor
 - `compiler.import.local(filename)`
 - `compiler.fpm.package(package-name)`
 
-- `compiler.fvm.trace.begin()`
-- `compiler.fvm.trace.end()`
+- `compiler.ivm.trace.begin()`
+- `compiler.ivm.trace.end()`
 
-- `compiler.fvm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
-- `compiler.fvm.dump(path)`
+- `compiler.ivm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
+- `compiler.ivm.dump(path)`
 
 
 <a id="operators"></a>
@@ -7333,7 +7297,7 @@ BITNOR = "`!|"
 BITXOR = "`^|"
 BITXNOT = "`^|!"
 BITXNAND = "`^|!&"
-BITXNOR = "`^|!|"
+BITXNOR = "`^!|"
 # Assignment
 AND_ASSIGN = "&="
 OR_ASSIGN = "|="
@@ -7345,7 +7309,7 @@ BITNOR_ASSIGN = "`!|="
 BITXOR_ASSIGN = "`^|="
 BITXNOT_ASSIGN = "`^|!="
 BITXNAND_ASSIGN = "`^|!&="
-BITXNOR_ASSIGN = "`^|!|="
+BITXNOR_ASSIGN = "`^!|="
 
 # Ternary operators / Null-oriented operators
 TERN_ASSIGN = "?="  // Assign if LHS is null
