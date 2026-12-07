@@ -511,17 +511,17 @@ the tags off and the same code is invisible to it.
 byte[4096] arena;
 int top = 0;
 
-def bump_get(int n) -> byte* # effect {*Mem.Heap.Allocator}
+def bump_get(int n) -> byte*
 {
     byte* p = @arena[top];
     top += n;
     -> p;
-};
+} # effect {*Mem.Heap.Allocator};
 
-def bump_put(byte* p) -> void # effect {*Mem.Heap.Deallocator}
+def bump_put(byte* p) -> void
 {
     ->;
-};
+} # effect {*Mem.Heap.Deallocator};
 ```
 
 Declarations work too, so a C allocator you link against can be taught the same
