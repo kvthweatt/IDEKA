@@ -463,6 +463,9 @@ namespace IDEKA
             PtrVec* ct_enums;       // EnumDef nodes of the top level statements seen so far
             NodeVec* ct_pstmts;     // the top level statements of the program (module._program_statements), borrowed
             PtrVec* ct_macros;      // macroDef nodes of the top level statements
+            PtrVec* ct_named;       // copies of the named comptime blocks of the top level: they are global, a goto reaches them from any body
+            Node* ct_fn;            // the function whose body is being expanded
+            PtrVec* ct_local;       // copies of the named comptime blocks written in that body, null outside a body
             NameMap* defined;       // function names that have a body
             PtrVec* owned;
             byte* cur_ns, cur_obj;
@@ -489,6 +492,7 @@ namespace IDEKA
             PtrVec* ct_nodes;       // emitted statements visited in a function body, freed on exit
             int ct_runs;
             bool ct_expanded;       // comptime_expand has run over the program
+            int ct_ctx;             // 0 statements, 1 struct, 2 union, 3 object members: what the text of an emitideka is parsed as
             int ct_top_i;           // index of the top level statement holding the running block, -1 when unknown
             PtrVec* ct_refl_mem;    // allocations of the compiler.symbol_table snapshot
             PtrVec* ct_refl_vec;    // FvmRefl* of the snapshot, given to the VM
@@ -594,6 +598,9 @@ namespace IDEKA
                 this.ct_enums = pv_new();
                 this.ct_pstmts = (NodeVec*)0;
                 this.ct_macros = pv_new();
+                this.ct_named = pv_new();
+                this.ct_fn = (Node*)0;
+                this.ct_local = (PtrVec*)0;
                 this.defined = nm_new();
                 this.owned = pv_new();
                 this.cur_ns = ts_dup(g"\0");
@@ -698,6 +705,7 @@ namespace IDEKA
                 this.ct_pidx = nm_new();
                 this.ct_nodes = pv_new();
                 this.ct_runs = 0;
+                this.ct_ctx = 0;
                 this.ct_expanded = false;
                 this.ct_top_i = -1;
                 this.ct_refl_mem = pv_new();
@@ -739,6 +747,7 @@ namespace IDEKA
                 nm_free(this.ovz_s);
                 pv_free(this.ct_enums);
                 pv_free(this.ct_macros);
+                pv_free(this.ct_named);
                 nm_free(this.defined);
                 nm_free(this.ucounts);
                 nm_free(this.gvars);
@@ -28281,8 +28290,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             // appends its statements to out. The lexer and parser live until the code generator ends.
             ct_parse(Node* at, byte* text, PtrVec* out) -> bool
             {
-                int n = idkvm_strlen(text);
-                byte* t = ts_dup(text);
+                int n;
+                byte* t;
                 Lexer* sl = (Lexer*)fmalloc((u64)((sizeof(Lexer) + 7) / 8));
                 Parser* sp;
                 Node* stmt;
@@ -28290,6 +28299,12 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 FvmBuf mb;
                 int k;
                 int first = out.len;
+                // member text is parsed as the body of a definition of the same kind as its host
+                if (this.ct_ctx == 1) { t = join3(g"struct __ctm__ {\0", text, g"\n};\0"); }
+                elif (this.ct_ctx == 2) { t = join3(g"union __ctm__ {\0", text, g"\n};\0"); }
+                elif (this.ct_ctx == 3) { t = join3(g"object __ctm__ {\0", text, g"\n};\0"); }
+                else { t = ts_dup(text); };
+                n = idkvm_strlen(t);
                 this.keep((void*)t);
                 sl.__init(t, n);
                 pv_push(this.ct_lex, (void*)sl);
@@ -28301,6 +28316,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 sp = (Parser*)fmalloc((u64)((sizeof(Parser) + 7) / 8));
                 sp.__init(sl);
                 pv_push(this.ct_par, (void*)sp);
+                sp.member_text = this.ct_ctx == 3;
                 sp.st = st_new();
                 sp.toks = sl.tokens;
                 sp.count = sl.count;
@@ -28974,6 +28990,233 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 ->;
             };
 
+            // The global named comptime block of that name, null when there is none
+            ct_named_get(byte* name) -> Node*
+            {
+                int i;
+                Node* b;
+                while (i < this.ct_named.len)
+                {
+                    b = (Node*)this.ct_named.items[i];
+                    if (idkvm_streq(b.text, name)) { -> b; };
+                    i++;
+                };
+                -> (Node*)0;
+            };
+
+            // Copies of the named comptime blocks written inside the body n into out
+            ct_collect_local(Node* n, PtrVec* out) -> void
+            {
+                int s, k;
+                NodeVec* v;
+                if (n == (Node*)0) { ->; };
+                if (n.kind == NodeKind.COMPTIME_BLOCK)
+                {
+                    if (n.text!?) { pv_push(out, (void*)node_clone(n)); };
+                    ->;
+                };
+                this.ct_collect_local(n.a, out);
+                this.ct_collect_local(n.b, out);
+                this.ct_collect_local(n.c, out);
+                this.ct_collect_local(n.d, out);
+                this.ct_collect_local(n.e, out);
+                while (s < 6)
+                {
+                    if (s == 0) { v = n.l0; }
+                    elif (s == 1) { v = n.l1; }
+                    elif (s == 2) { v = n.l2; }
+                    elif (s == 3) { v = n.l3; }
+                    elif (s == 4) { v = n.l4; }
+                    else { v = n.l5; };
+                    if (v!?)
+                    {
+                        k = 0;
+                        while (k < v.len)
+                        {
+                            this.ct_collect_local((Node*)v.items[k], out);
+                            k++;
+                        };
+                    };
+                    s++;
+                };
+                ->;
+            };
+
+            // The named comptime block a goto in the body being expanded reaches: one written in that
+            // body first, then a global one. Null when the name is a label of the body or nothing.
+            ct_goto_block(byte* name) -> Node*
+            {
+                int i;
+                Node* b;
+                if (name == (byte*)0) { -> (Node*)0; };
+                if (this.ct_fn!? & this.ct_has_local(this.ct_fn, name)) { -> (Node*)0; };
+                if (this.ct_local!?)
+                {
+                    while (i < this.ct_local.len)
+                    {
+                        b = (Node*)this.ct_local.items[i];
+                        if (idkvm_streq(b.text, name)) { -> b; };
+                        i++;
+                    };
+                };
+                -> this.ct_named_get(name);
+            };
+
+            // True when a label called name is written inside n
+            ct_has_local(Node* n, byte* name) -> bool
+            {
+                int s, k;
+                NodeVec* v;
+                if (n == (Node*)0) { -> false; };
+                if (n.kind == NodeKind.LABEL_STATEMENT & n.text!?)
+                {
+                    if (idkvm_streq(n.text, name)) { -> true; };
+                };
+                if (this.ct_has_local(n.a, name) | this.ct_has_local(n.b, name) | this.ct_has_local(n.c, name) | this.ct_has_local(n.d, name) | this.ct_has_local(n.e, name)) { -> true; };
+                while (s < 6)
+                {
+                    if (s == 0) { v = n.l0; }
+                    elif (s == 1) { v = n.l1; }
+                    elif (s == 2) { v = n.l2; }
+                    elif (s == 3) { v = n.l3; }
+                    elif (s == 4) { v = n.l4; }
+                    else { v = n.l5; };
+                    if (v!?)
+                    {
+                        k = 0;
+                        while (k < v.len)
+                        {
+                            if (this.ct_has_local((Node*)v.items[k], name)) { -> true; };
+                            k++;
+                        };
+                    };
+                    s++;
+                };
+                -> false;
+            };
+
+            // Moves the members parsed from an emitted block (a definition w of the same kind as host)
+            // into host. Members of list 0 are inserted at position at, the others are appended.
+            // Returns how many went into list 0.
+            ct_merge(Node* host, Node* w, int at) -> int
+            {
+                int s, j, k, added;
+                NodeVec* src, dst;
+                Node* d = w;
+                if (w.kind == NodeKind.STRUCT_DEF_STATEMENT | w.kind == NodeKind.UNION_DEF_STATEMENT | w.kind == NodeKind.OBJECT_DEF_STATEMENT) { d = w.a; };
+                if (d == (Node*)0) { -> 0; };
+                while (s < 5)
+                {
+                    if (s == 0) { src = d.l0; }
+                    elif (s == 1) { src = d.l1; }
+                    elif (s == 2) { src = d.l2; }
+                    elif (s == 3) { src = d.l3; }
+                    else { src = d.l4; };
+                    if (src!? & src.len > 0)
+                    {
+                        if (s == 0)
+                        {
+                            if (host.l0 == (NodeVec*)0) { host.l0 = nv_new(); };
+                            dst = host.l0;
+                            if (at > dst.len) { at = dst.len; };
+                            added = src.len;
+                            k = 0;
+                            while (k < added) { nv_push(dst, (Node*)0); k++; };
+                            k = dst.len - added - 1;
+                            while (k >= at)
+                            {
+                                dst.items[k + added] = dst.items[k];
+                                k--;
+                            };
+                            j = 0;
+                            while (j < added)
+                            {
+                                dst.items[at + j] = src.items[j];
+                                j++;
+                            };
+                        }
+                        else
+                        {
+                            j = 0;
+                            while (j < src.len)
+                            {
+                                node_push(host, s, src.items[j]);
+                                j++;
+                            };
+                        };
+                        src.len = 0;
+                    };
+                    s++;
+                };
+                node_free(w);
+                -> added;
+            };
+
+            // Runs the comptime blocks written among the members of a struct, union or object and
+            // puts what they emitted where the block stood
+            ct_members(Node* dn, byte* root) -> void
+            {
+                int i, r, k, ctx, shift;
+                Node* b;
+                PtrVec* out;
+                if (dn.kind == NodeKind.STRUCT_DEF) { ctx = 1; }
+                elif (dn.kind == NodeKind.UNION_DEF) { ctx = 2; }
+                elif (dn.kind == NodeKind.OBJECT_DEF) { ctx = 3; }
+                else { ->; };
+                if (ctx !== 3)
+                {
+                    if (dn.l5 == (NodeVec*)0) { ->; };
+                    while (i < dn.l5.len)
+                    {
+                        b = dn.l5.items[i];
+                        out = pv_new();
+                        this.ct_ctx = ctx;
+                        r = this.ct_run(b, out);
+                        this.ct_ctx = 0;
+                        if (r == 1) { this.note_unsup(g"comptime block not run (IDKVM codegen not ported)\0"); };
+                        k = 0;
+                        while (r == 0 & k < out.len)
+                        {
+                            shift = shift + this.ct_merge(dn, (Node*)out.items[k], (int)b.ival + shift);
+                            k++;
+                        };
+                        pv_free(out);
+                        node_free(b);
+                        i++;
+                    };
+                    dn.l5.len = 0;
+                    ->;
+                };
+                if (dn.l0 == (NodeVec*)0) { ->; };
+                while (i < dn.l0.len)
+                {
+                    b = dn.l0.items[i];
+                    if (b.kind !== NodeKind.COMPTIME_BLOCK) { i++; continue; };
+                    // the block leaves the list, what it emitted takes its place
+                    k = i;
+                    while (k < dn.l0.len - 1)
+                    {
+                        dn.l0.items[k] = dn.l0.items[k + 1];
+                        k++;
+                    };
+                    dn.l0.len = dn.l0.len - 1;
+                    out = pv_new();
+                    this.ct_ctx = ctx;
+                    r = this.ct_run(b, out);
+                    this.ct_ctx = 0;
+                    if (r == 1) { this.note_unsup(g"comptime block not run (IDKVM codegen not ported)\0"); };
+                    k = 0;
+                    while (r == 0 & k < out.len)
+                    {
+                        i = i + this.ct_merge(dn, (Node*)out.items[k], i);
+                        k++;
+                    };
+                    pv_free(out);
+                    node_free(b);
+                };
+                ->;
+            };
+
             // Top level pre-pass: every comptime block runs in program order and is replaced by
             // the statements it emitted, so the passes that follow see them as written source.
             // Constants of the statements before a block are registered first, so it can read them.
@@ -28991,6 +29234,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         s = v.items[i];
                         if (s.kind == NodeKind.NAMESPACE_DEF | s.kind == NodeKind.NAMESPACE_DEF_STATEMENT) { this.collect_consts(s, root); };
                         if (s.kind == NodeKind.MACRO_DEF_STATEMENT) { pv_push(this.ct_macros, (void*)s.a); };
+                        if (s.kind == NodeKind.COMPTIME_BLOCK & s.text!?) { pv_push(this.ct_named, (void*)node_clone(s)); };
                         i++;
                     };
                     i = 0;
@@ -29003,6 +29247,16 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     {
                         out = pv_new();
                         r = this.ct_run(s, out);
+                        if (r == 1) { this.note_unsup(g"comptime block not run (IDKVM codegen not ported)\0"); };
+                        this.ct_splice(v, i, out);
+                        pv_free(out);
+                        node_free(s);
+                    }
+                    elif (s.kind == NodeKind.GOTO_STATEMENT & this.ct_goto_block(s.text)!?)
+                    {
+                        // a goto to a global named comptime block runs it here, what it emits stays here
+                        out = pv_new();
+                        r = this.ct_run(this.ct_goto_block(s.text), out);
                         if (r == 1) { this.note_unsup(g"comptime block not run (IDKVM codegen not ported)\0"); };
                         this.ct_splice(v, i, out);
                         pv_free(out);
@@ -29031,8 +29285,42 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             {
                 int s;
                 NodeVec* v;
+                Node* saved_fn;
+                PtrVec* saved_local;
+                int k;
                 if (n == (Node*)0) { ->; };
                 if (n.kind == NodeKind.COMPTIME_BLOCK | n.kind == NodeKind.IDEKAVM_BLOCK) { ->; };
+                this.ct_members(n, root);
+                saved_fn = this.ct_fn;
+                saved_local = this.ct_local;
+                if (n.kind == NodeKind.FUNCTION_DEF)
+                {
+                    this.ct_fn = n;
+                    this.ct_local = pv_new();
+                    this.ct_collect_local(n.a, this.ct_local);
+                    this.ct_collect_local(n.b, this.ct_local);
+                    this.ct_collect_local(n.c, this.ct_local);
+                    this.ct_collect_local(n.d, this.ct_local);
+                    this.ct_collect_local(n.e, this.ct_local);
+                    s = 0;
+                    while (s < 6)
+                    {
+                        if (s == 0) { v = n.l0; }
+                        elif (s == 1) { v = n.l1; }
+                        elif (s == 2) { v = n.l2; }
+                        elif (s == 3) { v = n.l3; }
+                        elif (s == 4) { v = n.l4; }
+                        else { v = n.l5; };
+                        k = 0;
+                        while (v!? & k < v.len)
+                        {
+                            this.ct_collect_local((Node*)v.items[k], this.ct_local);
+                            k++;
+                        };
+                        s++;
+                    };
+                    s = 0;
+                };
                 this.ct_walk(n.a, root);
                 this.ct_walk(n.b, root);
                 this.ct_walk(n.c, root);
@@ -29049,6 +29337,9 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     if (v!?) { this.ct_expand(v, root, false); };
                     s++;
                 };
+                if (n.kind == NodeKind.FUNCTION_DEF) { pv_free(this.ct_local); };
+                this.ct_fn = saved_fn;
+                this.ct_local = saved_local;
                 ->;
             };
 
