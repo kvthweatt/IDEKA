@@ -7477,13 +7477,74 @@ namespace IDEKA
 
             codify_unknown(byte* name) -> void -> this.error3(g"~$: '\0", name, g"' is not a compile-time-known byte* string literal. Only variables declared as 'byte* name = \"...\";' are supported.\0");
 
+            // Appends the compile-time text of one interpolated part to sb: a string literal, an
+            // identifier declared with a string literal, a stringified name ($x, $obj.member), or an
+            // f-string / i-string nested inside the part. strict reports an unrecorded identifier,
+            // otherwise it stands for itself.
+            codify_append(Node* p, bool strict) -> void
+            {
+                byte* val;
+                int k, cnt;
+                switch (p.kind)
+                {
+                    case (NodeKind.STRING_LITERAL) { this.sb.put_str(p.text); }
+                    case (NodeKind.IDENTIFIER)
+                    {
+                        val = (byte*)nm_get(this.cstrs, p.text);
+                        switch (val!?)
+                        {
+                            case (true) { this.sb.put_str(val); }
+                            default
+                            {
+                                switch (strict)
+                                {
+                                    case (true) { this.codify_unknown(p.text); }
+                                    default { this.sb.put_str(p.text); };
+                                };
+                            };
+                        };
+                    }
+                    case (NodeKind.LITERAL)
+                    {
+                        // an integer constant, such as the zero a zero cast stands for
+                        switch (p.op == DataType.FLOAT | p.op == DataType.DOUBLE | p.op == DataType.VOID | p.op == DataType.STRUCT | p.op == DataType.BOOL)
+                        {
+                            case (true) { this.error(g"~$: this interpolated expression has no compile-time text; use an identifier, string literal, f/i/g-string or $name\0"); }
+                            default { this.sb.put_str(this.own(this.int_str((int)p.ival))); };
+                        };
+                    }
+                    case (NodeKind.STRINGIFY)
+                    {
+                        this.sb.put_str(p.text);
+                        switch (p.text2!?)
+                        {
+                            case (true) { this.sb.put('.'); this.sb.put_str(p.text2); }
+                            default {};
+                        };
+                    }
+                    case (NodeKind.F_STRING_LITERAL)
+                    {
+                        cnt = node_count(p, 0);
+                        while (k < cnt & !this.failed)
+                        {
+                            this.codify_append(node_child(p, 0, k), strict);
+                            k++;
+                        };
+                    }
+                    default
+                    {
+                        this.error(g"~$: this interpolated expression has no compile-time text; use an identifier, string literal, f/i/g-string or $name\0");
+                    };
+                };
+                ->;
+            };
+
             // Text of the f-string or i-string token at the cursor with each {name} replaced by the
             // string recorded for name. strict reports an unrecorded name, otherwise it stands for
             // itself. Returns an owned string, or null with the error recorded.
             codify_text_of(bool strict) -> byte*
             {
-                Node* fl, p;
-                byte* val;
+                Node* fl;
                 int k, cnt;
                 switch (this.expect(TokenType.F_STRING))
                 {
@@ -7500,33 +7561,7 @@ namespace IDEKA
                         cnt = node_count(fl, 0);
                         while (k < cnt & !this.failed)
                         {
-                            p = node_child(fl, 0, k);
-                            switch (p.kind)
-                            {
-                                case (NodeKind.STRING_LITERAL)
-                                {
-                                    this.sb.put_str(p.text);
-                                }
-                                case (NodeKind.IDENTIFIER)
-                                {
-                                    val = (byte*)nm_get(this.cstrs, p.text);
-                                    switch (val!?)
-                                    {
-                                        case (true) { this.sb.put_str(val); }
-                                        default {
-                                            switch (strict)
-                                            {
-                                                case (true) { this.codify_unknown(p.text); }
-                                                default { this.sb.put_str(p.text); };
-                                            };
-                                        };
-                                    };
-                                }
-                                default
-                                {
-                                    this.error(g"~$: an interpolated expression must be an identifier\0");
-                                };
-                            };
+                            this.codify_append(node_child(fl, 0, k), strict);
                             k++;
                         };
                         node_free(fl);
@@ -7547,6 +7582,16 @@ namespace IDEKA
             consume_codify() -> byte*
             {
                 this.advance();
+                switch (this.expect2(TokenType.STRING_LITERAL, TokenType.G_STRING))
+                {
+                    case (true)
+                    {
+                        byte* lit = this.cur_value();
+                        this.advance();
+                        -> lit;
+                    }
+                    default {};
+                };
                 switch (this.expect2(TokenType.F_STRING, TokenType.I_STRING))
                 {
                     case (true) { -> this.codify_text_of(false); }
@@ -7706,7 +7751,7 @@ namespace IDEKA
             {
                 byte* src, name;
                 this.advance();
-                switch (this.expect(TokenType.STRING_LITERAL))
+                switch (this.expect2(TokenType.STRING_LITERAL, TokenType.G_STRING))
                 {
                     case (true) {
                     src = this.cur_value();
@@ -7732,7 +7777,7 @@ namespace IDEKA
                     };
                 }
                                     default {
-                    this.error_exp(g"~$: expected identifier, string literal, f-string, or i-string after codify operator\0", TokenType.IDENTIFIER);
+                    this.error_exp(g"~$: expected identifier, string literal, f-string, i-string or g-string after codify operator\0", TokenType.IDENTIFIER);
                 };
                                 };
                             };
@@ -10582,6 +10627,50 @@ namespace IDEKA
                     line = this.cur_line(),
                     col = this.cur_col();
                 this.advance();
+                // (0)x and (false)x: a zero cast. Its value is the constant zero, so the operand
+                // is parsed and dropped, never evaluated.
+                bool zok;
+                switch (this.expect(TokenType.FALSE) | (this.expect(TokenType.SINT_LITERAL) & this.parse_int(this.cur_value(), @zok) == 0 & zok))
+                {
+                    case (true)
+                    {
+                        this.advance();
+                        switch (this.expect(TokenType.RIGHT_PAREN))
+                        {
+                            case (true)
+                            {
+                                this.advance();
+                                // only a zero cast when an operand follows: (0) - 1 and (0) + x stay plain arithmetic
+                                switch (this.starts_operand() !| this.expect(TokenType.STRINGIFY))
+                                {
+                                    case (true)
+                                    {
+                                        this.reset(m);
+                                        -> (Node*)0;
+                                    }
+                                    default {};
+                                };
+                                Node* zin = this.cast_expression();
+                                switch (!this.failed)
+                                {
+                                    case (true)
+                                    {
+                                        node_free(zin);
+                                        -> this.lit(DataType.SINT, 0, line, col);
+                                    }
+                                    default {};
+                                };
+                                this.clear_error();
+                                this.reset(m);
+                                -> (Node*)0;
+                            }
+                            default {};
+                        };
+                        this.reset(m);
+                        this.advance();
+                    }
+                    default {};
+                };
                 TypeSpec* ts = this.type_spec();
                 switch (!this.failed & this.expect(TokenType.RIGHT_PAREN))
                 {
