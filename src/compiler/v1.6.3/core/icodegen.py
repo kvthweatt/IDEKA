@@ -9838,6 +9838,33 @@ class CodegenVisitor:
         guard_val = builder.load(gguard, name=f"{node.name}_guard")
         builder.cbranch(guard_val, done_block, init_block)
 
+        # Runtime sized array: the global holds the element pointer. The first execution takes the
+        # size, allocates, and keeps the pointer; later executions reuse it.
+        dim_expr = None
+        if (isinstance(llvm_type, ir.PointerType) and resolved_type_spec is not None
+                and resolved_type_spec.is_array):
+            if resolved_type_spec.array_dimensions:
+                dim_expr = resolved_type_spec.array_dimensions[0]
+            elif resolved_type_spec.array_size is not None:
+                dim_expr = resolved_type_spec.array_size
+            if dim_expr is not None and (isinstance(dim_expr, int) or
+                                         (hasattr(dim_expr, 'value') and isinstance(dim_expr.value, int))):
+                dim_expr = None
+        if dim_expr is not None:
+            builder.position_at_end(init_block)
+            count_val = self.visit(dim_expr, builder, module)
+            mem = builder.alloca(llvm_type.pointee, size=count_val, name=node.name)
+            builder.store(mem, gvar)
+            builder.store(ir.Constant(guard_type, 1), gguard)
+            builder.branch(done_block)
+            builder.position_at_end(done_block)
+            ptr = builder.load(gvar, name=f"{node.name}_ptr")
+            if resolved_type_spec:
+                ptr._IDEKA_type_spec = resolved_type_spec
+            module.symbol_table.define(node.name, SymbolKind.VARIABLE,
+                                       type_spec=resolved_type_spec, llvm_value=ptr)
+            return ptr
+
         # init_block: initialize the global and set the guard
         builder.position_at_end(init_block)
         if node.initial_value and not isinstance(node.initial_value, _NoInit):

@@ -224,8 +224,9 @@ Heap sites carry the column as well as the line. Two allocations on one line are
 two different sites, so they are tracked and reported separately.
 
 Pointer arithmetic and casts keep the region of the pointer they start from.
-A pointer that cannot be resolved is treated as unknown, and unknown pointers
-never produce an alias violation: the checker only reports what it can prove.
+A pointer that cannot be resolved is an alien pointer (`Unsafe.AlienPtr`), and
+alien pointers never produce an alias violation: the checker only reports what
+it can prove. A pointer returned by an `extern` function is always alien.
 
 <a id="flow-sensitivity"></a>
 ### Flow sensitivity
@@ -967,7 +968,7 @@ the tag with `!+#[borrow_check] = false`.
 ## 14. Limits
 
 - The checker reports only what it can prove. A pointer it cannot resolve is
-  unknown and never produces an alias violation.
+  alien and never produces an alias violation.
 - Array bounds are checked only when the size and the index are integer literals.
 - The body of a foreign function cannot be proven. What the checker knows about
   one comes from its tags, so a foreign allocator or deallocator has to be tagged

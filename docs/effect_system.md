@@ -1,5 +1,39 @@
 # IDEKA Effect System — In-Depth Reference
 
+## Table of Contents
+
+- [What Effects Actually Are](#what-effects-actually-are)
+- [The Labels](#the-labels)
+  - [IO Family](#io-family)
+  - [Unsafe Family](#unsafe-family)
+  - [Mem Family](#mem-family)
+  - [Sync Family](#sync-family)
+  - [Crypto Family](#crypto-family)
+  - [Process Family](#process-family)
+  - [Hook Family](#hook-family)
+  - [Privilege Family](#privilege-family)
+  - [Time Family](#time-family)
+  - [Anchor Labels](#anchor-labels)
+- [The Hierarchy](#the-hierarchy)
+- [The Operators](#the-operators)
+  - [Unary Operators](#unary-operators)
+  - [Binary Operators](#binary-operators)
+- [How Operators Give Labels Meaning](#how-operators-give-labels-meaning)
+- [User-Defined Effects](#user-defined-effects)
+- [Propagation](#propagation)
+- [Attenuation](#attenuation)
+- [Built-in Implications](#built-in-implications)
+- [Primitive Label Sources](#primitive-label-sources)
+- [Annotation Syntax](#annotation-syntax)
+- [Conflict Detection](#conflict-detection)
+- [Allocators and the Borrow Checker](#allocators-and-the-borrow-checker)
+- [Pure Enforcement](#pure-enforcement)
+- [Compiler Modes](#compiler-modes)
+- [Zero Runtime Cost](#zero-runtime-cost)
+
+---
+
+<a id="what-effects-actually-are"></a>
 ## What Effects Actually Are
 
 Effects are labels. That is the whole truth of it. A function annotated
@@ -21,11 +55,13 @@ have a compiler programming interface that can express real guarantees.
 
 ---
 
+<a id="the-labels"></a>
 ## The Labels
 
 The built-in effect names are a taxonomy of behavioral facts about systems code.
 They exist to give the operator expressions something precise to operate on.
 
+<a id="io-family"></a>
 ### IO Family
 
 ```
@@ -40,6 +76,7 @@ IO.USB          -- USB device IO
 IO.GPU          -- GPU command submission
 ```
 
+<a id="unsafe-family"></a>
 ### Unsafe Family
 
 ```
@@ -48,9 +85,11 @@ Unsafe.Ptr      -- raw pointer dereference
 Unsafe.Cast     -- unsafe type cast
 Unsafe.ASM      -- inline assembly
 Unsafe.FFI      -- calling foreign functions
+Unsafe.AlienPtr -- a pointer that cannot be tracked, such as one returned by an extern function
 Unsafe.Uninit   -- reading uninitialized memory
 ```
 
+<a id="mem-family"></a>
 ### Mem Family
 
 ```
@@ -83,8 +122,9 @@ memory lives under `Mem`. `.Allocator` and `.Deallocator` are the two roles the
 borrow checker reads: a function tagged `*Mem.Heap.Allocator` hands out memory
 that must be released, one tagged `*Mem.Heap.Deallocator` releases it, and both
 together make a reallocation. `Mem.Virtual` works the same way for page-based
-allocators. See [Allocators and the borrow checker](#allocators-and-the-borrow-checker).
+allocators. See [Allocators and the Borrow Checker](#allocators-and-the-borrow-checker).
 
+<a id="sync-family"></a>
 ### Sync Family
 
 ```
@@ -95,6 +135,7 @@ Sync.Signal     -- signals or events
 Sync.Wait       -- blocking wait
 ```
 
+<a id="crypto-family"></a>
 ### Crypto Family
 
 ```
@@ -106,6 +147,7 @@ Crypto.Random   -- random number generation
 Crypto.Key      -- key generation or management
 ```
 
+<a id="process-family"></a>
 ### Process Family
 
 ```
@@ -117,6 +159,7 @@ Process.Suspend     -- suspending or resuming threads
 Process.Token       -- token or privilege manipulation
 ```
 
+<a id="hook-family"></a>
 ### Hook Family
 
 ```
@@ -128,6 +171,7 @@ Hook.Vtable     -- vtable hook
 Hook.Exception  -- exception handler hook
 ```
 
+<a id="privilege-family"></a>
 ### Privilege Family
 
 ```
@@ -137,6 +181,7 @@ Privilege.Drop      -- privilege dropping
 Privilege.Check     -- privilege checking
 ```
 
+<a id="time-family"></a>
 ### Time Family
 
 ```
@@ -146,6 +191,7 @@ Time.Sleep      -- thread sleep or delay
 Time.Timer      -- timer creation or management
 ```
 
+<a id="anchor-labels"></a>
 ### Anchor Labels
 
 ```
@@ -160,6 +206,7 @@ labels under `Mem` (`Mem.Heap`, `Mem.Pool`, `Mem.Stack`, `Mem.Virtual`, `Mem.Sha
 
 ---
 
+<a id="the-hierarchy"></a>
 ## The Hierarchy
 
 Effect names are organized into a parent-child hierarchy. This hierarchy is only
@@ -173,12 +220,14 @@ compiler knows to include `IO.Socket` in the expansion.
 
 ---
 
+<a id="the-operators"></a>
 ## The Operators
 
 The operators are where the system becomes a compiler programming interface.
 An operator applied to a label produces a rule the compiler enforces. Without
 operators, labels are inert. With them, labels become policy.
 
+<a id="unary-operators"></a>
 ### Unary Operators
 
 **`*X` -- propagates**
@@ -259,6 +308,7 @@ composing with `..X`.
 
 X reaches the immediate caller and no further.
 
+<a id="binary-operators"></a>
 ### Binary Operators
 
 **`X & Y` -- both**
@@ -295,6 +345,7 @@ If X present then Y must be absent. If Y present then X must be absent.
 
 ---
 
+<a id="how-operators-give-labels-meaning"></a>
 ## How Operators Give Labels Meaning
 
 The same label means different things depending on what operators are applied
@@ -317,6 +368,7 @@ applied. The label is the wire. The operator is the connector.
 
 ---
 
+<a id="user-defined-effects"></a>
 ## User-Defined Effects
 
 User-defined effects are named operator expressions. They let you give a name
@@ -349,6 +401,7 @@ the enforcement pass is checking them against a call graph.
 
 ---
 
+<a id="propagation"></a>
 ## Propagation
 
 The compiler builds a call graph, seeds each function with its own declared
@@ -370,6 +423,7 @@ The violation is at the `mid()` call site. That is where the label enters
 
 ---
 
+<a id="attenuation"></a>
 ## Attenuation
 
 `# attenuate {}` is a boundary operator that stops labels from propagating
@@ -398,6 +452,7 @@ outcome. No boundary overrides it.
 
 ---
 
+<a id="built-in-implications"></a>
 ## Built-in Implications
 
 Some labels have operator expressions pre-wired by the compiler based on what
@@ -419,6 +474,7 @@ compiler encodes these relationships so you do not redeclare them everywhere.
 
 ---
 
+<a id="primitive-label-sources"></a>
 ## Primitive Label Sources
 
 Some constructs introduce labels automatically from the code itself.
@@ -431,12 +487,14 @@ Some constructs introduce labels automatically from the code itself.
 | `throw` | `Throw` |
 | Unsafe cast | `Unsafe.Cast` |
 | FFI call | `Unsafe.FFI` |
+| `extern` function that returns a pointer | `Unsafe.AlienPtr` |
 
 A function with an `asm` block carries `Unsafe.ASM` whether or not it is
 annotated. These are seeded from the source itself.
 
 ---
 
+<a id="annotation-syntax"></a>
 ## Annotation Syntax
 
 **`# effect {}`** -- declares labels this function introduces. Goes on the
@@ -470,6 +528,7 @@ def read_mem(void* addr) -> byte # effect {*Mem.Read.Process},
 
 ---
 
+<a id="conflict-detection"></a>
 ## Conflict Detection
 
 `^|` and `<->` operators inside an effect definition declare constraints on the
@@ -489,6 +548,7 @@ one.
 
 ---
 
+<a id="allocators-and-the-borrow-checker"></a>
 ## Allocators and the Borrow Checker
 
 The borrow checker does not know `fmalloc` by name. It reads effects. What
@@ -511,17 +571,17 @@ the tags off and the same code is invisible to it.
 byte[4096] arena;
 int top = 0;
 
-def bump_get(int n) -> byte*
+def bump_get(int n) -> byte* # effect {*Mem.Heap.Allocator}
 {
     byte* p = @arena[top];
     top += n;
     -> p;
-} # effect {*Mem.Heap.Allocator};
+};
 
-def bump_put(byte* p) -> void
+def bump_put(byte* p) -> void # effect {*Mem.Heap.Deallocator}
 {
     ->;
-} # effect {*Mem.Heap.Deallocator};
+};
 ```
 
 Declarations work too, so a C allocator you link against can be taught the same
@@ -530,6 +590,7 @@ way. The standard library tags `fmalloc` and `ffree` exactly like this in
 
 ---
 
+<a id="pure-enforcement"></a>
 ## Pure Enforcement
 
 `Pure` is checked by the enforcement pass against the four anchor violations:
@@ -542,6 +603,7 @@ applying a known definition to check the label set.
 
 ---
 
+<a id="compiler-modes"></a>
 ## Compiler Modes
 
 | Flag | Behavior |
@@ -555,6 +617,7 @@ opt-in.
 
 ---
 
+<a id="zero-runtime-cost"></a>
 ## Zero Runtime Cost
 
 Effects are erased before codegen. The binary is identical with or without
