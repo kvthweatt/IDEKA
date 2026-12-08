@@ -5587,7 +5587,7 @@ Result: `foo`
 IDEKA can execute itself at compile time. It is capable of performing I/O as well.  
 For now IDEKA will be limited to standard I/O and file I/O. Networking will come in a future update.
 
-A dedicated VM was created to handle compile time execution, and is what powers the REPL.
+A dedicated VM was created to handle compile time execution, and is what powers the REPL (coming soon).
 
 To perform compile time code execution in IDEKA, wrap code in a `comptime` block.
 
@@ -5633,23 +5633,30 @@ def main() -> int
 ```
 Result:
 ```
+[INFO] ====================================
+[INFO]   Preprocessing IDEKA file: test.idk
+[INFO] ====================================
 [INFO] [lexer] ► Lexical analysis
 [INFO] [parser] ► Parsing
 [INFO] [parser] ► AST generated.
-[INFO] [codegen] ► LLVM IR code generation
+[INFO] [DCE] ► Dead Code Elimination
+[DCE] Eliminated 280 unreferenced namespace declaration(s).
+[INFO] [effects] ► Effect analysis
+[INFO] [codegen] ► x86_64 assembly generation
+Hello from compile time!
 [AST] Begining codegen for IDEKA program ...
-[AST] Total statements in AST: 45
-[AST] Namespace definitions: 10
+[AST] Total statements in AST: 93
+[AST] Namespace definitions: 12
 [AST] Pass 1: Processing using statements...
 [AST] Pass 2: Processing not using statements...
 [AST] Pre-pass: Registering all object types and extern blocks...
 [AST] Pass 3: Processing all other statements...
-Hello from compile time!
 [AST] Pass 4: Re-emitting pending bodies...
 [INFO] [compiler] ► Compiling to object file (Windows)
-[INFO] [llc] opt IR optimization pass complete
-[INFO] [linker] ► Linking executable: ./test.exe
-✓ Compilation completed: ./test.exe
+[INFO] [assembler] ► Assembling with iasm
+[INFO] [linker] ► Linking executable: build\test\test.exe
+✓ Compilation completed: build\test\test.exe
+✓ Compilation successful: build\test\test.exe (executable)
 ```
 
 You can spread functions across `comptime` blocks like so:
@@ -5683,20 +5690,31 @@ def main() -> int
 ```
 Result:
 ```
+[INFO] ======================================
+[INFO]   Preprocessing IDEKA file: test.idk
+[INFO] ======================================
 [INFO] [lexer] ► Lexical analysis
 [INFO] [parser] ► Parsing
 [INFO] [parser] ► AST generated.
-[INFO] [codegen] ► LLVM IR code generation
+[INFO] [DCE] ► Dead Code Elimination
+[DCE] Eliminated 280 unreferenced namespace declaration(s).
+[INFO] [effects] ► Effect analysis
+[INFO] [codegen] ► x86_64 assembly generation
+comptime foo!!!
+Hello from comptime! 108
 [AST] Begining codegen for IDEKA program ...
-[AST] Total statements in AST: 47
-[AST] Namespace definitions: 10
+[AST] Total statements in AST: 94
+[AST] Namespace definitions: 12
 [AST] Pass 1: Processing using statements...
 [AST] Pass 2: Processing not using statements...
 [AST] Pre-pass: Registering all object types and extern blocks...
 [AST] Pass 3: Processing all other statements...
-comptime foo!!!
-Hello from comptime! 17
 [AST] Pass 4: Re-emitting pending bodies...
+[INFO] [compiler] ► Compiling to object file (Windows)
+[INFO] [assembler] ► Assembling with iasm
+[INFO] [linker] ► Linking executable: build\test\test.exe
+✓ Compilation completed: build\test\test.exe
+✓ Compilation successful: build\test\test.exe (executable)
 ```
 
 You may use any keyword inside `comptime` blocks except for `comptime` itself.  
@@ -5867,7 +5885,6 @@ main() -> int
 ```
 
 A global named block still runs once at its own position as well, like any other top level block.
-
 ---
 
 <a id="you-can-also-use-inline-assembly-directly"></a>
@@ -7561,6 +7578,9 @@ otherwise resembles:
 | `#elif NAME` | Else-if branch of a conditional |
 | `#else` | Else branch of a conditional |
 | `#endif;` | Closes a conditional |
+| `#segment NAME` | Begin a code segment within a file |
+| `#endsegment NAME;` | End a named segment |
+| `#endsegment;` | End the most recent segment |
 | `#warn` | Prints a warning and continues |
 | `#stop` | Stops compilation with a message |
 
