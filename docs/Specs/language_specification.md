@@ -2291,7 +2291,7 @@ i++;
 if (i < 3) { goto top; };
 ```
 
-Named `comptime` blocks can also be targets of `goto`, see [Compile-Time Execution](#compile-time-execution-with-comptime).
+Named `comptime` blocks can also be targets of `goto`, see [Named blocks, `goto` and scope](#comptime-named-scope). A `goto` whose target is neither a label of the function nor a visible named block is a compile error.
 
 <a id="jump"></a>
 ## **`jump`**
@@ -5587,7 +5587,7 @@ Result: `foo`
 IDEKA can execute itself at compile time. It is capable of performing I/O as well.  
 For now IDEKA will be limited to standard I/O and file I/O. Networking will come in a future update.
 
-A dedicated VM was created to handle compile time execution, and is what powers the REPL (coming soon).
+A dedicated VM was created to handle compile time execution, and is what powers the REPL.
 
 To perform compile time code execution in IDEKA, wrap code in a `comptime` block.
 
@@ -5633,30 +5633,23 @@ def main() -> int
 ```
 Result:
 ```
-[INFO] ====================================
-[INFO]   Preprocessing IDEKA file: test.idk
-[INFO] ====================================
 [INFO] [lexer] ► Lexical analysis
 [INFO] [parser] ► Parsing
 [INFO] [parser] ► AST generated.
-[INFO] [DCE] ► Dead Code Elimination
-[DCE] Eliminated 280 unreferenced namespace declaration(s).
-[INFO] [effects] ► Effect analysis
-[INFO] [codegen] ► x86_64 assembly generation
-Hello from compile time!
+[INFO] [codegen] ► LLVM IR code generation
 [AST] Begining codegen for IDEKA program ...
-[AST] Total statements in AST: 93
-[AST] Namespace definitions: 12
+[AST] Total statements in AST: 45
+[AST] Namespace definitions: 10
 [AST] Pass 1: Processing using statements...
 [AST] Pass 2: Processing not using statements...
 [AST] Pre-pass: Registering all object types and extern blocks...
 [AST] Pass 3: Processing all other statements...
+Hello from compile time!
 [AST] Pass 4: Re-emitting pending bodies...
 [INFO] [compiler] ► Compiling to object file (Windows)
-[INFO] [assembler] ► Assembling with iasm
-[INFO] [linker] ► Linking executable: build\test\test.exe
-✓ Compilation completed: build\test\test.exe
-✓ Compilation successful: build\test\test.exe (executable)
+[INFO] [llc] opt IR optimization pass complete
+[INFO] [linker] ► Linking executable: ./test.exe
+✓ Compilation completed: ./test.exe
 ```
 
 You can spread functions across `comptime` blocks like so:
@@ -5690,31 +5683,20 @@ def main() -> int
 ```
 Result:
 ```
-[INFO] ======================================
-[INFO]   Preprocessing IDEKA file: test.idk
-[INFO] ======================================
 [INFO] [lexer] ► Lexical analysis
 [INFO] [parser] ► Parsing
 [INFO] [parser] ► AST generated.
-[INFO] [DCE] ► Dead Code Elimination
-[DCE] Eliminated 280 unreferenced namespace declaration(s).
-[INFO] [effects] ► Effect analysis
-[INFO] [codegen] ► x86_64 assembly generation
-comptime foo!!!
-Hello from comptime! 108
+[INFO] [codegen] ► LLVM IR code generation
 [AST] Begining codegen for IDEKA program ...
-[AST] Total statements in AST: 94
-[AST] Namespace definitions: 12
+[AST] Total statements in AST: 47
+[AST] Namespace definitions: 10
 [AST] Pass 1: Processing using statements...
 [AST] Pass 2: Processing not using statements...
 [AST] Pre-pass: Registering all object types and extern blocks...
 [AST] Pass 3: Processing all other statements...
+comptime foo!!!
+Hello from comptime! 17
 [AST] Pass 4: Re-emitting pending bodies...
-[INFO] [compiler] ► Compiling to object file (Windows)
-[INFO] [assembler] ► Assembling with iasm
-[INFO] [linker] ► Linking executable: build\test\test.exe
-✓ Compilation completed: build\test\test.exe
-✓ Compilation successful: build\test\test.exe (executable)
 ```
 
 You may use any keyword inside `comptime` blocks except for `comptime` itself.  
@@ -5830,6 +5812,61 @@ Pass 4 collects all of the emitted fragments in order and finalizes `dispatch` a
 | Pass 4 | All collected `emitideka` fragments are finalized into the surrounding scope |
 
 This means emitted definitions are always available to runtime code, but are not visible to other `comptime` blocks that execute before Pass 4.
+
+<a id="comptime-placement"></a>
+### Where `comptime` can appear
+
+A `comptime` block can be written anywhere a block of code or a list of members can be written: at the top level, in namespaces, in function bodies and any block or loop inside them, and among the members of a `struct`, `union` or `object`. What the block emits with `emitideka` takes the place of the block.
+
+In a function body the emitted text is statements. Among the members of a `struct`, `union` or `object` the emitted text is members, so it can declare data members and, in an object, methods:
+
+```
+struct S
+{
+    int a;
+    comptime { emitideka { int b; }; };    // S has a, b and c
+    int c;
+};
+
+object O
+{
+    int x;
+    comptime { emitideka { int y; }; };
+    __init() -> this { this.x = 1; this.y = 2; return this; };
+    __exit() -> void { };
+    __expr() -> int { return this.x + this.y; };
+    comptime { emitideka { get_y() -> int { return this.y; }; }; };
+};
+```
+
+The emitted members of an object are added after the object is parsed. They take part in code generation like written members, but are not seen by the inheritance merge of the parser.
+
+<a id="comptime-named-scope"></a>
+### Named blocks, `goto` and scope
+
+A `comptime` block can be given a name, and `goto name;` runs it. The scope of the name follows where the block is written:
+
+- A named block at the top level is global. A `goto` to it is valid from any body, and runs the block there: the block executes at compile time and what it emits is placed where the `goto` stands.
+- A named block written inside a function body is local to that body. A `goto` in another body, or in a global block, cannot see it, and is a compile error.
+- A `label` of the same name inside a body is a plain `goto` target and takes precedence over a block of that name.
+
+```
+comptime A
+{
+    // goto B;   // error: B is local to main, a global block cannot see into it
+    emitideka { println("A"); };
+};
+
+main() -> int
+{
+    goto A;                  // valid, A is global: "A" is emitted here
+    comptime B { emitideka { println("B"); }; };
+    goto B;                  // valid, B is local to main
+    return 0;
+};
+```
+
+A global named block still runs once at its own position as well, like any other top level block.
 
 ---
 
@@ -7524,9 +7561,6 @@ otherwise resembles:
 | `#elif NAME` | Else-if branch of a conditional |
 | `#else` | Else branch of a conditional |
 | `#endif;` | Closes a conditional |
-| `#segment NAME` | Begin a code segment within a file |
-| `#endsegment NAME;` | End a named segment |
-| `#endsegment;` | End the most recent segment |
 | `#warn` | Prints a warning and continues |
 | `#stop` | Stops compilation with a message |
 
