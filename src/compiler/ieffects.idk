@@ -3051,6 +3051,226 @@ namespace IDEKA
             return;
         };
 
+        // ------------------------------------------------------------------
+        // The effect graph (--egraph)
+        // ------------------------------------------------------------------
+
+        // Set by the driver: print the graph after the effect pass. With a path the text is kept in
+        // ef_graph_text for the driver to write, without one it is printed.
+        bool ef_graph_on;
+        byte* ef_graph_path;
+        byte* ef_graph_title;       // the module program the graph is of, null for a plain file
+        byte* ef_graph_text;
+        int ef_graph_len;
+
+        // True when s holds a name below nm (nm followed by a dot)
+        def ef_graph_below(OMap* s, byte* nm) -> bool
+        {
+            int i, n, k;
+            byte* x;
+            n = bc_len(nm);
+            while (i < ss_len(s))
+            {
+                x = ss_key(s, i);
+                i++;
+                k = 0;
+                while (k < n)
+                {
+                    if (x[k] !== nm[k]) { break; };
+                    k++;
+                };
+                if (k == n & x[n] == '.') { -> true; };
+            };
+            -> false;
+        };
+
+        // The names of s a line shows: not the ones in skip, and not the ones whose child is in s too,
+        // so Mem.Heap.Allocator stands for itself, Mem.Heap and Mem
+        def ef_graph_shown(OMap* s, OMap* skip, int i) -> bool
+        {
+            byte* nm = ss_key(s, i);
+            if (skip!?) { if (ss_has(skip, nm)) { -> false; }; };
+            -> !ef_graph_below(s, nm);
+        };
+
+        // "  what A, B" with the effect names colored
+        def ef_graph_set(Buf* o, bool color, byte* what, OMap* s, OMap* skip) -> void
+        {
+            int i, n;
+            while (i < ss_len(s))
+            {
+                if (ef_graph_shown(s, skip, i)) { n++; };
+                i++;
+            };
+            if (n == 0) { ->; };
+            o.put_str(g"  \0");
+            ef_sgr(o, color, g"2\0");
+            o.put_str(what);
+            ef_sgr(o, color, g"0\0");
+            o.put(32);
+            n = 0;
+            i = 0;
+            while (i < ss_len(s))
+            {
+                if (ef_graph_shown(s, skip, i))
+                {
+                    if (n > 0) { o.put_str(g", \0"); };
+                    ef_name(o, color, ss_key(s, i));
+                    n++;
+                };
+                i++;
+            };
+            ->;
+        };
+
+        def ef_graph_has(PtrVec* v, byte* nm) -> bool
+        {
+            int i;
+            while (i < v.len)
+            {
+                if (cstr_eq((byte*)v.items[i], nm)) { -> true; };
+                i++;
+            };
+            -> false;
+        };
+
+        // One function and, below it, the functions it calls. pre is the drawing in front of the
+        // line, last is true for the final child of its parent, depth 0 is a root. A function shown
+        // earlier is not expanded again, one that calls its way back to itself is marked.
+        def ef_graph_node(EPass* p, Buf* o, bool color, byte* nm, Buf* pre, bool last, int depth, OMap* done, PtrVec* stk) -> void
+        {
+            OMap* own = ep_direct(p, nm);
+            OMap* tr = (OMap*)om_get(p.transitive, nm);
+            OMap* cs = (OMap*)om_get(p.calls, nm);
+            Buf np;
+            int j;
+            bool again, rec;
+            np.__init();
+            defer np.__exit();
+            defer om_free(own);
+            rec = ef_graph_has(stk, nm);
+            again = ss_has(done, nm);
+            o.put_n(pre.mem, pre.len);
+            if (depth > 0)
+            {
+                if (last) { o.put_str(g"\\-- \0"); } else { o.put_str(g"|-- \0"); };
+            };
+            ef_sgr(o, color, g"1\0");
+            o.put_str(nm);
+            ef_sgr(o, color, g"0\0");
+            if (rec)
+            {
+                ef_sgr(o, color, g"2\0");
+                o.put_str(g"  (recursive)\0");
+                ef_sgr(o, color, g"0\0");
+                o.put(10);
+                ->;
+            };
+            ef_graph_set(o, color, g"own:\0", own, (OMap*)0);
+            if (tr!?) { ef_graph_set(o, color, g"gains:\0", tr, own); };
+            if (again & cs!?)
+            {
+                ef_sgr(o, color, g"2\0");
+                o.put_str(g"  (shown above)\0");
+                ef_sgr(o, color, g"0\0");
+            };
+            o.put(10);
+            if (again) { ->; };
+            ss_add(done, nm);
+            if (cs == (OMap*)0) { ->; };
+            np.put_n(pre.mem, pre.len);
+            if (depth > 0)
+            {
+                if (last) { np.put_str(g"    \0"); } else { np.put_str(g"|   \0"); };
+            };
+            pv_push(stk, (void*)nm);
+            j = 0;
+            while (j < ss_len(cs))
+            {
+                ef_graph_node(p, o, color, ss_key(cs, j), @np, j == ss_len(cs) - 1, depth + 1, done, stk);
+                j++;
+            };
+            stk.len = stk.len - 1;
+            ->;
+        };
+
+        // The graph of every function that has a body: the ones nothing calls are the roots
+        def ef_graph_emit(EPass* p) -> void
+        {
+            bool color = IDEKA::errors::DIAG_COLOR_ON;
+            OMap* called = ss_new();
+            OMap* done = ss_new();
+            PtrVec* stk = pv_new();
+            Buf o, pre;
+            byte* k;
+            int i, j;
+            OMap* cs;
+            if (ef_graph_path!?) { color = false; };
+            o.__init();
+            pre.__init();
+            defer o.__exit();
+            defer pre.__exit();
+            defer om_free(called);
+            defer om_free(done);
+            defer pv_free(stk);
+            i = 0;
+            while (i < p.calls.ks.len)
+            {
+                k = ss_key(p.calls, i);
+                cs = (OMap*)om_get(p.calls, k);
+                j = 0;
+                while (j < ss_len(cs))
+                {
+                    if (!cstr_eq(ss_key(cs, j), k)) { ss_add(called, ss_key(cs, j)); };
+                    j++;
+                };
+                i++;
+            };
+            if (ef_graph_title!?)
+            {
+                ef_sgr(@o, color, g"1\0");
+                o.put_str(f"=== module {ef_graph_title} ===\0");
+                ef_sgr(@o, color, g"0\0");
+                o.put(10);
+            };
+            ef_sgr(@o, color, g"1\0");
+            o.put_str(f"[Effects] graph of {p.calls.ks.len} function(s)\0");
+            ef_sgr(@o, color, g"0\0");
+            o.put_str(g"  own: effects of the function itself, gains: effects it picks up from what it calls\0");
+            o.put(10);
+            i = 0;
+            while (i < p.calls.ks.len)
+            {
+                k = ss_key(p.calls, i);
+                i++;
+                if (ss_has(called, k)) { continue; };
+                ef_graph_node(p, @o, color, k, @pre, true, 0, done, stk);
+            };
+            // what is left is only reachable through a cycle
+            i = 0;
+            while (i < p.calls.ks.len)
+            {
+                k = ss_key(p.calls, i);
+                i++;
+                if (ss_has(done, k)) { continue; };
+                ef_graph_node(p, @o, color, k, @pre, true, 0, done, stk);
+            };
+            if (ef_graph_path!?)
+            {
+                ef_graph_text = (byte*)fmalloc((u64)(o.len + 1));
+                i = 0;
+                while (i < o.len)
+                {
+                    ef_graph_text[i] = o.mem[i];
+                    i++;
+                };
+                ef_graph_text[o.len] = 0;
+                ef_graph_len = o.len;
+            }
+            else { print(o.mem); };
+            ->;
+        };
+
         def effects_check_filtered(Node* prog, bool strict, BcOwners* owners, NameMap* on) -> int
         {
             EReg* r = er_new();
@@ -3589,6 +3809,8 @@ namespace IDEKA
             };
 
             om_free(all_funcs);
+
+            if (ef_graph_on) { ef_graph_emit(@p); };
 
             // Pass 6: exclusions
             i = 0;
