@@ -179,6 +179,7 @@ class Op(Enum):
     INLINE_ASM  = auto()   # INLINE_ASM <body> <constraints> <n_inputs> <n_outputs> <output_names>
                            # Assembles and executes x86-64 AT&T inline asm at comptime.
     COMPILER_FVM_BINDUMP    = auto()   # compiler.idkvm.bindump(path: byte*) - serialise current comptime to binary IDKB
+    ARRAY_NEW_DYN = auto()  # ARRAY_NEW_DYN <type_name> - pop count, push zero array of that many elements
                            # Appended last so every earlier opcode keeps its number (the binary format stores it).
 
 
@@ -786,6 +787,7 @@ class IDEKAVM:
         elif op == Op.ENUM_LOAD:    self._op_enum_load()
         elif op == Op.ENUM_STORE:   self._op_enum_store()
         elif op == Op.ARRAY_NEW:    self._op_array_new(o[0], o[1])
+        elif op == Op.ARRAY_NEW_DYN: self._op_array_new_dyn(o[0])
         elif op == Op.ARRAY_LEN:    self._op_array_len()
         elif op == Op.ARRAY_LOAD:   self._op_array_load()
         elif op == Op.ARRAY_STORE:  self._op_array_store()
@@ -1485,6 +1487,13 @@ class IDEKAVM:
         elements  = [Val(etag, _zero.get(etag, 0)) for _ in range(count)]
         self._push(Val(TTag.ARRAY, count, meta={'elem_type': type_name, 'count': count,
                                                  'elem_size': elem_size, 'elements': elements}))
+
+    def _op_array_new_dyn(self, type_name: str):
+        """ARRAY_NEW_DYN: the element count comes off the stack instead of the operand."""
+        count = int(self._pop().data)
+        if count < 0:
+            raise VMError(f'ARRAY_NEW_DYN: negative count {count}')
+        self._op_array_new(type_name, count)
 
     def _ptr_is_os(self, addr: int) -> bool:
         """Return True if addr is an OS-allocated pointer (not a VM heap or slot address)."""
@@ -3339,7 +3348,7 @@ def _serialise_instr(instr) -> str:
 
     if op in (Op.SIZEOF, Op.ALIGNOF, Op.ENDIANOF,
               Op.STRUCT_NEW, Op.STRUCT_LOAD, Op.STRUCT_STORE,
-              Op.ENUM_NEW):
+              Op.ENUM_NEW, Op.ARRAY_NEW_DYN):
         return f'{op.name} {o[0]}'
 
     if op in (Op.STRUCT_LOAD, Op.STRUCT_STORE):
@@ -3494,7 +3503,7 @@ FVM_BIN_VERSION = 2
 _BIN_I  = {Op.JMP, Op.JIF, Op.JNF, Op.LOCAL_GET, Op.LOCAL_SET, Op.TAIL_SELF, Op.EMIT_GLOBAL,
            Op.TRY_BEGIN, Op.CALL_PTR, Op.ROTL, Op.ROTR, Op.BITREV, Op.CLZ, Op.CTZ}
 _BIN_S  = {Op.SIZEOF, Op.ALIGNOF, Op.ENDIANOF, Op.STRUCT_NEW, Op.STRUCT_LOAD, Op.STRUCT_STORE,
-           Op.ENUM_NEW, Op.GLOBAL_GET, Op.GLOBAL_SET, Op.FFI_LOAD, Op.FFI_SYM}
+           Op.ENUM_NEW, Op.ARRAY_NEW_DYN, Op.GLOBAL_GET, Op.GLOBAL_SET, Op.FFI_LOAD, Op.FFI_SYM}
 _BIN_SI = {Op.CALL, Op.ARRAY_NEW}
 _BIN_TI = {Op.LOAD, Op.STORE}
 _BIN_TS = {Op.CAST, Op.BITCAST}
@@ -4383,7 +4392,7 @@ def _parse_operands(op: Op, raw_tokens: List[str], lineno: int) -> list:
 
     _type_name_op = {Op.SIZEOF, Op.ALIGNOF, Op.ENDIANOF,
                      Op.STRUCT_NEW, Op.STRUCT_LOAD, Op.STRUCT_STORE,
-                     Op.ENUM_NEW,
+                     Op.ENUM_NEW, Op.ARRAY_NEW_DYN,
                      Op.GLOBAL_GET, Op.GLOBAL_SET}
 
     if op == Op.EXTERN_DECL:

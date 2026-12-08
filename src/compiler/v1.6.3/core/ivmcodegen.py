@@ -252,6 +252,8 @@ class FVMCodegen:
         # Names declared at the top level of the comptime block (accessible to
         # nested function definitions via GLOBAL_GET / GLOBAL_SET).
         self._block_globals: set = set()
+        # singinit variables of this function: their VM global is the one variable, so writes reach it
+        self._singinit_vars: set = set()
         # When True, this codegen is compiling a nested function body and should
         # use GLOBAL_GET/SET for names listed in _outer_globals.
         self._outer_globals: set = set()
@@ -968,6 +970,24 @@ class FVMCodegen:
             return TTag.DOUBLE
         return None
 
+    def _emit_stack_array(self, ts):
+        """Emit the zero array of a stack array declaration. An integer size is ARRAY_NEW; any other
+        size is evaluated at run time and ARRAY_NEW_DYN takes the count from the stack."""
+        _arr_sz = ts.array_size
+        _elem_ttag = _datatype_to_ttag(ts.base_type if ts.base_type is not None else DataType.SINT)
+        # ARRAY_NEW takes the element type NAME (the VM maps it with _str_to_ttag
+        # and sizes it with _type_byte_size), never a TTag
+        _elem_name = {TTag.INT: 'int', TTag.UINT: 'uint', TTag.LONG: 'long',
+                      TTag.ULONG: 'ulong', TTag.FLOAT: 'float', TTag.DOUBLE: 'double',
+                      TTag.BOOL: 'bool', TTag.BYTE: 'byte', TTag.CHAR: 'char'}.get(_elem_ttag, 'int')
+        if isinstance(_arr_sz, int):
+            self._emit(_instr(Op.ARRAY_NEW, _elem_name, _arr_sz))
+        elif hasattr(_arr_sz, 'value') and isinstance(_arr_sz.value, int):
+            self._emit(_instr(Op.ARRAY_NEW, _elem_name, int(_arr_sz.value)))
+        else:
+            self._visit_expr(_arr_sz)
+            self._emit(_instr(Op.ARRAY_NEW_DYN, _elem_name))
+
     def _visit_var_decl(self, node: VariableDeclaration):
         slot = self._alloc_local(node.name)
         # Track local storage class - local variables cannot escape scope
@@ -1031,6 +1051,9 @@ class FVMCodegen:
             # Init block: evaluate initializer and store in globals
             if node.initial_value is not None and not isinstance(node.initial_value, NoInit):
                 self._visit_expr(node.initial_value)
+            elif (getattr(node.type_spec, 'is_array', False) and
+                    getattr(node.type_spec, 'array_size', None) is not None):
+                self._emit_stack_array(node.type_spec)
             else:
                 ttag2 = self._type_ttag_from_ts(node.type_spec)
                 self._emit(_instr(Op.PUSH, Val(ttag2, 0)))
@@ -1049,6 +1072,7 @@ class FVMCodegen:
             self._patch_at(jmp_idx, Op.JMP, after_ip)
             self._block_globals.add(node.name)
             self._block_globals.add(guard_name)
+            self._singinit_vars.add(node.name)
             # Record type so nested fn_cg bodies can resolve typed array access
             if node.type_spec is not None:
                 _ts2 = node.type_spec
@@ -1129,19 +1153,9 @@ class FVMCodegen:
             if (node.type_spec is not None and
                     getattr(node.type_spec, 'is_array', False) and
                     getattr(node.type_spec, 'array_size', None) is not None):
-                # Stack-allocated array: emit ARRAY_NEW with zero elements
-                _arr_sz = node.type_spec.array_size
-                if hasattr(_arr_sz, 'value'): _arr_sz = int(_arr_sz.value)
-                else: _arr_sz = int(_arr_sz)
-                _elem_ttag = _datatype_to_ttag(
-                    node.type_spec.base_type if node.type_spec.base_type is not None else DataType.SINT
-                )
-                # ARRAY_NEW takes the element type NAME (the VM maps it with _str_to_ttag
-                # and sizes it with _type_byte_size), never a TTag
-                _elem_name = {TTag.INT: 'int', TTag.UINT: 'uint', TTag.LONG: 'long',
-                              TTag.ULONG: 'ulong', TTag.FLOAT: 'float', TTag.DOUBLE: 'double',
-                              TTag.BOOL: 'bool', TTag.BYTE: 'byte', TTag.CHAR: 'char'}.get(_elem_ttag, 'int')
-                self._emit(_instr(Op.ARRAY_NEW, _elem_name, _arr_sz))
+                # Stack-allocated array: ARRAY_NEW with zero elements, or ARRAY_NEW_DYN when the
+                # size is only known at run time
+                self._emit_stack_array(node.type_spec)
             elif (node.type_spec is not None and
                     node.type_spec.custom_typename is not None):
                 _ctn = node.type_spec.custom_typename
@@ -1223,7 +1237,13 @@ class FVMCodegen:
                 if _dft is not None:
                     self._emit(_instr(Op.CAST, _dft))
                 slot = self._alloc_local(name)
-                self._emit(_instr(Op.LOCAL_SET, slot))
+                if name in self._singinit_vars:
+                    # singinit: the global is the one persistent variable
+                    self._emit(_instr(Op.DUP))
+                    self._emit(_instr(Op.LOCAL_SET, slot))
+                    self._emit(_instr(Op.GLOBAL_SET, name))
+                else:
+                    self._emit(_instr(Op.LOCAL_SET, slot))
                 return
             # At top-level comptime-block scope, assignments are also
             # mirrored as globals so nested function bodies (compiled as
@@ -1392,7 +1412,13 @@ class FVMCodegen:
             self._visit_expr(node.target.index)   # push index
             self._visit_expr(node.value)           # push value
             self._emit(_instr(Op.ARRAY_STORE))     # -> updated array
-            self._emit(_instr(Op.LOCAL_SET, arr_slot))  # write back
+            if arr_name in self._singinit_vars:
+                # singinit: the global is the one persistent array
+                self._emit(_instr(Op.DUP))
+                self._emit(_instr(Op.LOCAL_SET, arr_slot))
+                self._emit(_instr(Op.GLOBAL_SET, arr_name))
+            else:
+                self._emit(_instr(Op.LOCAL_SET, arr_slot))  # write back
         elif isinstance(node.target, PointerDeref):
             # *ptr = value  ->  push ptr, push value, LOCAL_DEREF_SET
             self._visit_expr(node.target.pointer)
