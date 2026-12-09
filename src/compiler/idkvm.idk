@@ -167,7 +167,11 @@ using IDEKA::iasm;
 #def IDKVM_COMPILER_IDKVM_BINDUMP 119;
 #def IDKVM_FUNC_ALIAS 120;
 #def IDKVM_ARRAY_NEW_DYN 121;
-#def IDKVM_OP_COUNT 122;
+#def IDKVM_COMPILER_STACK_GET 122;
+#def IDKVM_COMPILER_HEAP_GET 123;
+#def IDKVM_COMPILER_STACK_PRINT 124;
+#def IDKVM_COMPILER_HEAP_PRINT 125;
+#def IDKVM_OP_COUNT 126;
 
 // ===== IDKB BINARY FORMAT: operand shapes (see serialise_idkvm_bin in idkvm.py) =====
 
@@ -390,6 +394,10 @@ namespace IDEKA
                 case (119) { -> g"COMPILER_IDKVM_BINDUMP\0"; }
                 case (120) { -> g"FUNC_ALIAS\0"; }
                 case (121) { -> g"ARRAY_NEW_DYN\0"; }
+                case (122) { -> g"COMPILER_STACK_GET\0"; }
+                case (123) { -> g"COMPILER_HEAP_GET\0"; }
+                case (124) { -> g"COMPILER_STACK_PRINT\0"; }
+                case (125) { -> g"COMPILER_HEAP_PRINT\0"; }
                 default { -> g"?\0"; };
             };
         };
@@ -7076,13 +7084,12 @@ namespace IDEKA
                 ->;
             };
 
-            // compiler.idkvm.setbp: prints the frame and the stack to stderr, then waits for a key
-            op_setbp() -> void
+            // The frames, their locals and the top of the stack, written to stderr: the report of
+            // compiler.idkvm.stack.print() and of the breakpoint
+            print_stack_info() -> void
             {
                 int fi = this.nframes - 1;
                 int i, base, sc, top;
-                byte* sym, kb;
-                this.err_print(g"\n[COMPTIME BREAKPOINT]\n\0");
                 switch (fi >= 0)
                 {
                     case (true) {
@@ -7133,6 +7140,173 @@ namespace IDEKA
                     }
                     default {};
                 };
+                ->;
+            };
+
+            // compiler.idkvm.stack.print()
+            op_stack_print() -> void
+            {
+                this.err_print(g"\n[IDKVM STACK]\n\0");
+                this.print_stack_info();
+                ->;
+            };
+
+            // compiler.idkvm.heap.print(): every block the VM heap has handed out
+            op_heap_print() -> void
+            {
+                int i, used;
+                this.err_print(g"\n[IDKVM HEAP]\n\0");
+                while (i < this.vheap.n)
+                {
+                    switch (this.vheap.live[i]!?) { case (true) { used += this.vheap.sizes[i]; } default {}; };
+                    i++;
+                };
+                this.tmp.clear();
+                this.tmp.put_str(f"  blocks: {this.vheap.n}  used: {used} of {this.vheap.size} bytes\n\0");
+                this.err_print(this.tmp.mem);
+                i = 0;
+                while (i < this.vheap.n)
+                {
+                    this.tmp.clear();
+                    this.tmp.put_str(f"    [{i}] address={this.vheap.ptrs[i]} size={this.vheap.sizes[i]} \0");
+                    switch (this.vheap.live[i]!?)
+                    {
+                        case (true) { this.tmp.put_str(g"live\n\0"); }
+                        default { this.tmp.put_str(g"freed\n\0"); };
+                    };
+                    this.err_print(this.tmp.mem);
+                    i++;
+                };
+                ->;
+            };
+
+            // One IDKC_STACKENTRY for a value
+            mk_vmval(int index, int tag, i64 d, i64 m) -> i64*
+            {
+                i64* b = this.struct_make(g"IDKC_STACKENTRY\0");
+                switch (b == (i64*)0) { case (true) { -> b; } default {}; };
+                this.sfi(b, g"index\0", index);
+                this.sfs(b, g"type\0", idkvm_ttag_name(tag));
+                this.sf(b, g"value\0", IDKVM_T_LONG, d, 0);
+                this.tmp.clear();
+                this.repr_val(@this.tmp, tag, d, m);
+                this.sfs(b, g"text\0", this.tmp.mem);
+                switch (this.failed) { case (true) { -> (i64*)0; } default {}; };
+                -> b;
+            };
+
+            // Puts the struct e at position k of the struct array arr
+            arr_put_struct(i64* arr, int k, i64* e) -> void
+            {
+                arr[2 + k * 3] = (i64)IDKVM_T_STRUCT;
+                arr[3 + k * 3] = (i64)e;
+                arr[4 + k * 3] = e[1];
+                ->;
+            };
+
+            // compiler.idkvm.stack
+            op_stack_get() -> void
+            {
+                int i, fi, k, n, base, top = this.sp;
+                i64* st, arr, farr, fr, larr, e;
+                st = this.struct_make(g"IDKC_STACK\0");
+                switch (st == (i64*)0) { case (true) { ->; } default {}; };
+                arr = this.arr_make(top, IDKVM_T_STRUCT);
+                switch (this.failed) { case (true) { ->; } default {}; };
+                while (i < top & !this.failed)
+                {
+                    e = this.mk_vmval(i, this.st_tag[top - 1 - i], this.st_data[top - 1 - i], this.st_meta[top - 1 - i]);
+                    switch (e!?) { case (true) { this.arr_put_struct(arr, i, e); } default {}; };
+                    i++;
+                };
+                farr = this.arr_make(this.nframes, IDKVM_T_STRUCT);
+                switch (this.failed) { case (true) { ->; } default {}; };
+                k = 0;
+                fi = this.nframes - 1;
+                while (fi >= 0 & !this.failed)
+                {
+                    fr = this.struct_make(g"IDKC_FRAME\0");
+                    switch (fr == (i64*)0) { case (true) { ->; } default {}; };
+                    base = this.fr_base[fi];
+                    n = 0;
+                    i = 0;
+                    while (i < this.fr_nloc[fi])
+                    {
+                        switch (this.lc_set[base + i]!?) { case (true) { n++; } default {}; };
+                        i++;
+                    };
+                    larr = this.arr_make(n, IDKVM_T_STRUCT);
+                    switch (this.failed) { case (true) { ->; } default {}; };
+                    n = 0;
+                    i = 0;
+                    while (i < this.fr_nloc[fi] & !this.failed)
+                    {
+                        switch (this.lc_set[base + i]!?)
+                        {
+                            case (true)
+                            {
+                                e = this.mk_vmval(i, this.lc_tag[base + i], this.lc_data[base + i], this.lc_meta[base + i]);
+                                switch (e!?) { case (true) { this.arr_put_struct(larr, n, e); } default {}; };
+                                n++;
+                            }
+                            default {};
+                        };
+                        i++;
+                    };
+                    this.sfs(fr, g"name\0", this.fr_name[fi]);
+                    this.sfi(fr, g"ip\0", this.fr_ip[fi]);
+                    this.sfi(fr, g"local_count\0", n);
+                    this.sf(fr, g"locals\0", IDKVM_T_ARRAY, (i64)larr, (i64)n);
+                    this.arr_put_struct(farr, k, fr);
+                    k++;
+                    fi--;
+                };
+                switch (this.failed) { case (true) { ->; } default {}; };
+                this.sfi(st, g"count\0", top);
+                this.sf(st, g"entry\0", IDKVM_T_ARRAY, (i64)arr, (i64)top);
+                this.sfi(st, g"frame_count\0", this.nframes);
+                this.sf(st, g"frame\0", IDKVM_T_ARRAY, (i64)farr, (i64)this.nframes);
+                switch (this.failed) { case (true) { ->; } default {}; };
+                this.push(IDKVM_T_STRUCT, (i64)st, st[1]);
+                ->;
+            };
+
+            // compiler.idkvm.heap
+            op_heap_get() -> void
+            {
+                int i, used;
+                i64* hp, arr, b;
+                hp = this.struct_make(g"IDKC_HEAP\0");
+                switch (hp == (i64*)0) { case (true) { ->; } default {}; };
+                arr = this.arr_make(this.vheap.n, IDKVM_T_STRUCT);
+                switch (this.failed) { case (true) { ->; } default {}; };
+                while (i < this.vheap.n & !this.failed)
+                {
+                    b = this.struct_make(g"IDKC_HEAPBLOCK\0");
+                    switch (b == (i64*)0) { case (true) { ->; } default {}; };
+                    this.sfi(b, g"index\0", i);
+                    this.sfi(b, g"address\0", this.vheap.ptrs[i]);
+                    this.sfi(b, g"size\0", this.vheap.sizes[i]);
+                    this.sfb(b, g"live\0", this.vheap.live[i]!?);
+                    switch (this.vheap.live[i]!?) { case (true) { used += this.vheap.sizes[i]; } default {}; };
+                    this.arr_put_struct(arr, i, b);
+                    i++;
+                };
+                this.sfi(hp, g"count\0", this.vheap.n);
+                this.sfi(hp, g"bytes_used\0", used);
+                this.sfi(hp, g"bytes_total\0", this.vheap.size);
+                this.sf(hp, g"block\0", IDKVM_T_ARRAY, (i64)arr, (i64)this.vheap.n);
+                switch (this.failed) { case (true) { ->; } default {}; };
+                this.push(IDKVM_T_STRUCT, (i64)hp, hp[1]);
+                ->;
+            };
+
+            // compiler.idkvm.setbp: prints the frame and the stack to stderr, then waits for a key
+            op_setbp() -> void
+            {
+                byte* sym, kb;
+                this.err_print(g"\n[COMPTIME BREAKPOINT]\n\0");
+                this.print_stack_info();
                 this.err_print(g"Press any key to continue execution ...\0");
                 kb = idkvm_alloc(8);
 #ifdef __WINDOWS__
@@ -11060,6 +11234,10 @@ namespace IDEKA
                     case (IDKVM_COMPILER_SYMTABLE_LOOKUP) { this.op_symlookup(); }
                     case (IDKVM_COMPILER_SYMTABLE_FUNCINFO) { this.op_funcinfo(); }
                     case (IDKVM_COMPILER_TARGET_GET) { this.op_target(os); }
+                    case (IDKVM_COMPILER_STACK_GET) { this.op_stack_get(); }
+                    case (IDKVM_COMPILER_HEAP_GET) { this.op_heap_get(); }
+                    case (IDKVM_COMPILER_STACK_PRINT) { this.op_stack_print(); }
+                    case (IDKVM_COMPILER_HEAP_PRINT) { this.op_heap_print(); }
                     case (IDKVM_COMPILER_IDKVM_TRACE_BEGIN)
                     {
                         this.trace_on = true;

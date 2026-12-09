@@ -465,6 +465,7 @@ namespace IDEKA
             PtrVec* ct_macros;      // macroDef nodes of the top level statements
             PtrVec* ct_named;       // copies of the named comptime blocks of the top level: they are global, a goto reaches them from any body
             Node* ct_fn;            // the function whose body is being expanded
+            int ct_fold_n;          // folded compiler. expressions so far, makes the names of their temporaries
             PtrVec* ct_local;       // copies of the named comptime blocks written in that body, null outside a body
             NameMap* defined;       // function names that have a body
             PtrVec* owned;
@@ -600,6 +601,7 @@ namespace IDEKA
                 this.ct_macros = pv_new();
                 this.ct_named = pv_new();
                 this.ct_fn = (Node*)0;
+                this.ct_fold_n = 0;
                 this.ct_local = (PtrVec*)0;
                 this.defined = nm_new();
                 this.owned = pv_new();
@@ -29343,12 +29345,152 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 ->;
             };
 
+            // A zero constant at the position of n, what an expression statement of compiler. leaves behind
+            lit_zero(Node* n) -> Node*
+            {
+                Node* z = node_new(NodeKind.LITERAL, n.line, n.col);
+                z.op = DataType.SINT;
+                z.ival = 0;
+                -> z;
+            };
+
+            // True when e is an expression that starts at the compiler namespace
+            ct_is_cexpr(Node* e) -> bool
+            {
+                Node* x = e;
+                while (x!?)
+                {
+                    if (x.kind == NodeKind.IDENTIFIER) { -> x.text!? & idkvm_streq(x.text, g"compiler\0"); };
+                    if (x.kind == NodeKind.FUNCTION_CALL)
+                    {
+                        if (x.text == (byte*)0) { -> false; };
+                        -> x.text[0] == 'c' & x.text[1] == 'o' & x.text[2] == 'm' & x.text[3] == 'p' & x.text[4] == 'i' & x.text[5] == 'l' & x.text[6] == 'e' & x.text[7] == 'r' & x.text[8] == '.';
+                    };
+                    if (x.kind == NodeKind.MEMBER_ACCESS | x.kind == NodeKind.METHOD_CALL | x.kind == NodeKind.ARRAY_ACCESS) { x = x.a; }
+                    else { -> false; };
+                };
+                -> false;
+            };
+
+            // Runs the compiler. expression e in the VM. As a statement (want is false) only its effects
+            // are kept and null comes back. Otherwise the value comes back as a literal expression.
+            ct_fold_value(Node* e, bool want) -> Node*
+            {
+                int k = this.ct_fold_n, r, i;
+                PtrVec* o1 = pv_new(),
+                        o2 = pv_new();
+                Node* blk, st, res, pick;
+                byte* vn = f"cf{k}v",
+                      tn = f"cf{k}t",
+                      nn = f"cf{k}n",
+                      cn = f"cf{k}c",
+                      sn = f"cf{k}s",
+                      mn = f"cf{k}m",
+                      kn = f"cf{k}k";
+                byte* txt;
+                FvmCap* cap;
+                this.ct_fold_n++;
+                if (want)
+                {
+                    txt = join3(g"comptime { auto \0", vn, g" = __cfe__; auto \0");
+                    txt = join3(txt, tn, g" = f\"\\\"{\0");
+                    txt = join3(txt, vn, g"}\\\"\"; auto \0");
+                    txt = join3(txt, nn, g" = f\"{\0");
+                    txt = join3(txt, vn, g"}\"; auto \0");
+                    txt = join3(txt, cn, g" = f\"(char){(int)\0");
+                    txt = join3(txt, vn, g"}\"; emitideka { auto \0");
+                    txt = join3(txt, sn, g" = ~$\0");
+                    txt = join3(txt, tn, g"; auto \0");
+                    txt = join3(txt, mn, g" = ~$\0");
+                    txt = join3(txt, nn, g"; auto \0");
+                    txt = join3(txt, kn, g" = ~$\0");
+                    txt = join3(txt, cn, g"; }; };\0");
+                }
+                else
+                {
+                    txt = g"comptime { __cfe__; };\0";
+                };
+                if (!this.ct_parse(e, txt, o1) | o1.len == 0) { pv_free(o1); pv_free(o2); -> e; };
+                blk = (Node*)o1.items[0];
+                st = (Node*)blk.l0.items[0];
+                st.a = e;
+                r = this.ct_run(blk, o2);
+                res = (Node*)0;
+                if (r!?) { res = e; };
+                if (r == 0 & want & o2.len >= 3)
+                {
+                    cap = (FvmCap*)nm_get(this.ct_pidx, vn);
+                    pick = (Node*)o2.items[1];
+                    if (cap!?)
+                    {
+                        if (cap.tag == IDKVM_T_PTR) { pick = (Node*)o2.items[0]; }
+                        elif (cap.tag == IDKVM_T_CHAR) { pick = (Node*)o2.items[2]; };
+                    }
+                    else { pick = (Node*)o2.items[0]; };
+                    res = pick.a;
+                    pick.a = (Node*)0;
+                };
+                if (r == 0 & want & res == (Node*)0) { this.ct_fail(e, g"\0", g"this compiler. expression has no value to fold into runtime code\0"); res = e; };
+                i = 0;
+                while (i < o2.len) { node_free((Node*)o2.items[i]); i++; };
+                st.a = (Node*)0;
+                node_free(blk);
+                pv_free(o1);
+                pv_free(o2);
+                if (res !== e & res!?) { node_free(e); };
+                -> res;
+            };
+
+            // Folds every compiler. expression left in runtime code to its value, the code of the
+            // namespace runs here at compile time and nothing of it reaches the program
+            ct_fold_walk(Node* n) -> void
+            {
+                int s, k;
+                NodeVec* v;
+                Node* x;
+                if (n == (Node*)0) { ->; };
+                if (n.kind == NodeKind.COMPTIME_BLOCK | n.kind == NodeKind.EMIT_IDEKA | n.kind == NodeKind.IDEKAVM_BLOCK) { ->; };
+                if (n.kind == NodeKind.EXPRESSION_STATEMENT & this.ct_is_cexpr(n.a))
+                {
+                    x = this.ct_fold_value(n.a, false);
+                    if (x == (Node*)0) { n.a = this.lit_zero(n); };
+                    ->;
+                };
+                if (this.ct_is_cexpr(n.a)) { n.a = this.ct_fold_value(n.a, true); } else { this.ct_fold_walk(n.a); };
+                if (this.ct_is_cexpr(n.b)) { n.b = this.ct_fold_value(n.b, true); } else { this.ct_fold_walk(n.b); };
+                if (this.ct_is_cexpr(n.c)) { n.c = this.ct_fold_value(n.c, true); } else { this.ct_fold_walk(n.c); };
+                if (this.ct_is_cexpr(n.d)) { n.d = this.ct_fold_value(n.d, true); } else { this.ct_fold_walk(n.d); };
+                if (this.ct_is_cexpr(n.e)) { n.e = this.ct_fold_value(n.e, true); } else { this.ct_fold_walk(n.e); };
+                while (s < 6)
+                {
+                    if (s == 0) { v = n.l0; }
+                    elif (s == 1) { v = n.l1; }
+                    elif (s == 2) { v = n.l2; }
+                    elif (s == 3) { v = n.l3; }
+                    elif (s == 4) { v = n.l4; }
+                    else { v = n.l5; };
+                    if (v!?)
+                    {
+                        k = 0;
+                        while (k < v.len)
+                        {
+                            if (this.ct_is_cexpr((Node*)v.items[k])) { v.items[k] = (void*)this.ct_fold_value((Node*)v.items[k], true); }
+                            else { this.ct_fold_walk((Node*)v.items[k]); };
+                            k++;
+                        };
+                    };
+                    s++;
+                };
+                ->;
+            };
+
             // Runs every top level comptime block of the program in order and replaces it by the
             // statements it emitted. Call it before the symbols are declared and the expressions
             // are typed, so the emitted statements go through those passes like written source.
             comptime_expand(Node* prog) -> void
             {
                 byte* root;
+                int i;
                 if (this.ct_expanded) { ->; };
                 this.ct_expanded = true;
                 this.ct_pstmts = prog.l0;
@@ -29356,6 +29498,13 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 root = ts_dup(g"\0");
                 this.ct_expand(prog.l0, root, true);
                 this.ct_top_i = -1;
+                // all comptime code has run, so what is left of compiler. is in runtime code and folds now
+                i = 0;
+                while (i < prog.l0.len)
+                {
+                    this.ct_fold_walk((Node*)prog.l0.items[i]);
+                    i++;
+                };
                 ffree(root);
                 ->;
             };

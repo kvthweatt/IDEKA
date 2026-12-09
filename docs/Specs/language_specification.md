@@ -5885,6 +5885,28 @@ main() -> int
 ```
 
 A global named block still runs once at its own position as well, like any other top level block.
+
+<a id="compiler-namespace-anywhere"></a>
+### The `compiler` namespace outside `comptime`
+
+`compiler.` can be written in runtime code too, not only inside `comptime` blocks. Once all `comptime` blocks have run, every expression that starts at `compiler` is executed at compile time and replaced by its value, a constant in the program:
+
+```
+int ptr_bits = compiler.target.ptr_width;       // the constant 64
+
+main() -> int
+{
+    compiler.io.console.print("building\n");     // runs at compile time, nothing is left in the program
+    byte* os = compiler.target.os;               // "linux", a string constant
+    return compiler.target.ptr_width + 1;        // 65
+};
+```
+
+- As a statement, the expression runs for its effects and leaves nothing at runtime.
+- In an expression, its value must be a number, bool, char or string; the program then holds that constant.
+- Everything the expression uses must itself be known at compile time. A runtime variable inside it is a compile error.
+- A function body is folded once, when the program is finished, so a function that is called from a `comptime` block still runs its `compiler.` code there, at the time of that call.
+
 ---
 
 <a id="you-can-also-use-inline-assembly-directly"></a>
@@ -7087,11 +7109,11 @@ volatile, while, xor
 - `compiler.import.local(filename)`
 - `compiler.fpm.package(package-name)`
 
-- `compiler.ivm.trace.begin()`
-- `compiler.ivm.trace.end()`
+- `compiler.idkvm.trace.begin()`
+- `compiler.idkvm.trace.end()`
 
-- `compiler.ivm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
-- `compiler.ivm.dump(path)`
+- `compiler.idkvm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
+- `compiler.idkvm.dump(path)`
 
 
 <a id="operators"></a>
