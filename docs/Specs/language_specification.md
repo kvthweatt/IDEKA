@@ -154,6 +154,10 @@
     - [How to tell them apart](#how-to-tell-them-apart)
     - [Spliced code generation example](#spliced-code-generation-example)
     - [`comptime` Execution Order](#copmtime-execution-order)
+    - [Where `comptime` can appear](#comptime-placement)
+    - [Named blocks, `goto` and scope](#comptime-named-scope)
+    - [The `compiler` namespace outside `comptime`](#compiler-namespace-anywhere)
+    - [Dumping the VM and running it again: `idkvm`](#idkvm-blocks)
   - [You can also use in-line assembly directly](#you-can-also-use-inline-assembly-directly)
     - [`volatile asm`](#volatile-asm)
   - [Async Functions](#async-functions)
@@ -5824,12 +5828,22 @@ Pass 4 collects all of the emitted fragments in order and finalizes `dispatch` a
 <a id="copmtime-execution-order"></a>
 ### `comptime` Execution Order
 
-| Pass | What happens |
-|---|---|
-| Pass 3 | `comptime` blocks execute; `emitideka` fragments are collected |
-| Pass 4 | All collected `emitideka` fragments are finalized into the surrounding scope |
+- Blocks run in program order, once each, before the program is typed and code is generated.
+- What a block emits with `emitideka` is spliced into the program at the position of the block, before the next block runs. A later block sees the definitions an earlier block emitted.
+- A block sees the program as parsed up to its own position, including imported files. Definitions further down the source are not visible to it.
+- Scalar, `data` and pointer locals of a top-level block are kept for the blocks that follow, so a later block can read them. Locals whose names start with `__` are internal and are not kept. Strings, arrays and structs are not carried over.
+- Output from `compiler.io.console.print` and `println` appears in the compiler's output while it compiles.
 
-This means emitted definitions are always available to runtime code, but are not visible to other `comptime` blocks that execute before Pass 4.
+```
+comptime { int k = 7; emitideka { def foo() -> int { return 5; }; }; };
+
+comptime
+{
+    // sees foo, emitted above, and k, kept from the block above
+    IDKC_SYMENTRY e = compiler.symbol_table.lookup("foo");
+    compiler.io.console.println(f"{e.kind} {k}");     // function 7
+};
+```
 
 <a id="comptime-placement"></a>
 ### Where `comptime` can appear
@@ -5906,6 +5920,51 @@ main() -> int
 - In an expression, its value must be a number, bool, char or string; the program then holds that constant.
 - Everything the expression uses must itself be known at compile time. A runtime variable inside it is a compile error.
 - A function body is folded once, when the program is finished, so a function that is called from a `comptime` block still runs its `compiler.` code there, at the time of that call.
+
+<a id="idkvm-blocks"></a>
+### Dumping the VM and running it again: `idkvm`
+
+The compile-time VM (IDKVM) can write its program out as text, and an `idkvm` block can run text back in. Together with `compiler.idkvm.stack.print()` this lets compile-time code save, read, inspect and re-execute the VM program it is part of:
+
+```
+comptime
+{
+    compiler.io.console.println("\nHello during comptime inside main()!\n");   // first hello
+    compiler.idkvm.dump("helloworld.ivm");                                      // the VM program as text
+    byte* code = compiler.io.file.readall("helloworld.ivm");
+    compiler.idkvm.stack.print();                                               // frames, locals, operand stack
+    idkvm
+    {
+        ~$code;                                                                 // run the dumped text here
+    };
+};
+
+!!FRTStartup()->int->0;
+```
+
+The output is, in this order: the first hello, the `[IDKVM STACK]` report, then the hello again. The dump holds the `comptime` block's own program, so running it replays its output. The report goes to the error output, and the console output is flushed before it is written so the two stay in order.
+
+An `idkvm` block is written inside a `comptime` block and ends with `;`. Each non-empty line of its body is one of:
+
+- **`~$name;`** runs the IDKVM assembly text held by the local `name`, which must be a local of the surrounding block. The text is a `.ivm` dump, as written by `compiler.idkvm.dump`. Its main block runs at this point on top of the current frames, and its `HALT` ends only that run. This `~$` assembles text at compile time in the VM. It does not parse IDEKA source, which is what [codification](#codification) does outside an `idkvm` block.
+- **An instruction**: an opcode name followed by its operands, one instruction per line. An operand is an integer, a type tag name such as `INT` or `BOOL`, a quoted string, or the name of a local of the surrounding block, which stands for its slot number. `PUSH value [TAG]` pushes a value, and the tag defaults to `INT` for integers, `BYTES` for strings and `DOUBLE` for numbers with a decimal point. `//` starts a comment.
+
+```
+comptime
+{
+    int x = 0;
+    idkvm
+    {
+        PUSH 41 INT      // push 41
+        PUSH 1
+        ADD
+        LOCAL_SET x      // x is slot-resolved
+    };
+    compiler.io.console.println(f"{x}");     // 42
+};
+```
+
+An unknown opcode, an operand that is not valid for its instruction, or a `~$` of a name that is not a local is a compile error.
 
 ---
 
@@ -7099,21 +7158,80 @@ volatile, while, xor
 
 <a id="the-compiler-namespace"></a>
 ## The `compiler.` namespace:
-- `compiler.io.console.print(byte*)`  
-- `compiler.io.console.input()->byte*`  
 
-- `compiler.io.file.readall(path)->byte*`  
-- `compiler.io.file.write(path,content,flags)`  
+The `compiler.` namespace is available inside `comptime` blocks and, folded to constants, in runtime code (see [The `compiler` namespace outside `comptime`](#compiler-namespace-anywhere)).
 
-- `compiler.import.stdlib(filename)`
-- `compiler.import.local(filename)`
-- `compiler.fpm.package(package-name)`
+**Console**
 
-- `compiler.idkvm.trace.begin()`
-- `compiler.idkvm.trace.end()`
+| Call | Description |
+|---|---|
+| `compiler.io.console.print(value)` | Prints to the compiler's output without a newline. |
+| `compiler.io.console.println(value)` | Prints followed by a newline. |
+| `compiler.io.console.input() -> byte*` | Reads a line from standard input. |
 
-- `compiler.idkvm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
-- `compiler.idkvm.dump(path)`
+**Files**
+
+| Call | Description |
+|---|---|
+| `compiler.io.file.readall(path) -> byte*` | Reads a whole file as bytes. A failure stops the compile with the system error. Also spelled `compiler.io.readfile`. |
+| `compiler.io.file.write(path, content, flags)` | Writes `content` (bytes, a string, or any other value as its decimal text) to `path`. Also spelled `compiler.io.writefile`. |
+
+`flags` for `write`: `"w"` (also the default) writes and truncates in binary mode, `"wt"` the same in text mode, `"a"` and `"at"` append, `"r"` and `"rt"` open for reading, `"rw"` and `"rwt"` read and write without truncating.
+
+**Imports**
+
+| Call | Description |
+|---|---|
+| `compiler.import.stdlib(filename)` | Imports a standard library file, like `#import <filename>;`. |
+| `compiler.import.local(filename)` | Imports a file relative to the program source, like `#import "filename";`. |
+| `compiler.fpm.package(package-name)` | Imports a package from the local FPM registry. |
+
+**IDKVM**
+
+| Call | Description |
+|---|---|
+| `compiler.idkvm.dump(path)` | Writes the IDKVM program of the compile-time code as text (`.ivm`). |
+| `compiler.idkvm.bindump(path)` | Writes it as an `.idkb` binary image. |
+| `compiler.idkvm.loadlib(lib_name, type)` | Loads a shared library so its symbols can be called from compile-time code, for example `("kernel32", "dll")`. |
+| `compiler.idkvm.setbp()` | Prints a breakpoint report (function, instruction pointer, locals, stack) to the error output. |
+| `compiler.idkvm.trace.begin()`, `compiler.idkvm.trace.end()` | Starts and stops an instruction trace. |
+| `compiler.idkvm.stack` | An `IDKC_STACK` snapshot of the operand stack and the call frames with their locals. |
+| `compiler.idkvm.heap` | An `IDKC_HEAP` snapshot of every block the VM heap has handed out. |
+| `compiler.idkvm.stack.print()` | Prints the frames, their locals and the top of the stack to the error output. |
+| `compiler.idkvm.heap.print()` | Prints every heap block with its address, size and whether it is live. |
+
+`stack` and `heap` are storage-class keywords and are accepted as member names only directly after `compiler.idkvm`. The snapshot structs (`IDKC_STACK`, `IDKC_FRAME`, `IDKC_STACKENTRY`, `IDKC_HEAP`, `IDKC_HEAPBLOCK`) are defined in `runtime.idk`, which `standard.idk` imports.
+
+```
+comptime
+{
+    IDKC_HEAP hp = compiler.idkvm.heap;
+    compiler.io.console.println(f"{hp.count} blocks, {hp.bytes_used} bytes in use");
+};
+```
+
+**Reflection: `compiler.symbol_table`**
+
+The symbol table as queryable structs, read when the block starts executing: everything parsed so far, including imports and what earlier blocks emitted.
+
+| Access | Result |
+|---|---|
+| `compiler.symbol_table` | An `IDKC_SYMTABLE` (`entries`, `entry[]`) of all entries. |
+| `compiler.symbol_table.functions`, `.structs`, `.objects`, `.traits`, `.interfaces`, `.namespaces`, `.variables`, `.enums`, `.unions`, `.effects`, `.constraints`, `.contracts` | The table filtered to one kind. |
+| `compiler.symbol_table.lookup(name)` | The first `IDKC_SYMENTRY` (`name`, `kind`, `type`, `ns`) matching a bare or qualified name, or a zeroed entry with `kind == ""`. |
+| `compiler.symbol_table.funcinfo(name)` | An `IDKC_FUNCINFO` for a function: `param_count`, `params`, `return_type`, `calling_conv`, `is_variadic`, `is_recursive`, `is_inline`, `no_mangle`, `has_effect`, `has_attenuate`, `pre_contracts`, `post_contracts`. Flags are OR'd across overloads and the parameters come from the first. A name that is not a function gives all zeros. |
+
+**Target: `compiler.target`**
+
+| Property | Type | Meaning |
+|---|---|---|
+| `arch` | `byte*` | `"x86_64"`, `"arm64"`, `"x86"` |
+| `os` | `byte*` | `"windows"`, `"linux"`, `"macos"`, `"freestanding"` |
+| `abi` | `byte*` | `"msvc"`, `"gnu"`, `"musl"` |
+| `ptr_width` | `int` | pointer width in bits, `64` or `32` |
+| `endian` | `byte*` | `"little"` or `"big"` |
+| `cache_line`, `page_size` | `int` | sizes in bytes |
+| `has_sse`, `has_sse2`, `has_sse4`, `has_avx`, `has_avx2`, `has_avx512`, `has_aes`, `has_popcnt`, `has_bmi2` | `bool` | x86 instruction sets, all `false` on other targets |
 
 
 <a id="operators"></a>
