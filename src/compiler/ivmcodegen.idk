@@ -2771,6 +2771,13 @@ namespace IDEKA
                                         };
                                         this.emit(IDKVM_CALL, (i64)(1 + argc), 0, 0, this.keep(ini.text));
                                         this.emit0(IDKVM_POP);
+                                        // a function's locals are never mirrored to VM globals: the mirror would
+                                        // overwrite a block variable of the same name
+                                        switch (this.in_func)
+                                        {
+                                            case (true) { this.emit1(IDKVM_LOCAL_SET, (i64)slot); -> false; }
+                                            default {};
+                                        };
                                         this.emit0(IDKVM_DUP);
                                         this.emit1(IDKVM_LOCAL_SET, (i64)slot);
                                         this.emits(IDKVM_GLOBAL_SET, n.text);
@@ -2869,6 +2876,13 @@ namespace IDEKA
                             default { this.emit_push(IDKVM_T_INT, 0); };
                         };
                     };
+                };
+                // a function's locals are never mirrored to VM globals: the mirror would overwrite a
+                // block variable of the same name
+                switch (this.in_func)
+                {
+                    case (true) { this.emit1(IDKVM_LOCAL_SET, (i64)slot); -> false; }
+                    default {};
                 };
                 // mirror to VM globals so nested function bodies can access the variable
                 this.set_add(this.bglobals, n.text);
@@ -8433,10 +8447,180 @@ namespace IDEKA
 
 
 
+            // IDKVMCodegen._visit_idkvm_block: each non-empty line of the body is one instruction.
+            // Operands are integers, ttag names, quoted strings or local names (their slot).
+            // PUSH takes "value [TTAG]". A line "~$name;" runs the .ivm text held by local name.
             visit_idkvm_block(Node* n) -> bool
             {
-                this.stub(n, g"IDKVMCodegen._visit_idkvm_block\0");
+                byte* txt = n.text;
+                int len, pos, ls, le, a, b, cut, lineno;
+                byte* ln;
+                IDEKAVM svm();
+                int su, i;
+                byte* sp;
+                bool leak;
+                len = idkvm_strlen(txt);
+                svm.p_pass = 1;
+                svm.p_in_func = false;
+                svm.p_in_struct = false;
+                svm.p_main = svm.code.unit_begin();
+                su = svm.p_main;
+                pos = 0;
+                while (pos < len & !this.failed)
+                {
+                    ls = pos;
+                    le = pos;
+                    while (le < len & txt[le] !== '\n') { le++; };
+                    pos = le + 1;
+                    lineno++;
+                    cut = ls;
+                    while (cut + 1 < le & ((txt[cut] == '/') !& (txt[cut + 1] == '/'))) { cut++; };
+                    switch (cut + 1 >= le) { case (true) { cut = le; } default {}; };
+                    a = ls;
+                    b = cut;
+                    while (a < b & idkvm_is_space((int)txt[a])) { a++; };
+                    while (b > a & idkvm_is_space((int)txt[b - 1])) { b--; };
+                    switch (b > a)
+                    {
+                        case (true) {
+                            ln = idkvm_dup(txt + a, b - a);
+                            switch (ln == (byte*)0)
+                            {
+                                case (true) { this.fail(n, g"idkvm: line buffer allocation failed\0"); }
+                                default { this.idkvm_line(n, @svm, ln, b - a, lineno); ffree(ln); };
+                            };
+                        }
+                        default {};
+                    };
+                };
+                svm.code.unit_end(su);
+                i = svm.code.ustart[su];
+                while (i < svm.code.len & !this.failed)
+                {
+                    sp = svm.code.s[i];
+                    switch (sp!?) { case (true) { sp = this.keep(sp); } default {}; };
+                    this.emit(svm.code.ops[i], svm.code.a[i], svm.code.b[i], svm.code.c[i], sp);
+                    switch (svm.code.c[i]!?) { case (true) { leak = true; } default {}; };
+                    i++;
+                };
+                // an instruction operand that points into the scratch machine keeps it alive
+                switch (!leak) { case (true) { svm.__exit(); } default {}; };
                 -> false;
+            };
+
+            // One line of an idkvm block: rewrite local names to slots, then assemble it
+            idkvm_line(Node* n, IDEKAVM* svm, byte* ln, int len, int lineno) -> void
+            {
+                int[48] ts;
+                int[48] te;
+                int nt, i, k, c, t, slot;
+                byte* w, nm;
+                FvmBuf ob;
+                ob.__init();
+                nt = 0;
+                i = 0;
+                while (i < len & nt < 48)
+                {
+                    while (i < len & idkvm_is_space((int)ln[i])) { i++; };
+                    ts[nt] = i;
+                    switch (ln[i] == '"')
+                    {
+                        case (true) {
+                            i++;
+                            while (i < len & ln[i] !== '"') { i++; };
+                            switch (i < len) { case (true) { i++; } default {}; };
+                        }
+                        default { while (i < len & !idkvm_is_space((int)ln[i])) { i++; }; };
+                    };
+                    switch (i > ts[nt]) { case (true) { te[nt] = i; nt++; } default {}; };
+                };
+                // ~$name;  runs the assembly text held by a local
+                switch (nt >= 1 & te[0] - ts[0] >= 3 & ln[ts[0]] == '~' & ln[ts[0] + 1] == '$')
+                {
+                    case (true) {
+                        k = te[0];
+                        while (k > ts[0] + 2 & ln[k - 1] == ';') { k--; };
+                        nm = idkvm_dup(ln + ts[0] + 2, k - ts[0] - 2);
+                        slot = this.local_slot(nm);
+                        switch (slot < 0)
+                        {
+                            case (true) { this.fail_name(n, g"idkvm: ~$ needs a local variable, unknown name \0", nm, g"\0"); }
+                            default {
+                                this.emit1(IDKVM_LOCAL_GET, (i64)slot);
+                                this.emit0(IDKVM_RUN_IVM);
+                            };
+                        };
+                        ffree(nm);
+                        ob.__exit();
+                        ->;
+                    }
+                    default {};
+                };
+                // PUSH value [TTAG] becomes PUSH tag:value
+                switch (nt >= 2 & idkvm_eq_ci(ln + ts[0], te[0] - ts[0], g"push\0"))
+                {
+                    case (true) {
+                        ob.put_str(g"PUSH \0");
+                        k = svm.ttag_index(ln + ts[1], te[1] - ts[1]);
+                        switch (nt >= 3)
+                        {
+                            case (true) {
+                                t = svm.ttag_index(ln + ts[2], te[2] - ts[2]);
+                                switch (t < 0) { case (true) { this.fail(n, g"idkvm: PUSH: unknown type tag\0"); } default {}; };
+                                ob.put_str(idkvm_ttag_name(t));
+                            }
+                            default {
+                                c = (int)ln[ts[1]];
+                                switch (c == '"') { case (true) { ob.put_str(g"BYTES\0"); } default {
+                                    t = 0;
+                                    k = ts[1];
+                                    while (k < te[1]) { switch (ln[k] == '.') { case (true) { t = 1; } default {}; }; k++; };
+                                    switch (t == 1) { case (true) { ob.put_str(g"DOUBLE\0"); } default { ob.put_str(g"INT\0"); }; };
+                                }; };
+                            };
+                        };
+                        ob.put(':');
+                        k = ts[1];
+                        while (k < te[1]) { ob.put((int)ln[k]); k++; };
+                    }
+                    default
+                    {
+                        k = 0;
+                        while (k < nt)
+                        {
+                            switch (k > 0) { case (true) { ob.put(' '); } default {}; };
+                            w = idkvm_dup(ln + ts[k], te[k] - ts[k]);
+                            slot = -1;
+                            c = (int)w[0];
+                            switch (k > 0 & c !== '"' & c !== '-' & ((c >= '0') !& (c <= '9')) & svm.ttag_index(w, te[k] - ts[k]) < 0)
+                            {
+                                case (true) { slot = this.local_slot(w); }
+                                default {};
+                            };
+                            switch (slot >= 0) { case (true) { ob.put_i64((i64)slot); } default { ob.put_str(w); }; };
+                            ffree(w);
+                            k++;
+                        };
+                    };
+                };
+                w = ob.mem;
+                svm.tokenize(w, idkvm_strlen(w));
+                switch (svm.tk_n > 0 & !svm.failed) { case (true) { svm.parse_one(w, lineno); } default {}; };
+                switch (svm.failed)
+                {
+                    case (true) { this.fail_name(n, g"idkvm: \0", svm.err_text(), g"\0"); }
+                    default {};
+                };
+                ob.__exit();
+                ->;
+            };
+
+            // Slot of a local, -1 when the name is not one
+            local_slot(byte* name) -> int
+            {
+                i64* box = (i64*)nm_get(this.locals, name);
+                switch (box == (i64*)0) { case (true) { -> -1; } default {}; };
+                -> (int)*box;
             };
 
             // IDKVMCodegen._visit_emitideka: source text plus a snapshot of the current locals

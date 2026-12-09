@@ -537,7 +537,7 @@ namespace IDEKA
             int bad_line, body_errs;
             bool in_member;
             IRType* want_obj;     // parameter type an identifier argument must match exactly (skips __expr promotion)
-            IRValue* va_list_v, va_list_p, nra, nrb;
+            IRValue* va_list_v, va_list_p, va_cnt, va_arr, nra, nrb;
             TypeSpec** lspecs;
             NameMap* ucounts;   // construct name to count of bodies it stopped
             NameMap* gvars;     // mangled global name to its LVar
@@ -2626,9 +2626,10 @@ namespace IDEKA
             // name_args for an assignment that finds earlier names taken: each repeat gets the next suffix
             rename_args(IRFunc* f, Node* fd, int skip) -> void
             {
-                int i;
+                int i, hid;
                 Node* p;
-                while (i < f.nargs - skip)
+                switch (this.is_vapack(f)) { case (true) { hid = 2; } default {}; };
+                while (i < f.nargs - skip - hid)
                 {
                     p = node_child(fd, 0, i);
                     switch (p.text!?)
@@ -2642,15 +2643,24 @@ namespace IDEKA
                     };
                     i++;
                 };
+                switch (hid > 0)
+                {
+                    case (true) {
+                    this.mod.rename_arg(f, f.nargs - 2, g"va_count\0");
+                    this.mod.rename_arg(f, f.nargs - 1, g"va_args\0");
+                }
+                    default {};
+                };
                 ->;
             };
 
             // Names the arguments of a function the way visit_FunctionDef does
             name_args(IRFunc* f, Node* fd, int skip) -> void
             {
-                int i;
+                int i, hid;
                 Node* p;
-                while (i < f.nargs - skip)
+                switch (this.is_vapack(f)) { case (true) { hid = 2; } default {}; };
+                while (i < f.nargs - skip - hid)
                 {
                     p = node_child(fd, 0, i);
                     switch (p.text!?)
@@ -2663,6 +2673,14 @@ namespace IDEKA
                     };
                     };
                     i++;
+                };
+                switch (hid > 0)
+                {
+                    case (true) {
+                    this.mod.name_arg(f, f.nargs - 2, g"va_count\0");
+                    this.mod.name_arg(f, f.nargs - 1, g"va_args\0");
+                }
+                    default {};
                 };
                 ->;
             };
@@ -2686,7 +2704,8 @@ namespace IDEKA
                 }
                     default {};
                 };
-                ps = (IRType**)fmalloc((u64)(n + skip + 1) * (u64)((sizeof(IRType*) + 7) / 8));
+                bool packed = skip == 0 & this.va_packed(fd);
+                ps = (IRType**)fmalloc((u64)(n + skip + 3) * (u64)((sizeof(IRType*) + 7) / 8));
                 this.keep((void*)ps);
                 switch (skip > 0)
                 {
@@ -2697,6 +2716,17 @@ namespace IDEKA
                 {
                     ps[i + skip] = this.lower_sig(node_child(fd, 0, i).ts, fd.line);
                     i++;
+                };
+                switch (packed)
+                {
+                    case (true) {
+                    // A variadic function takes its extra arguments as a packed array: the count and a pointer to
+                    // one {tag, value} pair of 64-bit slots per argument
+                    ps[n] = this.t_i32;
+                    ps[n + 1] = this.t_i8p;
+                    -> this.mod.t_func(ret, ps, n + 2, false);
+                }
+                    default {};
                 };
                 -> this.mod.t_func(ret, ps, n + skip, (fd.flags `& NF_VARIADIC) !== 0);
             };
@@ -2776,6 +2806,11 @@ namespace IDEKA
                                 switch (fd.text2!?)
                                 {
                                     case (true) { f.cconv = this.cc_name(fd.text2); }
+                                    default {};
+                                };
+                                switch (this.va_packed(fd) & !this.is_vapack(f))
+                                {
+                                    case (true) { pv_push(f.attrs, (void*)this.mod.own(g"vapack\0")); }
                                     default {};
                                 };
                                 switch (!proto)
@@ -6436,7 +6471,7 @@ namespace IDEKA
             {
                 switch (t == (TypeSpec*)0)
                 {
-                    case (true) { -> 1; }
+                    case (true) { -> idk_default_endian; }
                     default
                     {
                         -> t.endianness;
@@ -7436,12 +7471,288 @@ namespace IDEKA
                 };
             };
 
-            // visit_VariadicAccess: ...[N]
+            // A variadic function that is not cdecl, not no-mangle and not a method takes its extra
+            // arguments as a packed array instead of a C va_list
+            va_packed(Node* fd) -> bool
+            {
+                switch ((fd.flags `& NF_VARIADIC) == 0 | (fd.flags `& NF_NO_MANGLE) !== 0)
+                {
+                    case (true) { -> false; }
+                    default {};
+                };
+                switch (fd.text2!?)
+                {
+                    case (true) { -> !cstr_eq(fd.text2, g"cdecl\0"); }
+                    default {};
+                };
+                -> true;
+            };
+
+            // True for a function declared with the packed variadic ABI
+            is_vapack(IRFunc* f) -> bool
+            {
+                int i;
+                while (i < f.attrs.len)
+                {
+                    switch (cstr_eq((byte*)f.attrs.items[i], g"vapack\0")) { case (true) { -> true; } default {}; };
+                    i++;
+                };
+                -> false;
+            };
+
+            // Runtime type tag of a variadic argument, the IDKVM TTag numbering
+            va_tag_of(IRValue* v) -> int
+            {
+                TypeSpec* s = v.spec;
+                IRType* t = v.ty;
+                switch (s!?)
+                {
+                    case (true) {
+                    switch (ts_is_pointer(s) | ts_is_array(s) | s.pointer_depth > 0) { case (true) { -> 10; } default {}; };
+                    switch (s.base_type)
+                    {
+                        case (DataType.SINT) { -> 0; }
+                        case (DataType.UINT) { -> 1; }
+                        case (DataType.SLONG) { -> 2; }
+                        case (DataType.ULONG) { -> 3; }
+                        case (DataType.FLOAT) { -> 4; }
+                        case (DataType.DOUBLE) { -> 5; }
+                        case (DataType.BOOL) { -> 6; }
+                        case (DataType.BYTE) { -> 7; }
+                        case (DataType.CHAR) { -> 8; }
+                        case (DataType.DATA) { -> 9; }
+                        case (DataType.ENUM) { -> 13; }
+                        default {};
+                    };
+                }
+                    default {};
+                };
+                switch (t.kind == LK.PTR) { case (true) { -> 10; } default {}; };
+                switch (t.kind == LK.FLOAT) { case (true) { -> 4; } default {}; };
+                switch (t.kind == LK.DOUBLE) { case (true) { -> 5; } default {}; };
+                switch (t.kind == LK.INT)
+                {
+                    case (true) {
+                    switch (t.width == 1) { case (true) { -> 6; } default {}; };
+                    switch (t.width == 8) { case (true) { -> 7; } default {}; };
+                    switch (t.width == 64) { case (true) { -> 2; } default {}; };
+                    -> 0;
+                }
+                    default {};
+                };
+                -> 9;
+            };
+
+            // Tag of the argument written as node an: a literal knows its own type
+            va_tag_node(Node* an, IRValue* v) -> int
+            {
+                switch (an.kind == NodeKind.LITERAL & v.spec == (TypeSpec*)0)
+                {
+                    case (true) {
+                    switch (an.op)
+                    {
+                        case (DataType.SINT) { -> 0; }
+                        case (DataType.UINT) { -> 1; }
+                        case (DataType.SLONG) { -> 2; }
+                        case (DataType.ULONG) { -> 3; }
+                        case (DataType.FLOAT) { -> 4; }
+                        case (DataType.DOUBLE) { -> 5; }
+                        case (DataType.BOOL) { -> 6; }
+                        case (DataType.BYTE) { -> 7; }
+                        case (DataType.CHAR) { -> 8; }
+                        default {};
+                    };
+                }
+                    default {};
+                };
+                -> this.va_tag_of(v);
+            };
+
+            // The 64-bit slot value of a variadic argument: integers extend by their signedness, floats become
+            // doubles and travel as their bits, pointers as their address. Null when it cannot be packed.
+            va_val_of(Node* site, IRValue* v) -> IRValue*
+            {
+                IRType* t = v.ty;
+                IRValue* d;
+                switch (t.kind == LK.PTR)
+                {
+                    case (true) {
+                    d = v;
+                    switch (t.elem.kind == LK.ARRAY)
+                    {
+                        case (true) {
+                        this.mod.ia[0] = this.ci32(0);
+                        this.mod.ia[1] = this.ci32(0);
+                        d = this.mod.gep(v, this.mod.ia, 2, false, g"va_decay\0");
+                    }
+                        default {};
+                    };
+                    -> this.mod.cast(g"ptrtoint\0", d, this.t_i64, g"va_ptr\0");
+                }
+                    default {};
+                };
+                switch (t.kind == LK.INT)
+                {
+                    case (true) { -> this.int_resize(v, this.t_i64, this.is_uns(v) | t.width == 1); }
+                    default {};
+                };
+                switch (t.kind == LK.FLOAT)
+                {
+                    case (true) {
+                    d = this.mod.cast(g"fpext\0", v, this.t_double, g"va_f2d\0");
+                    -> this.mod.cast(g"bitcast\0", d, this.t_i64, g"va_dbits\0");
+                }
+                    default {};
+                };
+                switch (t.kind == LK.DOUBLE)
+                {
+                    case (true) { -> this.mod.cast(g"bitcast\0", v, this.t_i64, g"va_dbits\0"); }
+                    default {};
+                };
+                this.unsup(site, g"a variadic argument must be an integer, float, pointer or array\0");
+                -> (IRValue*)0;
+            };
+
+            // Call of a function with the packed variadic ABI: the fixed arguments as usual, then the count
+            // and a stack array of {tag, value} pairs
+            x_vacall(Node* n, IRFunc* f, int argc) -> IRValue*
+            {
+                IRType* ft = f.ftype;
+                int nf = ft.nitems - 2;
+                int i, cnt, ne;
+                IRValue** all, args;
+                IRValue* v, r, arr, ep, sv;
+                Node* an, dn;
+                TypeSpec* rts;
+                cnt = argc - nf;
+                switch (cnt < 0) { case (true) { cnt = 0; } default {}; };
+                all = (IRValue**)fmalloc((u64)(argc + 1) * (u64)((sizeof(IRValue*) + 7) / 8));
+                this.keep((void*)all);
+                args = (IRValue**)fmalloc((u64)(nf + 3) * (u64)((sizeof(IRValue*) + 7) / 8));
+                this.keep((void*)args);
+                while (i < argc)
+                {
+                    an = node_child(n, 0, i);
+                    switch (this.local_leaves(n, an, g"function call \0"))
+                    {
+                        case (true) { -> (IRValue*)0; }
+                        default {};
+                    };
+                    this.want_obj = (IRType*)0;
+                    switch (an.kind == NodeKind.IDENTIFIER & i < nf)
+                    {
+                        case (true) { switch (this.is_aggregate_ty(ft.items[i])) { case (true) { this.want_obj = ft.items[i]; } default {}; }; }
+                        default {};
+                    };
+                    v = this.visit(an);
+                    this.want_obj = (IRType*)0;
+                    switch (this.bad | v == (IRValue*)0)
+                    {
+                        case (true) {
+                        switch (!this.bad) { case (true) { this.unsup(n, g"void call argument\0"); } default {}; };
+                        -> (IRValue*)0;
+                    }
+                        default {};
+                    };
+                    all[i] = v;
+                    i++;
+                };
+                i = 0;
+                while (i < nf)
+                {
+                    switch (i < argc)
+                    {
+                        case (true) { v = all[i]; }
+                        default
+                        {
+                            dn = this.default_of(f, n, i);
+                            switch (dn == (Node*)0)
+                            {
+                                case (true) {
+                                this.unsup(n, g"missing call argument\0");
+                                -> (IRValue*)0;
+                            }
+                                default {};
+                            };
+                            v = this.visit(dn);
+                            switch (this.bad) { case (true) { -> (IRValue*)0; } default {}; };
+                        };
+                    };
+                    args[i] = this.convert_arg(v, ft.items[i], i, n);
+                    switch (this.bad) { case (true) { -> (IRValue*)0; } default {}; };
+                    i++;
+                };
+                ne = cnt;
+                switch (ne < 1) { case (true) { ne = 1; } default {}; };
+                arr = this.mod.alloca_here(this.mod.t_array(this.t_i64, ne * 2), g"va_pack\0");
+                i = 0;
+                while (i < cnt)
+                {
+                    v = all[nf + i];
+                    sv = this.va_val_of(n, v);
+                    switch (this.bad | sv == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                    this.mod.ia[0] = this.ci32(0);
+                    this.mod.ia[1] = this.ci32(i * 2);
+                    ep = this.mod.gep(arr, this.mod.ia, 2, false, g"va_tag\0");
+                    this.mod.store(this.mod.c_int(this.t_i64, (i64)this.va_tag_node(node_child(n, 0, nf + i), v)), ep);
+                    this.mod.ia[0] = this.ci32(0);
+                    this.mod.ia[1] = this.ci32(i * 2 + 1);
+                    ep = this.mod.gep(arr, this.mod.ia, 2, false, g"va_val\0");
+                    this.mod.store(sv, ep);
+                    i++;
+                };
+                args[nf] = this.mod.c_int(this.t_i32, (i64)cnt);
+                this.mod.ia[0] = this.ci32(0);
+                this.mod.ia[1] = this.ci32(0);
+                ep = this.mod.gep(arr, this.mod.ia, 2, false, g"va_pack_base\0");
+                args[nf + 1] = this.mod.cast(g"bitcast\0", ep, this.t_i8p, g"va_pack_ptr\0");
+                this.mod.must_tail = this.fn == f & this.rec_fn;
+                r = this.mod.call_ex(this.call_target(f), args, nf + 2, (byte*)0, f.cconv, this.fn == f);
+                this.wipe_volatile(f, n);
+                if (r!?) { rts = (TypeSpec*)nm_get(this.frspec, f.name); if (rts!?) { r.spec = rts; }; };
+                -> r;
+            };
+
+            // visit_VariadicAccess: ...[N], and sizeof(...) for the number of arguments
             x_vaaccess(Node* n) -> IRValue*
             {
                 IRValue* idx, cl, cp, res, ctr, cv, c, t;
                 IRFunc* f;
                 IRBlock* binit, bcond, bbody, bend, bmerge;
+                switch (n.kind == NodeKind.VARIADIC_COUNT)
+                {
+                    case (true) {
+                    switch (this.va_cnt == (IRValue*)0)
+                    {
+                        case (true) {
+                        this.unsup(n, g"sizeof(...) used outside of a variadic function\0");
+                        -> (IRValue*)0;
+                    }
+                        default { -> this.va_cnt; };
+                    };
+                }
+                    default {};
+                };
+                switch (this.va_arr!?)
+                {
+                    case (true) {
+                    idx = this.visit(n.a);
+                    switch (this.bad | idx == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                    switch (idx.ty.kind == LK.INT & idx.ty.width !== 64)
+                    {
+                        case (true) { idx = this.int_resize(idx, this.t_i64, this.is_uns(idx)); }
+                        default {};
+                    };
+                    t = this.mod.binop(g"shl\0", idx, this.mod.c_int(this.t_i64, (i64)1), g"va_slot\0");
+                    t = this.mod.binop(g"add\0", t, this.mod.c_int(this.t_i64, (i64)1), g"va_slot_val\0");
+                    cp = this.mod.cast(g"bitcast\0", this.va_arr, this.mod.t_ptr(this.t_i64), g"va_slots\0");
+                    this.mod.ia[0] = t;
+                    cl = this.mod.gep(cp, this.mod.ia, 1, false, g"va_elem\0");
+                    res = this.mod.load(cl, g"va_arg_result\0");
+                    -> res;
+                }
+                    default {};
+                };
                 switch (this.va_list_v == (IRValue*)0)
                 {
                     case (true) {
@@ -7467,7 +7778,7 @@ namespace IDEKA
                                 }
                                     default {};
                                 };
-                                cl = this.mod.alloca_here(this.mod.t_array(this.t_i8p, 1), g"va_copy\0");
+                                cl = this.mod.alloca_here(this.mod.t_array(this.t_i8p, 4), g"va_copy\0");
                                 cp = this.mod.cast(g"bitcast\0", cl, this.t_i8p, g"va_copy_ptr\0");
                                 this.mod.ia[0] = cp;
                                 this.mod.ia[1] = this.va_list_p;
@@ -9302,10 +9613,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                 // A sizeof of an expression is not a TypeSystem target, so the base raises into the runtime path
                                                 switch (k == NodeKind.SIZE_OF) { case (true) { switch (e.ts == (TypeSpec*)0) { case (true) { -> 1; } default {}; }; -> 2; } default
                                                     {
-                                                        switch (k == NodeKind.CAST_EXPRESSION) { case (true) { -> 2; } default
-                                                            {
-                                                                -> 1;
-                                                            }; };
+                                                        // a cast is not folded here: the interpolation is evaluated at run time
+                                                        -> 1;
                                                     }; };
                                             };
                                         };
@@ -9982,6 +10291,11 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 switch (op == Operator.EQUAL | op == Operator.NOT_EQUAL)
                 {
                     case (true) {
+                    switch (this.is_va_typeof(n.a) | this.is_va_typeof(n.b))
+                    {
+                        case (true) { -> this.va_typeof_cmp(n, op); }
+                        default {};
+                    };
                     switch (n.a.kind == NodeKind.TYPE_OF & n.b.kind == NodeKind.TYPE_OF)
                     {
                         case (true) {
@@ -10280,7 +10594,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                 switch (lhs.ty.kind == LK.INT & lhs.ty.width >= 16)
                                                                 {
                                                                     case (true) {
-                                                                    switch (this.endian_of(lhs.spec) == 0)
+                                                                    switch (this.endian_of(lhs.spec) !== idk_default_endian)
                                                                     {
                                                                         case (true) { lhs = this.bswap(lhs); }
                                                                         default {};
@@ -10291,7 +10605,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                 switch (rhs.ty.kind == LK.INT & rhs.ty.width >= 16)
                                                                 {
                                                                     case (true) {
-                                                                    switch (this.endian_of(rhs.spec) == 0)
+                                                                    switch (this.endian_of(rhs.spec) !== idk_default_endian)
                                                                     {
                                                                         case (true) { rhs = this.bswap(rhs); }
                                                                         default {};
@@ -11199,6 +11513,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         }
                             default
                             {
+                                switch (this.is_vapack(f)) { case (true) { -> this.x_vacall(n, f, argc); } default {}; };
                                 ft = f.ftype;
                                 total = argc;
                                 switch (ft.nitems > total & !ft.vararg)
@@ -22819,9 +23134,136 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
             };
 
+            // typeof(...[i]) written as an operand: a node whose argument is a variadic access
+            is_va_typeof(Node* t) -> bool
+            {
+                switch (t.kind !== NodeKind.TYPE_OF) { case (true) { -> false; } default {}; };
+                switch (t.ts!?) { case (true) { -> false; } default {}; };
+                -> t.a!? & t.a.kind == NodeKind.VARIADIC_ACCESS;
+            };
+
+            // Runtime type tag of a declared type, the IDKVM TTag numbering; -1 when it has none
+            va_tag_of_spec(TypeSpec* s) -> int
+            {
+                switch (ts_is_pointer(s) | ts_is_array(s) | s.pointer_depth > 0) { case (true) { -> 10; } default {}; };
+                switch (s.base_type)
+                {
+                    case (DataType.SINT) { -> 0; }
+                    case (DataType.UINT) { -> 1; }
+                    case (DataType.SLONG) { -> 2; }
+                    case (DataType.ULONG) { -> 3; }
+                    case (DataType.FLOAT) { -> 4; }
+                    case (DataType.DOUBLE) { -> 5; }
+                    case (DataType.BOOL) { -> 6; }
+                    case (DataType.BYTE) { -> 7; }
+                    case (DataType.CHAR) { -> 8; }
+                    case (DataType.DATA) { -> 9; }
+                    case (DataType.ENUM) { -> 13; }
+                    default {};
+                };
+                -> 0 - 1;
+            };
+
+            // The stored type tag of argument N of a variadic function as an i64
+            va_tag_load(Node* acc) -> IRValue*
+            {
+                IRValue* idx, t, cp, cl;
+                switch (this.va_arr == (IRValue*)0)
+                {
+                    case (true) {
+                    this.unsup(acc, g"typeof(...[N]) used outside of a packed variadic function\0");
+                    -> (IRValue*)0;
+                }
+                    default {};
+                };
+                idx = this.visit(acc.a);
+                switch (this.bad | idx == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                switch (idx.ty.kind == LK.INT & idx.ty.width !== 64)
+                {
+                    case (true) { idx = this.int_resize(idx, this.t_i64, this.is_uns(idx)); }
+                    default {};
+                };
+                t = this.mod.binop(g"shl\0", idx, this.mod.c_int(this.t_i64, (i64)1), g"va_tag_slot\0");
+                cp = this.mod.cast(g"bitcast\0", this.va_arr, this.mod.t_ptr(this.t_i64), g"va_slots\0");
+                this.mod.ia[0] = t;
+                cl = this.mod.gep(cp, this.mod.ia, 1, false, g"va_tag_elem\0");
+                -> this.mod.load(cl, g"va_tag_val\0");
+            };
+
+            // typeof(...[i]) == typeof(T) and !==: the stored tag against the tag of T (or of another argument)
+            va_typeof_cmp(Node* n, int op) -> IRValue*
+            {
+                Node* vn, on;
+                IRValue* a, b;
+                LVar* lv;
+                TypeSpec* s;
+                int tag;
+                switch (this.is_va_typeof(n.a))
+                {
+                    case (true) { vn = n.a; on = n.b; }
+                    default { vn = n.b; on = n.a; };
+                };
+                a = this.va_tag_load(vn.a);
+                switch (this.bad | a == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                switch (this.is_va_typeof(on))
+                {
+                    case (true) {
+                    b = this.va_tag_load(on.a);
+                    switch (this.bad | b == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                }
+                    default
+                    {
+                        switch (on.kind !== NodeKind.TYPE_OF)
+                        {
+                            case (true) {
+                            this.fail_at(n, g"typeof(...[i]) can only be compared with typeof(T) or another typeof(...[j])\0");
+                            this.stop_body(n);
+                            -> (IRValue*)0;
+                        }
+                            default {};
+                        };
+                        s = on.ts;
+                        switch (s == (TypeSpec*)0 & on.a!? & on.a.kind == NodeKind.IDENTIFIER & on.a.text!?)
+                        {
+                            case (true) {
+                            lv = this.find_var(on.a.text);
+                            switch (lv!?) { case (true) { s = lv.ts; } default {}; };
+                        }
+                            default {};
+                        };
+                        tag = 0 - 1;
+                        switch (s!?) { case (true) { tag = this.va_tag_of_spec(s); } default {}; };
+                        switch (tag < 0)
+                        {
+                            case (true) {
+                            this.fail_at(n, g"typeof(...[i]) can only be compared with a built-in scalar or pointer type\0");
+                            this.stop_body(n);
+                            -> (IRValue*)0;
+                        }
+                            default {};
+                        };
+                        b = this.mod.c_int(this.t_i64, (i64)tag);
+                    };
+                };
+                switch (op == Operator.EQUAL)
+                {
+                    case (true) { -> this.mod.icmp(g"eq\0", a, b, g"va_typeof_eq\0"); }
+                    default { -> this.mod.icmp(g"ne\0", a, b, g"va_typeof_ne\0"); };
+                };
+            };
+
             // visit_TypeOf
             x_typeof(Node* n) -> IRValue*
             {
+                switch (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS)
+                {
+                    case (true) {
+                    this.fail_at(n, g"typeof(...[i]) can only be compared with typeof(T) or another typeof(...[j])\0");
+                    this.stop_body(n);
+                    -> (IRValue*)0;
+                }
+                    default {};
+                };
                 byte* nm = this.typeof_name(n);
                 switch (nm == (byte*)0)
                 {
@@ -25237,6 +25679,12 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                 }
                                                                     default {};
                                                                 };
+                                                                // assignment swaps endianness: the field's declared type decides the stored order
+                                                                switch (si!? & idx < si.n)
+                                                                {
+                                                                    case (true) { mp.spec = si.specs[idx]; val = this.maybe_swap(val, mp); }
+                                                                    default {};
+                                                                };
                                                                 val = this.convert_assign(val, mt);
                                                                 switch (this.bad)
                                                                 {
@@ -25673,7 +26121,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                                                                                     case (true) { -> this.x_recast(n); }
                                                                                                                                     default
                                                                                                                                     {
-                                                                                                                                        switch (k == NodeKind.VARIADIC_ACCESS)
+                                                                                                                                        switch (k == NodeKind.VARIADIC_ACCESS | k == NodeKind.VARIADIC_COUNT)
                                                                                                                                         {
                                                                                                                                             case (true) { -> this.x_vaaccess(n); }
                                                                                                                                             default
@@ -26204,6 +26652,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 this.in_member = false;
                 this.va_list_v = (IRValue*)0;
                 this.va_list_p = (IRValue*)0;
+                this.va_cnt = (IRValue*)0;
+                this.va_arr = (IRValue*)0;
                 this.fn = f;
                 f.nobranch = (fd.flags `& NF_NOBRANCH) !== 0;
                                 this.fnd = fd;
@@ -26317,15 +26767,25 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                             };
                             i++;
                         };
+                        switch (this.is_vapack(f) & off == 0)
+                        {
+                            case (true) {
+                            this.va_cnt = f.args[np];
+                            this.va_arr = f.args[np + 1];
+                        }
+                            default
+                            {
                         switch ((fd.flags `& NF_VARIADIC) !== 0)
                         {
                             case (true) {
-                            this.va_list_v = this.mod.alloca(this.mod.t_array(this.t_i8p, 1), g"va_list\0");
+                            this.va_list_v = this.mod.alloca(this.mod.t_array(this.t_i8p, 4), g"va_list\0");
                             this.va_list_p = this.mod.cast(g"bitcast\0", this.va_list_v, this.t_i8p, g"va_list_ptr\0");
                             this.mod.ia[0] = this.va_list_p;
                             this.mod.call(this.va_intrinsic(g"llvm.va_start\0", 1).self, this.mod.ia, 1, (byte*)0);
                         }
                             default {};
+                        };
+                            };
                         };
                         this.fs_begin(fd.a);
                         this.visit(fd.a);
@@ -28087,7 +28547,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             {
                 if (sp == (TypeSpec*)0) { -> false; };
                 if (ty.kind !== LK.INT) { -> false; };
-                -> sp.endianness == 0 & ty.width >= 16 & ty.width % 16 == 0;
+                -> sp.endianness !== idk_default_endian & ty.width >= 16 & ty.width % 16 == 0;
             };
 
             // The initializer text it of a global of integer type lt, swapped when the type is tagged

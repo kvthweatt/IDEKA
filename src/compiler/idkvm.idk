@@ -174,7 +174,8 @@ using IDEKA::iasm;
 #def IDKVM_VA_PACK 126;
 #def IDKVM_TYPE_KIND 127;
 #def IDKVM_VA_KINDS 128;
-#def IDKVM_OP_COUNT 129;
+#def IDKVM_RUN_IVM 129;
+#def IDKVM_OP_COUNT 130;
 
 // ===== IDKB BINARY FORMAT: operand shapes (see serialise_idkvm_bin in idkvm.py) =====
 
@@ -403,6 +404,7 @@ namespace IDEKA
                 case (125) { -> g"COMPILER_HEAP_PRINT\0"; }
                 case (126) { -> g"VA_PACK\0"; }
                 case (127) { -> g"TYPE_KIND\0"; }
+            case (129) { -> g"RUN_IVM\0"; }
                 case (128) { -> g"VA_KINDS\0"; }
                 default { -> g"?\0"; };
             };
@@ -3588,6 +3590,8 @@ namespace IDEKA
             // call frames
             i64* vk;                // static pointer kinds the call site set for the next variadic call (VA_KINDS)
             int vkn;                // how many
+            int* hb;                // frame counts below each nested RUN_IVM main, innermost last
+            int nhb;
             int* fr_unit, fr_ip, fr_base, fr_nloc, fr_argc;   // fr_argc: arguments the call passed
             byte** fr_name;
             int nframes, fcap;
@@ -3773,6 +3777,8 @@ namespace IDEKA
                 this.fr_argc = (int*)idkvm_alloc(this.fcap * 4);
                 this.vk = (i64*)0;
                 this.vkn = 0;
+                this.hb = (int*)idkvm_alloc(64 * 4);
+                this.nhb = 0;
                 this.fr_name = (byte**)idkvm_alloc(this.fcap * 8);
                 this.lc_tag = (int*)idkvm_alloc(this.lc_cap * 4);
                 this.lc_set = (int*)idkvm_alloc(this.lc_cap * 4);
@@ -3847,6 +3853,9 @@ namespace IDEKA
                 switch (this.fr_base!?) { case (true) { ffree((byte*)this.fr_base); } default {}; };
                 switch (this.fr_nloc!?) { case (true) { ffree((byte*)this.fr_nloc); } default {}; };
                 switch (this.fr_argc!?) { case (true) { ffree((byte*)this.fr_argc); } default {}; };
+                switch (this.hb!?) { case (true) { ffree((byte*)this.hb); } default {}; };
+                this.hb = (int*)0;
+                this.nhb = 0;
                 switch (this.vk!?) { case (true) { ffree((byte*)this.vk); } default {}; };
                 this.vk = (i64*)0;
                 this.vkn = 0;
@@ -4497,6 +4506,7 @@ namespace IDEKA
                 this.failed = false;
                 this.throwing = false;
                 this.nframes = 0;
+                this.nhb = 0;
                 this.lc_top = 0;
                 this.nh = 0;
                 this.sp = 0;
@@ -7167,6 +7177,31 @@ namespace IDEKA
             {
                 this.err_print(g"\n[IDKVM STACK]\n\0");
                 this.print_stack_info();
+                ->;
+            };
+
+            // RUN_IVM: pops .ivm assembly text, loads it and runs its main block here, above the caller
+            op_run_ivm() -> void
+            {
+                byte* t;
+                int len, mu, ml, om, ol;
+                t = this.pop_text();
+                switch (this.failed) { case (true) { ->; } default {}; };
+                switch (this.nhb >= 64) { case (true) { this.fail(g"RUN_IVM: nested too deep\0"); ->; } default {}; };
+                len = idkvm_strlen(t);
+                om = this.main_unit;
+                ol = this.main_locals;
+                this.main_unit = -1;
+                switch (!this.load_idkvm(t, len)) { case (true) { ->; } default {}; };
+                mu = this.main_unit;
+                ml = this.main_locals;
+                this.main_unit = om;
+                this.main_locals = ol;
+                switch (mu < 0) { case (true) { this.fail(g"RUN_IVM: text has no main block\0"); ->; } default {}; };
+                this.hb[this.nhb] = this.nframes;
+                this.nhb++;
+                switch (ml > this.log_locals) { case (true) { this.log_locals = ml; } default {}; };
+                this.push_frame(mu, g"<idkvm>\0", ml);
                 ->;
             };
 
@@ -10987,6 +11022,7 @@ namespace IDEKA
                     case (IDKVM_VA_PACK) { this.op_va_pack(oa); }
                     case (IDKVM_VA_KINDS) { this.op_va_kinds(oa); }
                     case (IDKVM_TYPE_KIND) { this.op_type_kind(); }
+                    case (IDKVM_RUN_IVM) { this.op_run_ivm(); }
 
                     // Comparison
                     case (IDKVM_CMP_EQ) { this.cmp(op); }
@@ -11070,9 +11106,20 @@ namespace IDEKA
                     }
                     case (IDKVM_HALT)
                     {
-                        this.nframes = 0;
-                        this.lc_top = 0;
-                        this.nh = 0;
+                        // a main block run by RUN_IVM ends only itself
+                        while (this.nhb > 0 & this.nframes <= this.hb[this.nhb - 1]) { this.nhb--; };
+                        switch (this.nhb > 0)
+                        {
+                            case (true) {
+                                this.nhb--;
+                                while (this.nframes > this.hb[this.nhb]) { this.pop_frame(); };
+                            }
+                            default {
+                                this.nframes = 0;
+                                this.lc_top = 0;
+                                this.nh = 0;
+                            };
+                        };
                     }
 
                     // Exceptions
@@ -12381,7 +12428,7 @@ namespace IDEKA
                 switch (op >= IDKVM_CMP_EQ & op <= IDKVM_NOT) { case (true) { -> true; } default {}; };
                 switch (op == IDKVM_POPCOUNT | op == IDKVM_RET | op == IDKVM_HALT | op == IDKVM_THROW | op == IDKVM_TRY_END) { case (true) { -> true; } default {}; };
                 switch (op == IDKVM_LOCAL_DEREF | op == IDKVM_LOCAL_DEREF_SET | op == IDKVM_ALLOC | op == IDKVM_FREE | op == IDKVM_OFFSET) { case (true) { -> true; } default {}; };
-                switch (op == IDKVM_ENUM_LOAD | op == IDKVM_ENUM_STORE | op == IDKVM_TYPEOF | op == IDKVM_FFI_FREE) { case (true) { -> true; } default {}; };
+                switch (op == IDKVM_ENUM_LOAD | op == IDKVM_ENUM_STORE | op == IDKVM_TYPEOF | op == IDKVM_FFI_FREE | op == IDKVM_TYPE_KIND | op == IDKVM_RUN_IVM) { case (true) { -> true; } default {}; };
                 switch (op >= IDKVM_ARRAY_LEN & op <= IDKVM_ARRAY_STORE) { case (true) { -> true; } default {}; };
                 switch (op >= IDKVM_IO_OPEN & op <= IDKVM_IO_CLOSE) { case (true) { -> true; } default {}; };
                 switch (op >= IDKVM_COMPILER_PRINT & op <= IDKVM_COMPILER_FPM_PACKAGE) { case (true) { -> true; } default {}; };

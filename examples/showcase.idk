@@ -1,0 +1,131 @@
+#import <standard.idk>, <atomics.idk>, <threading.idk>;
+
+using standard::io::console;
+
+// =========================================================================
+// 1. BIT-EXACT WIRE FORMAT & ENDIANNESS (Zero bit-shifting boilerplate)
+// =========================================================================
+unsigned data{12} as u12;
+
+// Tightly packed 10-byte packet header across non-byte boundaries
+struct PacketHeader
+{
+    nybble version;             // bits 0..3
+    u12    flags;               // bits 4..15
+    be16   payload_len;         // bits 16..31 (auto-swaps on host assignment)
+    be32   sequence_id;         // bits 32..63
+    be16   checksum;            // bits 64..79
+};
+
+// =========================================================================
+// 2. PROGRAMMABLE MEMORY SAFETY (Teaching the borrow checker a custom pool)
+// =========================================================================
+byte[8192] packet_arena;
+int arena_offset = 0;
+
+// Tagging with *Mem.Heap.Allocator & Deallocator gives this custom bump pool
+// full leak, double-free, and use-after-free tracking under --borrowcheck
+def pool_alloc(int size) -> byte*
+{
+    byte* ptr = @packet_arena[arena_offset];
+    arena_offset += size;
+    -> ptr;
+} # effect {*Mem.Heap.Allocator};
+
+def pool_free(byte* ptr) -> void
+{
+    ->;
+} # effect {*Mem.Heap.Deallocator};
+
+// =========================================================================
+// 3. DUAL-VERIFIED BRANCHLESS CRYPTO / MIXING (!Control.Branch)
+// =========================================================================
+// Guaranteed branchless at the source level AND verified to emit zero
+// conditional jump instructions in the x86-64/ARM64 machine code.
+def branchless_mix(u32 acc, u32 val, bool active) -> u32
+{
+    u32 mask = -(u32)active;
+    u32 mixed = (acc `^| val) * 0x9E3779B1u;
+    -> (mixed `& mask) `| (acc `& `!mask);
+} # effect {!Control.Branch};
+
+// =========================================================================
+// 4. COLORLESS ASYNC WITH PROVEN DISJOINT & ATOMIC FOOTPRINTS
+// =========================================================================
+async Disjoint(a) { a # a; };
+async Commute(a)  { a ~ a; };
+async After(a, b)   { b > a; };
+
+u32 global_audit_hash = 0;
+
+// Transforms a slice of buffer in-place. Two calls with disjoint [lo, hi)
+// ranges automatically run on separate OS threads with zero annotations at call site.
+async transform_chunk(byte* buf, int lo, int hi, u32 key) -> void
+{
+    int i = lo;
+    while (i < hi)
+    {
+        buf[i] = (byte)branchless_mix((u32)buf[i], key, true);
+        i++;
+    };
+} #<Disjoint>(this);
+
+// Updates a shared hash atomically. The compiler proves `~` (commute) holds
+// because standard::atomic is used; non-atomic access would be a fatal error.
+async record_audit(u32 chunk_sig) -> void
+{
+    standard::atomic::fetch_xor32(@global_audit_hash, chunk_sig);
+} #<Commute>(this);
+
+// Waits for all `transform_chunk` tasks to finish before computing final sum
+async finalize_checksum(byte* buf, int len) -> u32
+{
+    u32 sum = 0;
+    int i = 0;
+    while (i < len) { sum += (u32)buf[i]; i++; };
+    -> sum;
+} #<After>(this, transform_chunk);
+
+// =========================================================================
+// 5. PUTTING IT ALL TOGETHER
+// =========================================================================
+def main() -> int
+{
+    // Raw 10-byte network packet header
+    byte[10] raw_wire = [
+        0x4A, 0xBC,             // version = 4, flags = 0xABC
+        0x04, 0x00,             // payload_len = 1024 (big-endian)
+        0x00, 0x00, 0x00, 0x2A, // sequence_id = 42
+        0xFF, 0x10              // checksum
+    ];
+
+    // Destructive zero-copy recast: `raw_wire` is consumed and removed from scope
+    // so two differently-typed aliases can never race on the same bytes.
+    PacketHeader hdr from raw_wire;
+
+    // Endianness swaps automatically on assignment to native host integers
+    u16 host_len = hdr.payload_len;     // 1024
+    u32 host_seq = hdr.sequence_id;     // 42
+
+    // Allocate payload buffer from our custom arena (tracked by borrow checker)
+    byte* payload = pool_alloc((int)host_len);
+    defer pool_free(payload);           // Guaranteed release on every exit path
+
+    for (int i = 0; i < (int)host_len; i++) { payload[i] = (byte)(i `& 0xFF); };
+
+    // Colorless async: no `await`, no futures, no handles.
+    // Compiler proves [0, 512) and [512, 1024) are disjoint and runs them in parallel.
+    transform_chunk(payload, 0, 512, host_seq);
+    transform_chunk(payload, 512, 1024, host_seq);
+
+    // Runs concurrently and commutes via hardware atomics
+    record_audit(host_seq);
+    record_audit((u32)host_len);
+
+    // Automatically joins both `transform_chunk` tasks before launching,
+    // then joins `final_sum` at its first use in `println`.
+    u32 final_sum = finalize_checksum(payload, (int)host_len);
+
+    println(f"Version: {(int)hdr.version} | Seq: {host_seq} | Sum: {final_sum}");
+    -> 0;
+};
