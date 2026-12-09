@@ -370,6 +370,7 @@ namespace IDEKA
             NameMap* oglobals;  // outer globals (_outer_globals)
             NameMap* lvars;     // local storage class names (_local_vars)
             NameMap* ltypes;    // name to TypeSpec* (_local_typespecs)
+            NameMap* vafn;      // variadic functions of the block (root only): name to i64* count of fixed parameters
             PtrVec* brks;       // break patch lists, one PtrVec* per loop (entries are index + 1)
             PtrVec* conts;      // continue patch lists
             PtrVec* bsw;        // per entry of brks: 1 for a switch scope, 0 for a loop
@@ -440,6 +441,7 @@ namespace IDEKA
                 this.oglobals = nm_new();
                 this.lvars = nm_new();
                 this.ltypes = nm_new();
+                this.vafn = nm_new();
                 this.brks = pv_new();
                 this.bsw = pv_new();
                 this.conts = pv_new();
@@ -589,6 +591,7 @@ namespace IDEKA
                 nm_free(this.oglobals);
                 nm_free(this.lvars);
                 nm_free(this.ltypes);
+                nm_free(this.vafn);
                 this.code.__exit();
                 this.errb.__exit();
                 ->;
@@ -2339,6 +2342,7 @@ namespace IDEKA
                 case (NodeKind.RANGE_EXPRESSION) { -> this.visit_range_expression(n); }
                 case (NodeKind.TIE_EXPRESSION) { -> this.visit_tie_expression(n); }
                 case (NodeKind.VARIADIC_ACCESS) { -> this.visit_variadic_access(n); }
+                case (NodeKind.VARIADIC_COUNT) { -> this.visit_variadic_access(n); }
                 case (NodeKind.MACRO_CALL) { -> this.visit_macro_call(n); }
                 case (NodeKind.TYPE_FUNC_CALL) { -> this.visit_type_func_call(n); }
                 case (NodeKind.STRUCT_FIELD_ACCESS) { -> this.visit_struct_field_access(n); }
@@ -3491,7 +3495,8 @@ namespace IDEKA
                 IDKVMCodegen* o2;
                 byte* tn, q;
                 FvmBuf b;
-                i64* box;
+                i64* box, vb;
+                bool vany;
                 // f-string name the parser could not fold: the name is evaluated when the call runs
                 switch (n.text == (byte*)0)
                 {
@@ -3635,6 +3640,37 @@ namespace IDEKA
                         default { this.visit_expr(arg); };
                     };
                     i++;
+                };
+                // a call to a variadic function of the block: the static pointer kinds of the extra
+                // arguments go along, the callee's VA_PACK takes them (a value has no pointer depth)
+                vb = (i64*)nm_get(this.outer().vafn, rname);
+                switch (vb!?)
+                {
+                    case (true)
+                    {
+                        vany = false;
+                        i = (int)*vb;
+                        while (i < argc)
+                        {
+                            switch (this.arg_ptr_kind(node_child(n, 0, i)) > 0) { case (true) { vany = true; } default {}; };
+                            i++;
+                        };
+                        switch (vany)
+                        {
+                            case (true)
+                            {
+                                i = (int)*vb;
+                                while (i < argc)
+                                {
+                                    this.emit_push(IDKVM_T_INT, (i64)this.arg_ptr_kind(node_child(n, 0, i)));
+                                    i++;
+                                };
+                                this.emit1(IDKVM_VA_KINDS, (i64)(argc - (int)*vb));
+                            }
+                            default {};
+                        };
+                    }
+                    default {};
                 };
                 switch (this.tail_self!?)
                 {
@@ -5330,6 +5366,27 @@ namespace IDEKA
                 int kind;
                 TypeSpec* ts;
                 byte* tn, name;
+                // typeof(...[i]) is the kind of the runtime tag of that argument
+                switch (n.ts == (TypeSpec*)0 & n.a!? )
+                {
+                    case (true)
+                    {
+                        switch (n.a.kind == NodeKind.VARIADIC_ACCESS)
+                        {
+                            case (true)
+                            {
+                                this.visit_variadic_access(n.a);
+                                this.emit1(IDKVM_LOCAL_GET, *(i64*)nm_get(this.locals, g"__va_kinds__\0"));
+                                this.visit_expr(n.a.a);
+                                this.emit0(IDKVM_ARRAY_LOAD);
+                                this.emit0(IDKVM_TYPE_KIND);
+                                -> true;
+                            }
+                            default {};
+                        };
+                    }
+                    default {};
+                };
                 switch (n.ts!?)
                 {
                     case (true) { kind = this.ts_kind(n.ts); }
@@ -6910,11 +6967,67 @@ namespace IDEKA
                 };
             };
 
-            // IDKVMCodegen._visit_variadic_access: not supported in comptime blocks
+            // ...[i] reads element i of the packed extra arguments, tag and all; sizeof(...) is their count.
+            // Both need the hidden locals of a variadic function.
             visit_variadic_access(Node* n) -> bool
             {
-                this.fail(n, g"idkvmcodegen: variadic access ...[N] is not supported in comptime blocks\0");
-                -> false;
+                i64* cb = (i64*)nm_get(this.locals, g"__va_count__\0"),
+                     ab = (i64*)nm_get(this.locals, g"__va_args__\0");
+                switch (cb == (i64*)0 | ab == (i64*)0)
+                {
+                    case (true)
+                    {
+                        this.fail(n, g"idkvmcodegen: ...[N] and sizeof(...) are only valid inside a variadic function\0");
+                        -> false;
+                    }
+                    default {};
+                };
+                switch (n.kind == NodeKind.VARIADIC_COUNT)
+                {
+                    case (true)
+                    {
+                        this.emit1(IDKVM_LOCAL_GET, *cb);
+                        -> true;
+                    }
+                    default {};
+                };
+                this.emit1(IDKVM_LOCAL_GET, *ab);
+                this.visit_expr(n.a);
+                this.emit0(IDKVM_ARRAY_LOAD);
+                -> true;
+            };
+
+            // the static pointer kind of a call argument (depth * 100 + pointee kind), 0 when it is not a
+            // pointer or its type is not known here: a local of a declared type, or a cast
+            arg_ptr_kind(Node* a) -> int
+            {
+                TypeSpec* ts;
+                switch (a.kind == NodeKind.CAST_EXPRESSION & a.ts!?)
+                {
+                    case (true)
+                    {
+                        switch (this.ts_is_ptr(a.ts)) { case (true) { -> this.ts_kind(a.ts); } default {}; };
+                        -> 0;
+                    }
+                    default {};
+                };
+                switch (a.kind == NodeKind.IDENTIFIER)
+                {
+                    case (true)
+                    {
+                        ts = (TypeSpec*)nm_get(this.ltypes, a.text);
+                        switch (ts!?)
+                        {
+                            case (true)
+                            {
+                                switch (this.ts_is_ptr(ts)) { case (true) { -> this.ts_kind(ts); } default {}; };
+                            }
+                            default {};
+                        };
+                    }
+                    default {};
+                };
+                -> 0;
             };
 
             // IDKVMCodegen._visit_ternary_assign: target ?= value assigns only when the target is 0
@@ -7206,6 +7319,7 @@ namespace IDEKA
                 bool rec = (n.flags `& NF_RECURSIVE) !== 0,
                      dyn = n.text == (byte*)0;
                 byte* nm = n.text;
+                i64* vbox;
                 FvmBuf b;
                 switch ((n.flags `& NF_PROTOTYPE) !== 0 | n.a == (Node*)0) { case (true) { -> false; } default {}; };
                 switch (dyn)
@@ -7250,6 +7364,24 @@ namespace IDEKA
                 {
                     f.bind_param(node_child(n, 0, i));
                     i++;
+                };
+                // a variadic function: two hidden locals after the parameters hold the number of extra
+                // arguments and the array of them, VA_PACK fills both from the call's arguments
+                switch ((n.flags `& NF_VARIADIC) !== 0)
+                {
+                    case (true)
+                    {
+                        f.alloc_local(g"__va_count__\0");
+                        f.alloc_local(g"__va_args__\0");
+                        f.alloc_local(g"__va_kinds__\0");
+                        f.emit1(IDKVM_VA_PACK, (i64)np);
+                        // call sites compiled from here on know the callee takes extra arguments
+                        vbox = (i64*)fmalloc(8);
+                        pv_push(this.owned, (void*)vbox);
+                        *vbox = (i64)np;
+                        nm_put(this.outer().vafn, this.keep(nm), (void*)vbox);
+                    }
+                    default {};
                 };
                 switch (rec)
                 {

@@ -732,6 +732,10 @@ extern
 
 The standard library does exactly this for `fmalloc` and `ffree` in `src/stdlib/runtime/memory.idk`. There is nothing special about them.
 
+Here's the effect graph of `examples/helloworld.idk`:
+<img width="1664" height="1184" alt="image" src="https://github.com/user-attachments/assets/0e41c087-1f8b-4a50-9b7f-78f46db4df5a" />
+
+
 ### Opt-in ownership
 
 ```

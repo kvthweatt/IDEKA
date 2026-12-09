@@ -455,7 +455,7 @@ S_IXGRP = 0x0010  // Group execute
 S_IROTH = 0x0004  // Others read
 S_IWOTH = 0x0002  // Others write
 S_IXOTH = 0x0001  // Others execute
-DEFAULT_PERM = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH
+DEFAULT_PERM = S_IRUSR `| S_IWUSR `| S_IRGRP `| S_IROTH
 ```
 
 **Core Functions**:
