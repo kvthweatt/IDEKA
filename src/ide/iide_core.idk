@@ -1,0 +1,1276 @@
+// Author: Karac V. Thweatt
+//
+// iide_core.idk - text buffer, documents and recent files for the native IDE.
+// No GUI code in here, so it can be tested without a window (tests/iide_core_test.idk).
+//
+// Differences from the Python IDE that are on purpose (they are the fixes for its bugs):
+//   * A document is a Doc object found by identity. Tabs never map through a tab index,
+//     so closing or reordering tabs cannot attach state to the wrong tab.
+//   * Loading text into a document never marks it modified; only an edit does.
+//   * Recent files are updated whenever a file is opened (already open or not), saved as,
+//     or saved for the first time. A path that cannot be opened is dropped from the list,
+//     and paths that no longer exist are not offered.
+
+#import <standard.idk>, <filesystem.idk>;
+
+#ifndef __IDE_CORE__
+#def __IDE_CORE__ 1;
+
+using standard::fs;
+
+// ================================================================
+// BYTE STRING HELPERS
+// ================================================================
+
+def ide_strlen(byte* s) -> int
+{
+    int n = 0;
+    if (s == (byte*)0) { return 0; };
+    while (s[n] !== (byte)0) { n++; };
+    return n;
+};
+
+def ide_alloc(int n) -> byte*
+{
+    byte* p = (byte*)fmalloc((size_t)(n + 1));
+    int i = 0;
+    while (i <= n) { p[i] = (byte)0; i++; };
+    return p;
+};
+
+def ide_strdup(byte* s) -> byte*
+{
+    int n = ide_strlen(s), i = 0;
+    byte* p = ide_alloc(n);
+    while (i < n) { p[i] = s[i]; i++; };
+    return p;
+};
+
+def ide_streq(byte* a, byte* b) -> bool
+{
+    int i = 0;
+    if (a == (byte*)0 | b == (byte*)0) { return a == b; };
+    while (a[i] !== (byte)0 & b[i] !== (byte)0)
+    {
+        if (a[i] !== b[i]) { return false; };
+        i++;
+    };
+    return a[i] == b[i];
+};
+
+// Last path separator index, -1 when there is none
+def ide_last_sep(byte* p) -> int
+{
+    int i = ide_strlen(p) - 1;
+    while (i >= 0)
+    {
+        if (p[i] == (byte)'/' | p[i] == (byte)'\\') { return i; };
+        i--;
+    };
+    return -1;
+};
+
+// ================================================================
+// STRING BUILDER
+// ================================================================
+
+object StrBuf
+{
+    def __expr() -> StrBuf*
+    {
+        return this;
+    };
+
+    byte* buf;
+    int   len,
+          cap;
+
+    def __init() -> this
+    {
+        this.cap  = 64;
+        this.len  = 0;
+        this.buf = ide_alloc(64);
+        return this;
+    };
+
+    def __exit() -> void
+    {
+        if (this.buf !== (byte*)0) { ffree((u64)this.buf); };
+        this.buf = (byte*)0;
+        return;
+    };
+
+    def reserve(int extra) -> void
+    {
+        int need = this.len + extra + 1, i = 0, ncap;
+        byte* nd;
+        if (need <= this.cap) { return; };
+        ncap = this.cap;
+        while (ncap < need) { ncap = ncap * 2; };
+        nd = ide_alloc(ncap);
+        while (i < this.len) { nd[i] = this.buf[i]; i++; };
+        ffree((u64)this.buf);
+        this.buf = nd;
+        this.cap  = ncap;
+        return;
+    };
+
+    def clear() -> void
+    {
+        this.len = 0;
+        this.buf[0] = (byte)0;
+        return;
+    };
+
+    def put_byte(byte c) -> void
+    {
+        this.reserve(1);
+        this.buf[this.len] = c;
+        this.len++;
+        this.buf[this.len] = (byte)0;
+        return;
+    };
+
+    def put_n(byte* s, int n) -> void
+    {
+        int i = 0;
+        this.reserve(n);
+        while (i < n) { this.buf[this.len + i] = s[i]; i++; };
+        this.len = this.len + n;
+        this.buf[this.len] = (byte)0;
+        return;
+    };
+
+    def put(byte* s) -> void
+    {
+        this.put_n(s, ide_strlen(s));
+        return;
+    };
+
+    def put_int(int v) -> void
+    {
+        byte[16] tmp;
+        int n = 0, neg = 0, i;
+        if (v < 0) { neg = 1; v = 0 - v; };
+        if (v == 0) { tmp[0] = (byte)'0'; n = 1; };
+        while (v > 0)
+        {
+            tmp[n] = (byte)('0' + (v % 10));
+            v = v / 10;
+            n++;
+        };
+        if (neg == 1) { this.put_byte((byte)'-'); };
+        i = n - 1;
+        while (i >= 0) { this.put_byte(tmp[i]); i--; };
+        return;
+    };
+};
+
+// ================================================================
+// DOCUMENT
+// ================================================================
+
+struct IdeSnap
+{
+    byte* text;
+    int   len,
+          cy,
+          cx;
+};
+
+#def IDE_UNDO_MAX 200;
+
+object Doc
+{
+    def __expr() -> Doc*
+    {
+        return this;
+    };
+
+    byte** lines;
+    int*   lens;
+    int*   caps;
+    int    nlines,
+           lcap;
+
+    int    cy,                  // cursor line
+           cx,                  // cursor column
+           ay,                  // selection anchor line
+           ax;                  // selection anchor column
+    bool   has_sel;
+    int    want_x;              // column the cursor tries to return to on up and down
+
+    byte*  path;                // absolute path, null for an untitled document
+    bool   modified;
+    int    top,                 // first visible line
+           left;                // first visible column
+    int    untitled_no;
+
+    IdeSnap* undo;
+    int      nundo;
+    IdeSnap* redo;
+    int      nredo;
+    int      last_edit;         // 0 none, 1 typing, 2 other: typing coalesces into one undo step
+
+    def __init() -> this
+    {
+        this.lcap    = 16;
+        this.lines   = (byte**)fmalloc((size_t)(16 * 8));
+        this.lens    = (int*)fmalloc((size_t)(16 * 4));
+        this.caps    = (int*)fmalloc((size_t)(16 * 4));
+        this.nlines  = 0;
+        this.cy      = 0;
+        this.cx      = 0;
+        this.ay      = 0;
+        this.ax      = 0;
+        this.has_sel = false;
+        this.want_x  = 0;
+        this.path    = (byte*)0;
+        this.modified = false;
+        this.top     = 0;
+        this.left    = 0;
+        this.untitled_no = 0;
+        this.undo    = (IdeSnap*)fmalloc((size_t)(IDE_UNDO_MAX * 24));
+        this.redo    = (IdeSnap*)fmalloc((size_t)(IDE_UNDO_MAX * 24));
+        this.nundo   = 0;
+        this.nredo   = 0;
+        this.last_edit = 0;
+        this.add_line_at(0);
+        return this;
+    };
+
+    def __exit() -> void
+    {
+        int i = 0;
+        while (i < this.nlines) { ffree((u64)this.lines[i]); i++; };
+        this.drop_snaps(this.undo, this.nundo);
+        this.drop_snaps(this.redo, this.nredo);
+        ffree((u64)this.undo);
+        ffree((u64)this.redo);
+        ffree((u64)this.lines);
+        ffree((u64)this.lens);
+        ffree((u64)this.caps);
+        if (this.path !== (byte*)0) { ffree((u64)this.path); };
+        return;
+    };
+
+    def drop_snaps(IdeSnap* s, int n) -> void
+    {
+        int i = 0;
+        while (i < n) { ffree((u64)s[i].text); i++; };
+        return;
+    };
+
+    // ------------------------------------------------------------
+    // line storage
+    // ------------------------------------------------------------
+
+    // Inserts an empty line at index y
+    def add_line_at(int y) -> void
+    {
+        int i;
+        byte** nl;
+        int* nn;
+        int* nc;
+        if (this.nlines + 1 > this.lcap)
+        {
+            nl = (byte**)fmalloc((size_t)(this.lcap * 2 * 8));
+            nn = (int*)fmalloc((size_t)(this.lcap * 2 * 4));
+            nc = (int*)fmalloc((size_t)(this.lcap * 2 * 4));
+            i = 0;
+            while (i < this.nlines)
+            {
+                nl[i] = this.lines[i];
+                nn[i] = this.lens[i];
+                nc[i] = this.caps[i];
+                i++;
+            };
+            ffree((u64)this.lines);
+            ffree((u64)this.lens);
+            ffree((u64)this.caps);
+            this.lines = nl;
+            this.lens  = nn;
+            this.caps  = nc;
+            this.lcap  = this.lcap * 2;
+        };
+        i = this.nlines;
+        while (i > y)
+        {
+            this.lines[i] = this.lines[i - 1];
+            this.lens[i]  = this.lens[i - 1];
+            this.caps[i]  = this.caps[i - 1];
+            i--;
+        };
+        this.lines[y] = ide_alloc(32);
+        this.lens[y]  = 0;
+        this.caps[y]  = 32;
+        this.nlines++;
+        return;
+    };
+
+    def remove_line_at(int y) -> void
+    {
+        int i = y;
+        ffree((u64)this.lines[y]);
+        while (i < this.nlines - 1)
+        {
+            this.lines[i] = this.lines[i + 1];
+            this.lens[i]  = this.lens[i + 1];
+            this.caps[i]  = this.caps[i + 1];
+            i++;
+        };
+        this.nlines--;
+        return;
+    };
+
+    def line_reserve(int y, int extra) -> void
+    {
+        int need = this.lens[y] + extra + 1, ncap, i = 0;
+        byte* nb;
+        if (need <= this.caps[y]) { return; };
+        ncap = this.caps[y];
+        while (ncap < need) { ncap = ncap * 2; };
+        nb = ide_alloc(ncap);
+        while (i < this.lens[y]) { nb[i] = this.lines[y][i]; i++; };
+        ffree((u64)this.lines[y]);
+        this.lines[y] = nb;
+        this.caps[y]  = ncap;
+        return;
+    };
+
+    // Inserts n bytes of s at (y, x) on a single line
+    def line_insert(int y, int x, byte* s, int n) -> void
+    {
+        int i;
+        this.line_reserve(y, n);
+        i = this.lens[y] - 1;
+        while (i >= x)
+        {
+            this.lines[y][i + n] = this.lines[y][i];
+            i--;
+        };
+        i = 0;
+        while (i < n) { this.lines[y][x + i] = s[i]; i++; };
+        this.lens[y] = this.lens[y] + n;
+        this.lines[y][this.lens[y]] = (byte)0;
+        return;
+    };
+
+    // Removes columns [x1, x2) of line y
+    def line_cut(int y, int x1, int x2) -> void
+    {
+        int i = x1, d = x2 - x1;
+        while (i + d < this.lens[y])
+        {
+            this.lines[y][i] = this.lines[y][i + d];
+            i++;
+        };
+        this.lens[y] = this.lens[y] - d;
+        this.lines[y][this.lens[y]] = (byte)0;
+        return;
+    };
+
+    def clamp() -> void
+    {
+        if (this.cy < 0) { this.cy = 0; };
+        if (this.cy > this.nlines - 1) { this.cy = this.nlines - 1; };
+        if (this.cx < 0) { this.cx = 0; };
+        if (this.cx > this.lens[this.cy]) { this.cx = this.lens[this.cy]; };
+        if (this.ay > this.nlines - 1) { this.ay = this.nlines - 1; };
+        if (this.ay < 0) { this.ay = 0; };
+        if (this.ax > this.lens[this.ay]) { this.ax = this.lens[this.ay]; };
+        if (this.ax < 0) { this.ax = 0; };
+        return;
+    };
+
+    // ------------------------------------------------------------
+    // whole text in and out
+    // ------------------------------------------------------------
+
+    // Replaces the document with s. Does not touch the modified flag or the undo stacks.
+    def set_text(byte* s, int n) -> void
+    {
+        int i = 0, y;
+        while (this.nlines > 0) { this.remove_line_at(this.nlines - 1); };
+        this.add_line_at(0);
+        y = 0;
+        while (i < n)
+        {
+            if (s[i] == (byte)'\n')
+            {
+                y++;
+                this.add_line_at(y);
+            };
+            if (s[i] !== (byte)'\n' & s[i] !== (byte)'\r')
+            {
+                this.line_insert(y, this.lens[y], @s[i], 1);
+            };
+            i++;
+        };
+        this.cy = 0;
+        this.cx = 0;
+        this.has_sel = false;
+        this.top  = 0;
+        this.left = 0;
+        return;
+    };
+
+    def get_text(StrBuf* out) -> void
+    {
+        int y = 0;
+        while (y < this.nlines)
+        {
+            out.put_n(this.lines[y], this.lens[y]);
+            if (y < this.nlines - 1) { out.put_byte((byte)'\n'); };
+            y++;
+        };
+        return;
+    };
+
+    // ------------------------------------------------------------
+    // undo and redo (whole-text snapshots)
+    // ------------------------------------------------------------
+
+    def snap_now(IdeSnap* dst) -> void
+    {
+        StrBuf sb;
+        int i = 0;
+        sb.__init();
+        this.get_text(@sb);
+        dst.text = ide_alloc(sb.len);
+        while (i < sb.len) { dst.text[i] = sb.buf[i]; i++; };
+        dst.len = sb.len;
+        dst.cy  = this.cy;
+        dst.cx  = this.cx;
+        sb.__exit();
+        return;
+    };
+
+    // Call before every edit. Consecutive typing is one undo step.
+    def begin_edit(int kind) -> void
+    {
+        int i;
+        if (kind == 1 & this.last_edit == 1) { return; };
+        if (this.nundo >= IDE_UNDO_MAX)
+        {
+            ffree((u64)this.undo[0].text);
+            i = 1;
+            while (i < this.nundo) { this.undo[i - 1] = this.undo[i]; i++; };
+            this.nundo--;
+        };
+        this.snap_now(@this.undo[this.nundo]);
+        this.nundo++;
+        this.drop_snaps(this.redo, this.nredo);
+        this.nredo = 0;
+        this.last_edit = kind;
+        this.modified  = true;
+        return;
+    };
+
+    def restore(IdeSnap* s) -> void
+    {
+        this.set_text(s.text, s.len);
+        this.cy = s.cy;
+        this.cx = s.cx;
+        this.has_sel = false;
+        this.clamp();
+        this.modified = true;
+        this.last_edit = 0;
+        return;
+    };
+
+    def undo_step() -> bool
+    {
+        if (this.nundo == 0) { return false; };
+        this.snap_now(@this.redo[this.nredo]);
+        this.nredo++;
+        this.nundo--;
+        this.restore(@this.undo[this.nundo]);
+        ffree((u64)this.undo[this.nundo].text);
+        return true;
+    };
+
+    def redo_step() -> bool
+    {
+        if (this.nredo == 0) { return false; };
+        this.snap_now(@this.undo[this.nundo]);
+        this.nundo++;
+        this.nredo--;
+        this.restore(@this.redo[this.nredo]);
+        ffree((u64)this.redo[this.nredo].text);
+        return true;
+    };
+
+    // ------------------------------------------------------------
+    // selection
+    // ------------------------------------------------------------
+
+    // Orders the selection into (y1,x1) <= (y2,x2)
+    def sel_range(int* y1, int* x1, int* y2, int* x2) -> void
+    {
+        if (this.ay < this.cy | (this.ay == this.cy & this.ax <= this.cx))
+        {
+            *y1 = this.ay; *x1 = this.ax; *y2 = this.cy; *x2 = this.cx;
+        }
+        else
+        {
+            *y1 = this.cy; *x1 = this.cx; *y2 = this.ay; *x2 = this.ax;
+        };
+        return;
+    };
+
+    def has_selection() -> bool
+    {
+        if (!this.has_sel) { return false; };
+        if (this.ay == this.cy & this.ax == this.cx) { return false; };
+        return true;
+    };
+
+    def start_sel() -> void
+    {
+        if (!this.has_sel)
+        {
+            this.ay = this.cy;
+            this.ax = this.cx;
+            this.has_sel = true;
+        };
+        return;
+    };
+
+    def select_all() -> void
+    {
+        this.ay = 0;
+        this.ax = 0;
+        this.cy = this.nlines - 1;
+        this.cx = this.lens[this.cy];
+        this.has_sel = true;
+        return;
+    };
+
+    def selected_text(StrBuf* out) -> void
+    {
+        int y1, x1, y2, x2, y;
+        if (!this.has_selection()) { return; };
+        this.sel_range(@y1, @x1, @y2, @x2);
+        if (y1 == y2)
+        {
+            out.put_n(this.lines[y1] + x1, x2 - x1);
+            return;
+        };
+        out.put_n(this.lines[y1] + x1, this.lens[y1] - x1);
+        out.put_byte((byte)'\n');
+        y = y1 + 1;
+        while (y < y2)
+        {
+            out.put_n(this.lines[y], this.lens[y]);
+            out.put_byte((byte)'\n');
+            y++;
+        };
+        out.put_n(this.lines[y2], x2);
+        return;
+    };
+
+    // Deletes the selection and puts the cursor at its start. No undo bookkeeping.
+    def kill_selection() -> void
+    {
+        int y1, x1, y2, x2;
+        if (!this.has_selection())
+        {
+            this.has_sel = false;
+            return;
+        };
+        this.sel_range(@y1, @x1, @y2, @x2);
+        if (y1 == y2)
+        {
+            this.line_cut(y1, x1, x2);
+        }
+        else
+        {
+            this.line_cut(y1, x1, this.lens[y1]);
+            this.line_insert(y1, x1, this.lines[y2] + x2, this.lens[y2] - x2);
+            while (y2 > y1)
+            {
+                this.remove_line_at(y2);
+                y2--;
+            };
+        };
+        this.cy = y1;
+        this.cx = x1;
+        this.has_sel = false;
+        this.want_x = this.cx;
+        return;
+    };
+
+    // ------------------------------------------------------------
+    // editing
+    // ------------------------------------------------------------
+
+    def insert_byte(byte c) -> void
+    {
+        this.begin_edit(1);
+        this.kill_selection();
+        this.line_insert(this.cy, this.cx, @c, 1);
+        this.cx++;
+        this.want_x = this.cx;
+        return;
+    };
+
+    // Splits the line at the cursor. Copies the indentation of the line being split.
+    def newline() -> void
+    {
+        int y, x, ind = 0;
+        this.begin_edit(2);
+        this.kill_selection();
+        y = this.cy;
+        x = this.cx;
+        while (ind < this.lens[y] & ind < x & (this.lines[y][ind] == (byte)' ' | this.lines[y][ind] == (byte)'\t')) { ind++; };
+        this.add_line_at(y + 1);
+        this.line_insert(y + 1, 0, this.lines[y], ind);
+        this.line_insert(y + 1, ind, this.lines[y] + x, this.lens[y] - x);
+        this.line_cut(y, x, this.lens[y]);
+        this.cy = y + 1;
+        this.cx = ind;
+        this.want_x = this.cx;
+        return;
+    };
+
+    // Inserts raw text (paste). Newlines split lines, carriage returns are dropped.
+    def insert_text(byte* s, int n) -> void
+    {
+        int i = 0, y, x;
+        this.begin_edit(2);
+        this.kill_selection();
+        while (i < n)
+        {
+            if (s[i] == (byte)'\n')
+            {
+                y = this.cy;
+                x = this.cx;
+                this.add_line_at(y + 1);
+                this.line_insert(y + 1, 0, this.lines[y] + x, this.lens[y] - x);
+                this.line_cut(y, x, this.lens[y]);
+                this.cy = y + 1;
+                this.cx = 0;
+            };
+            if (s[i] !== (byte)'\n' & s[i] !== (byte)'\r')
+            {
+                this.line_insert(this.cy, this.cx, @s[i], 1);
+                this.cx++;
+            };
+            i++;
+        };
+        this.want_x = this.cx;
+        return;
+    };
+
+    def backspace() -> void
+    {
+        int y;
+        if (this.has_selection())
+        {
+            this.begin_edit(2);
+            this.kill_selection();
+            return;
+        };
+        if (this.cx == 0 & this.cy == 0) { return; };
+        this.begin_edit(this.last_edit == 1 ? 1 : 2);
+        this.has_sel = false;
+        if (this.cx > 0)
+        {
+            this.line_cut(this.cy, this.cx - 1, this.cx);
+            this.cx--;
+        }
+        else
+        {
+            y = this.cy;
+            this.cx = this.lens[y - 1];
+            this.line_insert(y - 1, this.lens[y - 1], this.lines[y], this.lens[y]);
+            this.remove_line_at(y);
+            this.cy = y - 1;
+        };
+        this.want_x = this.cx;
+        return;
+    };
+
+    def delete_fwd() -> void
+    {
+        int y = this.cy;
+        if (this.has_selection())
+        {
+            this.begin_edit(2);
+            this.kill_selection();
+            return;
+        };
+        if (this.cx == this.lens[y] & y == this.nlines - 1) { return; };
+        this.begin_edit(2);
+        this.has_sel = false;
+        if (this.cx < this.lens[y])
+        {
+            this.line_cut(y, this.cx, this.cx + 1);
+        }
+        else
+        {
+            this.line_insert(y, this.lens[y], this.lines[y + 1], this.lens[y + 1]);
+            this.remove_line_at(y + 1);
+        };
+        return;
+    };
+
+    // ------------------------------------------------------------
+    // movement. extend true keeps or starts a selection.
+    // ------------------------------------------------------------
+
+    def pre_move(bool extend) -> void
+    {
+        if (extend) { this.start_sel(); } else { this.has_sel = false; };
+        this.last_edit = 0;
+        return;
+    };
+
+    def move_left(bool extend) -> void
+    {
+        int y1, x1, y2, x2;
+        if (!extend & this.has_selection())
+        {
+            this.sel_range(@y1, @x1, @y2, @x2);
+            this.cy = y1;
+            this.cx = x1;
+            this.has_sel = false;
+            this.want_x = this.cx;
+            return;
+        };
+        this.pre_move(extend);
+        if (this.cx > 0) { this.cx--; }
+        else if (this.cy > 0) { this.cy--; this.cx = this.lens[this.cy]; };
+        this.want_x = this.cx;
+        return;
+    };
+
+    def move_right(bool extend) -> void
+    {
+        int y1, x1, y2, x2;
+        if (!extend & this.has_selection())
+        {
+            this.sel_range(@y1, @x1, @y2, @x2);
+            this.cy = y2;
+            this.cx = x2;
+            this.has_sel = false;
+            this.want_x = this.cx;
+            return;
+        };
+        this.pre_move(extend);
+        if (this.cx < this.lens[this.cy]) { this.cx++; }
+        else if (this.cy < this.nlines - 1) { this.cy++; this.cx = 0; };
+        this.want_x = this.cx;
+        return;
+    };
+
+    def move_vert(int d, bool extend) -> void
+    {
+        this.pre_move(extend);
+        this.cy = this.cy + d;
+        if (this.cy < 0) { this.cy = 0; this.cx = 0; this.want_x = 0; };
+        if (this.cy > this.nlines - 1) { this.cy = this.nlines - 1; this.cx = this.lens[this.cy]; this.want_x = this.cx; };
+        this.cx = this.want_x;
+        if (this.cx > this.lens[this.cy]) { this.cx = this.lens[this.cy]; };
+        return;
+    };
+
+    def move_home(bool extend) -> void
+    {
+        int i = 0;
+        this.pre_move(extend);
+        while (i < this.lens[this.cy] & (this.lines[this.cy][i] == (byte)' ' | this.lines[this.cy][i] == (byte)'\t')) { i++; };
+        if (this.cx == i) { this.cx = 0; } else { this.cx = i; };
+        this.want_x = this.cx;
+        return;
+    };
+
+    def move_end(bool extend) -> void
+    {
+        this.pre_move(extend);
+        this.cx = this.lens[this.cy];
+        this.want_x = this.cx;
+        return;
+    };
+
+    def move_doc_start(bool extend) -> void
+    {
+        this.pre_move(extend);
+        this.cy = 0;
+        this.cx = 0;
+        this.want_x = 0;
+        return;
+    };
+
+    def move_doc_end(bool extend) -> void
+    {
+        this.pre_move(extend);
+        this.cy = this.nlines - 1;
+        this.cx = this.lens[this.cy];
+        this.want_x = this.cx;
+        return;
+    };
+
+    def is_word(byte c) -> bool
+    {
+        if (c >= (byte)'a' & c <= (byte)'z') { return true; };
+        if (c >= (byte)'A' & c <= (byte)'Z') { return true; };
+        if (c >= (byte)'0' & c <= (byte)'9') { return true; };
+        return c == (byte)'_';
+    };
+
+    def move_word_left(bool extend) -> void
+    {
+        this.pre_move(extend);
+        if (this.cx == 0)
+        {
+            if (this.cy > 0) { this.cy--; this.cx = this.lens[this.cy]; };
+            this.want_x = this.cx;
+            return;
+        };
+        while (this.cx > 0 & !this.is_word(this.lines[this.cy][this.cx - 1])) { this.cx--; };
+        while (this.cx > 0 & this.is_word(this.lines[this.cy][this.cx - 1])) { this.cx--; };
+        this.want_x = this.cx;
+        return;
+    };
+
+    def move_word_right(bool extend) -> void
+    {
+        this.pre_move(extend);
+        if (this.cx >= this.lens[this.cy])
+        {
+            if (this.cy < this.nlines - 1) { this.cy++; this.cx = 0; };
+            this.want_x = this.cx;
+            return;
+        };
+        while (this.cx < this.lens[this.cy] & !this.is_word(this.lines[this.cy][this.cx])) { this.cx++; };
+        while (this.cx < this.lens[this.cy] & this.is_word(this.lines[this.cy][this.cx])) { this.cx++; };
+        this.want_x = this.cx;
+        return;
+    };
+
+    // Places the cursor, used by mouse clicks and go to line
+    def set_cursor(int y, int x, bool extend) -> void
+    {
+        this.pre_move(extend);
+        this.cy = y;
+        this.cx = x;
+        this.clamp();
+        this.want_x = this.cx;
+        return;
+    };
+};
+
+// ================================================================
+// RECENT FILES
+// ================================================================
+
+#def IDE_RECENT_MAX 10;
+
+object RecentList
+{
+    def __expr() -> RecentList*
+    {
+        return this;
+    };
+
+    byte*[10] paths;
+    int       count;
+    byte*     file;            // ~/.IDEKA_ide_recent.json, the same file the Python IDE uses
+
+    def __init() -> this
+    {
+        byte* home = env_get("HOME\0");
+        StrBuf sb;
+        int i = 0;
+        #ifdef __WINDOWS__
+        home = env_get("USERPROFILE\0");
+        #endif;
+        this.count = 0;
+        while (i < IDE_RECENT_MAX) { this.paths[i] = (byte*)0; i++; };
+        sb.__init();
+        if (home !== (byte*)0) { sb.put(home); sb.put_byte((byte)'/'); };
+        sb.put(".IDEKA_ide_recent.json\0");
+        this.file = ide_strdup(sb.buf);
+        sb.__exit();
+        return this;
+    };
+
+    def __exit() -> void
+    {
+        this.clear_list();
+        ffree((u64)this.file);
+        return;
+    };
+
+    def clear_list() -> void
+    {
+        int i = 0;
+        while (i < this.count) { ffree((u64)this.paths[i]); this.paths[i] = (byte*)0; i++; };
+        this.count = 0;
+        return;
+    };
+
+    // Reads the JSON array of strings written by save() (and by the Python IDE)
+    def load() -> void
+    {
+        i64 n = (i64)0;
+        byte* t = fs_read_all(this.file, @n);
+        int i = 0, len = (int)n;
+        StrBuf sb;
+        this.clear_list();
+        if (t == (byte*)0) { return; };
+        sb.__init();
+        while (i < len & this.count < IDE_RECENT_MAX)
+        {
+            if (t[i] == (byte)'"')
+            {
+                i++;
+                sb.clear();
+                while (i < len & t[i] !== (byte)'"')
+                {
+                    if (t[i] == (byte)'\\' & i + 1 < len) { i++; };
+                    sb.put_byte(t[i]);
+                    i++;
+                };
+                if (sb.len > 0)
+                {
+                    this.paths[this.count] = ide_strdup(sb.buf);
+                    this.count++;
+                };
+            };
+            i++;
+        };
+        sb.__exit();
+        ffree((u64)t);
+        return;
+    };
+
+    def save() -> void
+    {
+        StrBuf sb;
+        int i = 0, j, n;
+        sb.__init();
+        sb.put_byte((byte)'[');
+        while (i < this.count)
+        {
+            if (i > 0) { sb.put(", \0"); };
+            sb.put_byte((byte)'"');
+            n = ide_strlen(this.paths[i]);
+            j = 0;
+            while (j < n)
+            {
+                if (this.paths[i][j] == (byte)'"' | this.paths[i][j] == (byte)'\\') { sb.put_byte((byte)'\\'); };
+                sb.put_byte(this.paths[i][j]);
+                j++;
+            };
+            sb.put_byte((byte)'"');
+            i++;
+        };
+        sb.put_byte((byte)']');
+        fs_write_all(this.file, sb.buf, (i64)sb.len);
+        sb.__exit();
+        return;
+    };
+
+    def index_of(byte* p) -> int
+    {
+        int i = 0;
+        while (i < this.count)
+        {
+            if (ide_streq(this.paths[i], p)) { return i; };
+            i++;
+        };
+        return -1;
+    };
+
+    // Moves p to the front. Reloads first so two running IDEs do not overwrite each other.
+    def push(byte* p) -> void
+    {
+        int k, i;
+        this.load();
+        k = this.index_of(p);
+        if (k >= 0)
+        {
+            ffree((u64)this.paths[k]);
+            i = k;
+            while (i < this.count - 1) { this.paths[i] = this.paths[i + 1]; i++; };
+            this.count--;
+            this.paths[this.count] = (byte*)0;
+        };
+        if (this.count == IDE_RECENT_MAX)
+        {
+            ffree((u64)this.paths[IDE_RECENT_MAX - 1]);
+            this.count--;
+        };
+        i = this.count;
+        while (i > 0) { this.paths[i] = this.paths[i - 1]; i--; };
+        this.paths[0] = ide_strdup(p);
+        this.count++;
+        this.save();
+        return;
+    };
+
+    def remove(byte* p) -> void
+    {
+        int k, i;
+        this.load();
+        k = this.index_of(p);
+        if (k < 0) { return; };
+        ffree((u64)this.paths[k]);
+        i = k;
+        while (i < this.count - 1) { this.paths[i] = this.paths[i + 1]; i++; };
+        this.count--;
+        this.paths[this.count] = (byte*)0;
+        this.save();
+        return;
+    };
+
+    // Drops entries whose file is gone. Used when the menu is built.
+    def prune_missing() -> void
+    {
+        int i = 0, changed = 0;
+        this.load();
+        while (i < this.count)
+        {
+            if (!fs_is_file(this.paths[i]))
+            {
+                ffree((u64)this.paths[i]);
+                while (i < this.count - 1) { this.paths[i] = this.paths[i + 1]; i++; };
+                this.count--;
+                this.paths[this.count] = (byte*)0;
+                changed = 1;
+                i = 0;
+            }
+            else { i++; };
+        };
+        if (changed == 1) { this.save(); };
+        return;
+    };
+
+    def clear_all() -> void
+    {
+        this.clear_list();
+        this.save();
+        return;
+    };
+};
+
+// ================================================================
+// DOCUMENT SET
+// ================================================================
+
+object DocSet
+{
+    def __expr() -> DocSet*
+    {
+        return this;
+    };
+
+    Doc** docs;
+    int   count,
+          cap,
+          cur,                 // index of the current document, -1 when there are none
+          next_untitled;
+    RecentList* recent;
+
+    def __init(RecentList* r) -> this
+    {
+        this.cap   = 8;
+        this.count = 0;
+        this.cur   = -1;
+        this.next_untitled = 1;
+        this.docs  = (Doc**)fmalloc((size_t)(8 * 8));
+        this.recent = r;
+        return this;
+    };
+
+    def __exit() -> void
+    {
+        int i = 0;
+        while (i < this.count) { this.docs[i].__exit(); ffree((u64)this.docs[i]); i++; };
+        ffree((u64)this.docs);
+        return;
+    };
+
+    def add_doc(Doc* d) -> int
+    {
+        Doc** nd;
+        int i = 0;
+        if (this.count == this.cap)
+        {
+            nd = (Doc**)fmalloc((size_t)(this.cap * 2 * 8));
+            while (i < this.count) { nd[i] = this.docs[i]; i++; };
+            ffree((u64)this.docs);
+            this.docs = nd;
+            this.cap  = this.cap * 2;
+        };
+        this.docs[this.count] = d;
+        this.count++;
+        this.cur = this.count - 1;
+        return this.cur;
+    };
+
+    def current() -> Doc*
+    {
+        if (this.cur < 0 | this.cur >= this.count) { return (Doc*)0; };
+        return this.docs[this.cur];
+    };
+
+    def new_doc() -> Doc*
+    {
+        heap Doc d;
+        d.__init();
+        d.untitled_no = this.next_untitled;
+        this.next_untitled++;
+        this.add_doc(d);
+        return d;
+    };
+
+    def find_path(byte* p) -> int
+    {
+        int i = 0;
+        while (i < this.count)
+        {
+            if (this.docs[i].path !== (byte*)0 & ide_streq(this.docs[i].path, p)) { return i; };
+            i++;
+        };
+        return -1;
+    };
+
+    // Makes a path absolute and collapses ./ and ../ (works with either separator)
+    def abspath(byte* p, StrBuf* out) -> void
+    {
+        byte[2048] cwd;
+        byte[2048] joined;
+        byte[2048] norm;
+        int n;
+        out.clear();
+        if (path_is_absolute(p))
+        {
+            n = path_normalize(p, @norm[0], 2048);
+        }
+        else
+        {
+            fs_getcwd(@cwd[0], 2048);
+            path_join(@cwd[0], p, @joined[0], 2048);
+            n = path_normalize(@joined[0], @norm[0], 2048);
+        };
+        if (n < 0) { out.put(p); return; };
+        out.put(@norm[0]);
+        return;
+    };
+
+    // Opens a file in a tab, or switches to the tab that already has it.
+    // Returns the document, or null when the file cannot be read.
+    def open_path(byte* raw) -> Doc*
+    {
+        StrBuf ap;
+        i64 n = (i64)0;
+        byte* t;
+        int k;
+        Doc* d;
+        ap.__init();
+        this.abspath(raw, @ap);
+        k = this.find_path(ap.buf);
+        if (k >= 0)
+        {
+            this.cur = k;
+            this.recent.push(ap.buf);
+            d = this.docs[k];
+            ap.__exit();
+            return d;
+        };
+        t = fs_read_all(ap.buf, @n);
+        if (t == (byte*)0)
+        {
+            this.recent.remove(ap.buf);
+            ap.__exit();
+            return (Doc*)0;
+        };
+        d = (Doc*)fmalloc((size_t)(sizeof(Doc) / 8 + 8));
+        d.__init();
+        d.set_text(t, (int)n);
+        d.modified = false;
+        d.path = ide_strdup(ap.buf);
+        ffree((u64)t);
+        this.add_doc(d);
+        this.recent.push(d.path);
+        ap.__exit();
+        return d;
+    };
+
+    // Writes d to its path. A document without a path cannot be saved here.
+    def save(Doc* d) -> bool
+    {
+        StrBuf sb;
+        bool ok;
+        if (d.path == (byte*)0) { return false; };
+        sb.__init();
+        d.get_text(@sb);
+        sb.put_byte((byte)'\n');
+        ok = fs_write_all(d.path, sb.buf, (i64)sb.len);
+        sb.__exit();
+        if (ok)
+        {
+            d.modified = false;
+            this.recent.push(d.path);
+        };
+        return ok;
+    };
+
+    // Save As. The document only takes the new path when the write worked.
+    def save_as(Doc* d, byte* raw) -> bool
+    {
+        StrBuf ap, sb;
+        byte* old = d.path;
+        bool ok;
+        int k;
+        ap.__init();
+        this.abspath(raw, @ap);
+        sb.__init();
+        d.get_text(@sb);
+        sb.put_byte((byte)'\n');
+        ok = fs_write_all(ap.buf, sb.buf, (i64)sb.len);
+        if (ok)
+        {
+            // The same file may be open in another tab. Keep a single owner of the path.
+            k = this.find_path(ap.buf);
+            d.path = ide_strdup(ap.buf);
+            if (old !== (byte*)0) { ffree((u64)old); };
+            d.modified = false;
+            this.recent.push(d.path);
+        };
+        sb.__exit();
+        ap.__exit();
+        return ok;
+    };
+
+    // Removes d from the set and frees it. The tab to the right takes its place, the last tab otherwise.
+    def close_doc(Doc* d) -> void
+    {
+        int k = 0, i;
+        while (k < this.count & this.docs[k] !== d) { k++; };
+        if (k == this.count) { return; };
+        i = k;
+        while (i < this.count - 1) { this.docs[i] = this.docs[i + 1]; i++; };
+        this.count--;
+        d.__exit();
+        ffree((u64)d);
+        if (this.count == 0) { this.cur = -1; return; };
+        if (this.cur > k) { this.cur--; };
+        if (this.cur >= this.count) { this.cur = this.count - 1; };
+        if (this.cur == k & k < this.count) { this.cur = k; };
+        return;
+    };
+
+    def index_of(Doc* d) -> int
+    {
+        int i = 0;
+        while (i < this.count) { if (this.docs[i] == d) { return i; }; i++; };
+        return -1;
+    };
+};
+
+#endif;
