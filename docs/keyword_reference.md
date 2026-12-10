@@ -121,6 +121,23 @@ assert(x > 0);
 
 ---
 
+**`async`**
+Marks a function as asynchronous. It goes before the calling convention position. Async is colorless: the function is called like any other function and the compiler decides when a call becomes a concurrent task. There is no `await` keyword.  
+A call launches a task only as a statement, a variable initializer, or the right-hand side of an assignment. In any other position it is an ordinary synchronous call. A task is joined at the first use of its result variable, or at the end of the enclosing block.  
+Async lowering needs the threading library, and validation is done by the borrow checker (`--borrowcheck`).
+```
+#import <standard.idk>, <atomics.idk>, <threading.idk>;
+
+async fill(i32* table, i32 lo, i32 hi) -> void
+{
+    i32 i = lo;
+    while (i < hi) { table[i] = i + 1; i++; };
+};
+```
+See `async_reference.md` for async tags and lowering.
+
+---
+
 **`auto`**
 Infers the type of a variable from its initializer.
 ```
@@ -296,10 +313,62 @@ const int x = 10;
 
 ---
 
+**`constraint`**
+Creates a named, parameterized set of type relations that can be attached to a template parameter with `:{Name}`. Violating the relation is a compile time error.
+```
+constraint MyCS(A)
+{
+    A !`< A    // unary relation: A must not be truncated
+};
+
+def foo<T: int, :{MyCS}>(T x) -> byte
+{
+    return 5 + x; // lowering to byte violates MyCS
+};
+```
+Named constraint sets can be merged: `constraint MyCS3 = MyCS1 + MyCS2;`
+
+---
+
 **`continue`**
 Skips to the next iteration of the nearest enclosing loop.
 ```
 for (int i; i < 10; i++) { if (i == 5) { continue; }; };
+```
+
+---
+
+**`contract`**
+Defines compile time function modification. A contract's statements are spliced into a function before its body (pre-contract) or before every return (post-contract), then the contract disappears. Contracts can contain any statement, not only `assert`.
+```
+contract NonZero
+{
+    assert(x > 0, "x must be positive");
+};
+
+contract rValGT10
+{
+    assert(x > 10, "x must be greater than 10");
+};
+
+def foo(int x) -> int : NonZero
+{
+    x = x / 2;
+    return x;
+} : rValGT10;
+```
+`: NonZero` before the body is the pre-contract, `: rValGT10` after the closing brace is the post-contract.
+
+---
+
+**`cstruct`**
+Declares a struct with C compatible padding and alignment, for use with C code. A plain `struct` is packed.
+```
+cstruct CPoint
+{
+    int x;
+    long z;   // 4 bytes of padding are inserted after x, as C would
+};
 ```
 
 ---
@@ -329,6 +398,28 @@ switch (x) { case (1) { ... } default { ... }; };
 
 ---
 
+**`defer`**
+Runs a statement, or a block, when the enclosing function returns. Deferred statements execute in LIFO order, after post-contract code and immediately before the function returns.
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    defer println("last");
+    println("first");
+    return 0;
+};
+```
+Output:
+```
+first
+last
+```
+
+---
+
 **`deprecate`**
 Marks a namespace, object member, or function signature as deprecated. Emits an error on use.  
 Applied to the declaration, not the definition.
@@ -337,6 +428,25 @@ deprecate oldFunc() -> void;
 deprecate oldLib;    // Namespace will be identified
 deprecate oldMember; // Type will be identified by definition
 ```
+
+---
+
+**`dict`**
+Declares a dictionary. Keys and values can be any type except objects.
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main() -> int
+{
+    dict{int:int} squares { 1: 1, 2: 4, 3: 9 };
+
+    println(f"{squares[3]}");   // 9
+    return 0;
+};
+```
+`d{}` makes an anonymous inline dictionary that can be indexed immediately: `d{true:"Logged In", false:"Guest"}[flag]`.
 
 ---
 
@@ -357,6 +467,17 @@ do { x++; } while (x < 10);
 ```
 double pi = 3.1415926585;
 ```
+
+---
+
+**`effect`**
+Declares a user-defined named effect, or an effect namespace, as an effect algebra expression. Effect names may be dot separated. The declaration is compile time only and has no runtime cost.
+```
+effect ShadowStack { *Hook & !@Unsafe & !Mem.Heap };
+effect RealTime    { !Mem.Heap & !IO & !Throw };
+effect NetworkIO   { *IO.Socket & [Mem.Write | Mem.Read] };
+```
+Effects are attached to functions with the `# effect {}` tag. See `effect_system.md`.
 
 ---
 
@@ -455,6 +576,18 @@ def main() -> int
     return 0;
 };
 
+```
+
+---
+
+**`endianof`**
+Returns the endianness of a type: `0` for little endian and `1` for big endian.
+```
+data{8:8:0}* as lestr;
+signed data{13:16} as strange;
+
+int a = endianof(lestr);    // 0
+int b = endianof(strange);  // 1
 ```
 
 ---
@@ -576,6 +709,24 @@ for (int x in arr) { ... };
 
 ---
 
+**`from`**
+Reinterprets the bytes of an existing value as a struct, without copying. The source can be an identifier or a slice, and its total size must match the struct's. By default the source is consumed and its name leaves scope. Add `!` after the source to keep it usable.
+```
+struct Header
+{
+    data{16} sig;
+    data{32} filesize;
+};
+
+byte[6] buf = [0x42, 0x4D, 0x00, 0x01, 0x02, 0x03];
+
+Header h from buf;      // buf is no longer usable
+Header h2 from buf2!;   // buf2 stays usable
+```
+`from` also names the source in a module declaration: `module M from "file.idk";`
+
+---
+
 **`global`**
 Declares a variable at global scope regardless of where it appears.
 ```
@@ -588,6 +739,17 @@ global int counter;
 Unconditional jump to a `label`.
 ```
 goto myLabel;
+```
+
+---
+
+**`has`**
+Asks whether an object satisfies a trait. The answer is known at compile time and resolves to `true` or `false`. The left side is an object variable or an object type name, the right side is a trait name.
+```
+object trait Drawable { def draw() -> void; };
+
+if (c has Drawable) { println("circle has Drawable\0"); };
+if (!(r has Drawable)) { println("rock does not\0"); };
 ```
 
 ---
@@ -618,11 +780,46 @@ for (int x in arr) { ... };
 
 ---
 
+**`inline`**
+Asks the compiler to expand a function at its call sites instead of emitting a call. It goes before `def`, or before the name in the bare form. It never changes what the function means.
+```
+#import <standard.idk>;
+
+using standard::io::console;
+
+inline def sq(int x) -> int { -> x * x; };
+inline add(int a, int b) -> int { -> a + b; };      // bare form
+
+def main() -> int
+{
+    println(f"{sq(6)} {add(2, 3)}");                // 36 5
+    -> 0;
+};
+```
+
+---
+
 **`int`**
 32-bit signed integer type.
 ```
 int x = 42;
 ```
+
+---
+
+**`interface`**
+Declares a compile time rule set between two roles, each bound to a trait. Interfaces generate no code, they make the compiler reject calls the interface does not allow. An interface takes effect when it is attached after the closing brace of an object.
+```
+interface Name(RoleA: TraitA, RoleB: TraitB)
+{
+    RoleA : RoleB   { method() -> type, ... };   // RoleA may call these RoleB methods
+    RoleB(RoleA)    { method() -> type, ... };   // results of these RoleA methods may be passed into RoleB
+    RoleA -> RoleB  { method() -> type, ... };   // these RoleA methods may be called inside RoleB methods
+};
+
+object Client { /// ... /// } : Name(this, Store);
+```
+See `interface_reference.md` for the capability operators.
 
 ---
 
@@ -667,6 +864,18 @@ label j3:
 label final:
     // return
 };
+```
+
+---
+
+**`lext`**
+`extern` turned around. A `lext` symbol is defined by the compiler as a placeholder that something else replaces at run time, such as a hook or a patcher. A `lext` function is a stub that traps until it is hooked, and every call goes through a pointer slot named `__lext_slot_<name>`. A program never defines a `lext` symbol.
+```
+lext
+{
+    def !!on_packet(byte*, int) -> int;   // function
+    int hook_counter;                      // variable
+} #[function_stub_bytes] = 16;             // optional stub size, at least 14
 ```
 
 ---
@@ -1000,6 +1209,19 @@ try { ... } catch (int e) { ... };
 
 ---
 
+**`typeof`**
+Returns the type of a value or type expression.
+```
+data{8:8:0}* as lestr;
+signed data{13:16} as strange;
+
+typeof(lestr);     // unsigned data{8:8}*
+typeof(strange);   // signed data{13:16}
+```
+`typeof` can also be used as a `switch` subject, with `typeof` case labels.
+
+---
+
 **`uint`**
 32-bit unsigned integer type.
 ```
@@ -1037,6 +1259,11 @@ Brings a namespace into the current scope.
 ```
 using standard::io::console;
 ```
+
+---
+
+**`vector`**
+Reserved. The lexer recognizes `vector` as a keyword, so it cannot be used as an identifier, but no syntax uses it yet. It is not the same as `vectorcall`, the calling convention.
 
 ---
 
