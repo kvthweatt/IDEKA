@@ -1741,6 +1741,31 @@ namespace IDEKA
                                         nm_put(this.consts, node.text, (void*)bcx_new((int)node.a.ival));
                                     };
                                 };
+                                // the value of a constant initialized with the address of the void literal: void is 0, so the address is 0
+                                if ((node.ts.flags `& TS_CONST) !== 0)
+                                {
+                                    f = node.a;
+                                    while (f!? & bc_is_cast(f)) { f = f.a; };
+                                    if (f!?)
+                                    {
+                                        if (f.kind == NodeKind.ADDRESS_OF) { f = f.a; };
+                                    };
+                                    if (f!?)
+                                    {
+                                        if (f.kind == NodeKind.LITERAL & f.op == DataType.VOID)
+                                        {
+                                            nm_put(this.consts, node.text, (void*)bcx_new(0));
+                                        };
+                                    };
+                                    // a constant initialized from another constant holds that constant's value
+                                    if (f!?)
+                                    {
+                                        if (f.kind == NodeKind.IDENTIFIER)
+                                        {
+                                            if (nm_has(this.consts, f.text)) { nm_put(this.consts, node.text, nm_get(this.consts, f.text)); };
+                                        };
+                                    };
+                                };
                             };
                         };
                         switch (k == NodeKind.ASYNC_TAG_DEF)
@@ -3769,6 +3794,8 @@ namespace IDEKA
                         default {};
                     };
                 };
+                // a name with only "spawn" in it (a process spawn, say) is a thread spawn only when it is given a function to run
+                if (spawned == (byte*)0 & !bc_has_ci(node.text, g"thread\0")) { ->; };
                 i = 0;
                 while (i < na)
                 {
@@ -7328,8 +7355,9 @@ namespace IDEKA
                 };
                 if (exit_state!?)
                 {
-                    int q, along;
+                    int q, along, ii;
                     int* fl;
+                    PtrVec* hv;
                     bool seen_any, sub_root;
                     i = 0;
                     while (i < nn)
@@ -7431,6 +7459,34 @@ namespace IDEKA
                             om_put(sm.heap_status, k, (void*)bcx_new(along));
                         };
                     };
+                    // a region stored into memory the caller sees carries the status it had along the paths that store it
+                    j = 0;
+                    while (j < exit_state.held.vs.len)
+                    {
+                        hv = (PtrVec*)exit_state.held.vs.items[j];
+                        j++;
+                        ii = 0;
+                        while (ii < hv.len)
+                        {
+                            k = (byte*)hv.items[ii];
+                            ii++;
+                            if (k[0] !== 'H') { continue; };
+                            along = 0;
+                            seen_any = false;
+                            q = 0;
+                            while (q < this.returns.len)
+                            {
+                                lr = (LRet*)this.returns.items[q];
+                                q++;
+                                if (!this.held_has(lr.st, k)) { continue; };
+                                fl = (int*)om_get(lr.st.status, k);
+                                if (fl == (int*)0) { continue; };
+                                along = along `| fl[0];
+                                seen_any = true;
+                            };
+                            if (seen_any) { om_put(sm.heap_status, k, (void*)bcx_new(along)); };
+                        };
+                    };
                     sm
                     {
                         .esc = om_copy(exit_state.esc);
@@ -7495,6 +7551,20 @@ namespace IDEKA
                     };
                 };
                 ->;
+            };
+
+            // true when region r is held in some cell of state s
+            held_has(LState* s, byte* r) -> bool
+            {
+                int a;
+                PtrVec* v;
+                while (a < s.held.vs.len)
+                {
+                    v = (PtrVec*)s.held.vs.items[a];
+                    a++;
+                    if (lf_rs_has(v, r)) { -> true; };
+                };
+                -> false;
             };
 
             run_defers_top(LState* st) -> void
@@ -7899,6 +7969,8 @@ namespace IDEKA
                 this.async_node = value;
                 this.last_task = (LTask*)0;
                 v = this.eval(value, st);
+                // a variable given a new value holds a fresh owner, so an earlier move of it no longer applies
+                if (target.kind == NodeKind.IDENTIFIER) { om_del(st.moved, target.text); };
                 if (this.last_task!?)
                 {
                     if (this.last_task.node == value)
@@ -8345,8 +8417,8 @@ namespace IDEKA
                 return false;
             };
 
-            // variables known to be null when cond evaluates to truth
-            null_facts(Node* cond, bool truth, PtrVec* out) -> void
+            // variables known to be null (or, with nonnull, known not to be null) when cond evaluates to truth
+            null_facts(Node* cond, bool truth, PtrVec* out, bool nonnull) -> void
             {
                 Node* c = this.nf_bare(cond);
                 Node* l, r, t;
@@ -8356,13 +8428,13 @@ namespace IDEKA
                 {
                     if (c.op == Operator.NOT & ((c.flags `& 1) == 0))
                     {
-                        this.null_facts(c.a, !truth, out);
+                        this.null_facts(c.a, !truth, out, nonnull);
                     };
                     ->;
                 };
                 if (c.kind == NodeKind.IDENTIFIER)
                 {
-                    if (!truth) { pv_push(out, (void*)c.text); };
+                    if ((!truth) !== nonnull) { pv_push(out, (void*)c.text); };
                     ->;
                 };
                 if (c.kind == NodeKind.NOT_NULL)
@@ -8371,7 +8443,7 @@ namespace IDEKA
                     l = this.nf_bare(c.a);
                     if (l!?)
                     {
-                        if (l.kind == NodeKind.IDENTIFIER & !truth) { pv_push(out, (void*)l.text); };
+                        if (l.kind == NodeKind.IDENTIFIER & ((!truth) !== nonnull)) { pv_push(out, (void*)l.text); };
                     };
                     ->;
                 };
@@ -8395,21 +8467,21 @@ namespace IDEKA
                             if (l.kind == NodeKind.IDENTIFIER & this.nf_zero(r))
                             {
                                 is_eq = c.op == Operator.EQUAL;
-                                if (is_eq == truth) { pv_push(out, (void*)l.text); };
+                                if ((is_eq == truth) !== nonnull) { pv_push(out, (void*)l.text); };
                             };
                         };
                         ->;
                     };
                     if (c.op == Operator.AND & truth)
                     {
-                        this.null_facts(c.a, true, out);
-                        this.null_facts(c.b, true, out);
+                        this.null_facts(c.a, true, out, nonnull);
+                        this.null_facts(c.b, true, out, nonnull);
                         ->;
                     };
                     if (c.op == Operator.OR & !truth)
                     {
-                        this.null_facts(c.a, false, out);
-                        this.null_facts(c.b, false, out);
+                        this.null_facts(c.a, false, out, nonnull);
+                        this.null_facts(c.b, false, out, nonnull);
                     };
                 };
                 ->;
@@ -8422,7 +8494,7 @@ namespace IDEKA
                 PtrVec* regs;
                 int i, j;
                 byte* r;
-                this.null_facts(cond, truth, names);
+                this.null_facts(cond, truth, names, false);
                 while (i < names.len)
                 {
                     om_put(st.nulls, (byte*)names.items[i], (void*)1);
@@ -8441,6 +8513,16 @@ namespace IDEKA
                             om_put(st.env, (byte*)names.items[i], (void*)lf_rs_new());
                         };
                     };
+                    i++;
+                };
+                pv_free(names);
+                // a variable the condition proves is not null is no longer null on this branch
+                names = pv_new();
+                this.null_facts(cond, truth, names, true);
+                i = 0;
+                while (i < names.len)
+                {
+                    om_del(st.nulls, (byte*)names.items[i]);
                     i++;
                 };
                 pv_free(names);
@@ -9408,8 +9490,20 @@ namespace IDEKA
             tie(Node* e, LState* st) -> PtrVec*
             {
                 Node* op = e.a;
+                byte* key;
                 LocInfo* info;
                 PtrVec* v;
+                if (op.kind == NodeKind.MEMBER_ACCESS)
+                {
+                    // ~e.m moves the member out: an owned member is released and its value goes to the receiver
+                    v = this.eval(op, st);
+                    key = this.member_key(op);
+                    if (key!?)
+                    {
+                        if (om_has(this.ownvars, key)) { om_put(st.status, (byte*)om_get(this.ownvars, key), (void*)bcx_new(LF_F)); };
+                    };
+                    -> v;
+                };
                 if (op.kind !== NodeKind.IDENTIFIER) { -> this.eval(op, st); };
                 info = lf_loc_get(this.locals, op.text);
                 v = this.eval(op, st);

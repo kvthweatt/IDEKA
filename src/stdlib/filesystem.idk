@@ -86,6 +86,7 @@ extern
         WaitForSingleObject(i64, u32)               -> u32,
         GetExitCodeProcess(i64, u32*)               -> i32,
         CloseHandle(i64)                            -> i32,
+        TerminateProcess(i64, u32)                  -> i32,
         CreatePipe(i64*, i64*, void*, u32)          -> i32,
         SetHandleInformation(i64, u32, u32)         -> i32,
         ReadFile(i64, void*, u32, u32*, void*)      -> i32,
@@ -375,9 +376,17 @@ namespace standard
             -> n;
         };
 
+        // Returns an owned copy of the variable, or null when it is unset. Free it with ffree.
         env_get(byte* name) -> byte*
         {
-            -> getenv(name);
+            byte* v = getenv(name);
+            int n, i;
+            if (v == (byte*)STDLIB_GVP) { -> (byte*)STDLIB_GVP; };
+            n = _cstrlen(v);
+            ~byte* buf = (~byte*)fmalloc((size_t)n + 1);
+            if (buf == (byte*)STDLIB_GVP) { ffree((byte*)~buf); -> (byte*)STDLIB_GVP; };
+            while (i <= n) { buf[i] = v[i]; i++; };
+            -> (byte*)~buf;
         };
 
         env_set(byte* name, byte* value) -> bool
@@ -464,14 +473,19 @@ namespace standard
             -> (int)n;
         };
 
-        // Windows has no pointer-returning getenv in kernel32; the value is copied
-        // into a process-lifetime buffer (4096 bytes, overwritten by the next call).
+        // Windows has no pointer-returning getenv in kernel32; the value is read into a stack
+        // buffer and copied into an owned allocation. Returns null when the variable is unset or
+        // longer than 4095 bytes. Free the result with ffree.
         env_get(byte* name) -> byte*
         {
-            local byte[4096] buf;
-            u32 n = GetEnvironmentVariableA(name, @buf[0], (u32)4096);
+            byte[4096] tmp;
+            u32 n = GetEnvironmentVariableA(name, @tmp[0], (u32)4096);
+            int i;
             if (n == (u32)0 | n >= (u32)4096) { -> (byte*)STDLIB_GVP; };
-            -> @buf[0];
+            ~byte* buf = (~byte*)fmalloc((size_t)n + 1);
+            if (buf == (byte*)STDLIB_GVP) { ffree((byte*)~buf); -> (byte*)STDLIB_GVP; };
+            while (i <= (int)n) { buf[i] = tmp[i]; i++; };
+            -> (byte*)~buf;
         };
 
         env_set(byte* name, byte* value) -> bool
@@ -525,13 +539,35 @@ namespace standard
             long sz = ftell(f);
             fseek(f, (long)0, 0);
             if (sz < (long)0) { fclose(f); -> (byte*)STDLIB_GVP; };
-            byte* buf = (byte*)fmalloc((size_t)sz + 1);
-            if (buf == (byte*)STDLIB_GVP) { fclose(f); -> (byte*)STDLIB_GVP; };
+            ~byte* buf = (~byte*)fmalloc((size_t)sz + 1);
+            if (buf == (byte*)STDLIB_GVP) { fclose(f); ffree((byte*)~buf); -> (byte*)STDLIB_GVP; };
             ulong got = fread((void*)buf, (ulong)1, (ulong)sz, f);
             fclose(f);
             buf[(size_t)got] = (byte)0;
             *out_len = (i64)got;
-            -> buf;
+            -> (byte*)~buf;
+        };
+
+        // Reads the bytes from offset to the end of the file into a new buffer (null terminated).
+        // *out_len receives the byte count, 0 when offset is at or past the end. Returns null on failure.
+        fs_read_from(byte* p, i64 offset, i64* out_len) -> byte*
+        {
+            void* f = fopen(p, "rb\0");
+            if (f == (void*)STDLIB_GVP) { -> (byte*)STDLIB_GVP; };
+            fseek(f, (long)0, 2);
+            long sz = ftell(f);
+            if (sz < (long)0) { fclose(f); -> (byte*)STDLIB_GVP; };
+            long want = sz - (long)offset;
+            if (want < (long)0) { want = (long)0; };
+            fseek(f, (long)offset, 0);
+            ~byte* buf = (~byte*)fmalloc((size_t)want + 1);
+            if (buf == (byte*)STDLIB_GVP) { fclose(f); ffree((byte*)~buf); -> (byte*)STDLIB_GVP; };
+            ulong got = (ulong)0;
+            if (want > (long)0) { got = fread((void*)buf, (ulong)1, (ulong)want, f); };
+            fclose(f);
+            buf[(size_t)got] = (byte)0;
+            *out_len = (i64)got;
+            -> (byte*)~buf;
         };
 
         fs_write_all(byte* p, byte* buf_in, i64 len) -> bool
@@ -747,17 +783,17 @@ namespace standard
             };
             close(fds[1]);
             i64 cap = (i64)4096, len = (i64)0, got;
-            byte* buf = (byte*)fmalloc((size_t)cap);
+            ~byte* buf = (~byte*)fmalloc((size_t)cap);
             while (true)
             {
                 if (len + (i64)1024 + (i64)1 > cap)
                 {
                     cap = cap * (i64)2;
-                    byte* nb = (byte*)fmalloc((size_t)cap);
+                    ~byte* nb = (~byte*)fmalloc((size_t)cap);
                     i64 k;
                     while (k < len) { nb[(size_t)k] = buf[(size_t)k]; k++; };
-                    ffree(buf);
-                    buf = nb;
+                    ffree((byte*)~buf);
+                    buf = ~nb;
                 };
                 got = read(fds[0], (void*)(buf + (size_t)len), (size_t)1024);
                 if (got <= (i64)0) { break; };
@@ -767,7 +803,7 @@ namespace standard
             buf[(size_t)len] = (byte)0;
             *out_len = len;
             *exit_code = proc_wait((i64)pid);
-            -> buf;
+            -> (byte*)~buf;
         };
 #endif;
 
@@ -874,19 +910,19 @@ namespace standard
             CloseHandle(wr);
             i64 cap = (i64)4096, len = (i64)0;
             u32 got;
-            byte* buf = (byte*)fmalloc((size_t)cap);
+            ~byte* buf = (~byte*)fmalloc((size_t)cap);
             i64 k;
-            byte* nb;
+            ~byte* nb;
             while (true)
             {
                 if (len + (i64)1024 + (i64)1 > cap)
                 {
                     cap = cap * (i64)2;
-                    nb = (byte*)fmalloc((size_t)cap);
+                    nb = (~byte*)fmalloc((size_t)cap);
                     k = 0;
                     while (k < len) { nb[(size_t)k] = buf[(size_t)k]; k++; };
-                    ffree(buf);
-                    buf = nb;
+                    ffree((byte*)~buf);
+                    buf = ~nb;
                 };
                 if (ReadFile(rd, (void*)(buf + (size_t)len), (u32)1024, @got, (void*)STDLIB_GVP) == 0) { break; };
                 if (got == (u32)0) { break; };
@@ -896,7 +932,7 @@ namespace standard
             buf[(size_t)len] = (byte)0;
             *out_len = len;
             *exit_code = proc_wait(*(i64*)@pi[0]);
-            -> buf;
+            -> (byte*)~buf;
         };
 #endif;
     };

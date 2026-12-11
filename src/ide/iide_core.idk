@@ -11,63 +11,24 @@
 //     or saved for the first time. A path that cannot be opened is dropped from the list,
 //     and paths that no longer exist are not offered.
 
-#import <standard.idk>, <filesystem.idk>;
+#import <standard.idk>, <filesystem.idk>, <string_utilities.idk>;
 
 #ifndef __IDE_CORE__
 #def __IDE_CORE__ 1;
 
-using standard::fs;
+using standard::fs,
+      standard::strings;
 
 // ================================================================
 // BYTE STRING HELPERS
 // ================================================================
 
-def ide_strlen(byte* s) -> int
-{
-    int n = 0;
-    if (s == (byte*)0) { return 0; };
-    while (s[n] !== (byte)0) { n++; };
-    return n;
-};
-
+// Zeroed heap buffer of n + 1 bytes
 def ide_alloc(int n) -> byte*
 {
     byte* p = (byte*)fmalloc((size_t)(n + 1));
-    int i = 0;
-    while (i <= n) { p[i] = (byte)0; i++; };
+    memset(p, 0, (size_t)(n + 1));
     return p;
-};
-
-def ide_strdup(byte* s) -> byte*
-{
-    int n = ide_strlen(s), i = 0;
-    byte* p = ide_alloc(n);
-    while (i < n) { p[i] = s[i]; i++; };
-    return p;
-};
-
-def ide_streq(byte* a, byte* b) -> bool
-{
-    int i = 0;
-    if (a == (byte*)0 | b == (byte*)0) { return a == b; };
-    while (a[i] !== (byte)0 & b[i] !== (byte)0)
-    {
-        if (a[i] !== b[i]) { return false; };
-        i++;
-    };
-    return a[i] == b[i];
-};
-
-// Last path separator index, -1 when there is none
-def ide_last_sep(byte* p) -> int
-{
-    int i = ide_strlen(p) - 1;
-    while (i >= 0)
-    {
-        if (p[i] == (byte)'/' | p[i] == (byte)'\\') { return i; };
-        i--;
-    };
-    return -1;
 };
 
 // ================================================================
@@ -95,14 +56,13 @@ object StrBuf
 
     def __exit() -> void
     {
-        if (this.buf !== (byte*)0) { ffree((u64)this.buf); };
+        if (this.buf!?) { ffree((u64)this.buf); };
         this.buf = (byte*)0;
-        return;
     };
 
     def reserve(int extra) -> void
     {
-        int need = this.len + extra + 1, i = 0, ncap;
+        int need = this.len + extra + 1, i, ncap;
         byte* nd;
         if (need <= this.cap) { return; };
         ncap = this.cap;
@@ -112,14 +72,12 @@ object StrBuf
         ffree((u64)this.buf);
         this.buf = nd;
         this.cap  = ncap;
-        return;
     };
 
     def clear() -> void
     {
         this.len = 0;
-        this.buf[0] = (byte)0;
-        return;
+        this.buf[0] = 0;
     };
 
     def put_byte(byte c) -> void
@@ -127,42 +85,28 @@ object StrBuf
         this.reserve(1);
         this.buf[this.len] = c;
         this.len++;
-        this.buf[this.len] = (byte)0;
-        return;
+        this.buf[this.len] = 0;
     };
 
     def put_n(byte* s, int n) -> void
     {
-        int i = 0;
+        int i;
         this.reserve(n);
         while (i < n) { this.buf[this.len + i] = s[i]; i++; };
         this.len = this.len + n;
-        this.buf[this.len] = (byte)0;
-        return;
+        this.buf[this.len] = 0;
     };
 
     def put(byte* s) -> void
     {
-        this.put_n(s, ide_strlen(s));
-        return;
+        this.put_n(s, strlen(s));
     };
 
     def put_int(int v) -> void
     {
         byte[16] tmp;
-        int n = 0, neg = 0, i;
-        if (v < 0) { neg = 1; v = 0 - v; };
-        if (v == 0) { tmp[0] = (byte)'0'; n = 1; };
-        while (v > 0)
-        {
-            tmp[n] = (byte)('0' + (v % 10));
-            v = v / 10;
-            n++;
-        };
-        if (neg == 1) { this.put_byte((byte)'-'); };
-        i = n - 1;
-        while (i >= 0) { this.put_byte(tmp[i]); i--; };
-        return;
+        i32str(v, @tmp[0]);
+        this.put(@tmp[0]);
     };
 };
 
@@ -172,7 +116,7 @@ object StrBuf
 
 struct IdeSnap
 {
-    byte* text;
+    ~byte* text;
     int   len,
           cy,
           cx;
@@ -188,8 +132,7 @@ object Doc
     };
 
     byte** lines;
-    int*   lens;
-    int*   caps;
+    int* lens, caps;
     int    nlines,
            lcap;
 
@@ -206,11 +149,14 @@ object Doc
            left;                // first visible column
     int    untitled_no;
 
-    IdeSnap* undo;
-    int      nundo;
-    IdeSnap* redo;
-    int      nredo;
+    IdeSnap* undo, redo;
+    int nundo, nredo;
     int      last_edit;         // 0 none, 1 typing, 2 other: typing coalesces into one undo step
+
+    // Block comment state at the start of each line, filled in by the highlighter as lines are drawn.
+    // hl_ml[q] is trustworthy for every q <= hl_valid; an edit on line y lowers hl_valid to y at most.
+    int* hl_ml;
+    int hl_cap, hl_valid;
 
     def __init() -> this
     {
@@ -235,13 +181,17 @@ object Doc
         this.nundo   = 0;
         this.nredo   = 0;
         this.last_edit = 0;
+        this.hl_cap = 16;
+        this.hl_ml = (int*)fmalloc((size_t)(16 * 4));
+        this.hl_ml[0] = 0;
+        this.hl_valid = 0;
         this.add_line_at(0);
         return this;
     };
 
     def __exit() -> void
     {
-        int i = 0;
+        int i;
         while (i < this.nlines) { ffree((u64)this.lines[i]); i++; };
         this.drop_snaps(this.undo, this.nundo);
         this.drop_snaps(this.redo, this.nredo);
@@ -250,15 +200,19 @@ object Doc
         ffree((u64)this.lines);
         ffree((u64)this.lens);
         ffree((u64)this.caps);
-        if (this.path !== (byte*)0) { ffree((u64)this.path); };
-        return;
+        ffree((u64)this.hl_ml);
+        if (this.path!?) { ffree((u64)this.path); };
     };
 
+    // Frees the text of snapshots 0..n-1. Written as recursion so each snapshot is released by a
+    // single straight-line move (a loop over the same parameter is read as one allocation freed twice).
     def drop_snaps(IdeSnap* s, int n) -> void
     {
-        int i = 0;
-        while (i < n) { ffree((u64)s[i].text); i++; };
-        return;
+        IdeSnap* e;
+        if (n <= 0) { return; };
+        e = @s[n - 1];
+        ffree((byte*)~e.text);
+        this.drop_snaps(s, n - 1);
     };
 
     // ------------------------------------------------------------
@@ -269,9 +223,10 @@ object Doc
     def add_line_at(int y) -> void
     {
         int i;
+        if (y < this.hl_valid) { this.hl_valid = y; };
         byte** nl;
-        int* nn;
-        int* nc;
+        int* nn,
+             nc;
         if (this.nlines + 1 > this.lcap)
         {
             nl = (byte**)fmalloc((size_t)(this.lcap * 2 * 8));
@@ -305,12 +260,12 @@ object Doc
         this.lens[y]  = 0;
         this.caps[y]  = 32;
         this.nlines++;
-        return;
     };
 
     def remove_line_at(int y) -> void
     {
         int i = y;
+        if (y < this.hl_valid) { this.hl_valid = y; };
         ffree((u64)this.lines[y]);
         while (i < this.nlines - 1)
         {
@@ -320,12 +275,11 @@ object Doc
             i++;
         };
         this.nlines--;
-        return;
     };
 
     def line_reserve(int y, int extra) -> void
     {
-        int need = this.lens[y] + extra + 1, ncap, i = 0;
+        int need = this.lens[y] + extra + 1, ncap, i;
         byte* nb;
         if (need <= this.caps[y]) { return; };
         ncap = this.caps[y];
@@ -335,13 +289,13 @@ object Doc
         ffree((u64)this.lines[y]);
         this.lines[y] = nb;
         this.caps[y]  = ncap;
-        return;
     };
 
     // Inserts n bytes of s at (y, x) on a single line
     def line_insert(int y, int x, byte* s, int n) -> void
     {
         int i;
+        if (y < this.hl_valid) { this.hl_valid = y; };
         this.line_reserve(y, n);
         i = this.lens[y] - 1;
         while (i >= x)
@@ -352,22 +306,35 @@ object Doc
         i = 0;
         while (i < n) { this.lines[y][x + i] = s[i]; i++; };
         this.lens[y] = this.lens[y] + n;
-        this.lines[y][this.lens[y]] = (byte)0;
-        return;
+        this.lines[y][this.lens[y]] = 0;
     };
 
     // Removes columns [x1, x2) of line y
     def line_cut(int y, int x1, int x2) -> void
     {
         int i = x1, d = x2 - x1;
+        if (y < this.hl_valid) { this.hl_valid = y; };
         while (i + d < this.lens[y])
         {
             this.lines[y][i] = this.lines[y][i + d];
             i++;
         };
         this.lens[y] = this.lens[y] - d;
-        this.lines[y][this.lens[y]] = (byte)0;
-        return;
+        this.lines[y][this.lens[y]] = 0;
+    };
+
+    // Makes room for the block comment state of lines 0..n
+    def hl_reserve(int n) -> void
+    {
+        int ncap = this.hl_cap, i;
+        int* nb;
+        if (n + 1 <= this.hl_cap) { return; };
+        while (ncap < n + 1) { ncap = ncap * 2; };
+        nb = (int*)fmalloc((size_t)(ncap * 4));
+        while (i <= this.hl_valid) { nb[i] = this.hl_ml[i]; i++; };
+        ffree((u64)this.hl_ml);
+        this.hl_ml = nb;
+        this.hl_cap = ncap;
     };
 
     def clamp() -> void
@@ -380,7 +347,6 @@ object Doc
         if (this.ay < 0) { this.ay = 0; };
         if (this.ax > this.lens[this.ay]) { this.ax = this.lens[this.ay]; };
         if (this.ax < 0) { this.ax = 0; };
-        return;
     };
 
     // ------------------------------------------------------------
@@ -390,18 +356,18 @@ object Doc
     // Replaces the document with s. Does not touch the modified flag or the undo stacks.
     def set_text(byte* s, int n) -> void
     {
-        int i = 0, y;
+        int i, y;
         while (this.nlines > 0) { this.remove_line_at(this.nlines - 1); };
         this.add_line_at(0);
         y = 0;
         while (i < n)
         {
-            if (s[i] == (byte)'\n')
+            if (s[i] == '\n')
             {
                 y++;
                 this.add_line_at(y);
             };
-            if (s[i] !== (byte)'\n' & s[i] !== (byte)'\r')
+            if (s[i] !== '\n' & s[i] !== '\r')
             {
                 this.line_insert(y, this.lens[y], @s[i], 1);
             };
@@ -412,19 +378,17 @@ object Doc
         this.has_sel = false;
         this.top  = 0;
         this.left = 0;
-        return;
     };
 
     def get_text(StrBuf* out) -> void
     {
-        int y = 0;
+        int y;
         while (y < this.nlines)
         {
             out.put_n(this.lines[y], this.lens[y]);
-            if (y < this.nlines - 1) { out.put_byte((byte)'\n'); };
+            if (y < this.nlines - 1) { out.put_byte('\n'); };
             y++;
         };
-        return;
     };
 
     // ------------------------------------------------------------
@@ -434,7 +398,7 @@ object Doc
     def snap_now(IdeSnap* dst) -> void
     {
         StrBuf sb;
-        int i = 0;
+        int i;
         sb.__init();
         this.get_text(@sb);
         dst.text = ide_alloc(sb.len);
@@ -443,7 +407,6 @@ object Doc
         dst.cy  = this.cy;
         dst.cx  = this.cx;
         sb.__exit();
-        return;
     };
 
     // Call before every edit. Consecutive typing is one undo step.
@@ -464,7 +427,6 @@ object Doc
         this.nredo = 0;
         this.last_edit = kind;
         this.modified  = true;
-        return;
     };
 
     def restore(IdeSnap* s) -> void
@@ -476,7 +438,6 @@ object Doc
         this.clamp();
         this.modified = true;
         this.last_edit = 0;
-        return;
     };
 
     def undo_step() -> bool
@@ -516,7 +477,6 @@ object Doc
         {
             *y1 = this.cy; *x1 = this.cx; *y2 = this.ay; *x2 = this.ax;
         };
-        return;
     };
 
     def has_selection() -> bool
@@ -534,7 +494,6 @@ object Doc
             this.ax = this.cx;
             this.has_sel = true;
         };
-        return;
     };
 
     def select_all() -> void
@@ -544,7 +503,6 @@ object Doc
         this.cy = this.nlines - 1;
         this.cx = this.lens[this.cy];
         this.has_sel = true;
-        return;
     };
 
     def selected_text(StrBuf* out) -> void
@@ -558,16 +516,15 @@ object Doc
             return;
         };
         out.put_n(this.lines[y1] + x1, this.lens[y1] - x1);
-        out.put_byte((byte)'\n');
+        out.put_byte('\n');
         y = y1 + 1;
         while (y < y2)
         {
             out.put_n(this.lines[y], this.lens[y]);
-            out.put_byte((byte)'\n');
+            out.put_byte('\n');
             y++;
         };
         out.put_n(this.lines[y2], x2);
-        return;
     };
 
     // Deletes the selection and puts the cursor at its start. No undo bookkeeping.
@@ -598,7 +555,6 @@ object Doc
         this.cx = x1;
         this.has_sel = false;
         this.want_x = this.cx;
-        return;
     };
 
     // ------------------------------------------------------------
@@ -612,37 +568,87 @@ object Doc
         this.line_insert(this.cy, this.cx, @c, 1);
         this.cx++;
         this.want_x = this.cx;
-        return;
     };
 
     // Splits the line at the cursor. Copies the indentation of the line being split.
     def newline() -> void
     {
-        int y, x, ind = 0;
+        int y, x, k, extra, ind;
         this.begin_edit(2);
         this.kill_selection();
         y = this.cy;
         x = this.cx;
-        while (ind < this.lens[y] & ind < x & (this.lines[y][ind] == (byte)' ' | this.lines[y][ind] == (byte)'\t')) { ind++; };
+        while (ind < this.lens[y] & ind < x & (this.lines[y][ind] == ' ' | this.lines[y][ind] == '\t')) { ind++; };
+        // a block open ({ as the last thing before the cursor) indents the new line one level deeper
+        k = x;
+        while (k > 0 & (this.lines[y][k - 1] == ' ' | this.lines[y][k - 1] == '\t')) { k--; };
+        if (k > 0 & this.lines[y][k - 1] == '{') { extra = 4; };
         this.add_line_at(y + 1);
         this.line_insert(y + 1, 0, this.lines[y], ind);
-        this.line_insert(y + 1, ind, this.lines[y] + x, this.lens[y] - x);
+        if (extra > 0) { this.line_insert(y + 1, ind, "    \0", extra); };
+        this.line_insert(y + 1, ind + extra, this.lines[y] + x, this.lens[y] - x);
         this.line_cut(y, x, this.lens[y]);
         this.cy = y + 1;
-        this.cx = ind;
+        this.cx = ind + extra;
         this.want_x = this.cx;
-        return;
+    };
+
+    // Typing one character. A } on a line that holds only indentation steps back one level,
+    // then writes }; and leaves the cursor between the } and the ;. Typing ; right before a
+    // ; that follows a } just steps over it.
+    def type_char(byte c) -> void
+    {
+        int y, x, k, cut;
+        bool only_ws;
+        this.begin_edit(2);
+        this.kill_selection();
+        y = this.cy;
+        x = this.cx;
+        if (c == ';' & x > 0 & x < this.lens[y] & this.lines[y][x] == ';' & this.lines[y][x - 1] == '}')
+        {
+            this.cx++;
+            this.want_x = this.cx;
+            return;
+        };
+        if (c == '}')
+        {
+            only_ws = true;
+            for (k = 0; k < x; k++) { if (this.lines[y][k] !== ' ' & this.lines[y][k] !== '\t') { only_ws = false; break; }; };
+            if (only_ws & x > 0)
+            {
+                if (this.lines[y][x - 1] == '\t') { cut = 1; }
+                else
+                {
+                    cut = 0;
+                    while (cut < 4 & cut < x & this.lines[y][x - 1 - cut] == ' ') { cut++; };
+                };
+                this.line_cut(y, x - cut, x);
+                x = x - cut;
+            };
+            this.line_insert(y, x, @c, 1);
+            x++;
+            if (x >= this.lens[y] | this.lines[y][x] !== ';')
+            {
+                this.line_insert(y, x, ";\0", 1);
+            };
+            this.cx = x;
+            this.want_x = this.cx;
+            return;
+        };
+        this.line_insert(y, x, @c, 1);
+        this.cx = x + 1;
+        this.want_x = this.cx;
     };
 
     // Inserts raw text (paste). Newlines split lines, carriage returns are dropped.
     def insert_text(byte* s, int n) -> void
     {
-        int i = 0, y, x;
+        int i, y, x;
         this.begin_edit(2);
         this.kill_selection();
         while (i < n)
         {
-            if (s[i] == (byte)'\n')
+            if (s[i] == '\n')
             {
                 y = this.cy;
                 x = this.cx;
@@ -652,7 +658,7 @@ object Doc
                 this.cy = y + 1;
                 this.cx = 0;
             };
-            if (s[i] !== (byte)'\n' & s[i] !== (byte)'\r')
+            if (s[i] !== '\n' & s[i] !== '\r')
             {
                 this.line_insert(this.cy, this.cx, @s[i], 1);
                 this.cx++;
@@ -660,7 +666,6 @@ object Doc
             i++;
         };
         this.want_x = this.cx;
-        return;
     };
 
     def backspace() -> void
@@ -689,7 +694,38 @@ object Doc
             this.cy = y - 1;
         };
         this.want_x = this.cx;
-        return;
+    };
+
+    // Ctrl+Backspace: removes the whitespace left of the cursor, then one run of the same kind
+    // (a word, or a run of delimiters). It never reaches past a word into the delimiters before it, or the reverse.
+    def backspace_word() -> void
+    {
+        int tx;
+        byte c;
+        if (this.has_selection())
+        {
+            this.begin_edit(2);
+            this.kill_selection();
+            return;
+        };
+        if (this.cx == 0) { this.backspace(); return; };
+        tx = this.cx;
+        while (tx > 0 & (this.lines[this.cy][tx - 1] == ' ' | this.lines[this.cy][tx - 1] == '\t')) { tx--; };
+        if (tx > 0)
+        {
+            c = this.lines[this.cy][tx - 1];
+            if (this.is_word(c)) { while (tx > 0 & this.is_word(this.lines[this.cy][tx - 1])) { tx--; }; }
+            else
+            {
+                // a run of delimiters goes together: anything that is neither a word character nor blank
+                while (tx > 0 & !this.is_word(this.lines[this.cy][tx - 1]) & this.lines[this.cy][tx - 1] !== ' ' & this.lines[this.cy][tx - 1] !== '\t') { tx--; };
+            };
+        };
+        this.begin_edit(2);
+        this.has_sel = false;
+        this.line_cut(this.cy, tx, this.cx);
+        this.cx = tx;
+        this.want_x = this.cx;
     };
 
     def delete_fwd() -> void
@@ -713,7 +749,6 @@ object Doc
             this.line_insert(y, this.lens[y], this.lines[y + 1], this.lens[y + 1]);
             this.remove_line_at(y + 1);
         };
-        return;
     };
 
     // ------------------------------------------------------------
@@ -724,7 +759,6 @@ object Doc
     {
         if (extend) { this.start_sel(); } else { this.has_sel = false; };
         this.last_edit = 0;
-        return;
     };
 
     def move_left(bool extend) -> void
@@ -743,7 +777,6 @@ object Doc
         if (this.cx > 0) { this.cx--; }
         else if (this.cy > 0) { this.cy--; this.cx = this.lens[this.cy]; };
         this.want_x = this.cx;
-        return;
     };
 
     def move_right(bool extend) -> void
@@ -762,7 +795,6 @@ object Doc
         if (this.cx < this.lens[this.cy]) { this.cx++; }
         else if (this.cy < this.nlines - 1) { this.cy++; this.cx = 0; };
         this.want_x = this.cx;
-        return;
     };
 
     def move_vert(int d, bool extend) -> void
@@ -773,17 +805,15 @@ object Doc
         if (this.cy > this.nlines - 1) { this.cy = this.nlines - 1; this.cx = this.lens[this.cy]; this.want_x = this.cx; };
         this.cx = this.want_x;
         if (this.cx > this.lens[this.cy]) { this.cx = this.lens[this.cy]; };
-        return;
     };
 
     def move_home(bool extend) -> void
     {
-        int i = 0;
+        int i;
         this.pre_move(extend);
-        while (i < this.lens[this.cy] & (this.lines[this.cy][i] == (byte)' ' | this.lines[this.cy][i] == (byte)'\t')) { i++; };
+        while (i < this.lens[this.cy] & (this.lines[this.cy][i] == ' ' | this.lines[this.cy][i] == '\t')) { i++; };
         if (this.cx == i) { this.cx = 0; } else { this.cx = i; };
         this.want_x = this.cx;
-        return;
     };
 
     def move_end(bool extend) -> void
@@ -791,7 +821,6 @@ object Doc
         this.pre_move(extend);
         this.cx = this.lens[this.cy];
         this.want_x = this.cx;
-        return;
     };
 
     def move_doc_start(bool extend) -> void
@@ -800,7 +829,6 @@ object Doc
         this.cy = 0;
         this.cx = 0;
         this.want_x = 0;
-        return;
     };
 
     def move_doc_end(bool extend) -> void
@@ -809,15 +837,14 @@ object Doc
         this.cy = this.nlines - 1;
         this.cx = this.lens[this.cy];
         this.want_x = this.cx;
-        return;
     };
 
     def is_word(byte c) -> bool
     {
-        if (c >= (byte)'a' & c <= (byte)'z') { return true; };
-        if (c >= (byte)'A' & c <= (byte)'Z') { return true; };
-        if (c >= (byte)'0' & c <= (byte)'9') { return true; };
-        return c == (byte)'_';
+        if (c >= 'a' & c <= 'z') { return true; };
+        if (c >= 'A' & c <= 'Z') { return true; };
+        if (c >= '0' & c <= '9') { return true; };
+        return c == '_';
     };
 
     def move_word_left(bool extend) -> void
@@ -832,7 +859,6 @@ object Doc
         while (this.cx > 0 & !this.is_word(this.lines[this.cy][this.cx - 1])) { this.cx--; };
         while (this.cx > 0 & this.is_word(this.lines[this.cy][this.cx - 1])) { this.cx--; };
         this.want_x = this.cx;
-        return;
     };
 
     def move_word_right(bool extend) -> void
@@ -847,7 +873,6 @@ object Doc
         while (this.cx < this.lens[this.cy] & !this.is_word(this.lines[this.cy][this.cx])) { this.cx++; };
         while (this.cx < this.lens[this.cy] & this.is_word(this.lines[this.cy][this.cx])) { this.cx++; };
         this.want_x = this.cx;
-        return;
     };
 
     // Places the cursor, used by mouse clicks and go to line
@@ -858,7 +883,6 @@ object Doc
         this.cx = x;
         this.clamp();
         this.want_x = this.cx;
-        return;
     };
 };
 
@@ -881,19 +905,22 @@ object RecentList
 
     def __init() -> this
     {
-        byte* home = env_get("HOME\0");
+        byte* home;
         StrBuf sb;
-        int i = 0;
+        int i;
         #ifdef __WINDOWS__
         home = env_get("USERPROFILE\0");
+        #else
+        home = env_get("HOME\0");
         #endif;
         this.count = 0;
         while (i < IDE_RECENT_MAX) { this.paths[i] = (byte*)0; i++; };
         sb.__init();
-        if (home !== (byte*)0) { sb.put(home); sb.put_byte((byte)'/'); };
+        if (home!?) { sb.put(home); sb.put_byte('/'); };
         sb.put(".IDEKA_ide_recent.json\0");
-        this.file = ide_strdup(sb.buf);
+        this.file = _strdup(sb.buf);
         sb.__exit();
+        ffree((u64)home);
         return this;
     };
 
@@ -901,42 +928,40 @@ object RecentList
     {
         this.clear_list();
         ffree((u64)this.file);
-        return;
     };
 
     def clear_list() -> void
     {
-        int i = 0;
+        int i;
         while (i < this.count) { ffree((u64)this.paths[i]); this.paths[i] = (byte*)0; i++; };
         this.count = 0;
-        return;
     };
 
     // Reads the JSON array of strings written by save() (and by the Python IDE)
     def load() -> void
     {
-        i64 n = (i64)0;
+        i64 n;
         byte* t = fs_read_all(this.file, @n);
-        int i = 0, len = (int)n;
+        int i, len = (int)n;
         StrBuf sb;
         this.clear_list();
-        if (t == (byte*)0) { return; };
+        if (t == 0) { return; };
         sb.__init();
         while (i < len & this.count < IDE_RECENT_MAX)
         {
-            if (t[i] == (byte)'"')
+            if (t[i] == '"')
             {
                 i++;
                 sb.clear();
-                while (i < len & t[i] !== (byte)'"')
+                while (i < len & t[i] !== '"')
                 {
-                    if (t[i] == (byte)'\\' & i + 1 < len) { i++; };
+                    if (t[i] == '\\' & i + 1 < len) { i++; };
                     sb.put_byte(t[i]);
                     i++;
                 };
                 if (sb.len > 0)
                 {
-                    this.paths[this.count] = ide_strdup(sb.buf);
+                    this.paths[this.count] = _strdup(sb.buf);
                     this.count++;
                 };
             };
@@ -944,42 +969,40 @@ object RecentList
         };
         sb.__exit();
         ffree((u64)t);
-        return;
     };
 
     def save() -> void
     {
         StrBuf sb;
-        int i = 0, j, n;
+        int i, j, n;
         sb.__init();
-        sb.put_byte((byte)'[');
+        sb.put_byte('[');
         while (i < this.count)
         {
             if (i > 0) { sb.put(", \0"); };
-            sb.put_byte((byte)'"');
-            n = ide_strlen(this.paths[i]);
+            sb.put_byte('"');
+            n = strlen(this.paths[i]);
             j = 0;
             while (j < n)
             {
-                if (this.paths[i][j] == (byte)'"' | this.paths[i][j] == (byte)'\\') { sb.put_byte((byte)'\\'); };
+                if (this.paths[i][j] == '"' | this.paths[i][j] == '\\') { sb.put_byte('\\'); };
                 sb.put_byte(this.paths[i][j]);
                 j++;
             };
-            sb.put_byte((byte)'"');
+            sb.put_byte('"');
             i++;
         };
-        sb.put_byte((byte)']');
+        sb.put_byte(']');
         fs_write_all(this.file, sb.buf, (i64)sb.len);
         sb.__exit();
-        return;
     };
 
     def index_of(byte* p) -> int
     {
-        int i = 0;
+        int i;
         while (i < this.count)
         {
-            if (ide_streq(this.paths[i], p)) { return i; };
+            if (strcmp(this.paths[i], p) == 0) { return i; };
             i++;
         };
         return -1;
@@ -1006,10 +1029,9 @@ object RecentList
         };
         i = this.count;
         while (i > 0) { this.paths[i] = this.paths[i - 1]; i--; };
-        this.paths[0] = ide_strdup(p);
+        this.paths[0] = _strdup(p);
         this.count++;
         this.save();
-        return;
     };
 
     def remove(byte* p) -> void
@@ -1024,13 +1046,12 @@ object RecentList
         this.count--;
         this.paths[this.count] = (byte*)0;
         this.save();
-        return;
     };
 
     // Drops entries whose file is gone. Used when the menu is built.
     def prune_missing() -> void
     {
-        int i = 0, changed = 0;
+        int i, changed;
         this.load();
         while (i < this.count)
         {
@@ -1046,14 +1067,12 @@ object RecentList
             else { i++; };
         };
         if (changed == 1) { this.save(); };
-        return;
     };
 
     def clear_all() -> void
     {
         this.clear_list();
         this.save();
-        return;
     };
 };
 
@@ -1088,16 +1107,15 @@ object DocSet
 
     def __exit() -> void
     {
-        int i = 0;
+        int i;
         while (i < this.count) { this.docs[i].__exit(); ffree((u64)this.docs[i]); i++; };
         ffree((u64)this.docs);
-        return;
     };
 
     def add_doc(Doc* d) -> int
     {
         Doc** nd;
-        int i = 0;
+        int i;
         if (this.count == this.cap)
         {
             nd = (Doc**)fmalloc((size_t)(this.cap * 2 * 8));
@@ -1130,10 +1148,10 @@ object DocSet
 
     def find_path(byte* p) -> int
     {
-        int i = 0;
+        int i;
         while (i < this.count)
         {
-            if (this.docs[i].path !== (byte*)0 & ide_streq(this.docs[i].path, p)) { return i; };
+            if (this.docs[i].path!? & strcmp(this.docs[i].path, p) == 0) { return i; };
             i++;
         };
         return -1;
@@ -1142,9 +1160,7 @@ object DocSet
     // Makes a path absolute and collapses ./ and ../ (works with either separator)
     def abspath(byte* p, StrBuf* out) -> void
     {
-        byte[2048] cwd;
-        byte[2048] joined;
-        byte[2048] norm;
+        byte[2048] cwd, joined, norm;
         int n;
         out.clear();
         if (path_is_absolute(p))
@@ -1159,7 +1175,6 @@ object DocSet
         };
         if (n < 0) { out.put(p); return; };
         out.put(@norm[0]);
-        return;
     };
 
     // Opens a file in a tab, or switches to the tab that already has it.
@@ -1167,7 +1182,7 @@ object DocSet
     def open_path(byte* raw) -> Doc*
     {
         StrBuf ap;
-        i64 n = (i64)0;
+        i64 n;
         byte* t;
         int k;
         Doc* d;
@@ -1183,7 +1198,7 @@ object DocSet
             return d;
         };
         t = fs_read_all(ap.buf, @n);
-        if (t == (byte*)0)
+        if (t == 0)
         {
             this.recent.remove(ap.buf);
             ap.__exit();
@@ -1193,7 +1208,7 @@ object DocSet
         d.__init();
         d.set_text(t, (int)n);
         d.modified = false;
-        d.path = ide_strdup(ap.buf);
+        d.path = _strdup(ap.buf);
         ffree((u64)t);
         this.add_doc(d);
         this.recent.push(d.path);
@@ -1206,10 +1221,9 @@ object DocSet
     {
         StrBuf sb;
         bool ok;
-        if (d.path == (byte*)0) { return false; };
+        if (d.path == 0) { return false; };
         sb.__init();
         d.get_text(@sb);
-        sb.put_byte((byte)'\n');
         ok = fs_write_all(d.path, sb.buf, (i64)sb.len);
         sb.__exit();
         if (ok)
@@ -1231,14 +1245,13 @@ object DocSet
         this.abspath(raw, @ap);
         sb.__init();
         d.get_text(@sb);
-        sb.put_byte((byte)'\n');
         ok = fs_write_all(ap.buf, sb.buf, (i64)sb.len);
         if (ok)
         {
             // The same file may be open in another tab. Keep a single owner of the path.
             k = this.find_path(ap.buf);
-            d.path = ide_strdup(ap.buf);
-            if (old !== (byte*)0) { ffree((u64)old); };
+            d.path = _strdup(ap.buf);
+            if (old!?) { ffree((u64)old); };
             d.modified = false;
             this.recent.push(d.path);
         };
@@ -1250,7 +1263,7 @@ object DocSet
     // Removes d from the set and frees it. The tab to the right takes its place, the last tab otherwise.
     def close_doc(Doc* d) -> void
     {
-        int k = 0, i;
+        int k, i;
         while (k < this.count & this.docs[k] !== d) { k++; };
         if (k == this.count) { return; };
         i = k;
@@ -1258,16 +1271,15 @@ object DocSet
         this.count--;
         d.__exit();
         ffree((u64)d);
-        if (this.count == 0) { this.cur = -1; return; };
+        if (this.count == 0) { this.cur = -1; this.next_untitled = 1; return; };
         if (this.cur > k) { this.cur--; };
         if (this.cur >= this.count) { this.cur = this.count - 1; };
         if (this.cur == k & k < this.count) { this.cur = k; };
-        return;
     };
 
     def index_of(Doc* d) -> int
     {
-        int i = 0;
+        int i;
         while (i < this.count) { if (this.docs[i] == d) { return i; }; i++; };
         return -1;
     };

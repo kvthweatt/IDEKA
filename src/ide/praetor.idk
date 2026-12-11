@@ -1,0 +1,2617 @@
+// Author: Karac V. Thweatt
+//
+// praetor.idk - native IDEKA IDE baseline, built on idkgui.
+//
+// Build:  ./idkc src/ide/praetor.idk        (from the repository root)
+// Run:    build/praetor/praetor [file ...]
+//
+// Layout (same structure as iide.py):
+//   menu bar
+//   left pane (placeholder) | tab bar + text editor
+//   build options bar
+//   bottom pane: Console Log / Compiler Output / REPL (placeholder)
+//   status bar
+//
+// Keys:
+//   Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+W close tab, Ctrl+Q exit
+//   Ctrl+Z undo, Ctrl+Y redo, Ctrl+X cut, Ctrl+C copy, Ctrl+V paste, Ctrl+A select all
+//   Alt+F File menu, Alt+E Edit menu, Alt+B Build menu, Alt+H Help menu
+//   With a menu open, press the underlined letter of an item (Alt+F, then S saves; Alt+F, then X exits)
+//   Ctrl+G go to line (Edit menu), Ctrl+PageUp / Ctrl+PageDown previous / next tab
+//   F5 build, F6 run, F7 build and run, Shift+F5 stop
+//
+// Limits of this baseline:
+//   * idkgui has no text input events and no clipboard. Keys are polled and translated with a
+//     US layout, the clipboard is internal to the IDE, and the mouse wheel scrolls the editor
+//     and the bottom pane.
+//   * On Linux idkgui reports Delete, Insert and Right as the codes of '.', '-' and the
+//     apostrophe. Those three keys type the punctuation. Use Ctrl+D (delete) and Ctrl+F (right).
+//   * Tabs inside a file are drawn as one blank cell.
+//   * The REPL tab is a placeholder.
+
+#import <standard.idk, idkgui.idk, filesystem.idk>;
+#import "src/ide/iide_font.idk, src/ide/iide_core.idk";
+
+using standard::system::idkgui,
+      standard::io::console,
+      standard::fs,
+      standard::time,
+      standard::strings,
+      standard::strings::helpers;
+
+#ifdef __LINUX__
+extern !!kill(int, int) -> int;
+#endif;
+
+// Milliseconds on a monotonic clock. All timing (key repeat, cursor blink) uses this, never frame counts.
+def now_ms() -> i64 -> ns_to_ms(time_now());
+
+// ================================================================
+// CONSTANTS
+// ================================================================
+
+#def CW 8;
+#def CH 16;
+#def MENU_H 24;
+#def STATUS_H 20;
+#def LEFT_W 220;
+#def BOTTOM_H 220;
+#def OPT_H 0;
+#def BTAB_H 24;
+#def TAB_H 26;
+#def SB_W 10;
+#def SB_WIDE 16;
+#def SB_NEAR 5;
+
+#def COL_BG       0x001E1E21;
+#def COL_PANEL    0x00252528;
+#def COL_GUTTER   0x0018181A;
+#def COL_FG       0x00D4D4D4;
+#def COL_DIM      0x006A6A6A;
+#def COL_ACCENT   0x000E7FD4;
+#def COL_ERR      0x00F44747;
+#def COL_COMMENT  0x006A9955;
+#def COL_BORDER   0x00333336;
+#def COL_SEL      0x002D4A7A;
+#def COL_CURLINE  0x00252528;
+#def COL_MENU     0x002B2B2F;
+#def COL_HOVER    0x003A3A40;
+#def COL_SB_THUMB 0x004E4E54;
+
+#def A_NEW 1;
+#def A_OPEN 2;
+#def A_RECENT 3;
+#def A_CLEARREC 4;
+#def A_SAVE 5;
+#def A_SAVEAS 6;
+#def A_CLOSE 7;
+#def A_QUIT 8;
+#def A_UNDO 9;
+#def A_REDO 10;
+#def A_CUT 11;
+#def A_COPY 12;
+#def A_PASTE 13;
+#def A_SELALL 14;
+#def A_BUILD 15;
+#def A_RUN 16;
+#def A_BUILDRUN 17;
+#def A_STOP 18;
+#def A_REPL 19;
+#def A_GOTO 20;
+#def A_ABOUT 21;
+#def A_OPTIONS 22;
+
+#def P_NONE 0;
+#def P_OPEN 1;
+#def P_SAVEAS 2;
+#def P_GOTO 3;
+#def P_CLOSE 4;
+#def P_QUIT 5;
+#def P_ABOUT 6;
+
+// ================================================================
+// STATE
+// ================================================================
+
+~GuiWindow* G_W;
+~DocSet* G_DS;
+~RecentList* G_RL;
+StrBuf* G_CLIP,
+        G_PBUF,            // prompt text
+        G_LOG_C_OUT,       // console log, stdout
+        G_LOG_C_ERR,       // console log, stderr
+        G_LOG_B_HEAD,      // compiler output, command header and exit line
+        G_LOG_B_OUT,
+        G_LOG_B_ERR,
+        G_LOG_B_TAIL;
+
+byte*[64] MLBL, MSC;
+int[64]   MACT,
+          MMI;   // index of each item's mnemonic letter in its label
+int[5]    MSTART, MCOUNT, MX, MW;
+int       NMENUS = 4;
+
+i64[256]  HOLD_T;
+i64       BLINK_T;
+int       BLINK_PH;
+
+int  open_menu   = -1;
+bool sub_open;
+int  prompt;
+Doc* prompt_doc;
+bool close_after, quit_after;
+int  bottom_tab  = 1, focus_bottom, log_scroll;
+bool log_follow  = true;
+bool opt_bc,
+     opt_bcw,
+     opt_fx,
+     opt_fxw,
+     dirty       = true;
+int  blink, status_ttl;
+StrBuf* G_STATUS_MSG;
+bool follow_cursor = true,
+     drag,
+     sb_drag,
+     sb_hot;
+int  sb_grab;
+
+i64  proc_pid;
+int  proc_kind;       // 0 none, 1 build, 2 run
+bool chain_run;
+byte* proc_bin, proc_dir, proc_out_file, proc_bat_file, proc_err_file, IDE_DIR;
+
+// ================================================================
+// DRAWING
+// ================================================================
+
+def blink_on() -> bool -> ((now_ms() - BLINK_T) / 500) % 2 == 0;
+
+def put_px(int x, int y, u32 c) -> void
+{
+    GuiWindow* W = G_W;
+    if (x < 0 | y < 0 | x >= W.width | y >= W.height) { ->; };
+    W.pixels[y * W.width + x] = c;
+};
+
+def draw_char(int x, int y, int c, u32 col) -> void
+{
+    GuiWindow* W = G_W;
+    int base, row, bit, bits;
+    if (c < 32 | c > 126) { ->; };
+    if (x + CW < 0 | x >= W.width | y + CH < 0 | y >= W.height) { ->; };
+    base = (c - 32) * 16;
+    for (row = 0; row < 16; row++)
+    {
+        bits = (int)IDE_FONT[base + row];
+        if (bits!?)
+        {
+            for (bit = 0; bit < 8; bit++)
+            {
+                if ((bits `& (128 >> bit))!?) { put_px(x + bit, y + row, col); };
+            };
+        };
+    };
+};
+
+// Draws character c in a w x h cell, the font scaled by nearest neighbour
+def draw_glyph(int x, int y, int c, u32 col, int w, int h) -> void
+{
+    GuiWindow* W = G_W;
+    int base, dy, dx, sy, bits;
+    if (w == 8 & h == 16) { draw_char(x, y, c, col); ->; };
+    if (c < 32 | c > 126) { ->; };
+    if (x + w < 0 | x >= W.width | y + h < 0 | y >= W.height) { ->; };
+    base = (c - 32) * 16;
+    for (dy = 0; dy < h; dy++)
+    {
+        sy = dy * 16 / h;
+        bits = (int)IDE_FONT[base + sy];
+        if (bits!?)
+        {
+            for (dx = 0; dx < w; dx++)
+            {
+                if ((bits `& (128 >> (dx * 8 / w)))!?) { put_px(x + dx, y + dy, col); };
+            };
+        };
+    };
+};
+
+// Draws at most n bytes of s, stopping at a null byte
+def draw_n(int x, int y, byte* s, int n, u32 col) -> void
+{
+    int i;
+    while (i < n & s[i]!?)
+    {
+        draw_char(x + i * CW, y, (int)s[i], col);
+        i++;
+    };
+};
+
+def draw_text(int x, int y, byte* s, u32 col) -> void -> draw_n(x, y, s, 100000, col);
+
+def fillr(int x, int y, int w, int h, u32 c) -> void
+{
+    GuiWindow* W = G_W;
+    W.fill_rect(x, y, x + w, y + h, c);
+};
+
+def frame_rect(int x, int y, int w, int h, u32 c) -> void
+{
+    fillr(x, y, w, 1, c);
+    fillr(x, y + h - 1, w, 1, c);
+    fillr(x, y, 1, h, c);
+    fillr(x + w - 1, y, 1, h, c);
+};
+
+def in_rect(int px, int py, int x, int y, int w, int h) -> bool -> px >= x & py >= y & px < x + w & py < y + h;
+
+// ================================================================
+// GEOMETRY
+// ================================================================
+
+def editor_x() -> int -> LEFT_W;
+
+def editor_w() -> int
+{
+    GuiWindow* W = G_W;
+    -> W.width - LEFT_W;
+};
+
+def bottom_y() -> int
+{
+    GuiWindow* W = G_W;
+    -> W.height - STATUS_H - BOTTOM_H;
+};
+
+def top_area_h() -> int -> bottom_y() - MENU_H;
+// Editor font: the 8x16 bitmap is scaled to a cell of ED_CW x ED_CH. Menus, panes and the status bar keep CW x CH.
+int ED_CW = 8, ED_CH = 16, ed_zoom = 2;
+
+def zoom_w(int z) -> int
+{
+    switch(z)
+    {
+        case (0) { ->6;  }
+        case (1) { ->7;  }
+        case (2) { ->8;  }
+        case (3) { ->9;  }
+        case (4) { ->10; }
+        case (5) { ->12; }
+        case (6) { ->14; }
+        case (7) { ->16; }
+        case (8) { ->20; }
+        default { -> 24; };
+    };
+};
+
+// Sets the editor font size step and keeps the cursor in view
+def set_zoom(int z) -> void
+{
+    if (z < 0) { z = 0; };
+    if (z > 9) { z = 9; };
+    ed_zoom = z;
+    ED_CW = zoom_w(z);
+    ED_CH = ED_CW * 2;
+    follow_cursor = true;
+    dirty = true;
+};
+
+def gutter_w() -> int -> 7 * ED_CW;
+
+def text_x() -> int -> LEFT_W + gutter_w();
+
+def text_y() -> int -> MENU_H + TAB_H;
+
+def text_cols() -> int -> (editor_w() - gutter_w() - SB_W) / ED_CW;
+
+def text_rows() -> int -> (top_area_h() - TAB_H) / ED_CH;
+
+// Scroll bar: SB_W wide, SB_WIDE while the mouse is within SB_NEAR pixels of it or it is being dragged
+def sb_w() -> int -> sb_hot ? SB_WIDE : SB_W;
+
+def sb_x() -> int -> editor_x() + editor_w() - sb_w();
+
+// Thumb top (relative to the track) and height for a document; the track is top_area_h() - TAB_H tall
+def sb_thumb(Doc* d, int* thy, int* thh) -> void
+{
+    int sbh = top_area_h() - TAB_H, rows = text_rows(), sbr, sbt;
+    *thh = sbh;
+    *thy = 0;
+    if (d.nlines > rows)
+    {
+        *thh = sbh * rows / d.nlines;
+        if (*thh < 20) { *thh = 20; };
+        sbr = d.nlines - rows;
+        sbt = d.top;
+        if (sbt > sbr) { sbt = sbr; };
+        *thy = (sbh - *thh) * sbt / sbr;
+    };
+};
+
+// ================================================================
+// STATUS MESSAGE
+// ================================================================
+
+def say(byte* m) -> void
+{
+    StrBuf* STATUS_MSG = G_STATUS_MSG;
+    STATUS_MSG.clear();
+    STATUS_MSG.put(m);
+    status_ttl = 240;
+    dirty = true;
+};
+
+def say2(byte* a, byte* b) -> void
+{
+    StrBuf* STATUS_MSG = G_STATUS_MSG;
+    STATUS_MSG.clear();
+    STATUS_MSG.put(a);
+    STATUS_MSG.put(b);
+    status_ttl = 240;
+    dirty = true;
+};
+
+// ================================================================
+// MENUS
+// ================================================================
+
+int n_items;
+
+def add_item(int menu, byte* lbl, byte* sc, int act, int mi) -> void
+{
+    MLBL[n_items] = _strdup(lbl);
+    MSC[n_items]  = _strdup(sc);
+    MACT[n_items] = act;
+    MMI[n_items] = mi;
+    MCOUNT[menu]++;
+    n_items++;
+};
+
+def build_menus() -> void
+{
+    int i;
+    for (i = 0; i < 5; i++) { MCOUNT[i] = 0; };
+    MSTART[0] = 0;
+    MTTL[0] = _strdup("File\0");
+    MTTL[1] = _strdup("Edit\0");
+    MTTL[2] = _strdup("Build\0");
+    MTTL[3] = _strdup("Help\0");
+    #ifdef __WINDOWS__
+    EXE_SFX = _strdup(".exe\0");
+    #endif;
+    #ifdef __LINUX__
+    EXE_SFX = _strdup("\0");
+    #endif;
+    add_item(0, "New\0", "Ctrl+N\0", A_NEW, 0);
+    add_item(0, "Open...\0", "Ctrl+O\0", A_OPEN, 0);
+    add_item(0, "Open Recent\0", ">\0", A_RECENT, 5);
+    add_item(0, "Save\0", "Ctrl+S\0", A_SAVE, 0);
+    add_item(0, "Save As...\0", "Ctrl+Shift+S\0", A_SAVEAS, 5);
+    add_item(0, "Close Tab\0", "Ctrl+W\0", A_CLOSE, 0);
+    add_item(0, "Exit\0", "Ctrl+Q\0", A_QUIT, 1);
+    MSTART[1] = n_items;
+    add_item(1, "Undo\0", "Ctrl+Z\0", A_UNDO, 0);
+    add_item(1, "Redo\0", "Ctrl+Y\0", A_REDO, 0);
+    add_item(1, "Cut\0", "Ctrl+X\0", A_CUT, 2);
+    add_item(1, "Copy\0", "Ctrl+C\0", A_COPY, 0);
+    add_item(1, "Paste\0", "Ctrl+V\0", A_PASTE, 0);
+    add_item(1, "Select All\0", "Ctrl+A\0", A_SELALL, 7);
+    add_item(1, "Go to Line...\0", "Ctrl+G\0", A_GOTO, 0);
+    MSTART[2] = n_items;
+    add_item(2, "Build\0", "F5\0", A_BUILD, 0);
+    add_item(2, "Run\0", "F6\0", A_RUN, 0);
+    add_item(2, "Build and Run\0", "F7\0", A_BUILDRUN, 6);
+    add_item(2, "Stop\0", "Shift+F5\0", A_STOP, 0);
+    add_item(2, "Open REPL\0", "\0", A_REPL, 0);
+    add_item(2, "Options\0", ">\0", A_OPTIONS, 2);
+    MSTART[3] = n_items;
+    add_item(3, "About\0", "\0", A_ABOUT, 0);
+};
+
+byte*[5] MTTL;
+byte* EXE_SFX;
+
+def menu_title(int m) -> byte* -> MTTL[m];
+
+def menu_drop_w() -> int -> 30 * CW;
+
+// Build > Options: the compiler flag checkboxes
+def opt_sub_w() -> int -> 26 * CW;
+
+def opt_sub_y() -> int -> MENU_H + 2 + (MCOUNT[2] - 1) * 22;
+
+// Flips option i (0 --borrowcheck, 1 --borrowcheck-warn, 2 --effects, 3 --effects-warn); a flag and its -warn form exclude each other
+def toggle_opt(int i) -> void
+{
+    switch (i)
+    {
+        case (0) { opt_bc  = !opt_bc;  if (opt_bc)  opt_bcw = false; }
+        case (1) { opt_bcw = !opt_bcw; if (opt_bcw) opt_bc  = false; }
+        case (2) { opt_fx  = !opt_fx;  if (opt_fx)  opt_fxw = false; }
+        case (3) { opt_fxw = !opt_fxw; if (opt_fxw) opt_fx  = false; }
+        default {};
+    };
+    dirty = true;
+};
+
+// Reads an environment variable into the caller's buffer. False when it is unset, empty or too long.
+// env_get ->s an owned copy, which is released here.
+def ide_getenv(byte* name, byte* out, int cap) -> bool
+{
+    byte* v;
+    int n;
+    bool ok;
+    out[0] = 0;
+    v = env_get(name);
+    if (v!?)
+    {
+        n = strlen(v);
+        if (n > 0 & n < cap) { memcpy(out, v, n + 1); ok = true; };
+    };
+    ffree((u64)v);
+    -> ok;
+};
+
+// ================================================================
+// BUILD AND RUN
+// ================================================================
+
+def proc_running() -> bool -> proc_pid > 0;
+
+// Offsets into the capture files that are already in the log buffers
+i64 log_off_out, log_off_err;
+
+// Appends what the capture file gained since 'off' to sb and ->s the new offset. The size is checked
+// first, so an idle process costs one stat. A file that got shorter was rewritten: start over from its top.
+def log_pull(byte* file, StrBuf* sb, i64 off) -> i64
+{
+    i64 sz = fs_size(file), n;
+    byte* t;
+    if (sz < 0) { -> off; };
+    if (sz < off) { sb.clear(); off = 0; dirty = true; };
+    if (sz == off) { -> off; };
+    t = fs_read_from(file, off, @n);
+    if (t == 0) { -> off; };
+    sb.put_n(t, (int)n);
+    ffree((u64)t);
+    dirty = true;
+    -> off + n;
+};
+
+def refresh_logs() -> void
+{
+    StrBuf* LOG_C_OUT = G_LOG_C_OUT,
+            LOG_C_ERR = G_LOG_C_ERR,
+            LOG_B_OUT = G_LOG_B_OUT,
+            LOG_B_ERR = G_LOG_B_ERR,
+            o,
+            e;
+    if (proc_out_file == 0) { ->; };
+    if (proc_kind == 1) { o = LOG_B_OUT; e = LOG_B_ERR; } else { o = LOG_C_OUT; e = LOG_C_ERR; };
+    log_off_out = log_pull(proc_out_file, o, log_off_out);
+    log_off_err = log_pull(proc_err_file, e, log_off_err);
+};
+
+// Returns the exit code when the child ended, -1000 while it is still running
+def poll_child() -> int
+{
+    if (!proc_running()) { -> -1000; };
+    #ifdef __WINDOWS__
+    u32 w = WaitForSingleObject(proc_pid, (u32)0), wcode;
+    if (w == (u32)0x102) { -> -1000; };
+    if (GetExitCodeProcess(proc_pid, @wcode) == 0) { CloseHandle(proc_pid); -> -1; };
+    CloseHandle(proc_pid);
+    -> (int)wcode;
+    #endif;
+    #ifdef __LINUX__
+    r = waitpid((int)proc_pid, @status, 1);
+    if (r == 0) { -> -1000; };
+    if (r < 0) { -> -1; };
+    sig = status `& 0x7F;
+    if (sig == 0) { -> (status >> 8) `& 0xFF; };
+    -> 128 + sig;
+    #endif;
+    -> -1;
+};
+
+// Appends s with forward slashes turned into backslashes (batch files and cmd want backslashes)
+def put_win(StrBuf* b, byte* s) -> void
+{
+    int i;
+    if (s == 0) { ->; };
+    while (s[i]!?)
+    {
+        if (s[i] == '/') { b.put_byte('\\'); } else { b.put_byte(s[i]); };
+        i++;
+    };
+};
+
+// Drops one trailing path separator (GetTempPath ends with a backslash)
+def tmp_trim_sep(byte* p) -> void
+{
+    int n = strlen(p);
+    if (n > 1) { if (p[n - 1] == '/' | p[n - 1] == '\\') { p[n - 1] = 0; }; };
+};
+
+def start_command(byte* dir, byte* exe, byte* args, byte* srcdir, int kind) -> bool
+{
+    StrBuf cmd;
+    byte*[5] argv;
+    byte[512] tmp;
+    cmd.__init();
+    fs_temp_dir(@tmp[0], 512);
+    tmp_trim_sep(@tmp[0]);
+    if (proc_out_file!?) { ffree((u64)proc_out_file); ffree((u64)proc_err_file); };
+    if (proc_bat_file!?) { ffree((u64)proc_bat_file); proc_bat_file = (byte*)0; };
+    cmd.put(@tmp[0]); cmd.put("/praetor_out.log\0");
+    proc_out_file = _strdup(cmd.buf);
+    cmd.clear();
+    cmd.put(@tmp[0]); cmd.put("/praetor_err.log\0");
+    proc_err_file = _strdup(cmd.buf);
+    cmd.clear();
+    #ifdef __WINDOWS__
+    // cmd does not understand the \" escaping that proc_spawn applies to an argument, so the command goes
+    // into a batch file and cmd is only handed the batch file's path.
+    StrBuf bat;
+    bat.__init();
+    bat.put("@echo off\r\n\0");
+    if (srcdir!?) { bat.put("set \"IDEKA_SRCDIR=\0"); put_win(@bat, srcdir); bat.put("\"\r\n\0"); };
+    bat.put("cd /d \"\0"); put_win(@bat, dir); bat.put("\"\r\n\0");
+    bat.put("\"\0"); put_win(@bat, exe); bat.put("\" \0"); put_win(@bat, args);
+    bat.put(" > \"\0"); put_win(@bat, proc_out_file); bat.put("\" 2> \"\0"); put_win(@bat, proc_err_file); bat.put("\"\r\n\0");
+    bat.put("exit /b %errorlevel%\r\n\0");
+    cmd.put(@tmp[0]); cmd.put("/praetor_run.bat\0");
+    proc_bat_file = _strdup(cmd.buf);
+    cmd.clear();
+    put_win(@cmd, proc_bat_file);
+    fs_write_all(proc_bat_file, bat.buf, (i64)bat.len);
+    bat.__exit();
+    argv[0] = "cmd\0"; argv[1] = "/c\0"; argv[2] = cmd.buf; argv[3] = (byte*)0;
+    #endif;
+    #ifdef __LINUX__
+    if (srcdir!?) { cmd.put("export IDEKA_SRCDIR=\"\0"); cmd.put(srcdir); cmd.put("\"; \0"); };
+    cmd.put("cd \"\0"); cmd.put(dir); cmd.put("\" && exec \"\0"); cmd.put(exe); cmd.put("\" \0"); cmd.put(args);
+    cmd.put(" > \"\0"); cmd.put(proc_out_file); cmd.put("\" 2> \"\0"); cmd.put(proc_err_file); cmd.put("\"\0");
+    argv[0] = "sh\0"; argv[1] = "-c\0"; argv[2] = cmd.buf; argv[3] = (byte*)0;
+    #endif;
+    fs_write_all(proc_out_file, "\0", 0);
+    fs_write_all(proc_err_file, "\0", 0);
+    log_off_out = 0;
+    log_off_err = 0;
+    proc_pid = proc_spawn(@argv[0]);
+    cmd.__exit();
+    if (proc_pid <= 0) { proc_pid = 0; -> false; };
+    proc_kind = kind;
+    -> true;
+};
+
+def exe_suffix() -> byte* -> EXE_SFX;
+
+// Builds the binary path <dir>/build/<stem>/<stem>[.exe] for a source path
+def binary_for(byte* src, StrBuf* out) -> void
+{
+    byte[1024] base, dir, stem;
+    int n, i;
+    path_dirname(src, @dir[0], 1024);
+    path_basename(src, @base[0], 1024);
+    n = strlen(@base[0]);
+    i = n - 1;
+    while (i > 0 & base[i] !== '.') { i--; };
+    if (i > 0) { n = i; };
+    i = 0;
+    while (i < n) { stem[i] = base[i]; i++; };
+    stem[n] = 0;
+    out.clear();
+    out.put(@dir[0]); out.put("/build/\0"); out.put(@stem[0]); out.put("/\0"); out.put(@stem[0]); out.put(exe_suffix());
+};
+
+def idkc_path(StrBuf* out) -> void
+{
+    StrBuf cand;
+    cand.__init();
+    cand.put(IDE_DIR); cand.put("/idkc\0");
+    #ifdef __WINDOWS__
+    cand.put(".exe\0");
+    #endif;
+    out.clear();
+    if (fs_is_file(cand.buf)) { out.put(cand.buf); } else { out.put("idkc\0"); };
+    cand.__exit();
+};
+
+def do_run() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* LOG_C_OUT = G_LOG_C_OUT,
+            LOG_C_ERR = G_LOG_C_ERR;
+    Doc* d = DS.current();
+    StrBuf bin;
+    byte[1024] dir;
+    if (d == 0) { ->; };
+    if (d.path == 0) { say("Save the file before running.\0"); ->; };
+    bin.__init();
+    binary_for(d.path, @bin);
+    if (!fs_is_file(bin.buf))
+    {
+        say("No compiled binary found. Build first.\0");
+        bin.__exit();
+        ->;
+    };
+    path_dirname(d.path, @dir[0], 1024);
+    LOG_C_OUT.clear();
+    LOG_C_ERR.clear();
+    bottom_tab = 0;
+    log_follow = true;
+    if (!start_command(@dir[0], bin.buf, "\0", (byte*)0, 2)) { say("Could not start the program.\0"); };
+    bin.__exit();
+    dirty = true;
+};
+
+def do_build(bool then_run) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* LOG_B_HEAD = G_LOG_B_HEAD,
+            LOG_B_OUT = G_LOG_B_OUT,
+            LOG_B_ERR = G_LOG_B_ERR,
+            LOG_B_TAIL = G_LOG_B_TAIL;
+    Doc* d = DS.current();
+    StrBuf exe, args;
+    byte[1024] dir;
+    byte* srcdir;
+    if (d == 0) { ->; };
+    if (proc_running()) { say("A process is already running. Stop it first.\0"); ->; };
+    if (d.path == 0 | d.modified)
+    {
+        if (d.path == 0) { say("Save the file before building.\0"); ->; };
+        DS.save(d);
+    };
+    exe.__init();
+    args.__init();
+    idkc_path(@exe);
+    srcdir = (byte*)0;
+    byte[2048] envprobe;
+    if (!ide_getenv("IDEKA_SRCDIR\0", @envprobe[0], 2048) & fs_is_file(exe.buf)) { srcdir = IDE_DIR; };
+    args.put("\"\0"); args.put(d.path); args.put("\"\0");
+    if (opt_bc)  { args.put(" --borrowcheck\0"); };
+    if (opt_bcw) { args.put(" --borrowcheck-warn\0"); };
+    if (opt_fx)  { args.put(" --effects\0"); };
+    if (opt_fxw) { args.put(" --effects-warn\0"); };
+    path_dirname(d.path, @dir[0], 1024);
+    LOG_B_HEAD.clear(); LOG_B_OUT.clear(); LOG_B_ERR.clear(); LOG_B_TAIL.clear();
+    LOG_B_HEAD.put("$ \0"); LOG_B_HEAD.put(exe.buf); LOG_B_HEAD.put(" \0"); LOG_B_HEAD.put(args.buf);
+    bottom_tab = 1;
+    log_follow = true;
+    chain_run = then_run;
+    if (!start_command(@dir[0], exe.buf, args.buf, srcdir, 1))
+    {
+        LOG_B_TAIL.put("Could not start the compiler.\0");
+        chain_run = false;
+    };
+    exe.__exit();
+    args.__exit();
+    dirty = true;
+};
+
+def do_stop() -> void
+{
+    if (!proc_running()) { ->; };
+    #ifdef __LINUX__
+    kill((int)proc_pid, 15);
+    #endif;
+    #ifdef __WINDOWS__
+    // the handle stays open so poll_child reaps the exit code
+    TerminateProcess(proc_pid, (u32)1);
+    #endif;
+    chain_run = false;
+    say("Stopping process.\0");
+};
+
+def tick_process() -> void
+{
+    StrBuf* LOG_C_OUT = G_LOG_C_OUT,
+            LOG_B_TAIL = G_LOG_B_TAIL;
+    int code;
+    if (!proc_running()) { ->; };
+    refresh_logs();
+    code = poll_child();
+    if (code == -1000) { ->; };
+    refresh_logs();
+    proc_pid = 0;
+    if (proc_kind == 1)
+    {
+        LOG_B_TAIL.clear();
+        LOG_B_TAIL.put("Build exited with code \0");
+        LOG_B_TAIL.put_int(code);
+        proc_kind = 0;
+        if (chain_run & code == 0) { chain_run = false; do_run(); };
+        chain_run = false;
+    }
+    else
+    {
+        if (LOG_C_OUT.len > 0 & LOG_C_OUT.buf[LOG_C_OUT.len - 1] !== '\n') { LOG_C_OUT.put_byte('\n'); };
+        LOG_C_OUT.put("Process exited with code \0");
+        LOG_C_OUT.put_int(code);
+        proc_kind = 0;
+    };
+    dirty = true;
+};
+
+// ================================================================
+// COMMANDS
+// ================================================================
+
+def tab_title(Doc* d, StrBuf* out) -> void
+{
+    byte[1024] b;
+    out.clear();
+    if (d.modified) { out.put("* \0"); };
+    if (d.path == 0)
+    {
+        out.put("Untitled-\0");
+        out.put_int(d.untitled_no);
+    }
+    else
+    {
+        path_basename(d.path, @b[0], 1024);
+        out.put(@b[0]);
+    };
+};
+
+def open_prompt(int kind, byte* initial) -> void
+{
+    StrBuf* PBUF = G_PBUF;
+    prompt = kind;
+    PBUF.clear();
+    PBUF.put(initial);
+    open_menu = -1;
+    dirty = true;
+};
+
+def cmd_new() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    DS.new_doc();
+    follow_cursor = true;
+    dirty = true;
+};
+
+def cmd_open_path(byte* p) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.open_path(p);
+    if (d == 0) { say2("Could not open \0", p); ->; };
+    follow_cursor = true;
+    say2("Opened \0", d.path);
+};
+
+def cmd_save() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    if (d == 0) { ->; };
+    if (d.path == 0)
+    {
+        open_prompt(P_SAVEAS, "\0");
+        ->;
+    };
+    if (DS.save(d)) { say("Saved.\0"); } else { say("Save failed.\0"); };
+    dirty = true;
+};
+
+def cmd_save_as() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    if (d == 0) { ->; };
+    open_prompt(P_SAVEAS, d.path == 0 ? "\0" : d.path);
+};
+
+def cmd_close_doc(Doc* d) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    if (d.modified)
+    {
+        prompt_doc = d;
+        open_prompt(P_CLOSE, "\0");
+        ->;
+    };
+    DS.close_doc(d);
+    follow_cursor = true;
+    dirty = true;
+};
+
+def any_modified() -> bool
+{
+    DocSet* DS;
+    DS = G_DS;
+    int i;
+    while (i < DS.count) { if (DS.docs[i].modified) { -> true; }; i++; };
+    -> false;
+};
+
+def cmd_quit() -> void
+{
+    GuiWindow* W = G_W;
+    if (any_modified()) { open_prompt(P_QUIT, "\0"); ->; };
+    W.running = false;
+};
+
+def count_lines(StrBuf* sb) -> int
+{
+    int i, n;
+    while (i < sb.len) { if (sb.buf[i] == '\n') { n++; }; i++; };
+    if (sb.len > 0 & sb.buf[sb.len - 1] !== '\n') { n++; };
+    -> n;
+};
+
+// ----- selection in the bottom pane -----
+
+bool log_sel_on, log_drag;
+int  log_al,     // anchor line
+     log_ac,     // anchor column
+     log_cl,     // cursor line
+     log_cc;     // cursor column
+
+// Finds line 'target' of one buffer. idx is the running index of the buffer's first line and is advanced.
+def log_find_in(StrBuf* sb, int* idx, int target, byte** out_p, int* out_n) -> bool
+{
+    int i, start, n;
+    while (i <= sb.len)
+    {
+        if (i == sb.len | sb.buf[i] == '\n')
+        {
+            n = i - start;
+            if (i == sb.len & n == 0) { break; };
+            if (*idx == target)
+            {
+                *out_p = sb.buf + start;
+                *out_n = n;
+                -> true;
+            };
+            *idx = *idx + 1;
+            start = i + 1;
+        };
+        i++;
+    };
+    -> false;
+};
+
+// Line 'target' of the shown log tab, in the same order the pane draws them
+def log_line_at(int target, byte** out_p, int* out_n) -> bool
+{
+    StrBuf* LOG_C_OUT = G_LOG_C_OUT,
+            LOG_C_ERR = G_LOG_C_ERR,
+            LOG_B_HEAD = G_LOG_B_HEAD,
+            LOG_B_OUT = G_LOG_B_OUT,
+            LOG_B_ERR = G_LOG_B_ERR,
+            LOG_B_TAIL = G_LOG_B_TAIL;
+    int idx;
+    if (target < 0) { -> false; };
+    if (bottom_tab == 0)
+    {
+        if (log_find_in(LOG_C_OUT, @idx, target, out_p, out_n)) { -> true; };
+        -> log_find_in(LOG_C_ERR, @idx, target, out_p, out_n);
+    };
+    if (log_find_in(LOG_B_HEAD, @idx, target, out_p, out_n)) { -> true; };
+    if (log_find_in(LOG_B_OUT, @idx, target, out_p, out_n)) { -> true; };
+    if (log_find_in(LOG_B_ERR, @idx, target, out_p, out_n)) { -> true; };
+    -> log_find_in(LOG_B_TAIL, @idx, target, out_p, out_n);
+};
+
+def log_total() -> int
+{
+    StrBuf* LOG_C_OUT = G_LOG_C_OUT,
+            LOG_C_ERR = G_LOG_C_ERR,
+            LOG_B_OUT = G_LOG_B_OUT,
+            LOG_B_ERR = G_LOG_B_ERR,
+            LOG_B_TAIL = G_LOG_B_TAIL;
+    if (bottom_tab == 0) { -> count_lines(LOG_C_OUT) + count_lines(LOG_C_ERR); };
+    -> count_lines(G_LOG_B_HEAD) + count_lines(LOG_B_OUT) + count_lines(LOG_B_ERR) + count_lines(LOG_B_TAIL);
+};
+
+// Selection ordered start to end: l1,c1 then l2,c2
+def log_sel_order(int* l1, int* c1, int* l2, int* c2) -> void
+{
+    if (log_al < log_cl | (log_al == log_cl & log_ac <= log_cc))
+    {
+        *l1 = log_al; *c1 = log_ac; *l2 = log_cl; *c2 = log_cc;
+    }
+    else
+    {
+        *l1 = log_cl; *c1 = log_cc; *l2 = log_al; *c2 = log_ac;
+    };
+};
+
+def log_sel_text(StrBuf* out) -> void
+{
+    int l1, c1, l2, c2, ln, a, b, k, n;
+    byte* p;
+    log_sel_order(@l1, @c1, @l2, @c2);
+    for (ln = l1; ln <= l2; ln++)
+    {
+        if (!log_line_at(ln, @p, @n)) { break; };
+        a = (ln == l1) ? c1 : 0;
+        b = (ln == l2) ? c2 : n;
+        if (a > n) { a = n; };
+        if (b > n) { b = n; };
+        for (k = a; k < b; k++) { out.put_byte(p[k]); };
+        if (ln < l2) { out.put_byte('\n'); };
+    };
+};
+
+def log_select_all() -> void
+{
+    log_al = 0;
+    log_ac = 0;
+    log_cl = log_total() - 1;
+    if (log_cl < 0) { log_cl = 0; };
+    log_cc = 100000;
+    log_sel_on = true;
+    dirty = true;
+};
+
+def cmd_copy(bool cut) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* CLIP = G_CLIP;
+    Doc* d = DS.current();
+    if (focus_bottom == 1)
+    {
+        // text selected in the output panes
+        if (log_sel_on) { CLIP.clear(); log_sel_text(CLIP); };
+        ->;
+    };
+    if (d == 0) { ->; };
+    if (!d.has_selection()) { ->; };
+    CLIP.clear();
+    d.selected_text(CLIP);
+    if (cut)
+    {
+        d.begin_edit(2);
+        d.kill_selection();
+        follow_cursor = true;
+    };
+    dirty = true;
+};
+
+def cmd_paste() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* CLIP = G_CLIP;
+    Doc* d = DS.current();
+    if (d == 0) { ->; };
+    if (CLIP.len == 0) { ->; };
+    d.insert_text(CLIP.buf, CLIP.len);
+    follow_cursor = true;
+    dirty = true;
+};
+
+def do_action(int act) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    RecentList* RL = G_RL;
+    Doc* d = DS.current();
+    if (act == A_NEW) { cmd_new(); };
+    if (act == A_OPEN) { open_prompt(P_OPEN, "\0"); };
+    if (act == A_CLEARREC) { RL.clear_all(); };
+    if (act == A_SAVE) { cmd_save(); };
+    if (act == A_SAVEAS) { cmd_save_as(); };
+    if (act == A_CLOSE) { if (d!?) { cmd_close_doc(d); }; };
+    if (act == A_QUIT) { cmd_quit(); };
+    if (d!?)
+    {
+        if (act == A_UNDO) { d.undo_step(); follow_cursor = true; };
+        if (act == A_REDO) { d.redo_step(); follow_cursor = true; };
+        if (act == A_SELALL) { d.select_all(); };
+        if (act == A_GOTO) { open_prompt(P_GOTO, "\0"); };
+    };
+    if (act == A_CUT) { cmd_copy(true); };
+    if (act == A_COPY) { cmd_copy(false); };
+    if (act == A_PASTE) { cmd_paste(); };
+    if (act == A_BUILD) { do_build(false); };
+    if (act == A_RUN) { do_run(); };
+    if (act == A_BUILDRUN) { do_build(true); };
+    if (act == A_STOP) { do_stop(); };
+    if (act == A_REPL) { bottom_tab = 2; };
+    if (act == A_ABOUT) { open_prompt(P_ABOUT, "\0"); };
+    open_menu = -1;
+    sub_open = false;
+    dirty = true;
+};
+
+// With a menu open, a plain letter picks the item with that mnemonic (Alt+F, then S)
+def menu_keys() -> void
+{
+    GuiWindow* win = G_W;
+    RecentList* RL = G_RL;
+    int i, at, code;
+    byte c;
+    at = MSTART[open_menu];
+    if (sub_open & open_menu == 2)
+    {
+        // Options children: B --borrowcheck, W --borrowcheck-warn, E --effects, F --effects-warn
+        if (win.key_pressed(66)) { HOLD_T[66] = now_ms() + 400; toggle_opt(0); ->; };
+        if (win.key_pressed(87)) { HOLD_T[87] = now_ms() + 400; toggle_opt(1); ->; };
+        if (win.key_pressed(69)) { HOLD_T[69] = now_ms() + 400; toggle_opt(2); ->; };
+        if (win.key_pressed(70)) { HOLD_T[70] = now_ms() + 400; toggle_opt(3); ->; };
+    };
+    for (i = 0; i < MCOUNT[open_menu]; i++)
+    {
+        c = MLBL[at + i][MMI[at + i]];
+        code = (int)c;
+        if (code >= 97 & code <= 122) { code = code - 32; };
+        if (win.key_pressed(code))
+        {
+            // consume the press so a prompt opened by this item does not see the held key as a repeat
+            HOLD_T[code] = now_ms() + 400;
+            if (MACT[at + i] == A_RECENT)
+            {
+                RL.prune_missing();
+                sub_open = !sub_open;
+                dirty = true;
+                ->;
+            };
+            if (MACT[at + i] == A_OPTIONS)
+            {
+                sub_open = !sub_open;
+                dirty = true;
+                ->;
+            };
+            do_action(MACT[at + i]);
+            ->;
+        };
+    };
+};
+
+// ================================================================
+// KEY TRANSLATION
+// ================================================================
+
+def shifted_digit(int k) -> int
+{
+    switch (k)
+    {
+        case (48) { -> ')'; }
+        case (49) { -> '!'; }
+        case (50) { -> '@'; }
+        case (51) { -> '#'; }
+        case (52) { -> '$'; }
+        case (53) { -> '%'; }
+        case (54) { -> '^'; }
+        case (55) { -> '&'; }
+        case (56) { -> '*'; }
+        default {};
+    };
+    -> '(';
+};
+
+// Maps a polled key code to the character it types, 0 when it types nothing
+def char_for(int k, bool shift) -> int
+{
+    if (k >= 65 & k <= 90) { -> shift ? k : k + 32; };
+    if (k >= 48 & k <= 57) { -> shift ? shifted_digit(k) : k; };
+    if (k == 32) { -> 32; };
+    #ifdef __WINDOWS__
+    if (k == 186) { -> shift ? (int)':' : (int)';'; };
+    if (k == 187) { -> shift ? (int)'+' : (int)'='; };
+    if (k == 188) { -> shift ? (int)'<' : (int)','; };
+    if (k == 189) { -> shift ? (int)'_' : (int)'-'; };
+    if (k == 190) { -> shift ? (int)'>' : (int)'.'; };
+    if (k == 191) { -> shift ? (int)'?' : (int)'/'; };
+    if (k == 192) { -> shift ? (int)'~' : (int)'`'; };
+    if (k == 219) { -> shift ? (int)'{' : (int)'['; };
+    if (k == 220) { -> shift ? (int)'|' : (int)'\\'; };
+    if (k == 221) { -> shift ? (int)'}' : (int)']'; };
+    if (k == 222) { -> shift ? (int)'"' : (int)'\''; };
+    #endif;
+    #ifdef __LINUX__
+    if (k == 59) { -> shift ? ':' : ';'; };
+    if (k == 61) { -> shift ? '+' : '='; };
+    if (k == 44) { -> shift ? '<' : ','; };
+    if (k == 45) { -> shift ? '_' : '-'; };
+    if (k == 46) { -> shift ? '>' : '.'; };
+    if (k == 47) { -> shift ? '?' : '/'; };
+    if (k == 96) { -> shift ? '~' : '`'; };
+    if (k == 91) { -> shift ? '{' : '['; };
+    if (k == 92) { -> shift ? '|' : '\\'; };
+    if (k == 93) { -> shift ? '}' : ']'; };
+    if (k == 39) { -> shift ? '"' : '\''; };
+    #endif;
+    -> 0;
+};
+
+// True when key k fires this frame: first press, then repeats after a delay
+def key_fire(int k) -> bool
+{
+    GuiWindow* W = G_W;
+    i64 t = now_ms();
+    // every key event redraws at once, so a held key repeats on screen instead of waiting for the next caret blink
+    if (W.key_pressed(k)) { HOLD_T[k] = t + 400; dirty = true; BLINK_T = t; -> true; };
+    if (W.key_held(k))
+    {
+        if (t >= HOLD_T[k]) { HOLD_T[k] = t + 40; dirty = true; BLINK_T = t; -> true; };
+        -> false;
+    };
+    -> false;
+};
+
+// ================================================================
+// INPUT
+// ================================================================
+
+// Next document that has no path and unsaved changes, or null
+def next_untitled() -> Doc*
+{
+    DocSet* DS;
+    DS = G_DS;
+    int k;
+    while (k < DS.count)
+    {
+        if (DS.docs[k].path == 0 & DS.docs[k].modified) { -> DS.docs[k]; };
+        k++;
+    };
+    -> (Doc*)0;
+};
+
+// Continues a quit after Y: asks for a name for each untitled document, then ends the program
+def continue_quit() -> void
+{
+    GuiWindow* W = G_W;
+    Doc* u = next_untitled();
+    if (u!?)
+    {
+        prompt_doc = u;
+        open_prompt(P_SAVEAS, "\0");
+        ->;
+    };
+    quit_after = false;
+    if (any_modified()) { say("Some documents are still unsaved.\0"); ->; };
+    W.running = false;
+};
+
+def finish_prompt(bool ok) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* PBUF = G_PBUF;
+    int kind = prompt;
+    Doc* d = DS.current();
+    prompt = P_NONE;
+    dirty = true;
+    if (!ok) { close_after = false; quit_after = false; ->; };
+    if (kind == P_OPEN) { if (PBUF.len > 0) { cmd_open_path(PBUF.buf); }; };
+    if (kind == P_SAVEAS)
+    {
+        Doc* t = (close_after | quit_after) ? prompt_doc : d;
+        if (t!? & PBUF.len > 0)
+        {
+            if (DS.save_as(t, PBUF.buf))
+            {
+                say2("Saved \0", t.path);
+                if (close_after) { DS.close_doc(t); };
+            }
+            else { say("Save failed.\0"); quit_after = false; };
+        };
+        close_after = false;
+        if (quit_after) { continue_quit(); };
+    };
+    if (kind == P_GOTO)
+    {
+        if (d!?)
+        {
+            d.set_cursor(str2i32(PBUF.buf) - 1, 0, false);
+            follow_cursor = true;
+        };
+    };
+};
+
+def prompt_input() -> void
+{
+    GuiWindow* W = G_W;
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* PBUF = G_PBUF;
+    int k, ch;
+    bool shift = W.key_held(16);
+    Doc* t;
+    if (key_fire(27)) { finish_prompt(false); ->; };
+    if (prompt == P_ABOUT)
+    {
+        if (key_fire(13) | key_fire(32)) { finish_prompt(false); };
+        ->;
+    };
+    if (prompt == P_CLOSE | prompt == P_QUIT)
+    {
+        // Y saves (or saves all for quit is not offered), N discards
+        if (key_fire(89))
+        {
+            if (prompt == P_CLOSE)
+            {
+                t = prompt_doc;
+                prompt = P_NONE;
+                if (t.path == 0)
+                {
+                    close_after = true;
+                    open_prompt(P_SAVEAS, "\0");
+                }
+                else { DS.save(t); DS.close_doc(t); };
+            }
+            else
+            {
+                prompt = P_NONE;
+                k = 0;
+                while (k < DS.count) { if (DS.docs[k].path!?) { DS.save(DS.docs[k]); }; k++; };
+                quit_after = true;
+                continue_quit();
+            };
+            dirty = true;
+        };
+        if (key_fire(78))
+        {
+            if (prompt == P_CLOSE) { prompt = P_NONE; DS.close_doc(prompt_doc); }
+            else { prompt = P_NONE; W.running = false; };
+            dirty = true;
+        };
+        ->;
+    };
+    if (key_fire(13)) { finish_prompt(true); ->; };
+    if (key_fire(8)) { if (PBUF.len > 0) { PBUF.len--; PBUF.buf[PBUF.len] = 0; dirty = true; }; };
+    for (k = 0; k < 256; k++)
+    {
+        if (k == 8 | k == 13 | k == 27) { continue; };
+        if (key_fire(k))
+        {
+            ch = char_for(k, shift);
+            if (ch!?) { PBUF.put_byte((byte)ch); dirty = true; };
+        };
+    };
+};
+
+def editor_input() -> void
+{
+    GuiWindow* W = G_W;
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    bool ctrl = W.key_held(17),
+         shift = W.key_held(16);
+    int k, ch;
+    // Ctrl and plus / minus change the editor font size (the mouse wheel is not tied to Ctrl)
+    if (ctrl)
+    {
+        #ifdef __WINDOWS__
+        if (key_fire(187) | key_fire(107)) { set_zoom(ed_zoom + 1); };
+        if (key_fire(189) | key_fire(109)) { set_zoom(ed_zoom - 1); };
+        #endif;
+        #ifdef __LINUX__
+        if (key_fire(61)) { set_zoom(ed_zoom + 1); };
+        if (key_fire(45)) { set_zoom(ed_zoom - 1); };
+        #endif;
+    };
+    if (focus_bottom == 1)
+    {
+        if (key_fire(38)) { log_scroll--; log_follow = false; dirty = true; };
+        if (key_fire(40)) { log_scroll++; dirty = true; };
+        if (key_fire(33)) { log_scroll = log_scroll - 10; log_follow = false; dirty = true; };
+        if (key_fire(34)) { log_scroll = log_scroll + 10; dirty = true; };
+        if (key_fire(35)) { log_follow = true; dirty = true; };
+        if (log_scroll < 0) { log_scroll = 0; };
+        if (ctrl & key_fire(67)) { do_action(A_COPY); };
+        if (ctrl & key_fire(65)) { log_select_all(); };
+        ->;
+    };
+    if (d == 0)
+    {
+        // no tab is open: the file shortcuts that need no document still work
+        if (ctrl)
+        {
+            if (key_fire(78)) { do_action(A_NEW); };
+            if (key_fire(79)) { do_action(A_OPEN); };
+            if (key_fire(81)) { do_action(A_QUIT); };
+        };
+        ->;
+    };
+    // movement
+    if (key_fire(37)) { if (ctrl) { d.move_word_left(shift); } else { d.move_left(shift); }; follow_cursor = true; };
+    #ifdef __WINDOWS__
+    if (key_fire(39)) { if (ctrl) { d.move_word_right(shift); } else { d.move_right(shift); }; follow_cursor = true; };
+    #endif;
+    if (key_fire(38)) { d.move_vert(-1, shift); follow_cursor = true; };
+    if (key_fire(40)) { d.move_vert(1, shift); follow_cursor = true; };
+    if (key_fire(33)) { if (ctrl) { if (DS.cur > 0) { DS.cur--; }; } else { d.move_vert(0 - text_rows(), shift); }; follow_cursor = true; };
+    if (key_fire(34)) { if (ctrl) { if (DS.cur < DS.count - 1) { DS.cur++; }; } else { d.move_vert(text_rows(), shift); }; follow_cursor = true; };
+    if (key_fire(36)) { if (ctrl) { d.move_doc_start(shift); } else { d.move_home(shift); }; follow_cursor = true; };
+    if (key_fire(35)) { if (ctrl) { d.move_doc_end(shift); } else { d.move_end(shift); }; follow_cursor = true; };
+    // editing keys
+    if (key_fire(8)) { if (ctrl) { d.backspace_word(); } else { d.backspace(); }; follow_cursor = true; };
+    #ifdef __WINDOWS__
+    if (key_fire(46)) { d.delete_fwd(); };
+    #endif;
+    if (key_fire(13)) { d.newline(); follow_cursor = true; };
+    if (key_fire(9))
+    {
+        d.insert_text("    \0", 4);
+        follow_cursor = true;
+    };
+    // ctrl shortcuts
+    if (ctrl)
+    {
+        if (key_fire(65)) { do_action(A_SELALL); };
+        if (key_fire(67)) { do_action(A_COPY); };
+        if (key_fire(88)) { do_action(A_CUT); };
+        if (key_fire(86)) { do_action(A_PASTE); };
+        if (key_fire(90)) { do_action(A_UNDO); };
+        if (key_fire(89)) { do_action(A_REDO); };
+        if (key_fire(78)) { do_action(A_NEW); };
+        if (key_fire(79)) { do_action(A_OPEN); };
+        if (key_fire(83)) { if (shift) { do_action(A_SAVEAS); } else { do_action(A_SAVE); }; };
+        if (key_fire(87)) { do_action(A_CLOSE); };
+        if (key_fire(81)) { do_action(A_QUIT); };
+        if (key_fire(71)) { do_action(A_GOTO); };
+        if (key_fire(82)) { do_action(A_REPL); };
+        if (key_fire(70)) { d.move_right(shift); follow_cursor = true; };
+        if (key_fire(68)) { d.delete_fwd(); };
+    }
+    else
+    {
+        for (k = 0; k < 256; k++)
+        {
+            if (k == 8 | k == 9 | k == 13) { continue; };
+            if (key_fire(k))
+            {
+                ch = char_for(k, shift);
+                if (ch!?) { d.type_char((byte)ch); follow_cursor = true; };
+            };
+        };
+    };
+    // build keys
+    if (key_fire(116)) { if (shift) { do_action(A_STOP); } else { do_action(A_BUILD); }; };
+    if (key_fire(117)) { do_action(A_RUN); };
+    if (key_fire(118)) { do_action(A_BUILDRUN); };
+};
+
+// ---- mouse ----
+
+def recent_item_y(int i) -> int
+{
+    -> MENU_H + (MSTART[0] + 2) * 22 + i * 22;
+};
+
+def mouse_input() -> void
+{
+    GuiWindow* W = G_W;
+    DocSet* DS;
+    DS = G_DS;
+    RecentList* RL = G_RL;
+    int mx = W.mouse_x, my = W.mouse_y, m, i, tx, tw, col, row;
+    bool click = W.button_pressed(1),
+         held = W.button_held(1);
+    Doc* d = DS.current();
+    StrBuf ttl;
+    int act;
+    bool was_hot = sb_hot;
+    if (!held) { drag = false; log_drag = false; sb_drag = false; };
+    sb_hot = sb_drag | (open_menu < 0 & prompt == P_NONE & d!? & mx >= editor_x() + editor_w() - SB_W - SB_NEAR
+                        & in_rect(mx, my, 0, text_y(), W.width, top_area_h() - TAB_H));
+    if (sb_hot !== was_hot) { dirty = true; };
+    if (prompt !== P_NONE) { ->; };
+
+    // mouse wheel: three lines per notch over the editor or the bottom pane
+    if (W.wheel!? & open_menu < 0)
+    {
+        if (my >= bottom_y() + OPT_H + BTAB_H & my < bottom_y() + BOTTOM_H)
+        {
+            log_scroll = log_scroll - W.wheel * 3;
+            if (log_scroll < 0) { log_scroll = 0; };
+            log_follow = false;
+            dirty = true;
+        }
+        else if (d!? & in_rect(mx, my, editor_x(), text_y(), editor_w(), top_area_h() - TAB_H))
+        {
+            // no scrolling past the last line: the top line stops where the text just fills the area
+            d.top = d.top - W.wheel * 3;
+            if (d.top > d.nlines - text_rows()) { d.top = d.nlines - text_rows(); };
+            if (d.top < 0) { d.top = 0; };
+            dirty = true;
+        };
+    };
+
+    // dropdown menus
+    if (open_menu >= 0)
+    {
+        if (click)
+        {
+            // recent submenu
+            if (sub_open & open_menu == 0)
+            {
+                if (in_rect(mx, my, MX[0] + menu_drop_w(), recent_item_y(0) - 22, 60 * CW, (RL.count + 1) * 22))
+                {
+                    i = (my - (recent_item_y(0) - 22)) / 22;
+                    if (i < RL.count) { cmd_open_path(RL.paths[i]); open_menu = -1; sub_open = false; }
+                    else { RL.clear_all(); open_menu = -1; sub_open = false; };
+                    dirty = true;
+                    ->;
+                };
+            };
+            // options submenu
+            if (sub_open & open_menu == 2)
+            {
+                if (in_rect(mx, my, MX[2] + menu_drop_w(), opt_sub_y(), opt_sub_w(), 4 * 22))
+                {
+                    toggle_opt((my - opt_sub_y()) / 22);
+                    ->;
+                };
+            };
+            if (in_rect(mx, my, MX[open_menu], MENU_H, menu_drop_w(), MCOUNT[open_menu] * 22 + 4))
+            {
+                i = (my - MENU_H - 2) / 22;
+                if (i >= 0 & i < MCOUNT[open_menu])
+                {
+                    act = MACT[MSTART[open_menu] + i];
+                    if (act == A_RECENT) { RL.prune_missing(); sub_open = !sub_open; dirty = true; ->; };
+                    if (act == A_OPTIONS) { sub_open = !sub_open; dirty = true; ->; };
+                    do_action(act);
+                };
+                ->;
+            };
+            open_menu = -1;
+            sub_open = false;
+            dirty = true;
+        };
+        // fall through so a click on another menu title switches menus
+    };
+    if (click)
+    {
+        if (my < MENU_H)
+        {
+            for (m = 0; m < NMENUS; m++)
+            {
+                if (in_rect(mx, my, MX[m], 0, MW[m], MENU_H))
+                {
+                    open_menu = (open_menu == m) ? -1 : m;
+                    sub_open = false;
+                    dirty = true;
+                    ->;
+                };
+            };
+            ->;
+        };
+        if (open_menu >= 0) { ->; };
+        // tab bar
+        if (in_rect(mx, my, editor_x(), MENU_H, editor_w(), TAB_H))
+        {
+            tx = editor_x();
+            ttl.__init();
+            for (i = 0; i < DS.count; i++)
+            {
+                tab_title(DS.docs[i], @ttl);
+                tw = (ttl.len + 4) * CW + 8;
+                if (mx >= tx & mx < tx + tw)
+                {
+                    if (mx >= tx + tw - 2 * CW - 4) { ttl.__exit(); cmd_close_doc(DS.docs[i]); ->; };
+                    DS.cur = i;
+                    follow_cursor = true;
+                    focus_bottom = 0;
+                    dirty = true;
+                    ttl.__exit();
+                    ->;
+                };
+                tx = tx + tw + 2;
+            };
+            ttl.__exit();
+            ->;
+        };
+        // bottom pane
+        if (my >= bottom_y())
+        {
+            focus_bottom = 1;
+            dirty = true;
+            if (my < bottom_y() + OPT_H + BTAB_H)
+            {
+                if (mx < 16 * CW) { bottom_tab = 0; };
+                if (mx >= 16 * CW & mx < 34 * CW) { bottom_tab = 1; };
+                if (mx >= 34 * CW & mx < 42 * CW) { bottom_tab = 2; };
+                log_sel_on = false;
+            }
+            else if (bottom_tab !== 2)
+            {
+                // start a text selection in the output
+                row = (my - (bottom_y() + OPT_H + BTAB_H + 2)) / CH;
+                col = (mx - 8 + CW / 2) / CW;
+                if (mx < 8) { col = 0; };
+                log_al = log_scroll + row;
+                log_ac = col;
+                log_cl = log_al;
+                log_cc = col;
+                log_sel_on = false;
+                log_drag = true;
+            };
+            ->;
+        };
+        // scroll bar: grab the thumb, or jump the thumb to the click and drag from its middle
+        if (d!? & sb_hot)
+        {
+            int ty, th;
+            sb_thumb(d, @ty, @th);
+            sb_grab = my - text_y() - ty;
+            if (sb_grab < 0 | sb_grab >= th) { sb_grab = th / 2; };
+            sb_drag = true;
+            focus_bottom = 0;
+            dirty = true;
+        }
+        // editor text
+        else if (d!? & mx >= text_x() & my >= text_y())
+        {
+            focus_bottom = 0;
+            log_sel_on = false;
+            row = (my - text_y()) / ED_CH;
+            col = (mx - text_x()) / ED_CW;
+            d.set_cursor(d.top + row, d.left + col, W.key_held(16));
+            drag = true;
+            dirty = true;
+        };
+        ->;
+    };
+    // dragging the scroll bar thumb
+    if (sb_drag & held & d!?)
+    {
+        int ty, th, sbh = top_area_h() - TAB_H, sbr = d.nlines - text_rows();
+        sb_thumb(d, @ty, @th);
+        if (sbr > 0 & sbh > th)
+        {
+            d.top = (my - text_y() - sb_grab) * sbr / (sbh - th);
+            if (d.top > sbr) { d.top = sbr; };
+            if (d.top < 0) { d.top = 0; };
+            follow_cursor = false;
+            dirty = true;
+        };
+    };
+    // drag selects in the output panes
+    if (log_drag & held)
+    {
+        int ly = my - (bottom_y() + OPT_H + BTAB_H + 2),
+            lrows = (BOTTOM_H - OPT_H - BTAB_H) / CH;
+        if (ly < 0) { row = -1; log_scroll--; log_follow = false; }
+        else if (ly >= lrows * CH) { row = lrows; log_scroll++; log_follow = false; }
+        else { row = ly / CH; };
+        if (log_scroll < 0) { log_scroll = 0; };
+        col = (mx - 8 + CW / 2) / CW;
+        if (mx < 8) { col = 0; };
+        log_cl = log_scroll + row;
+        if (log_cl < 0) { log_cl = 0; };
+        log_cc = col;
+        log_sel_on = (log_cl == log_al) !& (log_cc == log_ac);
+        dirty = true;
+    };
+    // drag selects
+    if (drag & held & d!?)
+    {
+        row = (my - text_y()) / ED_CH;
+        col = (mx - text_x()) / ED_CW;
+        if (my < text_y()) { row = -1; };
+        d.pre_move(true);
+        d.cy = d.top + row;
+        d.cx = d.left + col;
+        d.clamp();
+        d.want_x = d.cx;
+        dirty = true;
+    };
+};
+
+// ================================================================
+// DRAWING THE UI
+// ================================================================
+
+def draw_menubar() -> void
+{
+    GuiWindow* W = G_W;
+    int m, x = 8;
+    fillr(0, 0, W.width, MENU_H, COL_MENU);
+    for (m = 0; m < NMENUS; m++)
+    {
+        MX[m] = x;
+        MW[m] = strlen(menu_title(m)) * CW + 20;
+        if (open_menu == m) { fillr(x, 0, MW[m], MENU_H, COL_ACCENT); };
+        draw_text(x + 10, 4, menu_title(m), COL_FG);
+        fillr(x + 10, 4 + CH - 1, CW, 1, COL_FG);
+        x = x + MW[m];
+    };
+};
+
+def draw_checkbox(int x, int y, byte* lbl, bool on) -> void
+{
+    frame_rect(x, y + 1, 14, 14, COL_DIM);
+    if (on) { fillr(x + 3, y + 4, 8, 8, COL_ACCENT); };
+    draw_text(x + 20, y, lbl, COL_FG);
+};
+
+def draw_dropdown() -> void
+{
+    GuiWindow* W = G_W;
+    RecentList* RL = G_RL;
+    int i, n, y, x, w;
+    if (open_menu < 0) { ->; };
+    x = MX[open_menu];
+    w = menu_drop_w();
+    n = MCOUNT[open_menu];
+    fillr(x, MENU_H, w, n * 22 + 4, COL_MENU);
+    frame_rect(x, MENU_H, w, n * 22 + 4, COL_BORDER);
+    for (i = 0; i < n; i++)
+    {
+        y = MENU_H + 2 + i * 22;
+        if (in_rect(W.mouse_x, W.mouse_y, x, y, w, 22)) { fillr(x + 1, y, w - 2, 22, COL_HOVER); };
+        draw_text(x + 10, y + 3, MLBL[MSTART[open_menu] + i], COL_FG);
+        fillr(x + 10 + MMI[MSTART[open_menu] + i] * CW, y + 3 + CH - 1, CW, 1, COL_FG);
+        draw_text(x + w - (strlen(MSC[MSTART[open_menu] + i]) + 1) * CW, y + 3, MSC[MSTART[open_menu] + i], COL_DIM);
+    };
+    if (sub_open & open_menu == 2)
+    {
+        y = opt_sub_y();
+        fillr(x + w, y, opt_sub_w(), 4 * 22, COL_MENU);
+        frame_rect(x + w, y, opt_sub_w(), 4 * 22, COL_BORDER);
+        for (i = 0; i < 4; i++)
+        {
+            if (in_rect(W.mouse_x, W.mouse_y, x + w, y + i * 22, opt_sub_w(), 22)) { fillr(x + w + 1, y + i * 22, opt_sub_w() - 2, 22, COL_HOVER); };
+        };
+        draw_checkbox(x + w + 8, y + 3, "--borrowcheck\0", opt_bc);
+        draw_checkbox(x + w + 8, y + 25, "--borrowcheck-warn\0", opt_bcw);
+        draw_checkbox(x + w + 8, y + 47, "--effects\0", opt_fx);
+        draw_checkbox(x + w + 8, y + 69, "--effects-warn\0", opt_fxw);
+        // mnemonics: b, w, e, f
+        fillr(x + w + 28 + 2 * CW, y + 3 + CH - 1, CW, 1, COL_FG);
+        fillr(x + w + 28 + 14 * CW, y + 25 + CH - 1, CW, 1, COL_FG);
+        fillr(x + w + 28 + 2 * CW, y + 47 + CH - 1, CW, 1, COL_FG);
+        fillr(x + w + 28 + 3 * CW, y + 69 + CH - 1, CW, 1, COL_FG);
+    };
+    if (sub_open & open_menu == 0)
+    {
+        y = recent_item_y(0) - 22;
+        fillr(x + w, y, 60 * CW, (RL.count + 1) * 22, COL_MENU);
+        frame_rect(x + w, y, 60 * CW, (RL.count + 1) * 22, COL_BORDER);
+        for (i = 0; i < RL.count; i++)
+        {
+            if (in_rect(W.mouse_x, W.mouse_y, x + w, y + i * 22, 60 * CW, 22)) { fillr(x + w + 1, y + i * 22, 60 * CW - 2, 22, COL_HOVER); };
+            draw_n(x + w + 8, y + i * 22 + 3, RL.paths[i], 58, COL_FG);
+        };
+        if (RL.count == 0) { draw_text(x + w + 8, y + 3, "(empty)\0", COL_DIM); }
+        else
+        {
+            if (in_rect(W.mouse_x, W.mouse_y, x + w, y + RL.count * 22, 60 * CW, 22)) { fillr(x + w + 1, y + RL.count * 22, 60 * CW - 2, 22, COL_HOVER); };
+            draw_text(x + w + 8, y + RL.count * 22 + 3, "Clear Recent\0", COL_DIM);
+        };
+    };
+};
+
+def draw_tabs() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    int i, w, x;
+    x = editor_x();
+    StrBuf ttl;
+    ttl.__init();
+    fillr(editor_x(), MENU_H, editor_w(), TAB_H, COL_GUTTER);
+    for (i = 0; i < DS.count; i++)
+    {
+        tab_title(DS.docs[i], @ttl);
+        w = (ttl.len + 4) * CW + 8;
+        fillr(x, MENU_H, w, TAB_H, i == DS.cur ? COL_BG : COL_PANEL);
+        if (i == DS.cur) { fillr(x, MENU_H, w, 2, COL_ACCENT); };
+        draw_text(x + 8, MENU_H + 6, ttl.buf, i == DS.cur ? COL_FG : COL_DIM);
+        draw_text(x + w - 2 * CW - 4, MENU_H + 6, "x\0", COL_DIM);
+        x = x + w + 2;
+    };
+    ttl.__exit();
+};
+
+// ================================================================
+// SYNTAX HIGHLIGHTING
+// Follows editor-support/sublime/IDEKA.sublime-syntax and the
+// "IDEKA Retro Terminal" color scheme (IDEKA.sublime-color-scheme).
+// ================================================================
+
+#def HL_MAX 4096;
+#def HL_BOLD 0x01000000;
+#def EDIT_BG      0x00000000;
+#def EDIT_CURLINE 0x00001100;
+#def EDIT_SEL     0x00003300;
+#def EDIT_CARET   0x0000FF00;
+#def HC_FG        0x0000FF00;
+#def HC_COMMENT   0x00888888;
+#def HC_STRING    0x00FF6600;
+#def HC_ESCAPE    0x0000CCFF;
+#def HC_INTERP    0x01FF0099;
+#def HC_NUMBER    0x00FF0000;
+#def HC_KEYWORD   0x01FF9900;
+#def HC_OP        0x00FFFF00;
+#def HC_OPB       0x01FFFF00;
+#def HC_PINK      0x01FF1FA2;
+#def HC_DITTO     0x010066FF;
+#def HC_STORAGE   0x010066FF;
+#def HC_PRIM       0x0000CCFF;
+#def HC_GENERIC   0x01FFCC00;
+#def HC_FUNC      0x0000CCCC;
+#def HC_FUNCB     0x0100CCCC;
+#def HC_NAMESPACE 0x00008888;
+#def HC_VAR       0x0000FFFF;
+#def HC_PUNCT     0x00FF00FF;
+
+u32[4096] HL;
+
+def hl_list_prim() -> byte* { -> g"int uint long ulong float double void bool byte char data\0"; };
+def hl_list_storage() -> byte* { -> g"enum struct object union dict\0"; };
+def hl_list_keyword() -> byte*
+{
+    -> g"alignof and as asm assert auto break case catch cdecl const constraint continue def defer default deprecate do elif else endianof error export extern false fastcall for from goto global has heap if in inline interface is jump label local module namespace no-> not operator or private public register -> signed sizeof stack stdcall super switch this thiscall throw trait true try typeof union unsigned using vectorcall volatile while xor\0";
+};
+def hl_list_modifier() -> byte*
+{
+    -> g"async escape noinit singinit const volatile signed unsigned heap stack register macro contract emitideka compiler comptime idkvm naked effect attenuate binding lext\0";
+};
+def hl_list_directive() -> byte* { -> g"import def psub dir ifdef ifndef ifpsub ifnpsub elif else endif warn stop segment endsegment\0"; };
+def hl_list_strpre() -> byte* { -> g"i f g gi s gf\0"; };
+
+def hl_word_in(byte* list, byte* w, int wl) -> bool
+{
+    int p, q, k;
+    bool eq;
+    while (list[p]!?)
+    {
+        q = p;
+        while (list[q]!? & list[q] !== ' ') { q++; };
+        if (q - p == wl)
+        {
+            eq = true;
+            for (k = 0; k < wl; k++) { if (list[p + k] !== w[k]) { eq = false; break; }; };
+            if (eq) { -> true; };
+        };
+        p = q;
+        while (list[p] == ' ') { p++; };
+    };
+    -> false;
+};
+
+def hl_fill(u32* out, int a, int b, u32 col) -> void
+{
+    int k;
+    for (k = a; k < b & k < HL_MAX; k++) { out[k] = col; };
+};
+
+// true when no identifier character sits at index j
+def hl_boundary(byte* s, int j, int n) -> bool
+{
+    if (j >= n) { -> true; };
+    -> !is_identifier_char(s[j]);
+};
+
+// End index of an optional integer suffix (l, u, ul, b, c) that ends on a boundary, or -1
+def hl_suffix(byte* s, int j, int n) -> int
+{
+    int c;
+    if (j + 1 < n & s[j] == 'u' & s[j + 1] == 'l' & hl_boundary(s, j + 2, n)) { -> j + 2; };
+    if (j < n)
+    {
+        c = (int)s[j];
+        if ((c == 108 | c == 117 | c == 98 | c == 99) & hl_boundary(s, j + 1, n)) { -> j + 1; };
+    };
+    if (hl_boundary(s, j, n)) { -> j; };
+    -> -1;
+};
+
+// Length of a numeric literal at i, or 0 when none of the number patterns match
+def hl_num_len(byte* s, int i, int n) -> int
+{
+    int j, a, e, c, d;
+    if (s[i] == '0' & i + 1 < n)
+    {
+        c = (int)s[i + 1];
+        if (c == 100 | c == 120 | c == 111 | c == 98)
+        {
+            j = i + 2;
+            a = j;
+            while (j < n)
+            {
+                d = (int)s[j];
+                if (c == 100 & ((d >= 48 & d <= 57) | (d >= 65 & d <= 86))) { j++; continue; };
+                if (c == 120 & ((d >= 48 & d <= 57) | (d >= 65 & d <= 70))) { j++; continue; };
+                if (c == 111 & d >= 48 & d <= 55) { j++; continue; };
+                if (c == 98 & (d == 48 | d == 49)) { j++; continue; };
+                break;
+            };
+            if (j > a)
+            {
+                e = hl_suffix(s, j, n);
+                if (e >= 0) { -> e - i; };
+            };
+        };
+    };
+    // float: digits [. digits] (f | d)
+    j = i;
+    while (j < n & s[j] >= '0' & s[j] <= '9') { j++; };
+    if (j > i)
+    {
+        a = j;
+        if (j + 1 < n & s[j] == '.' & s[j + 1] >= '0' & s[j + 1] <= '9')
+        {
+            j++;
+            while (j < n & s[j] >= '0' & s[j] <= '9') { j++; };
+        };
+        if (j < n)
+        {
+            d = (int)s[j];
+            if ((d == 102 | d == 100 | d == 124) & hl_boundary(s, j + 1, n)) { -> j + 1 - i; };
+        };
+        // integer
+        e = hl_suffix(s, a, n);
+        if (e >= 0) { -> e - i; };
+    };
+    -> 0;
+};
+
+// Length of the custom operator that starts at i (first alternative of the syntax file's list), or 0
+def hl_cop_len(byte* s, int i, int n) -> int
+{
+    int c = (int)s[i], c1, c2, c3;
+    if (i + 1 < n) { c1 = (int)s[i + 1]; };
+    if (i + 2 < n) { c2 = (int)s[i + 2]; };
+    if (i + 3 < n) { c3 = (int)s[i + 3]; };
+    if (c == 96)
+    {
+        if (c1 == 96) { -> 2; };
+        if (c1 == 33 & c2 == 38 & c3 == 61) { -> 4; };
+        if (c1 == 33 & c2 == 124 & c3 == 61) { -> 4; };
+        if (c1 == 94 & c2 == 94 & c3 == 61) { -> 4; };
+        if (c1 == 38 & c2 == 61) { -> 3; };
+        if (c1 == 124 & c2 == 61) { -> 3; };
+        if (c1 == 33 & c2 == 38) { -> 3; };
+        if (c1 == 33 & c2 == 124) { -> 3; };
+        if (c1 == 94 & c2 == 94) { -> 3; };
+        -> 1;
+    };
+    if (c == 60 & c1 == 60 & c2 == 61) { -> 3; };
+    if (c == 62 & c1 == 62 & c2 == 61) { -> 3; };
+    if (c == 33 & (c1 == 38 | c1 == 124)) { -> 2; };
+    if (c == 60 & c1 == 45 & c2 == 62) { -> 3; };
+    if (c == 94 & c1 == 94 & c2 == 61) { -> 3; };
+    if ((c == 38 | c == 124 | c == 37 | c == 94 | c == 43 | c == 45 | c == 42 | c == 47) & c1 == 61) { -> 2; };
+    if (c == 43 & c1 == 43) { -> 2; };
+    if (c == 45 & c1 == 45) { -> 2; };
+    if (c == 92) { -> 1; };
+    if (c == 59) { -> 1; };
+    if (c == 126 & c1 == 36) { -> 2; };
+    -> 0;
+};
+
+// Colors one line into out[]. ml says whether the line starts inside a /// block comment;
+// the -> value says whether the next line does.
+def hl_line(byte* s, int n, bool ml, u32* out) -> bool
+{
+    int i, j, k, w, c, c2, kind;
+    bool lead = true, was_lead, ok;
+    hl_fill(out, 0, n, HC_FG);
+    if (ml)
+    {
+        j = 0;
+        while (j + 2 < n & ((s[j] == '/' & s[j + 1] == '/') !& (s[j + 2] == '/'))) { j++; };
+        if (j + 2 < n)
+        {
+            hl_fill(out, 0, j, HC_COMMENT);
+            hl_fill(out, j, j + 3, HC_PUNCT);
+            i = j + 3;
+        }
+        else
+        {
+            hl_fill(out, 0, n, HC_COMMENT);
+            -> true;
+        };
+    };
+    while (i < n)
+    {
+        c = (int)s[i];
+        if (c == 32 | c == 9) { i++; continue; };
+        was_lead = lead;
+        lead = false;
+        // block comment begin
+        if (c == 47 & i + 2 < n & s[i + 1] == '/' & s[i + 2] == '/')
+        {
+            hl_fill(out, i, i + 3, HC_PUNCT);
+            j = i + 3;
+            while (j + 2 < n & ((s[j] == '/' & s[j + 1] == '/') !& (s[j + 2] == '/'))) { j++; };
+            if (j + 2 < n)
+            {
+                hl_fill(out, i + 3, j, HC_COMMENT);
+                hl_fill(out, j, j + 3, HC_PUNCT);
+                i = j + 3;
+                continue;
+            };
+            hl_fill(out, i + 3, n, HC_COMMENT);
+            -> true;
+        };
+        // line comment
+        if (c == 47 & i + 1 < n & s[i + 1] == '/')
+        {
+            hl_fill(out, i, n, HC_COMMENT);
+            -> false;
+        };
+        // ditto
+        if (c == 35 & i + 1 < n & s[i + 1] == '"')
+        {
+            hl_fill(out, i, i + 2, HC_DITTO);
+            i = i + 2;
+            continue;
+        };
+        // preprocessor directive at the start of a line
+        if (c == 35 & was_lead)
+        {
+            j = i + 1;
+            while (j < n & is_identifier_char(s[j])) { j++; };
+            if (j > i + 1 & hl_word_in(hl_list_directive(), s + (i + 1), j - i - 1))
+            {
+                hl_fill(out, i, j, HC_PUNCT);
+                i = j;
+                continue;
+            };
+        };
+        // strings, with the i / f / g / gi / s / gf prefixes
+        kind = -1;
+        j = i;
+        if (c == 34) { kind = 0; j = i; }
+        else if (is_identifier_start(s[i]))
+        {
+            j = i;
+            while (j < n & is_identifier_char(s[j])) { j++; };
+            if (j < n & s[j] == '"' & hl_word_in(hl_list_strpre(), s + i, j - i))
+            {
+                kind = (s[i] == 'i' & j - i == 1) ? 1 : 0;
+            };
+        };
+        if (kind >= 0)
+        {
+            hl_fill(out, i, j + 1, HC_PUNCT);
+            k = j + 1;
+            while (k < n)
+            {
+                c2 = (int)s[k];
+                if (c2 == 34) { hl_fill(out, k, k + 1, HC_PUNCT); k++; break; };
+                if (c2 == 92 & k + 1 < n)
+                {
+                    w = (int)s[k + 1];
+                    if (w == 92 | w == 34 | w == 110 | w == 114 | w == 116 | w == 48)
+                    {
+                        hl_fill(out, k, k + 2, HC_ESCAPE);
+                        k = k + 2;
+                        continue;
+                    };
+                };
+                if (kind == 1 & c2 == 123 & k + 1 < n & s[k + 1] == '}')
+                {
+                    hl_fill(out, k, k + 2, HC_INTERP);
+                    k = k + 2;
+                    continue;
+                };
+                hl_fill(out, k, k + 1, HC_STRING);
+                k++;
+            };
+            i = k;
+            continue;
+        };
+        // character literal
+        if (c == 39)
+        {
+            hl_fill(out, i, i + 1, HC_PUNCT);
+            k = i + 1;
+            while (k < n)
+            {
+                c2 = (int)s[k];
+                if (c2 == 39) { hl_fill(out, k, k + 1, HC_PUNCT); k++; break; };
+                if (c2 == 92 & k + 1 < n)
+                {
+                    w = (int)s[k + 1];
+                    if (w == 92 | w == 39 | w == 110 | w == 114 | w == 116 | w == 48)
+                    {
+                        hl_fill(out, k, k + 2, HC_ESCAPE);
+                        k = k + 2;
+                        continue;
+                    };
+                };
+                hl_fill(out, k, k + 1, HC_STRING);
+                k++;
+            };
+            i = k;
+            continue;
+        };
+        // identifiers and words
+        if (is_identifier_start(s[i]))
+        {
+            j = i;
+            while (j < n & is_identifier_char(s[j])) { j++; };
+            w = j - i;
+            // namespace::
+            if (j + 1 < n & s[j] == ':' & s[j + 1] == ':')
+            {
+                hl_fill(out, i, j, HC_NAMESPACE);
+                hl_fill(out, j, j + 2, HC_PUNCT);
+                i = j + 2;
+                continue;
+            };
+            // trait name before "object" keeps the default color
+            k = j;
+            while (k < n & (s[k] == ' ' | s[k] == '\t')) { k++; };
+            if (k > j & k + 6 <= n & s[k] == 'o' & s[k + 1] == 'b' & s[k + 2] == 'j' & s[k + 3] == 'e' & s[k + 4] == 'c' & s[k + 5] == 't' & hl_boundary(s, k + 6, n))
+            {
+                i = j;
+                continue;
+            };
+            if (hl_word_in(hl_list_prim(), s + i, w)) { hl_fill(out, i, j, HC_PRIM); i = j; continue; };
+            if (hl_word_in(hl_list_storage(), s + i, w)) { hl_fill(out, i, j, HC_STORAGE); i = j; continue; };
+            if (hl_word_in(hl_list_keyword(), s + i, w)) { hl_fill(out, i, j, HC_KEYWORD); i = j; continue; };
+            if (hl_word_in(hl_list_modifier(), s + i, w)) { hl_fill(out, i, j, HC_PINK); i = j; continue; };
+            // __name__
+            if (w >= 5 & s[i] == '_' & s[i + 1] == '_' & s[j - 1] == '_' & s[j - 2] == '_')
+            {
+                ok = true;
+                for (k = i + 2; k < j - 2; k++) { if (s[k] < 'a' | s[k] > 'z') { ok = false; break; }; };
+                if (ok) { hl_fill(out, i, j, HC_FUNCB); i = j; continue; };
+            };
+            // template call site: name<Type, ...>(
+            if (j + 1 < n & s[j] == '<' & is_identifier_start(s[j + 1]))
+            {
+                k = j + 1;
+                while (k < n & (is_identifier_char(s[k]) | s[k] == ',' | s[k] == ' ' | s[k] == '\t')) { k++; };
+                if (k < n & s[k] == '>')
+                {
+                    k++;
+                    c2 = k;
+                    while (c2 < n & (s[c2] == ' ' | s[c2] == '\t')) { c2++; };
+                    if (c2 < n & s[c2] == '(')
+                    {
+                        hl_fill(out, i, j, HC_FUNC);
+                        hl_fill(out, j, k, HC_GENERIC);
+                        i = k;
+                        continue;
+                    };
+                };
+            };
+            // function call
+            k = j;
+            while (k < n & (s[k] == ' ' | s[k] == '\t')) { k++; };
+            if (k < n & s[k] == '(') { hl_fill(out, i, j, HC_FUNC); i = j; continue; };
+            hl_fill(out, i, j, HC_VAR);
+            i = j;
+            continue;
+        };
+        // member access
+        if (c == 46) { hl_fill(out, i, i + 1, HC_PUNCT); i++; continue; };
+        if (c == 64 | c == 36 | c == 35) { hl_fill(out, i, i + 1, HC_PINK); i++; continue; };
+        if (c == 42 & i + 1 < n & is_identifier_start(s[i + 1])) { hl_fill(out, i, i + 1, HC_PINK); i++; continue; };
+        // numbers
+        if (c >= 48 & c <= 57)
+        {
+            k = hl_num_len(s, i, n);
+            if (k > 0) { hl_fill(out, i, i + k, HC_NUMBER); i = i + k; continue; };
+            j = i;
+            while (j < n & is_identifier_char(s[j])) { j++; };
+            i = j;
+            continue;
+        };
+        // [+++] custom operator definition
+        if (c == 91)
+        {
+            j = i + 1;
+            while (j < n)
+            {
+                c2 = (int)s[j];
+                if (c2 == 126 | c2 == 33 | c2 == 36 | c2 == 37 | c2 == 94 | c2 == 38 | c2 == 42 | c2 == 45 | c2 == 43 | c2 == 61 | c2 == 124 | c2 == 60 | c2 == 62) { j++; continue; };
+                break;
+            };
+            if (j > i + 1 & j < n & s[j] == ']')
+            {
+                hl_fill(out, i, j + 1, HC_OPB);
+                i = j + 1;
+                continue;
+            };
+        };
+        k = hl_cop_len(s, i, n);
+        if (k > 0) { hl_fill(out, i, i + k, HC_OPB); i = i + k; continue; };
+        // comparison, logical, arithmetic and assignment operators
+        if (c == 61 | c == 33 | c == 60 | c == 62 | c == 38 | c == 124 | c == 43 | c == 45 | c == 42 | c == 47 | c == 37 | c == 94 | c == 126 | c == 63 | c == 58)
+        {
+            hl_fill(out, i, i + 1, HC_OP);
+            i++;
+            continue;
+        };
+        // brackets and separators
+        if (c == 123 | c == 125 | c == 91 | c == 93 | c == 40 | c == 41 | c == 44)
+        {
+            hl_fill(out, i, i + 1, HC_PUNCT);
+            i++;
+            continue;
+        };
+        i++;
+    };
+    -> false;
+};
+
+def draw_editor() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    int rows = text_rows(), cols = text_cols();
+    int r, y, ln, c, y1, x1, y2, x2, sx, ex, q, sbh, sbx, thh, thy;
+    bool ml;
+    u32 hc, col;
+    StrBuf num;
+    byte* s;
+    fillr(editor_x(), text_y(), editor_w(), top_area_h() - TAB_H, EDIT_BG);
+    if (d == 0)
+    {
+        draw_text(editor_x() + 20, text_y() + 20, "No file open. Ctrl+N for a new file, Ctrl+O to open one.\0", COL_DIM);
+        ->;
+    };
+    // keep the cursor visible
+    if (follow_cursor)
+    {
+        if (d.cy < d.top) { d.top = d.cy; };
+        if (d.cy >= d.top + rows) { d.top = d.cy - rows + 1; };
+        if (d.cx < d.left) { d.left = d.cx; };
+        if (d.cx >= d.left + cols) { d.left = d.cx - cols + 1; };
+        follow_cursor = false;
+    };
+    if (d.top > d.nlines - 1) { d.top = d.nlines - 1; };
+    if (d.top < 0) { d.top = 0; };
+    if (d.left < 0) { d.left = 0; };
+    num.__init();
+    if (d.has_selection()) { d.sel_range(@y1, @x1, @y2, @x2); } else { y1 = -1; y2 = -1; x1 = 0; x2 = 0; };
+    // state of block comments at the first visible line
+    // (cached per line: only lines past the last edit are scanned, once)
+    d.hl_reserve(d.nlines + 1);
+    if (d.hl_valid > d.nlines) { d.hl_valid = d.nlines; };
+    q = d.hl_valid;
+    while (q < d.top & q < d.nlines)
+    {
+        ml = (d.hl_ml[q]!?);
+        ml = hl_line(d.lines[q], d.lens[q], ml, @HL[0]);
+        q++;
+        d.hl_ml[q] = ml ? 1 : 0;
+        d.hl_valid = q;
+    };
+    ml = (d.hl_ml[(d.top < d.nlines) ? d.top : d.nlines]!?);
+    for (r = 0; r < rows; r++)
+    {
+        ln = d.top + r;
+        if (ln >= d.nlines) { break; };
+        y = text_y() + r * ED_CH;
+        if (ln == d.cy) { fillr(text_x(), y, editor_w() - gutter_w(), ED_CH, EDIT_CURLINE); };
+        // selection
+        if (y1 >= 0 & ln >= y1 & ln <= y2)
+        {
+            sx = (ln == y1) ? x1 : 0;
+            ex = (ln == y2) ? x2 : d.lens[ln] + 1;
+            sx = sx - d.left; ex = ex - d.left;
+            if (sx < 0) { sx = 0; };
+            if (ex > cols) { ex = cols; };
+            if (ex > sx) { fillr(text_x() + sx * ED_CW, y, (ex - sx) * ED_CW, ED_CH, EDIT_SEL); };
+        };
+        // text
+        s = d.lines[ln];
+        ml = hl_line(s, d.lens[ln], ml, @HL[0]);
+        if (ln == d.hl_valid) { d.hl_ml[ln + 1] = ml ? 1 : 0; d.hl_valid = ln + 1; };
+        for (c = d.left; c < d.lens[ln] & c < d.left + cols; c++)
+        {
+            hc = (c < HL_MAX) ? HL[c] : (u32)HC_FG;
+            col = hc `& 0x00FFFFFF;
+            draw_glyph(text_x() + (c - d.left) * ED_CW, y, (int)s[c], col, ED_CW, ED_CH);
+            if ((hc `& (u32)HL_BOLD)!?) { draw_glyph(text_x() + (c - d.left) * ED_CW + 1, y, (int)s[c], col, ED_CW, ED_CH); };
+        };
+        // cursor
+        if (ln == d.cy & focus_bottom == 0 & prompt == P_NONE & blink_on())
+        {
+            fillr(text_x() + (d.cx - d.left) * ED_CW, y, 2, ED_CH, EDIT_CARET);
+        };
+    };
+    // gutter
+    fillr(editor_x(), text_y(), gutter_w(), top_area_h() - TAB_H, COL_GUTTER);
+    for (r = 0; r < rows; r++)
+    {
+        ln = d.top + r;
+        if (ln >= d.nlines) { break; };
+        num.clear();
+        num.put_int(ln + 1);
+        for (q = 0; q < num.len; q++)
+        {
+            draw_glyph(editor_x() + gutter_w() - 8 - (num.len - q) * ED_CW, text_y() + r * ED_CH, (int)num.buf[q], ln == d.cy ? COL_FG : COL_DIM, ED_CW, ED_CH);
+        };
+    };
+    num.__exit();
+    // vertical scroll bar: the thumb shows where the visible lines sit in the file
+    sbh = top_area_h() - TAB_H;
+    sbx = sb_x();
+    fillr(sbx, text_y(), sb_w(), sbh, COL_GUTTER);
+    sb_thumb(d, @thy, @thh);
+    fillr(sbx + 2, text_y() + thy, sb_w() - 4, thh, COL_SB_THUMB);
+};
+
+def draw_left() -> void
+{
+    fillr(0, MENU_H, LEFT_W, top_area_h(), COL_PANEL);
+    fillr(LEFT_W - 1, MENU_H, 1, top_area_h(), COL_BORDER);
+    draw_text(12, MENU_H + 8, "Outline\0", COL_DIM);
+    draw_text(12, MENU_H + 32, "(placeholder)\0", COL_DIM);
+};
+
+// Draws buf text from line index 'first', one source line per row, ->s rows used
+def draw_log_text(StrBuf* sb, int x, int y, int maxrows, int skip, int cols, u32 col, int* used) -> void
+{
+    int i, start, n;
+    while (i <= sb.len)
+    {
+        if (i == sb.len | sb.buf[i] == '\n')
+        {
+            n = i - start;
+            if (i == sb.len & n == 0) { break; };
+            if (*used >= skip & *used - skip < maxrows)
+            {
+                draw_n(x, y + (*used - skip) * CH, sb.buf + start, n < cols ? n : cols, col);
+            };
+            *used = *used + 1;
+            start = i + 1;
+        };
+        i++;
+    };
+};
+
+def draw_bottom() -> void
+{
+    GuiWindow* W = G_W;
+    StrBuf* LOG_C_OUT = G_LOG_C_OUT,
+            LOG_C_ERR = G_LOG_C_ERR,
+            LOG_B_HEAD = G_LOG_B_HEAD,
+            LOG_B_OUT = G_LOG_B_OUT,
+            LOG_B_ERR = G_LOG_B_ERR,
+            LOG_B_TAIL = G_LOG_B_TAIL;
+    int by = bottom_y(), cy0, rows, cols, used, total, skip, sl1, sc1, sl2, sc2, sr, sline, sx0, sx1, sn;
+    byte* sp;
+    fillr(0, by, W.width, BOTTOM_H, COL_PANEL);
+    fillr(0, by, W.width, 1, COL_BORDER);
+    // tab headers
+    fillr(0, by + OPT_H, W.width, BTAB_H, COL_GUTTER);
+    fillr(bottom_tab == 0 ? 0 : (bottom_tab == 1 ? 16 * CW : 34 * CW), by + OPT_H, bottom_tab == 2 ? 8 * CW : (bottom_tab == 0 ? 16 * CW : 18 * CW), BTAB_H, COL_BG);
+    fillr(bottom_tab == 0 ? 0 : (bottom_tab == 1 ? 16 * CW : 34 * CW), by + OPT_H, bottom_tab == 2 ? 8 * CW : (bottom_tab == 0 ? 16 * CW : 18 * CW), 2, COL_ACCENT);
+    draw_text(2 * CW, by + OPT_H + 5, "Console Log\0", bottom_tab == 0 ? COL_FG : COL_DIM);
+    draw_text(18 * CW, by + OPT_H + 5, "Compiler Output\0", bottom_tab == 1 ? COL_FG : COL_DIM);
+    draw_text(36 * CW, by + OPT_H + 5, "REPL\0", bottom_tab == 2 ? COL_FG : COL_DIM);
+    cy0 = by + OPT_H + BTAB_H;
+    fillr(0, cy0, W.width, BOTTOM_H - OPT_H - BTAB_H, COL_BG);
+    rows = (BOTTOM_H - OPT_H - BTAB_H) / CH;
+    cols = (W.width - 16) / CW;
+    if (bottom_tab == 2)
+    {
+        draw_text(8, cy0 + 4, "REPL: not yet ported. Run irepl from a terminal.\0", COL_DIM);
+        ->;
+    };
+    total = log_total();
+    if (log_follow) { log_scroll = total - rows; };
+    if (log_scroll > total - rows) { log_scroll = total - rows; };
+    if (log_scroll < 0) { log_scroll = 0; };
+    skip = log_scroll;
+    if (log_sel_on)
+    {
+        log_sel_order(@sl1, @sc1, @sl2, @sc2);
+        for (sr = 0; sr < rows; sr++)
+        {
+            sline = skip + sr;
+            if (sline < sl1 | sline > sl2) { continue; };
+            if (!log_line_at(sline, @sp, @sn)) { break; };
+            sx0 = (sline == sl1) ? sc1 : 0;
+            sx1 = (sline == sl2) ? sc2 : sn + 1;
+            if (sx0 > sn) { sx0 = sn; };
+            if (sline == sl2 & sx1 > sn) { sx1 = sn; };
+            if (sx1 > cols) { sx1 = cols; };
+            if (sx1 > sx0) { fillr(8 + sx0 * CW, cy0 + 2 + sr * CH, (sx1 - sx0) * CW, CH, COL_SEL); };
+        };
+    };
+    if (bottom_tab == 0)
+    {
+        draw_log_text(LOG_C_OUT, 8, cy0 + 2, rows, skip, cols, COL_FG, @used);
+        draw_log_text(LOG_C_ERR, 8, cy0 + 2, rows, skip, cols, COL_ERR, @used);
+    }
+    else
+    {
+        draw_log_text(LOG_B_HEAD, 8, cy0 + 2, rows, skip, cols, COL_DIM, @used);
+        draw_log_text(LOG_B_OUT, 8, cy0 + 2, rows, skip, cols, COL_FG, @used);
+        draw_log_text(LOG_B_ERR, 8, cy0 + 2, rows, skip, cols, COL_ERR, @used);
+        draw_log_text(LOG_B_TAIL, 8, cy0 + 2, rows, skip, cols, COL_DIM, @used);
+    };
+};
+
+def draw_status() -> void
+{
+    GuiWindow* W = G_W;
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* STATUS_MSG = G_STATUS_MSG;
+    Doc* d = DS.current();
+    StrBuf s;
+    int y = W.height - STATUS_H;
+    fillr(0, y, W.width, STATUS_H, COL_ACCENT);
+    s.__init();
+    if (d!?)
+    {
+        s.put("Ln \0"); s.put_int(d.cy + 1); s.put(", Col \0"); s.put_int(d.cx + 1);
+        draw_text(8, y + 2, s.buf, 0x00FFFFFF);
+        if (d.path!?) { draw_n(20 * CW, y + 2, d.path, 90, 0x00FFFFFF); };
+    };
+    if (status_ttl > 0)
+    {
+        draw_n(W.width - (STATUS_MSG.len + 1) * CW, y + 2, STATUS_MSG.buf, STATUS_MSG.len, 0x00FFFFFF);
+    };
+    s.__exit();
+};
+
+def draw_prompt() -> void
+{
+    GuiWindow* W = G_W;
+    StrBuf* PBUF = G_PBUF;
+    int y = W.height - STATUS_H - 28;
+    StrBuf s;
+    if (prompt == P_NONE) { ->; };
+    fillr(0, y, W.width, 28, COL_MENU);
+    fillr(0, y, W.width, 1, COL_ACCENT);
+    s.__init();
+    if (prompt == P_OPEN) { s.put("Open file: \0"); };
+    if (prompt == P_SAVEAS) { s.put("Save as: \0"); };
+    if (prompt == P_GOTO) { s.put("Go to line: \0"); };
+    if (prompt == P_CLOSE) { s.put("This file has unsaved changes. Save? (Y)es / (N)o / Esc cancels\0"); };
+    if (prompt == P_QUIT) { s.put("Unsaved changes. Save all and quit? (Y)es / (N)o discard / Esc cancels\0"); };
+    if (prompt == P_ABOUT) { s.put("IDEKA IDE - native text editor built with idkgui. Press Enter or Esc to close.\0"); };
+    if (prompt == P_OPEN | prompt == P_SAVEAS | prompt == P_GOTO)
+    {
+        s.put(PBUF.buf);
+        draw_text(8, y + 6, s.buf, COL_FG);
+        if (blink_on()) { fillr(8 + s.len * CW, y + 6, 2, CH, COL_FG); };
+    }
+    else { draw_text(8, y + 6, s.buf, COL_FG); };
+    s.__exit();
+};
+
+def draw_all() -> void
+{
+    GuiWindow* W = G_W;
+    W.clear(COL_BG);
+    draw_editor();
+    draw_tabs();
+    draw_left();
+    draw_bottom();
+    draw_status();
+    draw_menubar();
+    draw_prompt();
+    draw_dropdown();
+};
+
+// ================================================================
+// MAIN
+// ================================================================
+
+
+def new_buf() -> StrBuf*
+{
+    StrBuf* b = (StrBuf*)fmalloc((size_t)(sizeof(StrBuf) / 8 + 8));
+    b.__init();
+    -> b;
+};
+
+// Owners. Each is built through an untied pointer (a tied receiver cannot call __init),
+// then handed over as a tied pointer, so the global that receives it is the single owner.
+def make_window(byte* title, int w, int h) -> ~GuiWindow*
+{
+    GuiWindow* raw = (GuiWindow*)fmalloc((size_t)(sizeof(GuiWindow) / 8 + 8));
+    raw.__init(title, w, h);
+    ~GuiWindow* t = (~GuiWindow*)raw;
+    -> ~t;
+};
+
+def make_recent() -> ~RecentList*
+{
+    RecentList* raw = (RecentList*)fmalloc((size_t)(sizeof(RecentList) / 8 + 8));
+    raw.__init();
+    raw.load();
+    ~RecentList* t = (~RecentList*)raw;
+    -> ~t;
+};
+
+def make_docset(RecentList* r) -> ~DocSet*
+{
+    DocSet* raw = (DocSet*)fmalloc((size_t)(sizeof(DocSet) / 8 + 8));
+    raw.__init(r);
+    ~DocSet* t = (~DocSet*)raw;
+    -> ~t;
+};
+
+// True when dir holds the compiler binary
+def dir_has_idkc(byte* dir) -> bool
+{
+    StrBuf c;
+    bool r;
+    c.__init();
+    c.put(dir); c.put("/idkc\0");
+    #ifdef __WINDOWS__
+    c.put(".exe\0");
+    #endif;
+    r = fs_is_file(c.buf);
+    c.__exit();
+    -> r;
+};
+
+// Walks up from start looking for the directory that holds idkc. Returns a copy or null.
+def walk_up_for_idkc(byte* start) -> byte*
+{
+    byte[2048] dir, up;
+    int n, k;
+    n = strlen(start);
+    if (n <= 0 | n >= 2048) { -> (byte*)0; };
+    memcpy(@dir[0], start, n + 1);
+    while (k < 8)
+    {
+        if (dir_has_idkc(@dir[0])) { -> _strdup(@dir[0]); };
+        n = path_dirname(@dir[0], @up[0], 2048);
+        if (n <= 0) { -> (byte*)0; };
+        if (strcmp(@up[0], @dir[0]) == 0) { -> (byte*)0; };
+        memcpy(@dir[0], @up[0], n + 1);
+        k++;
+    };
+    -> (byte*)0;
+};
+
+// The directory the IDE treats as its home. IDEKA_SRCDIR decides when it is set. Otherwise the nearest
+// directory above the IDE binary, or above the working directory, that holds idkc. Falls back to the
+// working directory.
+def locate_ide_dir(byte* argv0, byte* cwd) -> byte*
+{
+    byte[2048] full, d0, envdir;
+    byte* r;
+    bool absolute, has_sep;
+    int n, i;
+    if (ide_getenv("IDEKA_SRCDIR\0", @envdir[0], 2048)) { -> _strdup(@envdir[0]); };
+    if (argv0!?)
+    {
+        n = strlen(argv0);
+        absolute = (n > 0 & argv0[0] == '/') | (n > 1 & argv0[1] == ':');
+        i = 0;
+        has_sep = false;
+        while (i < n) { if (argv0[i] == '/' | argv0[i] == '\\') { has_sep = true; }; i++; };
+        if (n > 0 & n < 1900 & (absolute | has_sep))
+        {
+            if (absolute) { memcpy(@full[0], argv0, n + 1); }
+            else
+            {
+                i = strlen(cwd);
+                memcpy(@full[0], cwd, i);
+                full[i] = '/';
+                memcpy(@full[i + 1], argv0, n + 1);
+            };
+            path_dirname(@full[0], @d0[0], 2048);
+            r = walk_up_for_idkc(@d0[0]);
+            if (r!?) { -> r; };
+        };
+    };
+    r = walk_up_for_idkc(cwd);
+    if (r!?) { -> r; };
+    -> _strdup(cwd);
+};
+
+def main(int argc, byte** argv) -> int
+{
+    GuiWindow* win;
+    RecentList* rl;
+    DocSet* ds;
+    byte[2048] cwd;
+    int i, args_opened;
+    bool alive;
+
+    ~GuiWindow* tw = make_window("IDEKA IDE\0", 1400, 900);
+    G_W = ~tw;
+    win = G_W;
+    if (!win.running)
+    {
+        println("could not open a window\0");
+        win.__exit();
+        ffree((byte*)~G_W);
+        -> 1;
+    };
+    ~RecentList* trl = make_recent();
+    G_RL = ~trl;
+    rl = G_RL;
+    ~DocSet* tds = make_docset(rl);
+    G_DS = ~tds;
+    ds = G_DS;
+    G_CLIP = new_buf();
+    G_PBUF = new_buf();
+    G_LOG_C_OUT = new_buf(); G_LOG_C_ERR = new_buf();
+    G_LOG_B_HEAD = new_buf(); G_LOG_B_OUT = new_buf(); G_LOG_B_ERR = new_buf(); G_LOG_B_TAIL = new_buf();
+    G_STATUS_MSG = new_buf();
+    proc_out_file = (byte*)0;
+    proc_err_file = (byte*)0;
+    fs_getcwd(@cwd[0], 2048);
+    // main(int, byte**) is entered as argc 0 with a null argv when the program starts with no arguments
+    if (argc > 0 & argv!?) { IDE_DIR = locate_ide_dir(argv[0], @cwd[0]); }
+    else { IDE_DIR = locate_ide_dir((byte*)0, @cwd[0]); };
+    for (i = 0; i < 256; i++) { HOLD_T[i] = 0; };
+    BLINK_T = now_ms();
+    // keys already down at launch (the Enter that started the program) must not type into the first document
+    bool kb_wait = true, anyk;
+    i64 kb_guard = now_ms() + 1500;
+    int kk;
+    build_menus();
+
+    for (i = 1; i < argc; i++)
+    {
+        if (ds.open_path(argv[i])!?) { args_opened++; };
+    };
+    if (args_opened == 0) { ds.new_doc(); };
+
+    while (win.running)
+    {
+        alive = win.process_messages();
+        if (!alive)
+        {
+            if (any_modified() & prompt == P_NONE) { open_prompt(P_QUIT, "\0"); }
+            else if (prompt == P_NONE) { win.running = false; };
+        };
+        if (win.resized) { dirty = true; };
+        i = blink_on() ? 0 : 1;
+        if (i !== BLINK_PH) { BLINK_PH = i; dirty = true; };
+        if (status_ttl > 0) { status_ttl--; if (status_ttl == 0) { dirty = true; }; };
+        tick_process();
+        if (kb_wait)
+        {
+            anyk = false;
+            for (kk = 7; kk < 256; kk++) { if (win.key_held(kk)) { anyk = true; break; }; };
+            if (!anyk | now_ms() > kb_guard) { kb_wait = false; };
+        };
+        if (kb_wait) { }
+        else if (prompt !== P_NONE) { prompt_input(); }
+        else
+        {
+            if (open_menu >= 0 & key_fire(27)) { open_menu = -1; sub_open = false; };
+            if (win.key_held(18) & !win.key_held(17))
+            {
+                // Alt+F File, Alt+E Edit, Alt+B Build. Other keys are ignored while Alt is down.
+                if (win.key_pressed(70)) { open_menu = (open_menu == 0) ? -1 : 0; sub_open = false; dirty = true; };
+                if (win.key_pressed(69)) { open_menu = (open_menu == 1) ? -1 : 1; sub_open = false; dirty = true; };
+                if (win.key_pressed(66)) { open_menu = (open_menu == 2) ? -1 : 2; sub_open = false; dirty = true; };
+                if (win.key_pressed(72)) { open_menu = (open_menu == 3) ? -1 : 3; sub_open = false; dirty = true; };
+            }
+            else if (open_menu >= 0 & !win.key_held(17)) { menu_keys(); }
+            else { editor_input(); };
+        };
+        mouse_input();
+        for (i = 0; i < 256; i++) { if (win.key_pressed(i)) { dirty = true; BLINK_T = now_ms(); }; };
+        if (win.button_held(1) | win.button_pressed(1)) { dirty = true; };
+        if (win.mouse_x!? & open_menu >= 0) { dirty = true; };
+        if (dirty)
+        {
+            draw_all();
+            win.present();
+            dirty = false;
+        };
+        sleep_ms(16);
+    };
+
+    if (proc_running()) { do_stop(); };
+    ds.__exit();
+    ffree((byte*)~G_DS);
+    ffree((byte*)~G_RL);
+    win.__exit();
+    ffree((byte*)~G_W);
+    -> 0;
+};
