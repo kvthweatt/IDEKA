@@ -454,6 +454,7 @@ namespace IDEKA
             NameMap* enums;         // mangled name to IRType*
             NameMap* aliases;       // mangled name to IRType*
             NameMap* consts;        // global name to i64* (integer initializers)
+            NameMap* str_consts;    // const global name to its Node* initializer, a string literal or an array of them (switch case labels)
             NameMap* ovi;           // overload key text and its __ suffixes to the first function carrying that key
             int ovi_n;              // functions of the module already indexed in ovi
             NameMap* ovk;           // exact overload key text to PtrVec of the functions carrying it, in module order
@@ -590,6 +591,7 @@ namespace IDEKA
                 this.enums = nm_new();
                 this.aliases = nm_new();
                 this.consts = nm_new();
+                this.str_consts = nm_new();
                 this.ovi = nm_new();
                 this.ovk = nm_new();
                 this.ovi_n = 0;
@@ -743,6 +745,7 @@ namespace IDEKA
                 nm_free(this.enums);
                 nm_free(this.aliases);
                 nm_free(this.consts);
+                nm_free(this.str_consts);
                 nm_free(this.ovi);
                 nm_free(this.ovk);
                 nm_free(this.ovz_d);
@@ -1298,7 +1301,7 @@ namespace IDEKA
                             {
                                 switch (k == NodeKind.VARIABLE_DECLARATION)
                                 {
-                                    case (true) { this.collect_var_const(n, ns); }
+                                    case (true) { this.collect_var_const(n, ns); this.collect_str_const(n, ns); }
                                     default {};
                                 };
                                 ->;
@@ -18762,6 +18765,267 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 if (!merge_reach) { this.mod.unreachable(); };
             };
 
+            // A const global initialized with a string literal, or with an array of them, is kept by name so a
+            // switch case label can name it
+            collect_str_const(Node* n, byte* ns) -> void
+            {
+                Node* ini = n.a;
+                byte* m;
+                if (n.text == (byte*)0 | n.ts == (TypeSpec*)0 | ini == (Node*)0) { ->; };
+                if ((n.ts.flags `& TS_CONST) == 0) { ->; };
+                if (ini.kind !== NodeKind.STRING_LITERAL & ((ini.kind == NodeKind.ARRAY_LITERAL) !& ((ini.flags `& NF_IS_STRING) == 0))) { ->; };
+                m = mangle_namespace_name(ns, n.text);
+                nm_put(this.str_consts, m, (void*)ini);
+                ffree(m);
+                ->;
+            };
+
+            // The initializer of a const string global by name, searched from the namespace ns outwards
+            str_const_by_name(byte* ns, byte* name) -> Node*
+            {
+                byte* cur = ts_dup(ns);
+                byte* m;
+                void* p;
+                Node* r;
+                int n;
+                bool more = true;
+                while (more)
+                {
+                    m = mangle_namespace_name(cur, name);
+                    p = nm_get(this.str_consts, m);
+                    ffree(m);
+                    n = pp_cstrlen(cur);
+                    if (p!?) { r = (Node*)p; more = false; }
+                    else if (n == 0) { more = false; }
+                    else
+                    {
+                        while (n > 0 & cur[n - 1] !== ':') { n--; };
+                        while (n > 0 & cur[n - 1] == ':') { n--; };
+                        cur[n] = 0;
+                    };
+                };
+                ffree(cur);
+                -> r;
+            };
+
+            // The string literal a switch case label stands for: the literal itself, a const string global, or an
+            // element of a const array of strings picked by a constant index. Null when it is none of those.
+            case_string(Node* e) -> Node*
+            {
+                Node* r, arr;
+                i64 ix;
+                if (e.kind == NodeKind.STRING_LITERAL) { -> e; };
+                if (e.kind == NodeKind.IDENTIFIER & e.text!?)
+                {
+                    r = this.str_const_by_name(this.cur_ns, e.text);
+                    if (r!? & r.kind == NodeKind.STRING_LITERAL) { -> r; };
+                    -> (Node*)0;
+                };
+                if (e.kind == NodeKind.ARRAY_ACCESS & e.a.kind == NodeKind.IDENTIFIER & e.a.text!?)
+                {
+                    arr = this.str_const_by_name(this.cur_ns, e.a.text);
+                    if (arr == (Node*)0 | arr.kind !== NodeKind.ARRAY_LITERAL) { -> (Node*)0; };
+                    if (!this.ginit_eval(e.b, this.cur_ns, @ix)) { -> (Node*)0; };
+                    if (ix < (i64)0 | ix >= (i64)node_count(arr, 0)) { -> (Node*)0; };
+                    r = node_child(arr, 0, (int)ix);
+                    if (r.kind == NodeKind.STRING_LITERAL) { -> r; };
+                };
+                -> (Node*)0;
+            };
+
+            // The 32-bit FNV-1a hash of the bytes of s up to its first NUL or len, started from seed. The generated
+            // code in s_switch_hash computes exactly this on the run time string.
+            sw_hash(byte* s, int len, u32 seed) -> u32
+            {
+                u32 h = 0x811C9DC5 `^| seed;
+                int i;
+                while (i < len & s[i] !== (byte)0)
+                {
+                    h = (h `^| (u32)s[i]) * 0x01000193;
+                    i++;
+                };
+                -> h;
+            };
+
+            // switch on a byte string, still a jump table. The case strings are constants, so a seed and a table size
+            // are searched here at compile time for which no two case strings share a slot. The run time string is
+            // hashed with that seed, the slot is the jump table index, and the one case string that can live in
+            // that slot is compared with the value by contents before its body runs. A slot with no case, or a
+            // comparison that fails, takes default (or the end).
+            s_switch_hash(Node* n, IRValue* sv) -> void
+            {
+                int nc = node_count(n, 0);
+                int i, j, k, m, nd, tn, cnt, di;
+                u32 seed;
+                bool hit, same;
+                Node* c, d;
+                IRValue* p, iv, ch, hv, cv, eq, hp, ip;
+                IRValue** vals;
+                Node** lit;
+                IRBlock** bodies, vers, blocks;
+                IRBlock* merge_b, dflt_b, cond_b, ld_b, body_b, done_b;
+                int* clen, dup, slot, ord, used;
+                di = -1;
+                lit = (Node**)fmalloc((u64)(nc + 1) * (u64)((sizeof(Node*) + 7) / 8));
+                this.keep((void*)lit);
+                clen = (int*)fmalloc((u64)(nc + 1) * (u64)((sizeof(int) + 7) / 8));
+                this.keep((void*)clen);
+                dup = (int*)fmalloc((u64)(nc + 1) * (u64)((sizeof(int) + 7) / 8));
+                this.keep((void*)dup);
+                slot = (int*)fmalloc((u64)(nc + 1) * (u64)((sizeof(int) + 7) / 8));
+                this.keep((void*)slot);
+                ord = (int*)fmalloc((u64)(nc + 1) * (u64)((sizeof(int) + 7) / 8));
+                this.keep((void*)ord);
+                i = 0;
+                while (i < nc)
+                {
+                    c = node_child(n, 0, i);
+                    if (c.a == (Node*)0) { di = i; }
+                    else
+                    {
+                        lit[i] = this.case_string(c.a);
+                        if (lit[i] == (Node*)0 | lit[i].text == (byte*)0)
+                        {
+                            this.fail_at(c.a, g"switch case value that is not a constant string: a switch on a string is a jump table over constant case strings, a string literal or an element of a const string array\0");
+                            ->;
+                        };
+                        k = (int)lit[i].ival;
+                        if (k <= 0) { while (lit[i].text[k]!?) { k++; }; };
+                        clen[i] = k;
+                        dup[i] = 0;
+                        // a repeated case string: the first one wins, the repeat is never reached
+                        j = 0;
+                        while (j < i)
+                        {
+                            d = node_child(n, 0, j);
+                            if (d.a!? & dup[j] == 0 & clen[j] == k)
+                            {
+                                same = true;
+                                m = 0;
+                                while (m < k) { if (lit[j].text[m] !== lit[i].text[m]) { same = false; }; m++; };
+                                if (same) { dup[i] = 1; };
+                            };
+                            j++;
+                        };
+                        if (dup[i] == 0) { ord[nd] = i; nd++; };
+                    };
+                    i++;
+                };
+                // The smallest power of two table that holds every case, grown until a seed separates all of them
+                tn = 1;
+                while (tn < nd) { tn = tn * 2; };
+                used = (int*)fmalloc((u64)(tn + 1) * (u64)((sizeof(int) + 7) / 8));
+                this.keep((void*)used);
+                hit = false;
+                while (!hit)
+                {
+                    seed = 0;
+                    while (!hit & seed < 256)
+                    {
+                        j = 0;
+                        while (j < tn) { used[j] = 0; j++; };
+                        hit = true;
+                        k = 0;
+                        while (hit & k < nd)
+                        {
+                            slot[k] = (int)(this.sw_hash(lit[ord[k]].text, clen[ord[k]], seed) `& (u32)(tn - 1));
+                            if (used[slot[k]]!?) { hit = false; } else { used[slot[k]] = 1; };
+                            k++;
+                        };
+                        if (!hit) { seed++; };
+                    };
+                    if (!hit)
+                    {
+                        if (tn >= 65536)
+                        {
+                            this.fail_at(n, g"switch on a string: no jump table could be built for these case strings\0");
+                            ->;
+                        };
+                        tn = tn * 2;
+                        used = (int*)fmalloc((u64)(tn + 1) * (u64)((sizeof(int) + 7) / 8));
+                        this.keep((void*)used);
+                    };
+                };
+                p = this.streq_decay(sv, @cnt);
+                merge_b = this.mod.append_block(this.fn, g"switch_merge\0");
+                bodies = (IRBlock**)fmalloc((u64)(nc + 1) * (u64)((sizeof(IRBlock*) + 7) / 8));
+                this.keep((void*)bodies);
+                vers = (IRBlock**)fmalloc((u64)(nc + 1) * (u64)((sizeof(IRBlock*) + 7) / 8));
+                this.keep((void*)vers);
+                blocks = (IRBlock**)fmalloc((u64)(nc + 1) * (u64)((sizeof(IRBlock*) + 7) / 8));
+                this.keep((void*)blocks);
+                vals = (IRValue**)fmalloc((u64)(nc + 1) * (u64)((sizeof(IRValue*) + 7) / 8));
+                this.keep((void*)vals);
+                i = 0;
+                while (i < nc)
+                {
+                    if (i == di)
+                    {
+                        dflt_b = this.mod.append_block(this.fn, g"switch_default\0");
+                        bodies[i] = dflt_b;
+                    }
+                    else { bodies[i] = this.mod.append_block(this.fn, this.case_name(i)); };
+                    i++;
+                };
+                if (dflt_b == (IRBlock*)0) { dflt_b = merge_b; };
+                k = 0;
+                while (k < nd)
+                {
+                    vers[k] = this.mod.append_block(this.fn, g"switch_str_check\0");
+                    vals[k] = this.mod.c_int(this.t_i32, (i64)slot[k]);
+                    blocks[k] = vers[k];
+                    k++;
+                };
+                // hash of the run time string: the same FNV-1a over its bytes up to the first NUL (or its array bound)
+                hp = this.mod.alloca_here(this.t_i32, g"switch_hash\0");
+                ip = this.mod.alloca_here(this.t_i32, g"switch_hash_i\0");
+                cond_b = this.mod.append_block(this.fn, g"switch_hash.cond\0");
+                ld_b = this.mod.append_block(this.fn, g"switch_hash.load\0");
+                body_b = this.mod.append_block(this.fn, g"switch_hash.body\0");
+                done_b = this.mod.append_block(this.fn, g"switch_hash.done\0");
+                this.mod.store(this.ci32((int)(0x811C9DC5 `^| seed)), hp);
+                this.mod.store(this.ci32(0), ip);
+                this.mod.br(cond_b);
+                this.mod.position(this.fn, cond_b);
+                iv = this.mod.load(ip, g"switch_hash_iv\0");
+                if (cnt >= 0) { this.mod.cbr(this.mod.icmp(g"ult\0", iv, this.ci32(cnt), (byte*)0), ld_b, done_b); }
+                else { this.mod.br(ld_b); };
+                this.mod.position(this.fn, ld_b);
+                this.mod.ia[0] = iv;
+                ch = this.mod.load(this.mod.gep(p, this.mod.ia, 1, false, (byte*)0), g"switch_hash_ch\0");
+                this.mod.cbr(this.mod.icmp(g"eq\0", ch, this.mod.c_int(this.t_i8, 0), (byte*)0), done_b, body_b);
+                this.mod.position(this.fn, body_b);
+                hv = this.mod.load(hp, g"switch_hash_h\0");
+                hv = this.mod.binop(g"xor\0", hv, this.mod.cast(g"zext\0", ch, this.t_i32, (byte*)0), (byte*)0);
+                hv = this.mod.binop(g"mul\0", hv, this.ci32(16777619), (byte*)0);
+                this.mod.store(hv, hp);
+                this.mod.store(this.mod.binop(g"add\0", iv, this.ci32(1), (byte*)0), ip);
+                this.mod.br(cond_b);
+                this.mod.position(this.fn, done_b);
+                hv = this.mod.load(hp, g"switch_hash_h\0");
+                hv = this.mod.binop(g"and\0", hv, this.ci32(tn - 1), (byte*)0);
+                this.mod.switch_to(hv, dflt_b, vals, blocks, nd);
+                k = 0;
+                while (k < nd)
+                {
+                    c = node_child(n, 0, ord[k]);
+                    this.mod.position(this.fn, vers[k]);
+                    cv = this.visit(lit[ord[k]]);
+                    if (this.bad) { ->; };
+                    eq = (IRValue*)0;
+                    if (cv!?) { eq = this.str_lit_eq(cv, sv); };
+                    if (eq == (IRValue*)0)
+                    {
+                        this.unsup(c.a, g"switch case value\0");
+                        ->;
+                    };
+                    this.mod.cbr(eq, bodies[ord[k]], dflt_b);
+                    k++;
+                };
+                this.s_switch_bodies(n, bodies, dflt_b, merge_b);
+                ->;
+            };
+
             s_switch(Node* n) -> void
             {
                 int i;
@@ -18807,7 +19071,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                     // A byte string compares its contents with each case string
                                                     switch (this.streq_decay(sv, @ncase)!?)
                                                     {
-                                                        case (true) { this.fail_at(n, g"switch on a string: a switch is a jump table, use if/elif or a dict for strings\0"); ->; }
+                                                        case (true) { -> this.s_switch_hash(n, sv); }
                                                         default {};
                                                     };
                                                     -> this.unsup(n, g"switch on non-integer\0");
