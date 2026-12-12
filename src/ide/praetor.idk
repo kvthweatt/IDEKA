@@ -29,13 +29,14 @@
 //   * Tabs inside a file are drawn as one blank cell.
 //   * The REPL tab is a placeholder.
 
-#import <standard.idk, idkgui.idk, filesystem.idk>;
+#import <standard.idk, idkgui.idk, filesystem.idk, threading.idk>;
 #import "src/ide/iide_font.idk, src/ide/iide_core.idk, src/ide/guide_data.idk";
 
 using standard::system::idkgui,
       standard::io::console,
       standard::fs,
       standard::time,
+      standard::threading,
       standard::strings,
       standard::strings::helpers;
 
@@ -136,6 +137,7 @@ StrBuf* G_CLIP,
         G_LOG_C_OUT,       // console log, stdout
         G_LOG_C_ERR,       // console log, stderr
         G_CMD,             // console command line being typed
+        G_SESS,            // the session text last written
         G_LOG_B_HEAD,      // compiler output, command header and exit line
         G_LOG_B_OUT,
         G_LOG_B_ERR,
@@ -342,15 +344,8 @@ def pane_row_cols(int row) -> int
 def pane_rect(int p, int* rx, int* ry, int* rw, int* rh) -> void
 {
     GuiWindow* W = G_W;
-    int ax = left_w(),
-        ay = MENU_H,
-        aw = W.width - ax,
-        ah = top_area_h(),
-        rows = pane_rows(),
-        row,
-        c,
-        cols,
-        q = p;
+    int ax = left_w(), ay = MENU_H, aw = W.width - ax, ah = top_area_h();
+    int rows = pane_rows(), row, c, cols, q = p;
     while (row < rows - 1 & q >= pane_row_cols(row)) { q = q - pane_row_cols(row); row++; };
     cols = pane_row_cols(row);
     c = q;
@@ -363,7 +358,7 @@ def pane_rect(int p, int* rx, int* ry, int* rw, int* rh) -> void
 def pane_at(int mx, int my) -> int
 {
     int p, x, y, w, h;
-    if (gmode!?) { -> -1; };
+    if (gmode !== 0) { -> -1; };
     for (p = 0; p < pane_count(); p++)
     {
         pane_rect(p, @x, @y, @w, @h);
@@ -670,7 +665,7 @@ byte* EXE_SFX;
 def menu_title(int m) -> byte* -> MTTL[m];
 
 // Leave Graph Mode is grayed out until a graph is showing
-def menu_on(int act) -> bool -> act !== A_GLEAVE | gmode!?;
+def menu_on(int act) -> bool -> act !== A_GLEAVE | gmode !== 0;
 
 def menu_drop_w() -> int -> 30 * CW;
 
@@ -756,10 +751,10 @@ def poll_child() -> int
 {
     if (!proc_running()) { -> -1000; };
     #ifdef __WINDOWS__
-    u32 w = WaitForSingleObject(proc_pid, (u32)0), wcode;
+    u32 w = WaitForSingleObject((void*)proc_pid, (u32)0), wcode;
     if (w == (u32)0x102) { -> -1000; };
-    if (GetExitCodeProcess(proc_pid, @wcode) == 0) { CloseHandle(proc_pid); -> -1; };
-    CloseHandle(proc_pid);
+    if (GetExitCodeProcess(proc_pid, @wcode) == 0) { CloseHandle((void*)proc_pid); -> -1; };
+    CloseHandle((void*)proc_pid);
     -> (int)wcode;
     #endif;
     #ifdef __LINUX__
@@ -999,7 +994,7 @@ def tick_process() -> void
             LOG_C_OUT.put_n(LOG_C_ERR.buf, LOG_C_ERR.len);
             LOG_C_ERR.clear();
         };
-        if (code!?)
+        if (code !== 0)
         {
             if (LOG_C_OUT.len > 0 & LOG_C_OUT.buf[LOG_C_OUT.len - 1] !== '\n') { LOG_C_OUT.put_byte('\n'); };
             LOG_C_OUT.put("Process exited with code \0");
@@ -1015,6 +1010,239 @@ def tick_process() -> void
         proc_kind = 0;
     };
     dirty = true;
+};
+
+// ================================================================
+// AUTOSAVE AND SESSION
+// The autosave thread never touches the heap: the main thread takes the text snapshots and hands over
+// their buffers, the thread only writes them out and reports back. Every five minutes the thread raises
+// as_due and the main thread queues the modified files that have a path.
+// ================================================================
+
+#def AS_PERIOD 300000;
+#def AS_MAX 64;
+
+Thread AS_THREAD;
+Mutex AS_MUT;
+bool as_up;
+int as_quit, as_due, as_cnt;
+byte*[64] AS_P, AS_T;
+i64[64] AS_N;
+int[64] AS_ST;     // 0 free, 1 queued, 2 written, 3 failed
+i64 sess_t;
+
+def as_worker(void* arg) -> void*
+{
+    i64 next = now_ms() + AS_PERIOD, n;
+    int i, st, q;
+    byte* p, t;
+    bool ok;
+    while (q == 0)
+    {
+        sleep_ms(200);
+        if (now_ms() >= next) { as_due = 1; next = now_ms() + AS_PERIOD; };
+        for (i = 0; i < AS_MAX; i++)
+        {
+            mutex_lock(@AS_MUT);
+            st = AS_ST[i]; p = AS_P[i]; t = AS_T[i]; n = AS_N[i];
+            mutex_unlock(@AS_MUT);
+            if (st == 1)
+            {
+                ok = fs_write_all(p, t, n);
+                mutex_lock(@AS_MUT);
+                AS_ST[i] = ok ? 2 : 3;
+                mutex_unlock(@AS_MUT);
+            };
+        };
+        mutex_lock(@AS_MUT);
+        q = as_quit;
+        mutex_unlock(@AS_MUT);
+    };
+    return arg;
+};
+
+def autosave_start() -> void
+{
+    if (mutex_init(@AS_MUT) !== THREAD_OK) { ->; };
+    as_up = thread_create(@as_worker, (void*)0, @AS_THREAD) == THREAD_OK;
+};
+
+def autosave_stop() -> void
+{
+    if (!as_up) { ->; };
+    mutex_lock(@AS_MUT);
+    as_quit = 1;
+    mutex_unlock(@AS_MUT);
+    thread_join(@AS_THREAD);
+    as_up = false;
+};
+
+// Snapshots every modified file that has a path and queues it for the thread. A file counts as saved from here on;
+// an edit made after the snapshot marks it modified again, a failed write does it in autosave_poll.
+def autosave_queue() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d;
+    StrBuf sb;
+    int i, k;
+    as_due = 0;
+    if (as_cnt > 0) { ->; };
+    mutex_lock(@AS_MUT);
+    for (i = 0; i < DS.count & k < AS_MAX; i++)
+    {
+        d = DS.docs[i];
+        if (d.path == 0 | !d.modified) { continue; };
+        sb.__init();
+        d.get_text(@sb);
+        AS_T[k] = sb.buf;
+        AS_N[k] = (i64)sb.len;
+        AS_P[k] = _strdup(d.path);
+        AS_ST[k] = 1;
+        d.modified = false;
+        k++;
+    };
+    as_cnt = k;
+    mutex_unlock(@AS_MUT);
+    dirty = true;
+};
+
+// Collects the results of a finished batch, releases its buffers and reports
+def autosave_poll() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d;
+    StrBuf msg;
+    int k, bad, at;
+    if (as_cnt == 0) { ->; };
+    mutex_lock(@AS_MUT);
+    for (k = 0; k < as_cnt; k++)
+    {
+        if (AS_ST[k] == 1) { mutex_unlock(@AS_MUT); ->; };
+    };
+    for (k = 0; k < as_cnt; k++)
+    {
+        if (AS_ST[k] == 3)
+        {
+            bad++;
+            at = DS.find_path(AS_P[k]);
+            if (at >= 0) { d = DS.docs[at]; d.modified = true; };
+        };
+        ffree((u64)AS_P[k]);
+        ffree((u64)AS_T[k]);
+        AS_ST[k] = 0;
+    };
+    msg.__init();
+    if (bad == 0) { msg.put("Autosaved \0"); msg.put_int(as_cnt); msg.put(" file(s).\0"); }
+    else { msg.put("Autosave failed for \0"); msg.put_int(bad); msg.put(" file(s).\0"); };
+    as_cnt = 0;
+    mutex_unlock(@AS_MUT);
+    say(msg.buf);
+    msg.__exit();
+};
+
+// The session file sits beside the recent list in the home directory
+def session_file(StrBuf* out) -> void
+{
+    RecentList* RL = G_RL;
+    byte[1024] dir;
+    path_dirname(RL.file, @dir[0], 1024);
+    out.clear();
+    out.put(@dir[0]);
+    out.put("/.IDEKA_ide_session.txt\0");
+};
+
+// Line 1: L <layout> <active pane>. Then one line per file with a path, in tab order: <pane> <selected 0/1> <path>
+def session_text(StrBuf* sb) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    int i;
+    sb.clear();
+    sb.put("L \0"); sb.put_int(layout); sb.put_byte(' '); sb.put_int(active_pane); sb.put_byte('\n');
+    for (i = 0; i < DS.count; i++)
+    {
+        if (DS.docs[i].path == 0) { continue; };
+        sb.put_int(DS.docs[i].pane); sb.put_byte(' ');
+        sb.put_byte(DS.docs[i] == PANE_DOC[DS.docs[i].pane] ? '1' : '0'); sb.put_byte(' ');
+        sb.put(DS.docs[i].path); sb.put_byte('\n');
+    };
+};
+
+// Writes the session when it changed, at most once a second
+def session_tick() -> void
+{
+    StrBuf* SESS = G_SESS;
+    StrBuf cur, f;
+    if (now_ms() - sess_t < 1000) { ->; };
+    sess_t = now_ms();
+    cur.__init();
+    session_text(@cur);
+    if (cur.len !== SESS.len | strcmp(cur.buf, SESS.buf) !== 0)
+    {
+        f.__init();
+        session_file(@f);
+        fs_write_all(f.buf, cur.buf, (i64)cur.len);
+        f.__exit();
+        SESS.clear();
+        SESS.put(cur.buf);
+    };
+    cur.__exit();
+};
+
+def session_load() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf f, path;
+    byte* t;
+    Doc* d;
+    i64 n;
+    int i, len, pn, lay, act = 0;
+    bool sel;
+    f.__init();
+    session_file(@f);
+    t = fs_read_all(f.buf, @n);
+    f.__exit();
+    if (t == 0) { ->; };
+    len = (int)n;
+    path.__init();
+    lay = 1;
+    while (i < len)
+    {
+        if (t[i] == 'L' & i + 2 < len)
+        {
+            lay = t[i + 2] - '0';
+            act = t[i + 4] - '0';
+        }
+        else if (i + 4 < len)
+        {
+            pn = t[i] - '0';
+            sel = t[i + 2] == '1';
+            path.clear();
+            i = i + 4;
+            while (i < len & t[i] !== '\n' & t[i] !== '\r') { path.put_byte(t[i]); i++; };
+            if (lay < 1 | lay > 6) { lay = 1; };
+            if (pn < 0 | pn >= lay) { pn = lay - 1; };
+            if (fs_is_file(path.buf))
+            {
+                DS.pane = pn;
+                d = DS.open_path(path.buf);
+                if (d!? & sel) { PANE_DOC[pn] = d; };
+            };
+        };
+        while (i < len & t[i] !== '\n') { i++; };
+        i++;
+    };
+    path.__exit();
+    ffree((u64)t);
+    if (lay < 1 | lay > 6) { lay = 1; };
+    layout = lay;
+    if (act < 0 | act >= lay) { act = 0; };
+    active_pane = act;
+    cur_pane = -1;
+    use_pane(active_pane);
 };
 
 // ================================================================
@@ -1589,14 +1817,14 @@ def hist_push(byte* s) -> void
 // Runs the typed line. cd and clear are the console's own; everything else goes to the system shell in the current directory.
 def cmd_exec() -> void
 {
-    StrBuf* CMD = G_CMD,
-            LOG_C_OUT = G_LOG_C_OUT,
-            LOG_C_ERR = G_LOG_C_ERR;
+    StrBuf* CMD = G_CMD;
+    StrBuf* LOG_C_OUT = G_LOG_C_OUT;
+    StrBuf* LOG_C_ERR = G_LOG_C_ERR;
     StrBuf echo, args;
     byte[2048] cwd;
     byte* p = CMD.buf;
     byte* a;
-    int n;
+    int i, n;
     bool ok;
     while (p[0] == ' ') { p++; };
     if (p[0] == 0) { log_line(" \0"); CMD.clear(); ->; };
@@ -1662,8 +1890,8 @@ def cmd_exec() -> void
 def cmd_input() -> void
 {
     GuiWindow* W = G_W;
-    StrBuf* CMD = G_CMD,
-            CLIP = G_CLIP;
+    StrBuf* CMD = G_CMD;
+    StrBuf* CLIP = G_CLIP;
     bool ctrl = W.key_held(17), shift = W.key_held(16);
     int k, ch, i;
     if (key_fire(13)) { cmd_exec(); ->; };
@@ -2074,8 +2302,8 @@ def editor_input() -> void
     if (focus_bottom == 1)
     {
         if (bottom_tab == 0) { cmd_input(); };
-        if (key_fire(38) & bottom_tab!?) { log_scroll--; log_follow = false; dirty = true; };
-        if (key_fire(40) & bottom_tab!?) { log_scroll++; dirty = true; };
+        if (key_fire(38) & bottom_tab !== 0) { log_scroll--; log_follow = false; dirty = true; };
+        if (key_fire(40) & bottom_tab !== 0) { log_scroll++; dirty = true; };
         if (key_fire(33)) { log_scroll = log_scroll - 10; log_follow = false; dirty = true; };
         if (key_fire(34)) { log_scroll = log_scroll + 10; dirty = true; };
         if (key_fire(35)) { log_follow = true; dirty = true; };
@@ -2368,7 +2596,7 @@ def help_scroll_by(int n) -> void
 def help_hit(int mx, int my) -> int
 {
     int i, x, y;
-    if (help_page!?) { -> -1; };
+    if (help_page !== 0) { -> -1; };
     help_layout();
     if (!in_rect(mx, my, help_px(), help_by(), help_pw(), help_bh())) { -> -1; };
     for (i = 0; i < help_n(); i++)
@@ -2441,10 +2669,11 @@ def mouse_input2() -> void
     DocSet* DS;
     DS = G_DS;
     RecentList* RL = G_RL;
-    int mx = W.mouse_x, my = W.mouse_y, m, i, col, row;
+    int mx = W.mouse_x, my = W.mouse_y, m, i, tx, tw, col, row;
     bool click = W.button_pressed(1),
          held = W.button_held(1);
     Doc* d = DS.current();
+    StrBuf ttl;
     int act;
     bool was_hot = sb_hot;
     if (!held) { drag = false; log_drag = false; sb_drag = false; gdrag = false; };
@@ -2475,10 +2704,22 @@ def mouse_input2() -> void
         }
         else if (d!? & in_rect(mx, my, editor_x(), text_y(), editor_w(), pn_h - TAB_AREA_H))
         {
-            // no scrolling past the last line: the top line stops where the text just fills the area
-            d.top = d.top - W.wheel * 3;
-            if (d.top > d.nlines - text_rows()) { d.top = d.nlines - text_rows(); };
-            if (d.top < 0) { d.top = 0; };
+            if (W.key_held(16))
+            {
+                // Shift and the wheel scroll sideways, four columns per notch, up to where the longest line ends at the right edge
+                m = 0;
+                for (i = 0; i < d.nlines; i++) { if (d.lens[i] > m) { m = d.lens[i]; }; };
+                d.left = d.left - W.wheel * 4;
+                if (d.left > m - text_cols()) { d.left = m - text_cols(); };
+                if (d.left < 0) { d.left = 0; };
+            }
+            else
+            {
+                // no scrolling past the last line: the top line stops where the text just fills the area
+                d.top = d.top - W.wheel * 3;
+                if (d.top > d.nlines - text_rows()) { d.top = d.nlines - text_rows(); };
+                if (d.top < 0) { d.top = 0; };
+            };
             dirty = true;
         };
     };
@@ -2527,7 +2768,7 @@ def mouse_input2() -> void
         };
         // fall through so a click on another menu title switches menus
     };
-    if (gmode!? & !click & open_menu < 0) { graph_mouse(); ->; };
+    if (gmode !== 0 & !click & open_menu < 0) { graph_mouse(); ->; };
     if (click)
     {
         if (my < MENU_H)
@@ -2545,7 +2786,7 @@ def mouse_input2() -> void
             ->;
         };
         if (open_menu >= 0) { ->; };
-        if (gmode!?) { graph_mouse(); ->; };
+        if (gmode !== 0) { graph_mouse(); ->; };
         if (in_rect(mx, my, 0, W.height - ARROW_W, W.width, ARROW_W))
         {
             bottom_closed = !bottom_closed;
@@ -2596,7 +2837,7 @@ def mouse_input2() -> void
                 if (mx >= 34 * CW & mx < 42 * CW) { bottom_tab = 2; };
                 log_sel_on = false;
             }
-            else if (bottom_tab !== 2 & ((bottom_tab == 0) !& (my >= cmd_line_y())))
+            else if (bottom_tab !== 2 & !(bottom_tab == 0 & my >= cmd_line_y()))
             {
                 // start a text selection in the output
                 row = (my - (bottom_y() + OPT_H + BTAB_H + 2)) / CH;
@@ -3667,7 +3908,7 @@ def draw_panes() -> void
     DocSet* DS;
     DS = G_DS;
     StrBuf ttl;
-    int p, x, y, w, h, ar = W.width, ab = bottom_y(); left_w();
+    int p, x, y, w, h, ax = left_w(), ay = MENU_H, ar = W.width, ab = bottom_y();
     for (p = 0; p < pane_count(); p++)
     {
         use_pane(p);
@@ -3703,7 +3944,7 @@ def draw_all() -> void
 {
     GuiWindow* W = G_W;
     W.clear(COL_BG);
-    if (gmode!?) { draw_graph(); }
+    if (gmode !== 0) { draw_graph(); }
     else
     {
         draw_panes();
@@ -3861,6 +4102,7 @@ def main(int argc, byte** argv) -> int
     G_LOG_C_OUT = new_buf(); G_LOG_C_ERR = new_buf();
     G_LOG_B_HEAD = new_buf(); G_LOG_B_OUT = new_buf(); G_LOG_B_ERR = new_buf(); G_LOG_B_TAIL = new_buf();
     G_STATUS_MSG = new_buf();
+    G_SESS = new_buf();
     proc_out_file = (byte*)0;
     proc_err_file = (byte*)0;
     fs_getcwd(@cwd[0], 2048);
@@ -3877,12 +4119,14 @@ def main(int argc, byte** argv) -> int
     GZ[1] = 1.0;
     GZ[2] = 1.0;
     use_pane(0);
+    session_load();
+    autosave_start();
 
     for (i = 1; i < argc; i++)
     {
         if (ds.open_path(argv[i])!?) { args_opened++; };
     };
-    if (args_opened == 0) { ds.new_doc(); };
+    if (ds.count == 0) { ds.new_doc(); };
 
     while (win.running)
     {
@@ -3938,11 +4182,14 @@ def main(int argc, byte** argv) -> int
                 if (win.key_pressed(72)) { open_menu = (open_menu == 4) ? -1 : 4; sub_open = false; dirty = true; };
             }
             else if (open_menu >= 0 & !win.key_held(17)) { menu_keys(); }
-            else if (gmode!?) { graph_input(); }
+            else if (gmode !== 0) { graph_input(); }
             else { editor_input(); };
         };
         mouse_input();
         pane_sync();
+        autosave_poll();
+        if (as_due == 1) { autosave_queue(); };
+        session_tick();
         sn_after();
         for (i = 0; i < 256; i++) { if (win.key_pressed(i)) { dirty = true; BLINK_T = now_ms(); }; };
         if (win.button_held(1) | win.button_pressed(1)) { dirty = true; };
@@ -3957,6 +4204,8 @@ def main(int argc, byte** argv) -> int
     };
 
     if (proc_running()) { do_stop(); };
+    session_tick();
+    autosave_stop();
     ds.__exit();
     ffree((byte*)~G_DS);
     ffree((byte*)~G_RL);
