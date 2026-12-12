@@ -135,6 +135,7 @@ StrBuf* G_CLIP,
         G_PBUF,            // prompt text
         G_LOG_C_OUT,       // console log, stdout
         G_LOG_C_ERR,       // console log, stderr
+        G_CMD,             // console command line being typed
         G_LOG_B_HEAD,      // compiler output, command header and exit line
         G_LOG_B_OUT,
         G_LOG_B_ERR,
@@ -181,6 +182,8 @@ double gcx0, gcy0;
 double[3] GCX, GCY, GZ;
 int[40] HELP_GY, HELP_GC;
 int  bottom_tab  = 1, focus_bottom, log_scroll;
+byte*[64] HIST;      // console command history
+int hist_n, hist_i;
 bool log_follow  = true;
 bool opt_bc,
      opt_bcw,
@@ -315,6 +318,9 @@ def bottom_y() -> int
 
 def top_area_h() -> int -> bottom_y() - MENU_H;
 
+// Top of the console command line: the last text row of the bottom pane
+def cmd_line_y() -> int -> bottom_y() + OPT_H + BTAB_H + 2 + ((BOTTOM_H - OPT_H - BTAB_H) / CH - 1) * CH;
+
 // ================================================================
 // EDITOR PANES
 // Layouts: 1 one pane, 2 two side by side, 3 two above one, 4 quarters, 5 two above three, 6 three above three.
@@ -336,8 +342,15 @@ def pane_row_cols(int row) -> int
 def pane_rect(int p, int* rx, int* ry, int* rw, int* rh) -> void
 {
     GuiWindow* W = G_W;
-    int ax = left_w(), ay = MENU_H, aw = W.width - ax, ah = top_area_h();
-    int rows = pane_rows(), row, c, cols, q = p;
+    int ax = left_w(),
+        ay = MENU_H,
+        aw = W.width - ax,
+        ah = top_area_h(),
+        rows = pane_rows(),
+        row,
+        c,
+        cols,
+        q = p;
     while (row < rows - 1 & q >= pane_row_cols(row)) { q = q - pane_row_cols(row); row++; };
     cols = pane_row_cols(row);
     c = q;
@@ -350,7 +363,7 @@ def pane_rect(int p, int* rx, int* ry, int* rw, int* rh) -> void
 def pane_at(int mx, int my) -> int
 {
     int p, x, y, w, h;
-    if (gmode !== 0) { -> -1; };
+    if (gmode!?) { -> -1; };
     for (p = 0; p < pane_count(); p++)
     {
         pane_rect(p, @x, @y, @w, @h);
@@ -657,7 +670,7 @@ byte* EXE_SFX;
 def menu_title(int m) -> byte* -> MTTL[m];
 
 // Leave Graph Mode is grayed out until a graph is showing
-def menu_on(int act) -> bool -> act !== A_GLEAVE | gmode !== 0;
+def menu_on(int act) -> bool -> act !== A_GLEAVE | gmode!?;
 
 def menu_drop_w() -> int -> 30 * CW;
 
@@ -804,7 +817,9 @@ def start_command(byte* dir, byte* exe, byte* args, byte* srcdir, int kind) -> b
     bat.put("@echo off\r\n\0");
     if (srcdir!?) { bat.put("set \"IDEKA_SRCDIR=\0"); put_win(@bat, srcdir); bat.put("\"\r\n\0"); };
     bat.put("cd /d \"\0"); put_win(@bat, dir); bat.put("\"\r\n\0");
-    bat.put("\"\0"); put_win(@bat, exe); bat.put("\" \0"); put_win(@bat, args);
+    bat.put("\"\0"); put_win(@bat, exe); bat.put("\" \0");
+    // a typed console command keeps its slashes (cmd /c, dir /w); the arguments of a build or run are paths
+    if (kind == 3) { bat.put(args); } else { put_win(@bat, args); };
     bat.put(" > \"\0"); put_win(@bat, proc_out_file); bat.put("\" 2> \"\0"); put_win(@bat, proc_err_file); bat.put("\"\r\n\0");
     bat.put("exit /b %errorlevel%\r\n\0");
     cmd.put(@tmp[0]); cmd.put("/praetor_run.bat\0");
@@ -957,6 +972,7 @@ def do_stop() -> void
 def tick_process() -> void
 {
     StrBuf* LOG_C_OUT = G_LOG_C_OUT,
+            LOG_C_ERR = G_LOG_C_ERR,
             LOG_B_TAIL = G_LOG_B_TAIL;
     int code;
     if (!proc_running()) { ->; };
@@ -973,6 +989,23 @@ def tick_process() -> void
         proc_kind = 0;
         if (chain_run & code == 0) { chain_run = false; do_run(); };
         chain_run = false;
+    }
+    else if (proc_kind == 3)
+    {
+        // a command typed in the console: its errors join its output so the log stays in command order
+        if (LOG_C_ERR.len > 0)
+        {
+            if (LOG_C_OUT.len > 0 & LOG_C_OUT.buf[LOG_C_OUT.len - 1] !== '\n') { LOG_C_OUT.put_byte('\n'); };
+            LOG_C_OUT.put_n(LOG_C_ERR.buf, LOG_C_ERR.len);
+            LOG_C_ERR.clear();
+        };
+        if (code!?)
+        {
+            if (LOG_C_OUT.len > 0 & LOG_C_OUT.buf[LOG_C_OUT.len - 1] !== '\n') { LOG_C_OUT.put_byte('\n'); };
+            LOG_C_OUT.put("Process exited with code \0");
+            LOG_C_OUT.put_int(code);
+        };
+        proc_kind = 0;
     }
     else
     {
@@ -1524,6 +1557,150 @@ def prompt_input() -> void
 };
 
 // ================================================================
+// CONSOLE COMMAND LINE
+// ================================================================
+
+// Appends a line to the console log
+def log_line(byte* s) -> void
+{
+    StrBuf* LOG_C_OUT = G_LOG_C_OUT;
+    if (LOG_C_OUT.len > 0 & LOG_C_OUT.buf[LOG_C_OUT.len - 1] !== '\n') { LOG_C_OUT.put_byte('\n'); };
+    LOG_C_OUT.put(s);
+    LOG_C_OUT.put_byte('\n');
+    log_follow = true;
+    dirty = true;
+};
+
+def hist_push(byte* s) -> void
+{
+    int i;
+    if (hist_n > 0 & strcmp(HIST[hist_n - 1], s) == 0) { hist_i = hist_n; ->; };
+    if (hist_n == 64)
+    {
+        ffree((u64)HIST[0]);
+        for (i = 1; i < 64; i++) { HIST[i - 1] = HIST[i]; };
+        hist_n--;
+    };
+    HIST[hist_n] = _strdup(s);
+    hist_n++;
+    hist_i = hist_n;
+};
+
+// Runs the typed line. cd and clear are the console's own; everything else goes to the system shell in the current directory.
+def cmd_exec() -> void
+{
+    StrBuf* CMD = G_CMD,
+            LOG_C_OUT = G_LOG_C_OUT,
+            LOG_C_ERR = G_LOG_C_ERR;
+    StrBuf echo, args;
+    byte[2048] cwd;
+    byte* p = CMD.buf;
+    byte* a;
+    int n;
+    bool ok;
+    while (p[0] == ' ') { p++; };
+    if (p[0] == 0) { log_line(" \0"); CMD.clear(); ->; };
+    if (strcmp(p, "exit\0") == 0)
+    {
+        CMD.clear();
+        cmd_quit();
+        ->;
+    };
+    if (proc_running()) { say("A process is already running. Stop it first.\0"); ->; };
+    fs_getcwd(@cwd[0], 2048);
+    echo.__init();
+    echo.put(@cwd[0]); echo.put("$ \0"); echo.put(p);
+    log_line(echo.buf);
+    echo.__exit();
+    hist_push(p);
+    n = strlen(p);
+    while (n > 0 & p[n - 1] == ' ') { n--; p[n] = 0; };
+    if (strcmp(p, "clear\0") == 0 | strcmp(p, "cls\0") == 0)
+    {
+        LOG_C_OUT.clear();
+        LOG_C_ERR.clear();
+        CMD.clear();
+        ->;
+    };
+    if (p[0] == 'c' & p[1] == 'd' & (p[2] == 0 | p[2] == ' '))
+    {
+        a = p + 2;
+        while (a[0] == ' ') { a++; };
+        if (a[0] == 0) { log_line(@cwd[0]); }
+        else if (!fs_chdir(a))
+        {
+            echo.__init();
+            echo.put("cd: no such directory: \0"); echo.put(a);
+            log_line(echo.buf);
+            echo.__exit();
+        };
+        CMD.clear();
+        ->;
+    };
+    args.__init();
+    #ifdef __WINDOWS__
+    args.put("/c \0"); args.put(p);
+    ok = start_command(@cwd[0], "cmd\0", args.buf, (byte*)0, 3);
+    #endif;
+    #ifdef __LINUX__
+    args.put("-c '\0");
+    for (i = 0; p[i]!?; i++)
+    {
+        if (p[i] == '\'') { args.put("'\\''\0"); } else { args.put_byte(p[i]); };
+    };
+    args.put("'\0");
+    ok = start_command(@cwd[0], "sh\0", args.buf, (byte*)0, 3);
+    #endif;
+    if (!ok) { log_line("Could not start the command.\0"); };
+    args.__exit();
+    CMD.clear();
+    log_follow = true;
+    dirty = true;
+};
+
+// Keys for the command line while the console log has the focus
+def cmd_input() -> void
+{
+    GuiWindow* W = G_W;
+    StrBuf* CMD = G_CMD,
+            CLIP = G_CLIP;
+    bool ctrl = W.key_held(17), shift = W.key_held(16);
+    int k, ch, i;
+    if (key_fire(13)) { cmd_exec(); ->; };
+    if (key_fire(27)) { CMD.clear(); };
+    if (key_fire(8)) { if (CMD.len > 0) { CMD.len--; CMD.buf[CMD.len] = 0; }; };
+    if (key_fire(38) & hist_i > 0)
+    {
+        hist_i--;
+        CMD.clear();
+        CMD.put(HIST[hist_i]);
+    };
+    if (key_fire(40) & hist_n > 0)
+    {
+        CMD.clear();
+        if (hist_i < hist_n - 1) { hist_i++; CMD.put(HIST[hist_i]); } else { hist_i = hist_n; };
+    };
+    if (ctrl)
+    {
+        if (key_fire(86))
+        {
+            i = 0;
+            while (i < CLIP.len & CLIP.buf[i] !== '\n' & CLIP.buf[i] !== '\r') { CMD.put_byte(CLIP.buf[i]); i++; };
+        };
+        ->;
+    };
+    for (k = 0; k < 256; k++)
+    {
+        if (k == 8 | k == 13 | k == 27) { continue; };
+        if (key_fire(k))
+        {
+            ch = char_for(k, shift);
+            if (ch!?) { CMD.put_byte((byte)ch); };
+        };
+    };
+};
+
+// ================================================================
 // SNIPPETS (Ctrl+Tab on a keyword)
 // ================================================================
 // A snippet is a run of stops. Each stop is an underscore until it is typed over; Tab moves on, Shift+Tab goes back.
@@ -1896,8 +2073,9 @@ def editor_input() -> void
     };
     if (focus_bottom == 1)
     {
-        if (key_fire(38)) { log_scroll--; log_follow = false; dirty = true; };
-        if (key_fire(40)) { log_scroll++; dirty = true; };
+        if (bottom_tab == 0) { cmd_input(); };
+        if (key_fire(38) & bottom_tab!?) { log_scroll--; log_follow = false; dirty = true; };
+        if (key_fire(40) & bottom_tab!?) { log_scroll++; dirty = true; };
         if (key_fire(33)) { log_scroll = log_scroll - 10; log_follow = false; dirty = true; };
         if (key_fire(34)) { log_scroll = log_scroll + 10; dirty = true; };
         if (key_fire(35)) { log_follow = true; dirty = true; };
@@ -2190,7 +2368,7 @@ def help_scroll_by(int n) -> void
 def help_hit(int mx, int my) -> int
 {
     int i, x, y;
-    if (help_page !== 0) { -> -1; };
+    if (help_page!?) { -> -1; };
     help_layout();
     if (!in_rect(mx, my, help_px(), help_by(), help_pw(), help_bh())) { -> -1; };
     for (i = 0; i < help_n(); i++)
@@ -2263,11 +2441,10 @@ def mouse_input2() -> void
     DocSet* DS;
     DS = G_DS;
     RecentList* RL = G_RL;
-    int mx = W.mouse_x, my = W.mouse_y, m, i, tx, tw, col, row;
+    int mx = W.mouse_x, my = W.mouse_y, m, i, col, row;
     bool click = W.button_pressed(1),
          held = W.button_held(1);
     Doc* d = DS.current();
-    StrBuf ttl;
     int act;
     bool was_hot = sb_hot;
     if (!held) { drag = false; log_drag = false; sb_drag = false; gdrag = false; };
@@ -2350,7 +2527,7 @@ def mouse_input2() -> void
         };
         // fall through so a click on another menu title switches menus
     };
-    if (gmode !== 0 & !click & open_menu < 0) { graph_mouse(); ->; };
+    if (gmode!? & !click & open_menu < 0) { graph_mouse(); ->; };
     if (click)
     {
         if (my < MENU_H)
@@ -2368,7 +2545,7 @@ def mouse_input2() -> void
             ->;
         };
         if (open_menu >= 0) { ->; };
-        if (gmode !== 0) { graph_mouse(); ->; };
+        if (gmode!?) { graph_mouse(); ->; };
         if (in_rect(mx, my, 0, W.height - ARROW_W, W.width, ARROW_W))
         {
             bottom_closed = !bottom_closed;
@@ -2419,7 +2596,7 @@ def mouse_input2() -> void
                 if (mx >= 34 * CW & mx < 42 * CW) { bottom_tab = 2; };
                 log_sel_on = false;
             }
-            else if (bottom_tab !== 2)
+            else if (bottom_tab !== 2 & ((bottom_tab == 0) !& (my >= cmd_line_y())))
             {
                 // start a text selection in the output
                 row = (my - (bottom_y() + OPT_H + BTAB_H + 2)) / CH;
@@ -3219,6 +3396,25 @@ def draw_log_text(StrBuf* sb, int x, int y, int maxrows, int skip, int cols, u32
     };
 };
 
+// The command line: current directory, a prompt and what is typed, the tail of it when it is longer than the pane
+def draw_cmd_line(int cols) -> void
+{
+    GuiWindow* W = G_W;
+    StrBuf* CMD = G_CMD;
+    StrBuf s;
+    byte[2048] cwd;
+    int y = cmd_line_y(), skipn, n;
+    fillr(0, y - 2, W.width, 1, COL_BORDER);
+    fs_getcwd(@cwd[0], 2048);
+    s.__init();
+    s.put(@cwd[0]); s.put("$ \0"); s.put(CMD.buf);
+    n = s.len;
+    if (n > cols - 1) { skipn = n - (cols - 1); n = cols - 1; };
+    draw_n(8, y, s.buf + skipn, n, COL_FG);
+    if (focus_bottom == 1 & prompt == P_NONE & blink_on()) { fillr(8 + n * CW, y, 2, CH, COL_FG); };
+    s.__exit();
+};
+
 def draw_bottom() -> void
 {
     GuiWindow* W = G_W;
@@ -3243,6 +3439,7 @@ def draw_bottom() -> void
     fillr(0, cy0, W.width, BOTTOM_H - OPT_H - BTAB_H, COL_BG);
     rows = (BOTTOM_H - OPT_H - BTAB_H) / CH;
     cols = (W.width - 16) / CW;
+    if (bottom_tab == 0) { rows--; };
     if (bottom_tab == 2)
     {
         draw_text(8, cy0 + 4, "REPL: not yet ported. Run irepl from a terminal.\0", COL_DIM);
@@ -3273,6 +3470,7 @@ def draw_bottom() -> void
     {
         draw_log_text(LOG_C_OUT, 8, cy0 + 2, rows, skip, cols, COL_FG, @used);
         draw_log_text(LOG_C_ERR, 8, cy0 + 2, rows, skip, cols, COL_ERR, @used);
+        draw_cmd_line(cols);
     }
     else
     {
@@ -3469,7 +3667,7 @@ def draw_panes() -> void
     DocSet* DS;
     DS = G_DS;
     StrBuf ttl;
-    int p, x, y, w, h, ax = left_w(), ay = MENU_H, ar = W.width, ab = bottom_y();
+    int p, x, y, w, h, ar = W.width, ab = bottom_y(); left_w();
     for (p = 0; p < pane_count(); p++)
     {
         use_pane(p);
@@ -3505,7 +3703,7 @@ def draw_all() -> void
 {
     GuiWindow* W = G_W;
     W.clear(COL_BG);
-    if (gmode !== 0) { draw_graph(); }
+    if (gmode!?) { draw_graph(); }
     else
     {
         draw_panes();
@@ -3658,6 +3856,7 @@ def main(int argc, byte** argv) -> int
     G_DS = ~tds;
     ds = G_DS;
     G_CLIP = new_buf();
+    G_CMD = new_buf();
     G_PBUF = new_buf();
     G_LOG_C_OUT = new_buf(); G_LOG_C_ERR = new_buf();
     G_LOG_B_HEAD = new_buf(); G_LOG_B_OUT = new_buf(); G_LOG_B_ERR = new_buf(); G_LOG_B_TAIL = new_buf();
@@ -3739,7 +3938,7 @@ def main(int argc, byte** argv) -> int
                 if (win.key_pressed(72)) { open_menu = (open_menu == 4) ? -1 : 4; sub_open = false; dirty = true; };
             }
             else if (open_menu >= 0 & !win.key_held(17)) { menu_keys(); }
-            else if (gmode !== 0) { graph_input(); }
+            else if (gmode!?) { graph_input(); }
             else { editor_input(); };
         };
         mouse_input();
