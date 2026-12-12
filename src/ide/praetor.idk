@@ -7,7 +7,7 @@
 //
 // Layout (same structure as iide.py):
 //   menu bar
-//   left pane (placeholder) | tab bar + text editor
+//   left pane (project browser space, hidden until opened with the arrow) | tab bar + text editor
 //   build options bar
 //   bottom pane: Console Log / Compiler Output / REPL (placeholder)
 //   status bar
@@ -30,7 +30,7 @@
 //   * The REPL tab is a placeholder.
 
 #import <standard.idk, idkgui.idk, filesystem.idk>;
-#import "src/ide/iide_font.idk, src/ide/iide_core.idk";
+#import "src/ide/iide_font.idk, src/ide/iide_core.idk, src/ide/guide_data.idk";
 
 using standard::system::idkgui,
       standard::io::console,
@@ -55,10 +55,22 @@ def now_ms() -> i64 -> ns_to_ms(time_now());
 #def MENU_H 24;
 #def STATUS_H 20;
 #def LEFT_W 220;
+#def ARROW_W 20;
+#def HELP_TB 44;
+#def HELP_SUB 34;
+#def HELP_FOOT 34;
+#def HELP_PAD 24;
+#def HELP_COLW 168;
+#def HELP_ROW 24;
+#def HELP_HDR 34;
+#def HELP_GAP 12;
+#def HELP_MAX 256;
 #def BOTTOM_H 220;
 #def OPT_H 0;
 #def BTAB_H 24;
 #def TAB_H 26;
+#def TAB_AREA_H 52;
+#def TAB_MAX 1024;
 #def SB_W 10;
 #def SB_WIDE 16;
 #def SB_NEAR 5;
@@ -100,6 +112,10 @@ def now_ms() -> i64 -> ns_to_ms(time_now());
 #def A_GOTO 20;
 #def A_ABOUT 21;
 #def A_OPTIONS 22;
+#def A_INDEX 23;
+#def A_GEXEC 24;
+#def A_GBUILD 25;
+#def A_GLEAVE 26;
 
 #def P_NONE 0;
 #def P_OPEN 1;
@@ -107,7 +123,6 @@ def now_ms() -> i64 -> ns_to_ms(time_now());
 #def P_GOTO 3;
 #def P_CLOSE 4;
 #def P_QUIT 5;
-#def P_ABOUT 6;
 
 // ================================================================
 // STATE
@@ -129,7 +144,7 @@ byte*[64] MLBL, MSC;
 int[64]   MACT,
           MMI;   // index of each item's mnemonic letter in its label
 int[5]    MSTART, MCOUNT, MX, MW;
-int       NMENUS = 4;
+int       NMENUS = 5;
 
 i64[256]  HOLD_T;
 i64       BLINK_T;
@@ -139,7 +154,25 @@ int  open_menu   = -1;
 bool sub_open;
 int  prompt;
 Doc* prompt_doc;
-bool close_after, quit_after;
+bool close_after, quit_after, left_open, arrow_was, barrow_was, bottom_closed, help_open;
+int tab_scroll, tab_rows, tab_last_cur, tab_last_n;
+int[1024] TAB_R, TAB_X, TAB_W;
+int help_page, help_scroll, help_cscroll, help_ng, help_total, hd_cols, hd_dlines, hd_by, hd_bh, hd_lines, hd_rows, hd_cmax;
+int[256] HELP_X, HELP_Y;
+bool sn_on, sn_rv, sn_nav;
+Doc* sn_doc;
+int sn_cur, sn_b_n;
+int[7] SN_O, SN_L, SN_Y, SN_X;
+bool[7] SN_GONE, SN_GR;
+int[256] FN_Y, FN_X;
+int gmode, gdx, gdy;
+bool gdrag;
+i64 ct_t, g_esc_t;
+int ct_y, ct_x, ct_ay, ct_ax;
+bool ct_sel;
+double gcx0, gcy0;
+double[3] GCX, GCY, GZ;
+int[40] HELP_GY, HELP_GC;
 int  bottom_tab  = 1, focus_bottom, log_scroll;
 bool log_follow  = true;
 bool opt_bc,
@@ -229,6 +262,17 @@ def draw_n(int x, int y, byte* s, int n, u32 col) -> void
 
 def draw_text(int x, int y, byte* s, u32 col) -> void -> draw_n(x, y, s, 100000, col);
 
+// Text drawn in a w x h cell per character
+def draw_text_big(int x, int y, byte* s, u32 col, int w, int h) -> void
+{
+    int i;
+    while (s[i]!?)
+    {
+        draw_glyph(x + i * w, y, (int)s[i], col, w, h);
+        i++;
+    };
+};
+
 def fillr(int x, int y, int w, int h, u32 c) -> void
 {
     GuiWindow* W = G_W;
@@ -249,21 +293,44 @@ def in_rect(int px, int py, int x, int y, int w, int h) -> bool -> px >= x & py 
 // GEOMETRY
 // ================================================================
 
-def editor_x() -> int -> LEFT_W;
+// The arrow strip is always at the far left; the pane sits beside it and takes no room while closed
+def left_w() -> int -> ARROW_W + (left_open ? LEFT_W : 0);
+
+def editor_x() -> int -> left_w();
 
 def editor_w() -> int
 {
     GuiWindow* W = G_W;
-    -> W.width - LEFT_W;
+    -> W.width - left_w();
 };
 
 def bottom_y() -> int
 {
     GuiWindow* W = G_W;
-    -> W.height - STATUS_H - BOTTOM_H;
+    -> W.height - ARROW_W - STATUS_H - (bottom_closed ? 0 : BOTTOM_H);
 };
 
 def top_area_h() -> int -> bottom_y() - MENU_H;
+
+def status_y() -> int
+{
+    GuiWindow* W = G_W;
+    -> W.height - ARROW_W - STATUS_H;
+};
+
+def barrow_hot() -> bool
+{
+    GuiWindow* W = G_W;
+    -> open_menu < 0 & prompt == P_NONE & in_rect(W.mouse_x, W.mouse_y, 0, W.height - ARROW_W, W.width, ARROW_W);
+};
+
+
+// Expansion arrow: a strip at the far left, the arrow at its vertical middle, never moves
+def arrow_hot() -> bool
+{
+    GuiWindow* W = G_W;
+    -> open_menu < 0 & prompt == P_NONE & in_rect(W.mouse_x, W.mouse_y, 0, MENU_H, ARROW_W, top_area_h());
+};
 // Editor font: the 8x16 bitmap is scaled to a cell of ED_CW x ED_CH. Menus, panes and the status bar keep CW x CH.
 int ED_CW = 8, ED_CH = 16, ed_zoom = 2;
 
@@ -298,23 +365,23 @@ def set_zoom(int z) -> void
 
 def gutter_w() -> int -> 7 * ED_CW;
 
-def text_x() -> int -> LEFT_W + gutter_w();
+def text_x() -> int -> left_w() + gutter_w();
 
-def text_y() -> int -> MENU_H + TAB_H;
+def text_y() -> int -> MENU_H + TAB_AREA_H;
 
 def text_cols() -> int -> (editor_w() - gutter_w() - SB_W) / ED_CW;
 
-def text_rows() -> int -> (top_area_h() - TAB_H) / ED_CH;
+def text_rows() -> int -> (top_area_h() - TAB_AREA_H) / ED_CH;
 
 // Scroll bar: SB_W wide, SB_WIDE while the mouse is within SB_NEAR pixels of it or it is being dragged
 def sb_w() -> int -> sb_hot ? SB_WIDE : SB_W;
 
 def sb_x() -> int -> editor_x() + editor_w() - sb_w();
 
-// Thumb top (relative to the track) and height for a document; the track is top_area_h() - TAB_H tall
+// Thumb top (relative to the track) and height for a document; the track is top_area_h() - TAB_AREA_H tall
 def sb_thumb(Doc* d, int* thy, int* thh) -> void
 {
-    int sbh = top_area_h() - TAB_H, rows = text_rows(), sbr, sbt;
+    int sbh = top_area_h() - TAB_AREA_H, rows = text_rows(), sbr, sbt;
     *thh = sbh;
     *thy = 0;
     if (d.nlines > rows)
@@ -375,7 +442,8 @@ def build_menus() -> void
     MTTL[0] = _strdup("File\0");
     MTTL[1] = _strdup("Edit\0");
     MTTL[2] = _strdup("Build\0");
-    MTTL[3] = _strdup("Help\0");
+    MTTL[3] = _strdup("Graphs\0");
+    MTTL[4] = _strdup("Help\0");
     #ifdef __WINDOWS__
     EXE_SFX = _strdup(".exe\0");
     #endif;
@@ -405,13 +473,21 @@ def build_menus() -> void
     add_item(2, "Open REPL\0", "\0", A_REPL, 0);
     add_item(2, "Options\0", ">\0", A_OPTIONS, 2);
     MSTART[3] = n_items;
-    add_item(3, "About\0", "\0", A_ABOUT, 0);
+    add_item(3, "Execution Graph\0", "Ctrl+Tab+3\0", A_GEXEC, 0);
+    add_item(3, "Build Graph\0", "Ctrl+Tab+2\0", A_GBUILD, 0);
+    add_item(3, "Leave Graph Mode\0", "Ctrl+Esc\0", A_GLEAVE, 0);
+    MSTART[4] = n_items;
+    add_item(4, "Index\0", "Ctrl+H\0", A_INDEX, 0);
+    add_item(4, "About\0", "\0", A_ABOUT, 0);
 };
 
 byte*[5] MTTL;
 byte* EXE_SFX;
 
 def menu_title(int m) -> byte* -> MTTL[m];
+
+// Leave Graph Mode is grayed out until a graph is showing
+def menu_on(int act) -> bool -> act !== A_GLEAVE | gmode!?;
 
 def menu_drop_w() -> int -> 30 * CW;
 
@@ -504,6 +580,7 @@ def poll_child() -> int
     -> (int)wcode;
     #endif;
     #ifdef __LINUX__
+    int status, r, sig;
     r = waitpid((int)proc_pid, @status, 1);
     if (r == 0) { -> -1000; };
     if (r < 0) { -> -1; };
@@ -1009,8 +1086,8 @@ def do_action(int act) -> void
     if (act == A_QUIT) { cmd_quit(); };
     if (d!?)
     {
-        if (act == A_UNDO) { d.undo_step(); follow_cursor = true; };
-        if (act == A_REDO) { d.redo_step(); follow_cursor = true; };
+        if (act == A_UNDO) { sn_on = false; d.undo_step(); follow_cursor = true; };
+        if (act == A_REDO) { sn_on = false; d.redo_step(); follow_cursor = true; };
         if (act == A_SELALL) { d.select_all(); };
         if (act == A_GOTO) { open_prompt(P_GOTO, "\0"); };
     };
@@ -1021,8 +1098,13 @@ def do_action(int act) -> void
     if (act == A_RUN) { do_run(); };
     if (act == A_BUILDRUN) { do_build(true); };
     if (act == A_STOP) { do_stop(); };
-    if (act == A_REPL) { bottom_tab = 2; };
-    if (act == A_ABOUT) { open_prompt(P_ABOUT, "\0"); };
+    if (act == A_REPL) { bottom_closed = false; bottom_tab = 2; };
+    if (act == A_GLEAVE & gmode == 0) { ->; };
+    if (act == A_GEXEC) { gmode = 2; };
+    if (act == A_GBUILD) { gmode = 1; };
+    if (act == A_GLEAVE) { gmode = 0; gdrag = false; };
+    if (act == A_INDEX) { help_open = true; help_page = 0; help_scroll = 0; help_cscroll = 0; };
+    if (act == A_ABOUT) { help_open = true; help_page = -1; open_menu = -1; };
     open_menu = -1;
     sub_open = false;
     dirty = true;
@@ -1224,11 +1306,6 @@ def prompt_input() -> void
     bool shift = W.key_held(16);
     Doc* t;
     if (key_fire(27)) { finish_prompt(false); ->; };
-    if (prompt == P_ABOUT)
-    {
-        if (key_fire(13) | key_fire(32)) { finish_prompt(false); };
-        ->;
-    };
     if (prompt == P_CLOSE | prompt == P_QUIT)
     {
         // Y saves (or saves all for quit is not offered), N discards
@@ -1276,6 +1353,356 @@ def prompt_input() -> void
     };
 };
 
+// ================================================================
+// SNIPPETS (Ctrl+Tab on a keyword)
+// ================================================================
+// A snippet is a run of stops. Each stop is an underscore until it is typed over; Tab moves on, Shift+Tab goes back.
+// Stops are kept as offsets into the document text and follow the edits made inside the stop being typed in.
+
+#def SN_N 7;
+#def SN_NAME 0;
+#def SN_PARAMS 1;
+#def SN_RET 2;
+#def SN_CON 3;
+#def SN_BODY 4;
+#def SN_VAL 5;
+#def SN_TAG 6;
+
+// Offset of a line and column counting one character per line break
+def sn_off(Doc* d, int y, int x) -> int
+{
+    int i, o;
+    for (i = 0; i < y; i++) { o = o + d.lens[i] + 1; };
+    -> o + x;
+};
+
+def sn_len(Doc* d) -> int -> sn_off(d, d.nlines - 1, d.lens[d.nlines - 1]);
+
+def sn_pos(Doc* d, int off, int* y, int* x) -> void
+{
+    int i, o;
+    while (i < d.nlines - 1 & off >= o + d.lens[i] + 1) { o = o + d.lens[i] + 1; i++; };
+    *y = i;
+    *x = off - o;
+    if (*x > d.lens[i]) { *x = d.lens[i]; };
+    if (*x < 0) { *x = 0; };
+};
+
+// A stop nobody has typed over: a single underscore
+def sn_ph(Doc* d, int k) -> bool
+{
+    int y, x;
+    if (SN_GONE[k] | SN_L[k] !== 1) { -> false; };
+    sn_pos(d, SN_O[k], @y, @x);
+    -> d.lines[y][x] == '_';
+};
+
+// Selects a stop so typing replaces it
+def sn_select(Doc* d, int k) -> void
+{
+    int y1, x1, y2, x2;
+    sn_pos(d, SN_O[k], @y1, @x1);
+    sn_pos(d, SN_O[k] + SN_L[k], @y2, @x2);
+    d.set_cursor(y2, x2, false);
+    if (SN_L[k] > 0) { d.ay = y1; d.ax = x1; d.has_sel = true; };
+    sn_cur = k;
+    if (k == SN_VAL) { sn_rv = true; };
+    sn_nav = true;
+    follow_cursor = true;
+};
+
+// Replaces n characters at off and moves every stop after the one at off
+def sn_replace(int off, int n, byte* s, int sl) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    int y1, x1, y2, x2, k;
+    sn_pos(d, off, @y1, @x1);
+    sn_pos(d, off + n, @y2, @x2);
+    d.set_cursor(y2, x2, false);
+    if (n > 0) { d.ay = y1; d.ax = x1; d.has_sel = true; };
+    d.insert_text(s, sl);
+    for (k = 0; k < SN_N; k++) { if (SN_O[k] > off) { SN_O[k] = SN_O[k] + sl - n; }; };
+    sn_nav = true;
+};
+
+def sn_expand(Doc* d) -> bool
+{
+    int ind, base, k;
+    byte* ln = d.lines[d.cy];
+    StrBuf sk;
+    if (d.has_selection() | d.cx < 3) { -> false; };
+    if (ln[d.cx - 3] !== 'd' | ln[d.cx - 2] !== 'e' | ln[d.cx - 1] !== 'f') { -> false; };
+    if (d.cx > 3 & is_identifier_char(ln[d.cx - 4])) { -> false; };
+    if (d.cx < d.lens[d.cy] & is_identifier_char(ln[d.cx])) { -> false; };
+    while (ind < d.lens[d.cy] & ln[ind] == ' ') { ind++; };
+    base = sn_off(d, d.cy, d.cx - 3);
+    sk.__init();
+    sk.put("def \0");
+    SN_O[SN_NAME] = base + sk.len;
+    sk.put("_(\0");
+    SN_O[SN_PARAMS] = base + sk.len;
+    sk.put("_) -> \0");
+    SN_O[SN_RET] = base + sk.len;
+    sk.put("_ : \0");
+    SN_O[SN_CON] = base + sk.len;
+    sk.put("_\n\0");
+    sk.put_n(ln, ind);
+    sk.put("{\n\0");
+    sk.put_n(ln, ind);
+    sk.put("    \0");
+    SN_O[SN_BODY] = base + sk.len;
+    sk.put("_;\n\0");
+    sk.put_n(ln, ind);
+    sk.put("    -> \0");
+    SN_O[SN_VAL] = base + sk.len;
+    sk.put("_;\n\0");
+    sk.put_n(ln, ind);
+    sk.put("}#\0");
+    SN_O[SN_TAG] = base + sk.len;
+    sk.put("_;\0");
+    d.set_cursor(d.cy, d.cx, false);
+    d.ay = d.cy;
+    d.ax = d.cx - 3;
+    d.has_sel = true;
+    d.insert_text(sk.buf, sk.len);
+    sk.__exit();
+    for (k = 0; k < SN_N; k++) { SN_L[k] = 1; SN_GONE[k] = false; };
+    sn_rv = false;
+    sn_on = true;
+    sn_doc = d;
+    sn_select(d, SN_NAME);
+    -> true;
+};
+
+// Leaving the return type copies it onto the return line
+def sn_copy_ret() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    int y, x;
+    StrBuf t;
+    if (sn_rv | SN_L[SN_RET] == 0 | sn_ph(d, SN_RET)) { ->; };
+    sn_pos(d, SN_O[SN_RET], @y, @x);
+    t.__init();
+    t.put_n(d.lines[y] + x, SN_L[SN_RET]);
+    sn_replace(SN_O[SN_VAL], SN_L[SN_VAL], t.buf, t.len);
+    SN_L[SN_VAL] = t.len;
+    t.__exit();
+};
+
+// The last stop was passed: drop the tag if it was left alone and land two lines under the closing line
+def sn_finish() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    int y, x;
+    // parameters nobody typed leave an empty pair of parentheses
+    if (sn_ph(d, SN_PARAMS)) { sn_replace(SN_O[SN_PARAMS], 1, "\0", 0); SN_L[SN_PARAMS] = 0; };
+    sn_pos(d, SN_O[SN_TAG], @y, @x);
+    if (sn_ph(d, SN_TAG)) { sn_replace(SN_O[SN_TAG] - 1, 2, "\0", 0); };
+    d.set_cursor(y, d.lens[y], false);
+    d.insert_text("\n\n\0", 2);
+    sn_on = false;
+    sn_nav = true;
+    follow_cursor = true;
+};
+
+def sn_next() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    int j = sn_cur + 1;
+    if (sn_cur == SN_RET) { sn_copy_ret(); };
+    if (sn_cur == SN_CON & sn_ph(d, SN_CON))
+    {
+        // the contract was passed over: its colon goes with it
+        sn_replace(SN_O[SN_CON] - 3, 4, "\0", 0);
+        SN_L[SN_CON] = 0;
+        SN_GONE[SN_CON] = true;
+    };
+    if (sn_cur == SN_TAG) { sn_finish(); ->; };
+    while (j < SN_N & SN_GONE[j]) { j++; };
+    if (j >= SN_N) { sn_finish(); ->; };
+    sn_select(d, j);
+};
+
+def sn_prev(Doc* d) -> void
+{
+    int j = sn_cur - 1;
+    while (j >= 0 & SN_GONE[j]) { j--; };
+    if (j >= 0) { sn_select(d, j); };
+};
+
+// Tab and Shift+Tab inside a snippet. False when the key is not for the snippet.
+def sn_tab(Doc* d, bool back) -> bool
+{
+    if (!sn_on | d !== sn_doc) { -> false; };
+    if (back) { sn_prev(d); -> true; };
+    // while the body is being written Tab indents
+    if (sn_cur == SN_BODY & !sn_ph(d, SN_BODY)) { -> false; };
+    sn_next();
+    -> true;
+};
+
+#def FN_MAX 256;
+
+// Is the block opened at (y, x) a function body? Its header, back to the last ; { or }, holds the return arrow.
+def fn_header(Doc* d, int y, int x) -> bool
+{
+    int by = y, bx = x - 1;
+    byte c;
+    while (by >= 0)
+    {
+        if (bx < 0)
+        {
+            by--;
+            if (by >= 0) { bx = d.lens[by] - 1; };
+            continue;
+        };
+        c = d.lines[by][bx];
+        if (c == ';' | c == '{' | c == '}') { break; };
+        if (c == '>' & bx > 0 & d.lines[by][bx - 1] == '-') { -> true; };
+        bx--;
+    };
+    -> false;
+};
+
+// Finds the closing brace of the function the caret is inside, skipping strings, char literals and // comments
+def fn_end(Doc* d, int* ry, int* rx) -> bool
+{
+    int y, x, n, sp, depth, i, f;
+    byte c, q;
+    bool ph2, instr;
+    for (y = 0; y < d.nlines; y++)
+    {
+        instr = false;
+        n = d.lens[y];
+        for (x = 0; x <= n; x++)
+        {
+            if (!ph2 & y == d.cy & x == d.cx)
+            {
+                ph2 = true;
+                f = -1;
+                for (i = 0; i < sp; i++)
+                {
+                    if (fn_header(d, FN_Y[i], FN_X[i])) { f = i; break; };
+                };
+                if (f < 0) { -> false; };
+                depth = sp - f;
+            };
+            if (x == n) { break; };
+            c = d.lines[y][x];
+            if (instr)
+            {
+                if (c == '\\') { x++; }
+                else if (c == q) { instr = false; };
+                continue;
+            };
+            if (c == '"' | c == '\'') { instr = true; q = c; continue; };
+            if (c == '/' & x + 1 < n & d.lines[y][x + 1] == '/') { break; };
+            if (c == '{')
+            {
+                if (!ph2) { if (sp < FN_MAX) { FN_Y[sp] = y; FN_X[sp] = x; sp++; }; }
+                else { depth++; };
+            };
+            if (c == '}')
+            {
+                if (!ph2) { if (sp > 0) { sp--; }; }
+                else
+                {
+                    depth--;
+                    if (depth == 0) { *ry = y; *rx = x; -> true; };
+                };
+            };
+        };
+    };
+    -> false;
+};
+
+// Moves the caret to the end of the function it is in: between the closing brace and its semicolon
+def fn_jump(Doc* d) -> void
+{
+    int y, x, i;
+    if (!fn_end(d, @y, @x)) { ->; };
+    x++;
+    for (i = x; i < d.lens[y]; i++)
+    {
+        if (d.lines[y][i] == ';') { x = i; break; };
+    };
+    d.set_cursor(y, x, false);
+    follow_cursor = true;
+};
+
+// Ctrl+Tab: expands a keyword. From inside a function body it moves to the end of the function, between
+// the closing brace and its semicolon, which is the tag slot of a snippet.
+def sn_ctrl_tab(Doc* d) -> void
+{
+    if (sn_on & d == sn_doc & sn_cur == SN_BODY) { sn_select(d, SN_TAG); ->; };
+    if (sn_expand(d)) { ->; };
+    fn_jump(d);
+};
+
+// Edits made while a stop is being typed in move the stops after it
+def sn_before() -> void
+{
+    GuiWindow* W = G_W;
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    if (!sn_on) { ->; };
+    if (d !== sn_doc | W.key_pressed(27)) { sn_on = false; dirty = true; ->; };
+    sn_b_n = sn_len(d);
+};
+
+def sn_after() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    int o, k, delta;
+    if (!sn_on) { sn_nav = false; ->; };
+    if (d !== sn_doc) { sn_on = false; sn_nav = false; ->; };
+    if (!sn_nav)
+    {
+        delta = sn_len(d) - sn_b_n;
+        SN_L[sn_cur] = SN_L[sn_cur] + delta;
+        if (SN_L[sn_cur] < 0) { sn_on = false; ->; };
+        for (k = sn_cur + 1; k < SN_N; k++) { SN_O[k] = SN_O[k] + delta; };
+    };
+    sn_nav = false;
+    // the caret and the selection must stay inside the stop being typed in
+    o = sn_off(d, d.cy, d.cx);
+    if (o < SN_O[sn_cur] | o > SN_O[sn_cur] + SN_L[sn_cur]) { sn_on = false; dirty = true; ->; };
+    if (d.has_selection())
+    {
+        o = sn_off(d, d.ay, d.ax);
+        if (o < SN_O[sn_cur] | o > SN_O[sn_cur] + SN_L[sn_cur]) { sn_on = false; dirty = true; };
+    };
+};
+
+// Where each stop is on screen, and which ones are still a bare underscore
+def sn_sync(Doc* d) -> void
+{
+    int k;
+    for (k = 0; k < SN_N; k++)
+    {
+        sn_pos(d, SN_O[k], @SN_Y[k], @SN_X[k]);
+        SN_GR[k] = sn_ph(d, k);
+    };
+};
+
+def sn_gray(int ln, int c) -> bool
+{
+    int k;
+    for (k = 0; k < SN_N; k++) { if (SN_GR[k] & SN_Y[k] == ln & SN_X[k] == c) { -> true; }; };
+    -> false;
+};
+
 def editor_input() -> void
 {
     GuiWindow* W = G_W;
@@ -1317,6 +1744,7 @@ def editor_input() -> void
             if (key_fire(78)) { do_action(A_NEW); };
             if (key_fire(79)) { do_action(A_OPEN); };
             if (key_fire(81)) { do_action(A_QUIT); };
+            if (key_fire(72)) { do_action(A_INDEX); };
         };
         ->;
     };
@@ -1339,7 +1767,8 @@ def editor_input() -> void
     if (key_fire(13)) { d.newline(); follow_cursor = true; };
     if (key_fire(9))
     {
-        d.insert_text("    \0", 4);
+        if (ctrl) { sn_ctrl_tab(d); }
+        else if (!sn_tab(d, shift)) { d.insert_text("    \0", 4); };
         follow_cursor = true;
     };
     // ctrl shortcuts
@@ -1358,6 +1787,7 @@ def editor_input() -> void
         if (key_fire(81)) { do_action(A_QUIT); };
         if (key_fire(71)) { do_action(A_GOTO); };
         if (key_fire(82)) { do_action(A_REPL); };
+        if (key_fire(72)) { do_action(A_INDEX); };
         if (key_fire(70)) { d.move_right(shift); follow_cursor = true; };
         if (key_fire(68)) { d.delete_fwd(); };
     }
@@ -1386,36 +1816,315 @@ def recent_item_y(int i) -> int
     -> MENU_H + (MSTART[0] + 2) * 22 + i * 22;
 };
 
+// Tabs wrap onto rows. Row 0 sits next to the editor and further rows stack upwards; two rows show at once
+// and the wheel scrolls the rest.
+def tab_layout() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    int i, w, x, r, m, lim = editor_x() + editor_w() - 6;
+    StrBuf ttl;
+    ttl.__init();
+    x = editor_x();
+    for (i = 0; i < DS.count & i < TAB_MAX; i++)
+    {
+        tab_title(DS.docs[i], @ttl);
+        w = (ttl.len + 4) * CW + 8;
+        if (x > editor_x() & x + w > lim) { r++; x = editor_x(); };
+        TAB_R[i] = r;
+        TAB_X[i] = x;
+        TAB_W[i] = w;
+        x = x + w + 2;
+    };
+    ttl.__exit();
+    tab_rows = r + 1;
+    // the selected tab is brought into view when it changes, not on every frame
+    if ((tab_last_cur !== DS.cur | tab_last_n !== DS.count) & DS.cur >= 0 & DS.cur < DS.count & DS.cur < TAB_MAX)
+    {
+        if (TAB_R[DS.cur] < tab_scroll) { tab_scroll = TAB_R[DS.cur]; };
+        if (TAB_R[DS.cur] > tab_scroll + 1) { tab_scroll = TAB_R[DS.cur] - 1; };
+    };
+    tab_last_cur = DS.cur;
+    tab_last_n = DS.count;
+    m = tab_rows - 2;
+    if (m < 0) { m = 0; };
+    if (tab_scroll > m) { tab_scroll = m; };
+    if (tab_scroll < 0) { tab_scroll = 0; };
+};
+
+def tab_y(int row) -> int -> MENU_H + (1 - (row - tab_scroll)) * TAB_H;
+
+def tab_visible(int row) -> bool -> row >= tab_scroll & row <= tab_scroll + 1;
+
+#import "src/ide/iide_graph.idk";
+
+// ================================================================
+// HELP INDEX
+// ================================================================
+
+// Panel geometry, shared by drawing, hit testing and scrolling
+def help_pw() -> int
+{
+    GuiWindow* W = G_W;
+    int w = W.width - 80;
+    if (w > 980) { w = 980; };
+    if (help_page < 0 & w > 520) { w = 520; };
+    -> w;
+};
+
+def help_ph() -> int
+{
+    GuiWindow* W = G_W;
+    int h = W.height - MENU_H - ARROW_W - STATUS_H - 40;
+    if (h > 680) { h = 680; };
+    if (help_page < 0 & h > 260) { h = 260; };
+    -> h;
+};
+
+def help_px() -> int
+{
+    GuiWindow* W = G_W;
+    -> (W.width - help_pw()) / 2;
+};
+
+def help_py() -> int -> MENU_H + 20;
+
+// Index body: below the title and subtitle, above the footer
+def help_by() -> int -> help_py() + HELP_TB + HELP_SUB;
+
+def help_bh() -> int -> help_ph() - HELP_TB - HELP_SUB - HELP_FOOT;
+
+def help_n() -> int
+{
+    int n = sizeof(g_examples) / sizeof(IDEKAExample);
+    if (n > HELP_MAX) { n = HELP_MAX; };
+    -> n;
+};
+
+def help_cols() -> int
+{
+    int c = (help_pw() - 2 * HELP_PAD) / HELP_COLW;
+    if (c < 1) { c = 1; };
+    -> c;
+};
+
+// Lays the keywords out in letter groups, a grid of columns under each letter
+def help_layout() -> void
+{
+    int i, c, prev, gi, top, nc = help_cols();
+    noopstr nm;
+    help_ng = 0;
+    for (i = 0; i < help_n(); i++)
+    {
+        nm = g_examples[i].name;
+        c = (int)nm[0];
+        if (c >= 97 & c <= 122) { c = c - 32; };
+        if (c !== prev)
+        {
+            if (i > 0) { top = top + HELP_HDR + ((gi + nc - 1) / nc) * HELP_ROW + HELP_GAP; };
+            HELP_GY[help_ng] = top;
+            HELP_GC[help_ng] = c;
+            help_ng++;
+            gi = 0;
+            prev = c;
+        };
+        HELP_X[i] = (gi % nc) * HELP_COLW;
+        HELP_Y[i] = top + HELP_HDR + (gi / nc) * HELP_ROW;
+        gi++;
+    };
+    help_total = top + HELP_HDR + ((gi + nc - 1) / nc) * HELP_ROW + HELP_GAP;
+};
+
+// Word wraps s at cols characters. Draws when asked, and gives the line count.
+def help_wrap(noopstr s, int cols, int x, int y, u32 col, bool draw) -> int
+{
+    int n = strlen(s), ls, e, k, q, lines;
+    while (ls < n)
+    {
+        e = ls + cols;
+        if (e >= n) { e = n; }
+        else
+        {
+            k = e;
+            while (k > ls & s[k] !== ' ') { k--; };
+            if (k > ls) { e = k; };
+        };
+        if (draw)
+        {
+            for (q = ls; q < e; q++) { draw_char(x + (q - ls) * CW, y + lines * (CH + 4), (int)s[q], col); };
+        };
+        lines++;
+        ls = e;
+        while (ls < n & s[ls] == ' ') { ls++; };
+    };
+    -> lines;
+};
+
+def help_code_lines(noopstr c) -> int
+{
+    int n = strlen(c), i, lines;
+    for (i = 0; i < n; i++) { if (c[i] == '\n') { lines++; }; };
+    if (n > 0 & c[n - 1] !== '\n') { lines++; };
+    -> lines;
+};
+
+// Detail page: description lines, the code box and how far the code can scroll
+def help_dlayout() -> void
+{
+    noopstr d, c;
+    int limit;
+    d = g_examples[help_page - 1].desc;
+    c = g_examples[help_page - 1].code;
+    hd_cols = (help_pw() - 2 * HELP_PAD) / CW;
+    hd_dlines = help_wrap(d, hd_cols, 0, 0, 0, false);
+    hd_by = help_py() + HELP_TB + 70 + hd_dlines * (CH + 4) + 14;
+    hd_lines = help_code_lines(c);
+    limit = help_py() + help_ph() - 64;
+    hd_bh = hd_lines * CH + 16;
+    if (hd_by + hd_bh > limit) { hd_bh = limit - hd_by; };
+    hd_rows = (hd_bh - 16) / CH;
+    hd_cmax = hd_lines - hd_rows;
+    if (hd_cmax < 0) { hd_cmax = 0; };
+    if (help_cscroll > hd_cmax) { help_cscroll = hd_cmax; };
+};
+
+def help_back_x() -> int -> help_px() + HELP_PAD;
+def help_btn_y() -> int -> help_py() + help_ph() - 46;
+def help_paste_x() -> int -> help_px() + HELP_PAD + 124;
+
+def help_scroll_by(int n) -> void
+{
+    int m;
+    if (help_page < 0) { ->; };
+    if (help_page == 0)
+    {
+        help_layout();
+        m = help_total - help_bh();
+        if (m < 0) { m = 0; };
+        help_scroll = help_scroll + n * HELP_ROW;
+        if (help_scroll > m) { help_scroll = m; };
+        if (help_scroll < 0) { help_scroll = 0; };
+    }
+    else
+    {
+        help_dlayout();
+        help_cscroll = help_cscroll + n;
+        if (help_cscroll > hd_cmax) { help_cscroll = hd_cmax; };
+        if (help_cscroll < 0) { help_cscroll = 0; };
+    };
+    dirty = true;
+};
+
+// The keyword under the pointer on the index page, or -1
+def help_hit(int mx, int my) -> int
+{
+    int i, x, y;
+    if (help_page!?) { -> -1; };
+    help_layout();
+    if (!in_rect(mx, my, help_px(), help_by(), help_pw(), help_bh())) { -> -1; };
+    for (i = 0; i < help_n(); i++)
+    {
+        x = help_px() + HELP_PAD + HELP_X[i];
+        y = help_by() + HELP_Y[i] - help_scroll;
+        if (in_rect(mx, my, x, y, HELP_COLW - 6, HELP_ROW - 2)) { -> i; };
+    };
+    -> -1;
+};
+
+def help_paste() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    noopstr c = g_examples[help_page - 1].code;
+    if (d == 0) { cmd_new(); d = DS.current(); };
+    d.insert_text((byte*)c, strlen(c));
+    help_open = false;
+    follow_cursor = true;
+    say("Example pasted into the editor\0");
+};
+
+def help_input() -> void
+{
+    GuiWindow* W = G_W;
+    if (W.key_held(17) & key_fire(81)) { help_open = false; do_action(A_QUIT); ->; };
+    if (key_fire(27))
+    {
+        if (help_page > 0) { help_page = 0; } else { help_open = false; };
+        dirty = true;
+        ->;
+    };
+    if (help_page > 0 & key_fire(8)) { help_page = 0; dirty = true; ->; };
+    if (help_page < 0 & (key_fire(13) | key_fire(32))) { help_open = false; dirty = true; ->; };
+    if (W.key_held(17) & key_fire(72)) { help_page = 0; help_scroll = 0; dirty = true; ->; };
+    if (key_fire(38)) { help_scroll_by(-1); };
+    if (key_fire(40)) { help_scroll_by(1); };
+    if (key_fire(33)) { help_scroll_by(-10); };
+    if (key_fire(34)) { help_scroll_by(10); };
+};
+
+def help_mouse() -> void
+{
+    GuiWindow* W = G_W;
+    int mx = W.mouse_x, my = W.mouse_y, i;
+    if (W.wheel!?) { help_scroll_by(-W.wheel * 3); };
+    if (!W.button_pressed(1)) { ->; };
+    dirty = true;
+    if (in_rect(mx, my, help_px() + help_pw() - HELP_TB, help_py(), HELP_TB, HELP_TB)) { help_open = false; ->; };
+    if (help_page < 0)
+    {
+        if (in_rect(mx, my, help_back_x(), help_btn_y(), 112, 32)) { help_open = false; };
+        ->;
+    };
+    if (help_page == 0)
+    {
+        i = help_hit(mx, my);
+        if (i >= 0) { help_page = i + 1; help_cscroll = 0; };
+        ->;
+    };
+    if (in_rect(mx, my, help_back_x(), help_btn_y(), 112, 32)) { help_page = 0; ->; };
+    if (in_rect(mx, my, help_paste_x(), help_btn_y(), 200, 32)) { help_paste(); };
+};
+
 def mouse_input() -> void
 {
     GuiWindow* W = G_W;
     DocSet* DS;
     DS = G_DS;
     RecentList* RL = G_RL;
-    int mx = W.mouse_x, my = W.mouse_y, m, i, tx, tw, col, row;
+    int mx = W.mouse_x, my = W.mouse_y, m, i, col, row;
     bool click = W.button_pressed(1),
          held = W.button_held(1);
     Doc* d = DS.current();
-    StrBuf ttl;
     int act;
     bool was_hot = sb_hot;
-    if (!held) { drag = false; log_drag = false; sb_drag = false; };
-    sb_hot = sb_drag | (open_menu < 0 & prompt == P_NONE & d!? & mx >= editor_x() + editor_w() - SB_W - SB_NEAR
-                        & in_rect(mx, my, 0, text_y(), W.width, top_area_h() - TAB_H));
+    if (!held) { drag = false; log_drag = false; sb_drag = false; gdrag = false; };
+    sb_hot = sb_drag | (open_menu < 0 & prompt == P_NONE & !help_open & d!? & mx >= editor_x() + editor_w() - SB_W - SB_NEAR
+                        & in_rect(mx, my, 0, text_y(), W.width, top_area_h() - TAB_AREA_H));
     if (sb_hot !== was_hot) { dirty = true; };
+    if (arrow_hot() !== arrow_was) { arrow_was = arrow_hot(); dirty = true; };
+    if (barrow_hot() !== barrow_was) { barrow_was = barrow_hot(); dirty = true; };
     if (prompt !== P_NONE) { ->; };
+    if (help_open) { help_mouse(); ->; };
 
     // mouse wheel: three lines per notch over the editor or the bottom pane
-    if (W.wheel!? & open_menu < 0)
+    if (W.wheel!? & open_menu < 0 & gmode == 0)
     {
-        if (my >= bottom_y() + OPT_H + BTAB_H & my < bottom_y() + BOTTOM_H)
+        if (in_rect(mx, my, editor_x(), MENU_H, editor_w(), TAB_AREA_H))
+        {
+            tab_scroll = tab_scroll + W.wheel;
+            if (tab_scroll > tab_rows - 2) { tab_scroll = tab_rows - 2; };
+            if (tab_scroll < 0) { tab_scroll = 0; };
+            dirty = true;
+        }
+        else if (!bottom_closed & my >= bottom_y() + OPT_H + BTAB_H & my < bottom_y() + BOTTOM_H)
         {
             log_scroll = log_scroll - W.wheel * 3;
             if (log_scroll < 0) { log_scroll = 0; };
             log_follow = false;
             dirty = true;
         }
-        else if (d!? & in_rect(mx, my, editor_x(), text_y(), editor_w(), top_area_h() - TAB_H))
+        else if (d!? & in_rect(mx, my, editor_x(), text_y(), editor_w(), top_area_h() - TAB_AREA_H))
         {
             // no scrolling past the last line: the top line stops where the text just fills the area
             d.top = d.top - W.wheel * 3;
@@ -1469,6 +2178,7 @@ def mouse_input() -> void
         };
         // fall through so a click on another menu title switches menus
     };
+    if (gmode!? & !click & open_menu < 0) { graph_mouse(); ->; };
     if (click)
     {
         if (my < MENU_H)
@@ -1486,32 +2196,43 @@ def mouse_input() -> void
             ->;
         };
         if (open_menu >= 0) { ->; };
-        // tab bar
-        if (in_rect(mx, my, editor_x(), MENU_H, editor_w(), TAB_H))
+        if (gmode!?) { graph_mouse(); ->; };
+        if (in_rect(mx, my, 0, W.height - ARROW_W, W.width, ARROW_W))
         {
-            tx = editor_x();
-            ttl.__init();
-            for (i = 0; i < DS.count; i++)
+            bottom_closed = !bottom_closed;
+            focus_bottom = 0;
+            log_sel_on = false;
+            dirty = true;
+            ->;
+        };
+        if (in_rect(mx, my, 0, MENU_H, ARROW_W, top_area_h()))
+        {
+            left_open = !left_open;
+            follow_cursor = true;
+            dirty = true;
+            ->;
+        };
+        // tab area
+        if (in_rect(mx, my, editor_x(), MENU_H, editor_w(), TAB_AREA_H))
+        {
+            tab_layout();
+            row = tab_scroll + 1 - (my - MENU_H) / TAB_H;
+            for (i = 0; i < DS.count & i < TAB_MAX; i++)
             {
-                tab_title(DS.docs[i], @ttl);
-                tw = (ttl.len + 4) * CW + 8;
-                if (mx >= tx & mx < tx + tw)
+                if (TAB_R[i] == row & mx >= TAB_X[i] & mx < TAB_X[i] + TAB_W[i])
                 {
-                    if (mx >= tx + tw - 2 * CW - 4) { ttl.__exit(); cmd_close_doc(DS.docs[i]); ->; };
+                    if (mx >= TAB_X[i] + TAB_W[i] - 2 * CW - 4) { cmd_close_doc(DS.docs[i]); ->; };
                     DS.cur = i;
                     follow_cursor = true;
                     focus_bottom = 0;
                     dirty = true;
-                    ttl.__exit();
                     ->;
                 };
-                tx = tx + tw + 2;
             };
-            ttl.__exit();
             ->;
         };
         // bottom pane
-        if (my >= bottom_y())
+        if (!bottom_closed & my >= bottom_y())
         {
             focus_bottom = 1;
             dirty = true;
@@ -1564,7 +2285,7 @@ def mouse_input() -> void
     // dragging the scroll bar thumb
     if (sb_drag & held & d!?)
     {
-        int ty, th, sbh = top_area_h() - TAB_H, sbr = d.nlines - text_rows();
+        int ty, th, sbh = top_area_h() - TAB_AREA_H, sbr = d.nlines - text_rows();
         sb_thumb(d, @ty, @th);
         if (sbr > 0 & sbh > th)
         {
@@ -1639,6 +2360,7 @@ def draw_dropdown() -> void
     GuiWindow* W = G_W;
     RecentList* RL = G_RL;
     int i, n, y, x, w;
+    bool on;
     if (open_menu < 0) { ->; };
     x = MX[open_menu];
     w = menu_drop_w();
@@ -1648,9 +2370,10 @@ def draw_dropdown() -> void
     for (i = 0; i < n; i++)
     {
         y = MENU_H + 2 + i * 22;
-        if (in_rect(W.mouse_x, W.mouse_y, x, y, w, 22)) { fillr(x + 1, y, w - 2, 22, COL_HOVER); };
-        draw_text(x + 10, y + 3, MLBL[MSTART[open_menu] + i], COL_FG);
-        fillr(x + 10 + MMI[MSTART[open_menu] + i] * CW, y + 3 + CH - 1, CW, 1, COL_FG);
+        on = menu_on(MACT[MSTART[open_menu] + i]);
+        if (on & in_rect(W.mouse_x, W.mouse_y, x, y, w, 22)) { fillr(x + 1, y, w - 2, 22, COL_HOVER); };
+        draw_text(x + 10, y + 3, MLBL[MSTART[open_menu] + i], on ? COL_FG : COL_DIM);
+        fillr(x + 10 + MMI[MSTART[open_menu] + i] * CW, y + 3 + CH - 1, CW, 1, on ? COL_FG : COL_DIM);
         draw_text(x + w - (strlen(MSC[MSTART[open_menu] + i]) + 1) * CW, y + 3, MSC[MSTART[open_menu] + i], COL_DIM);
     };
     if (sub_open & open_menu == 2)
@@ -1695,20 +2418,26 @@ def draw_tabs() -> void
 {
     DocSet* DS;
     DS = G_DS;
-    int i, w, x;
-    x = editor_x();
+    int i, y, th;
     StrBuf ttl;
     ttl.__init();
-    fillr(editor_x(), MENU_H, editor_w(), TAB_H, COL_GUTTER);
-    for (i = 0; i < DS.count; i++)
+    tab_layout();
+    fillr(editor_x(), MENU_H, editor_w(), TAB_AREA_H, COL_GUTTER);
+    for (i = 0; i < DS.count & i < TAB_MAX; i++)
     {
+        if (!tab_visible(TAB_R[i])) { continue; };
         tab_title(DS.docs[i], @ttl);
-        w = (ttl.len + 4) * CW + 8;
-        fillr(x, MENU_H, w, TAB_H, i == DS.cur ? COL_BG : COL_PANEL);
-        if (i == DS.cur) { fillr(x, MENU_H, w, 2, COL_ACCENT); };
-        draw_text(x + 8, MENU_H + 6, ttl.buf, i == DS.cur ? COL_FG : COL_DIM);
-        draw_text(x + w - 2 * CW - 4, MENU_H + 6, "x\0", COL_DIM);
-        x = x + w + 2;
+        y = tab_y(TAB_R[i]);
+        fillr(TAB_X[i], y, TAB_W[i], TAB_H, i == DS.cur ? COL_BG : COL_PANEL);
+        if (i == DS.cur) { fillr(TAB_X[i], y, TAB_W[i], 2, COL_ACCENT); };
+        draw_text(TAB_X[i] + 8, y + 6, ttl.buf, i == DS.cur ? COL_FG : COL_DIM);
+        draw_text(TAB_X[i] + TAB_W[i] - 2 * CW - 4, y + 6, "x\0", COL_DIM);
+    };
+    if (tab_rows > 2)
+    {
+        // scroll thumb at the right edge of the tab area
+        th = TAB_AREA_H * 2 / tab_rows;
+        fillr(editor_x() + editor_w() - 4, MENU_H + (TAB_AREA_H - th) * (tab_rows - 2 - tab_scroll) / (tab_rows - 2), 3, th, COL_SB_THUMB);
     };
     ttl.__exit();
 };
@@ -2152,7 +2881,7 @@ def draw_editor() -> void
     u32 hc, col;
     StrBuf num;
     byte* s;
-    fillr(editor_x(), text_y(), editor_w(), top_area_h() - TAB_H, EDIT_BG);
+    fillr(editor_x(), text_y(), editor_w(), top_area_h() - TAB_AREA_H, EDIT_BG);
     if (d == 0)
     {
         draw_text(editor_x() + 20, text_y() + 20, "No file open. Ctrl+N for a new file, Ctrl+O to open one.\0", COL_DIM);
@@ -2186,6 +2915,7 @@ def draw_editor() -> void
         d.hl_valid = q;
     };
     ml = (d.hl_ml[(d.top < d.nlines) ? d.top : d.nlines]!?);
+    if (sn_on & d == sn_doc) { sn_sync(d); } else { sn_on = false; };
     for (r = 0; r < rows; r++)
     {
         ln = d.top + r;
@@ -2210,6 +2940,7 @@ def draw_editor() -> void
         {
             hc = (c < HL_MAX) ? HL[c] : (u32)HC_FG;
             col = hc `& 0x00FFFFFF;
+            if (sn_on & sn_gray(ln, c)) { col = COL_DIM; };
             draw_glyph(text_x() + (c - d.left) * ED_CW, y, (int)s[c], col, ED_CW, ED_CH);
             if ((hc `& (u32)HL_BOLD)!?) { draw_glyph(text_x() + (c - d.left) * ED_CW + 1, y, (int)s[c], col, ED_CW, ED_CH); };
         };
@@ -2220,7 +2951,7 @@ def draw_editor() -> void
         };
     };
     // gutter
-    fillr(editor_x(), text_y(), gutter_w(), top_area_h() - TAB_H, COL_GUTTER);
+    fillr(editor_x(), text_y(), gutter_w(), top_area_h() - TAB_AREA_H, COL_GUTTER);
     for (r = 0; r < rows; r++)
     {
         ln = d.top + r;
@@ -2234,7 +2965,7 @@ def draw_editor() -> void
     };
     num.__exit();
     // vertical scroll bar: the thumb shows where the visible lines sit in the file
-    sbh = top_area_h() - TAB_H;
+    sbh = top_area_h() - TAB_AREA_H;
     sbx = sb_x();
     fillr(sbx, text_y(), sb_w(), sbh, COL_GUTTER);
     sb_thumb(d, @thy, @thh);
@@ -2243,10 +2974,26 @@ def draw_editor() -> void
 
 def draw_left() -> void
 {
-    fillr(0, MENU_H, LEFT_W, top_area_h(), COL_PANEL);
-    fillr(LEFT_W - 1, MENU_H, 1, top_area_h(), COL_BORDER);
-    draw_text(12, MENU_H + 8, "Outline\0", COL_DIM);
-    draw_text(12, MENU_H + 32, "(placeholder)\0", COL_DIM);
+    fillr(ARROW_W, MENU_H, LEFT_W, top_area_h(), COL_PANEL);
+    fillr(ARROW_W + LEFT_W - 1, MENU_H, 1, top_area_h(), COL_BORDER);
+    draw_text(ARROW_W + 12, MENU_H + 8, "Outline\0", COL_DIM);
+    draw_text(ARROW_W + 12, MENU_H + 32, "(placeholder)\0", COL_DIM);
+};
+
+// Collapse strip for the output pane: the very bottom of the window, the arrow at its horizontal middle
+def draw_barrow() -> void
+{
+    GuiWindow* W = G_W;
+    fillr(0, W.height - ARROW_W, W.width, ARROW_W, barrow_hot() ? COL_HOVER : COL_GUTTER);
+    fillr(0, W.height - ARROW_W, W.width, 1, COL_BORDER);
+    draw_char((W.width - CW) / 2, W.height - ARROW_W + (ARROW_W - CH) / 2, bottom_closed ? '^' : 'v', COL_FG);
+};
+
+def draw_arrow() -> void
+{
+    fillr(0, MENU_H, ARROW_W, top_area_h(), arrow_hot() ? COL_HOVER : COL_GUTTER);
+    fillr(ARROW_W - 1, MENU_H, 1, top_area_h(), COL_BORDER);
+    draw_char((ARROW_W - CW) / 2, MENU_H + (top_area_h() - CH) / 2, left_open ? '<' : '>', COL_FG);
 };
 
 // Draws buf text from line index 'first', one source line per row, ->s rows used
@@ -2342,7 +3089,7 @@ def draw_status() -> void
     StrBuf* STATUS_MSG = G_STATUS_MSG;
     Doc* d = DS.current();
     StrBuf s;
-    int y = W.height - STATUS_H;
+    int y = status_y();
     fillr(0, y, W.width, STATUS_H, COL_ACCENT);
     s.__init();
     if (d!?)
@@ -2362,7 +3109,7 @@ def draw_prompt() -> void
 {
     GuiWindow* W = G_W;
     StrBuf* PBUF = G_PBUF;
-    int y = W.height - STATUS_H - 28;
+    int y = status_y() - 28;
     StrBuf s;
     if (prompt == P_NONE) { ->; };
     fillr(0, y, W.width, 28, COL_MENU);
@@ -2373,7 +3120,6 @@ def draw_prompt() -> void
     if (prompt == P_GOTO) { s.put("Go to line: \0"); };
     if (prompt == P_CLOSE) { s.put("This file has unsaved changes. Save? (Y)es / (N)o / Esc cancels\0"); };
     if (prompt == P_QUIT) { s.put("Unsaved changes. Save all and quit? (Y)es / (N)o discard / Esc cancels\0"); };
-    if (prompt == P_ABOUT) { s.put("IDEKA IDE - native text editor built with idkgui. Press Enter or Esc to close.\0"); };
     if (prompt == P_OPEN | prompt == P_SAVEAS | prompt == P_GOTO)
     {
         s.put(PBUF.buf);
@@ -2384,18 +3130,155 @@ def draw_prompt() -> void
     s.__exit();
 };
 
+def help_button(int x, int y, int w, byte* lbl, bool primary) -> void
+{
+    GuiWindow* W = G_W;
+    bool hot = in_rect(W.mouse_x, W.mouse_y, x, y, w, 32);
+    fillr(x, y, w, 32, primary ? (hot ? 0x001A8FE8 : COL_ACCENT) : (hot ? COL_HOVER : COL_MENU));
+    if (!primary) { frame_rect(x, y, w, 32, COL_BORDER); };
+    draw_text(x + (w - strlen(lbl) * CW) / 2, y + (32 - CH) / 2, lbl, COL_FG);
+};
+
+def draw_help_index() -> void
+{
+    GuiWindow* W = G_W;
+    int px = help_px(), py = help_py(), pw = help_pw(), by = help_by(), bh = help_bh(), i, x, y, hot;
+    noopstr nm;
+    help_layout();
+    hot = help_hit(W.mouse_x, W.mouse_y);
+    for (i = 0; i < help_ng; i++)
+    {
+        y = by + HELP_GY[i] - help_scroll;
+        if (y + HELP_HDR > by & y < by + bh)
+        {
+            draw_glyph(px + HELP_PAD, y + 2, HELP_GC[i], COL_ACCENT, 12, 24);
+            fillr(px + HELP_PAD + 24, y + 15, pw - 2 * HELP_PAD - 24, 1, COL_BORDER);
+        };
+    };
+    for (i = 0; i < help_n(); i++)
+    {
+        x = px + HELP_PAD + HELP_X[i];
+        y = by + HELP_Y[i] - help_scroll;
+        if (y + HELP_ROW > by & y < by + bh)
+        {
+            nm = g_examples[i].name;
+            if (i == hot)
+            {
+                fillr(x, y, HELP_COLW - 6, HELP_ROW - 2, COL_HOVER);
+                fillr(x, y, 2, HELP_ROW - 2, COL_ACCENT);
+            };
+            draw_text(x + 10, y + (HELP_ROW - 2 - CH) / 2, (byte*)nm, i == hot ? 0x00FFFFFF : COL_FG);
+        };
+    };
+    // items may spill over the bands above and below the body: repaint them
+    fillr(px + 1, py + HELP_TB, pw - 2, HELP_SUB, COL_BG);
+    fillr(px + 1, by + bh, pw - 2, HELP_FOOT, COL_BG);
+    if (help_total > bh)
+    {
+        i = bh * bh / help_total;
+        if (i < 24) { i = 24; };
+        fillr(px + pw - 8, by + (bh - i) * help_scroll / (help_total - bh), 4, i, COL_SB_THUMB);
+    };
+    draw_text(px + HELP_PAD, py + HELP_TB + 10, "Pick a keyword to read what it does and see an example of it.\0", COL_DIM);
+    draw_text(px + HELP_PAD, py + help_ph() - 26, "Esc closes     Wheel, arrows and Page keys scroll\0", COL_DIM);
+};
+
+def draw_help_detail() -> void
+{
+    int px = help_px(), py = help_py(), pw = help_pw(), i, j, n, y, ln, ls, le;
+    bool ml;
+    noopstr nm, ds, code;
+    u32 hc, col;
+    help_dlayout();
+    nm = g_examples[help_page - 1].name;
+    ds = g_examples[help_page - 1].desc;
+    code = g_examples[help_page - 1].code;
+    draw_text_big(px + HELP_PAD, py + HELP_TB + 14, (byte*)nm, COL_ACCENT, 16, 32);
+    help_wrap(ds, hd_cols, px + HELP_PAD, py + HELP_TB + 62, COL_FG, true);
+    // code box
+    fillr(px + HELP_PAD, hd_by, pw - 2 * HELP_PAD, hd_bh, COL_GUTTER);
+    frame_rect(px + HELP_PAD, hd_by, pw - 2 * HELP_PAD, hd_bh, COL_BORDER);
+    n = strlen(code);
+    ls = 0;
+    ln = 0;
+    while (ls < n)
+    {
+        le = ls;
+        while (le < n & code[le] !== '\n') { le++; };
+        ml = hl_line((byte*)code + ls, le - ls, ml, @HL[0]);
+        if (ln >= help_cscroll & ln < help_cscroll + hd_rows)
+        {
+            y = hd_by + 8 + (ln - help_cscroll) * CH;
+            for (j = 0; j < le - ls & j < (pw - 2 * HELP_PAD - 24) / CW; j++)
+            {
+                hc = (j < HL_MAX) ? HL[j] : (u32)HC_FG;
+                col = hc `& 0x00FFFFFF;
+                draw_char(px + HELP_PAD + 12 + j * CW, y, (int)code[ls + j], col);
+                if ((hc `& (u32)HL_BOLD)!?) { draw_char(px + HELP_PAD + 13 + j * CW, y, (int)code[ls + j], col); };
+            };
+        };
+        ln++;
+        ls = le + 1;
+    };
+    if (hd_cmax > 0)
+    {
+        i = hd_rows * hd_bh / hd_lines;
+        if (i < 16) { i = 16; };
+        fillr(px + pw - HELP_PAD - 6, hd_by + 4 + (hd_bh - 8 - i) * help_cscroll / hd_cmax, 3, i, COL_SB_THUMB);
+    };
+    help_button(help_back_x(), help_btn_y(), 112, "< Index\0", false);
+    help_button(help_paste_x(), help_btn_y(), 200, "Paste into editor\0", true);
+    draw_text(px + pw - HELP_PAD - 40 * CW, help_btn_y() + 8, "Esc or Backspace returns to the index\0", COL_DIM);
+};
+
+def draw_help_about() -> void
+{
+    int px = help_px(), py = help_py();
+    draw_text_big(px + HELP_PAD, py + HELP_TB + 24, "IDEKA IDE\0", COL_ACCENT, 16, 32);
+    draw_text(px + HELP_PAD, py + HELP_TB + 76, "Native text editor built with idkgui.\0", COL_FG);
+    help_button(help_back_x(), help_btn_y(), 112, "Close\0", true);
+    draw_text(px + help_pw() - HELP_PAD - 26 * CW, help_btn_y() + 8, "Enter or Esc closes\0", COL_DIM);
+};
+
+def draw_help() -> void
+{
+    GuiWindow* W = G_W;
+    int px = help_px(), py = help_py(), pw = help_pw(), ph = help_ph(), k;
+    bool close_hot = in_rect(W.mouse_x, W.mouse_y, px + pw - HELP_TB, py, HELP_TB, HELP_TB);
+    // dim everything behind the panel
+    for (k = 0; k < W.width * W.height; k++) { W.pixels[k] = (W.pixels[k] >> 1) `& 0x007F7F7F; };
+    fillr(px + 6, py + 8, pw, ph, 0x00000000);
+    fillr(px, py, pw, ph, COL_BG);
+    fillr(px, py, pw, HELP_TB, COL_MENU);
+    fillr(px, py + HELP_TB - 2, pw, 2, COL_ACCENT);
+    frame_rect(px, py, pw, ph, COL_BORDER);
+    draw_text_big(px + HELP_PAD, py + 10, help_page < 0 ? "About\0" : "IDEKA Language Guide\0", COL_FG, 12, 24);
+    if (close_hot) { fillr(px + pw - HELP_TB, py, HELP_TB, HELP_TB - 2, COL_ERR); };
+    draw_text_big(px + pw - HELP_TB + 14, py + 12, "x\0", COL_FG, 16, 20);
+    if (help_page == 0) { draw_help_index(); }
+    else if (help_page > 0) { draw_help_detail(); }
+    else { draw_help_about(); };
+};
+
 def draw_all() -> void
 {
     GuiWindow* W = G_W;
     W.clear(COL_BG);
-    draw_editor();
-    draw_tabs();
-    draw_left();
-    draw_bottom();
-    draw_status();
+    if (gmode!?) { draw_graph(); }
+    else
+    {
+        draw_editor();
+        draw_tabs();
+        if (left_open) { draw_left(); };
+        draw_arrow();
+        if (!bottom_closed) { draw_bottom(); };
+        draw_barrow();
+        draw_status();
+    };
     draw_menubar();
     draw_prompt();
     draw_dropdown();
+    if (help_open) { draw_help(); };
 };
 
 // ================================================================
@@ -2548,10 +3431,12 @@ def main(int argc, byte** argv) -> int
     for (i = 0; i < 256; i++) { HOLD_T[i] = 0; };
     BLINK_T = now_ms();
     // keys already down at launch (the Enter that started the program) must not type into the first document
-    bool kb_wait = true, anyk;
-    i64 kb_guard = now_ms() + 1500;
+    bool kb_first = true;
+    bool[256] kb_skip;   // keys already held when the window appeared, hidden until released
     int kk;
     build_menus();
+    GZ[1] = 1.0;
+    GZ[2] = 1.0;
 
     for (i = 1; i < argc; i++)
     {
@@ -2572,14 +3457,21 @@ def main(int argc, byte** argv) -> int
         if (i !== BLINK_PH) { BLINK_PH = i; dirty = true; };
         if (status_ttl > 0) { status_ttl--; if (status_ttl == 0) { dirty = true; }; };
         tick_process();
-        if (kb_wait)
+        // A key held while the window opens is hidden from the IDE until it is released. Nothing else waits.
+        for (kk = 8; kk < 256; kk++)
         {
-            anyk = false;
-            for (kk = 7; kk < 256; kk++) { if (win.key_held(kk)) { anyk = true; break; }; };
-            if (!anyk | now_ms() > kb_guard) { kb_wait = false; };
+            if (kb_first & kk !== 16 & kk !== 17 & kk !== 18 & win.key_held(kk)) { kb_skip[kk] = true; };
+            if (kb_skip[kk])
+            {
+                if (win.key_held(kk)) { win.key_state[kk] = 0; win.key_hit[kk] = 0; }
+                else { kb_skip[kk] = false; };
+            };
         };
-        if (kb_wait) { }
+        kb_first = false;
+        sn_before();
+        if (graph_chord()) { dirty = true; }
         else if (prompt !== P_NONE) { prompt_input(); }
+        else if (help_open) { help_input(); }
         else
         {
             if (open_menu >= 0 & key_fire(27)) { open_menu = -1; sub_open = false; };
@@ -2589,15 +3481,18 @@ def main(int argc, byte** argv) -> int
                 if (win.key_pressed(70)) { open_menu = (open_menu == 0) ? -1 : 0; sub_open = false; dirty = true; };
                 if (win.key_pressed(69)) { open_menu = (open_menu == 1) ? -1 : 1; sub_open = false; dirty = true; };
                 if (win.key_pressed(66)) { open_menu = (open_menu == 2) ? -1 : 2; sub_open = false; dirty = true; };
-                if (win.key_pressed(72)) { open_menu = (open_menu == 3) ? -1 : 3; sub_open = false; dirty = true; };
+                if (win.key_pressed(71)) { open_menu = (open_menu == 3) ? -1 : 3; sub_open = false; dirty = true; };
+                if (win.key_pressed(72)) { open_menu = (open_menu == 4) ? -1 : 4; sub_open = false; dirty = true; };
             }
             else if (open_menu >= 0 & !win.key_held(17)) { menu_keys(); }
+            else if (gmode!?) { graph_input(); }
             else { editor_input(); };
         };
         mouse_input();
+        sn_after();
         for (i = 0; i < 256; i++) { if (win.key_pressed(i)) { dirty = true; BLINK_T = now_ms(); }; };
         if (win.button_held(1) | win.button_pressed(1)) { dirty = true; };
-        if (win.mouse_x!? & open_menu >= 0) { dirty = true; };
+        if (win.mouse_x!? & (open_menu >= 0 | help_open)) { dirty = true; };
         if (dirty)
         {
             draw_all();
