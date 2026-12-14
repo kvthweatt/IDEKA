@@ -175,8 +175,8 @@ namespace IDEKA
             IRType* kl, vl;
             int cap;
             IRType* st;
-            byte** kc,      // constant text of each key slot (global dicts only)
-                   vc;      // constant text of each value slot (global dicts only)
+            byte** kc;      // constant text of each key slot (global dicts only)
+            byte** vc;      // constant text of each value slot (global dicts only)
         };
 
         // Layout of a struct or object: field names, declared specs, LLVM types and
@@ -7666,7 +7666,8 @@ namespace IDEKA
                 IRType* ft = f.ftype;
                 int nf = ft.nitems - 2;
                 int i, cnt, ne;
-                IRValue** all, args;
+                IRValue** all;
+                IRValue** args;
                 IRValue* v, r, arr, ep, sv;
                 Node* an, dn;
                 TypeSpec* rts;
@@ -14724,10 +14725,9 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             };
 
             // visit_InExpression for an integer needle in an integer haystack: sliding bit window
-            x_in_bits(Node* n, IRValue* nd) -> IRValue*
+            x_in_bits(Node* n, IRValue* nd, IRValue* hy) -> IRValue*
             {
-                IRValue* hy = this.visit(n.b),
-                         nv = nd;
+                IRValue* nv = nd;
                 IRValue* pos_ptr, pos, pos2, done, ph, sh, win, hit, res;
                 IRValue** pv;
                 IRBlock** pb;
@@ -15035,6 +15035,100 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
             };
 
+            // visit_InExpression for an integer needle in an array or string haystack.
+            // Index walk bounded by the array count, or a walk to the NUL for a byte string.
+            x_in_scalar(Node* n, IRValue* nd, IRValue* hy) -> IRValue*
+            {
+                IRType* he_t;
+                int hcount = -1;
+                bool nul_h;
+                void** sl;
+                IRValue* hp, nv, i2, el, hit, res, t1, idx_ptr, idx;
+                IRValue** pv;
+                IRBlock** pb;
+                IRBlock* found_b, nf_b, merge_b, cond_b, body_b;
+                sl = this.zbuf(2);
+                hp = this.in_decay(hy, sl);
+                switch (hp == (IRValue*)0)
+                {
+                    case (true) {
+                    this.unsup(n, g"in: haystack type\0");
+                    -> (IRValue*)0;
+                }
+                    default
+                    {
+                        he_t = (IRType*)sl[0];
+                        hcount = (int)((u64)sl[1]) - 1;
+                        nul_h = hcount < 0 & he_t.width == 8;
+                        switch (hcount < 0 & !nul_h)
+                        {
+                            case (true) {
+                            this.unsup(n, g"in: haystack size\0");
+                            -> (IRValue*)0;
+                        }
+                            default
+                            {
+                                nv = nd;
+                                switch (nd.ty.width > he_t.width) { case (true) { nv = this.mod.cast(g"trunc\0", nd, he_t, (byte*)0); } default {}; };
+                                switch (nd.ty.width < he_t.width) { case (true) { nv = this.mod.cast(g"zext\0", nd, he_t, (byte*)0); } default {}; };
+                                found_b = this.mod.append_block(this.fn, g"in.found\0");
+                                nf_b = this.mod.append_block(this.fn, g"in.notfound\0");
+                                merge_b = this.mod.append_block(this.fn, g"in.merge\0");
+                                cond_b = this.mod.append_block(this.fn, g"in.cond\0");
+                                body_b = this.mod.append_block(this.fn, g"in.body\0");
+                                idx_ptr = this.mod.alloca_here(this.t_i32, g"in.idx\0");
+                                this.mod.store(this.mod.c_int(this.t_i32, 0), idx_ptr);
+                                this.mod.br(cond_b);
+
+                                this.mod.position(this.fn, cond_b);
+                                idx = this.mod.load(idx_ptr, g"in.idx.v\0");
+                                switch (nul_h)
+                                {
+                                    case (true) {
+                                    t1 = this.mod.gep_ptr(hp, idx, false, g"hay.ep\0");
+                                    t1 = this.mod.load(t1, g"hay.ch\0");
+                                    t1 = this.mod.icmp(g"eq\0", t1, this.mod.c_int(he_t, 0), g"hay.end\0");
+                                }
+                                    default {
+                                    t1 = this.mod.icmp(g"eq\0", idx, this.mod.c_int(this.t_i32, hcount), g"hay.done\0");
+                                };
+                                };
+                                this.mod.cbr(t1, nf_b, body_b);
+
+                                this.mod.position(this.fn, body_b);
+                                i2 = this.mod.load(idx_ptr, g"in.idx2\0");
+                                t1 = this.mod.gep_ptr(hp, i2, false, g"hay.ep2\0");
+                                el = this.mod.load(t1, g"hay.el\0");
+                                hit = this.mod.icmp(g"eq\0", el, nv, g"in.hit\0");
+                                this.mod.store(this.mod.binop(g"add\0", i2, this.mod.c_int(this.t_i32, 1), (byte*)0), idx_ptr);
+                                this.mod.cbr(hit, found_b, cond_b);
+
+                                this.mod.position(this.fn, found_b);
+                                this.mod.br(merge_b);
+                                this.mod.position(this.fn, nf_b);
+                                this.mod.br(merge_b);
+                                this.mod.position(this.fn, merge_b);
+                                pv = (IRValue**)this.zbuf(2);
+                                pb = (IRBlock**)this.zbuf(2);
+                                pv[0] = this.i1_lit(g"1\0");
+                                pv[1] = this.i1_lit(g"0\0");
+                                pb[0] = found_b;
+                                pb[1] = nf_b;
+                                res = this.mod.phi(this.t_i1, pv, pb, 2, g"in.result\0");
+                                switch ((n.flags `& NF_NEGATED) !== 0)
+                                {
+                                    case (true) {
+                                    res = this.mod.binop(g"xor\0", res, this.i1_lit(g"-1\0"), g"notin.result\0");
+                                }
+                                    default {};
+                                };
+                                -> res;
+                            };
+                        };
+                    };
+                };
+            };
+
             x_in(Node* n) -> IRValue*
             {
                 IRValue* nd = this.visit(n.a);
@@ -15053,7 +15147,28 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         switch (nd!?)
                         {
                             case (true) {
-                            switch (nd.ty.kind == LK.INT) { case (true) { -> this.x_in_bits(n, nd); } default {}; };
+                            switch (nd.ty.kind == LK.INT)
+                            {
+                                case (true) {
+                                hy = this.visit(n.b);
+                                switch (this.bad)
+                                {
+                                    case (true) { -> (IRValue*)0; }
+                                    default {};
+                                };
+                                switch (hy!? & hy.ty.kind == LK.INT) { case (true) { -> this.x_in_bits(n, nd, hy); } default {}; };
+                                switch (hy == (IRValue*)0)
+                                {
+                                    case (true) {
+                                    this.unsup(n, g"in: haystack type\0");
+                                    -> (IRValue*)0;
+                                }
+                                    default {};
+                                };
+                                -> this.x_in_scalar(n, nd, hy);
+                            }
+                                default {};
+                            };
                         }
                             default {};
                         };
@@ -18821,7 +18936,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 byte* m;
                 if (n.text == (byte*)0 | n.ts == (TypeSpec*)0 | ini == (Node*)0) { ->; };
                 if ((n.ts.flags `& TS_CONST) == 0) { ->; };
-                if (ini.kind !== NodeKind.STRING_LITERAL & ((ini.kind == NodeKind.ARRAY_LITERAL) !& ((ini.flags `& NF_IS_STRING) == 0))) { ->; };
+                if (ini.kind !== NodeKind.STRING_LITERAL & !(ini.kind == NodeKind.ARRAY_LITERAL & (ini.flags `& NF_IS_STRING) == 0)) { ->; };
                 m = mangle_namespace_name(ns, n.text);
                 nm_put(this.str_consts, m, (void*)ini);
                 ffree(m);
@@ -18860,7 +18975,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             // element of a const array of strings picked by a constant index. Null when it is none of those.
             case_string(Node* e) -> Node*
             {
-                Node* r, arr;
+                Node* r;
+                Node* arr;
                 i64 ix;
                 if (e.kind == NodeKind.STRING_LITERAL) { -> e; };
                 if (e.kind == NodeKind.IDENTIFIER & e.text!?)
@@ -18908,13 +19024,17 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 int i, j, k, m, nd, tn, cnt, di;
                 u32 seed;
                 bool hit, same;
-                Node* c, d;
-                IRValue* p, iv, ch, hv, cv, eq, hp, ip;
+                Node* c;
+                Node* d;
+                IRValue* p, iv, ch, hv, cv, eq;
+                IRValue* hp;
+                IRValue* ip;
                 IRValue** vals;
                 Node** lit;
                 IRBlock** bodies, vers, blocks;
-                IRBlock* merge_b, dflt_b, cond_b, ld_b, body_b, done_b;
-                int* clen, dup, slot, ord, used;
+                IRBlock* merge_b, dflt_b, cond_b, ld_b, body_b, done_b, ver_b;
+                int* clen, dup, slot, ord;
+                int* used;
                 di = -1;
                 lit = (Node**)fmalloc((u64)(nc + 1) * (u64)((sizeof(Node*) + 7) / 8));
                 this.keep((void*)lit);
@@ -18979,7 +19099,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         while (hit & k < nd)
                         {
                             slot[k] = (int)(this.sw_hash(lit[ord[k]].text, clen[ord[k]], seed) `& (u32)(tn - 1));
-                            if (used[slot[k]]!?) { hit = false; } else { used[slot[k]] = 1; };
+                            if (used[slot[k]] !== 0) { hit = false; } else { used[slot[k]] = 1; };
                             k++;
                         };
                         if (!hit) { seed++; };
@@ -23562,7 +23682,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             // typeof(...[i]) == typeof(T) and !==: the stored tag against the tag of T (or of another argument)
             va_typeof_cmp(Node* n, int op) -> IRValue*
             {
-                Node* vn, on;
+                Node* vn;
+                Node* on;
                 IRValue* a, b;
                 LVar* lv;
                 TypeSpec* s;
@@ -29934,7 +30055,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             ct_merge(Node* host, Node* w, int at) -> int
             {
                 int s, j, k, added;
-                NodeVec* src, dst;
+                NodeVec* src;
+                NodeVec* dst;
                 Node* d = w;
                 if (w.kind == NodeKind.STRUCT_DEF_STATEMENT | w.kind == NodeKind.UNION_DEF_STATEMENT | w.kind == NodeKind.OBJECT_DEF_STATEMENT) { d = w.a; };
                 if (d == (Node*)0) { -> 0; };
@@ -30189,6 +30311,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             ct_is_cexpr(Node* e) -> bool
             {
                 Node* x = e;
+                int i;
                 while (x!?)
                 {
                     if (x.kind == NodeKind.IDENTIFIER) { -> x.text!? & idkvm_streq(x.text, g"compiler\0"); };
@@ -30207,17 +30330,20 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             // are kept and null comes back. Otherwise the value comes back as a literal expression.
             ct_fold_value(Node* e, bool want) -> Node*
             {
-                int k = this.ct_fold_n, r, i;
-                PtrVec* o1 = pv_new(),
-                        o2 = pv_new();
-                Node* blk, st, res, pick;
-                byte* vn = f"cf{k}v",
-                      tn = f"cf{k}t",
-                      nn = f"cf{k}n",
-                      cn = f"cf{k}c",
-                      sn = f"cf{k}s",
-                      mn = f"cf{k}m",
-                      kn = f"cf{k}k";
+                int k = this.ct_fold_n, r, i, tag;
+                PtrVec* o1 = pv_new();
+                PtrVec* o2 = pv_new();
+                Node* blk;
+                Node* st;
+                Node* res;
+                Node* pick;
+                byte* vn = f"cf{k}v";
+                byte* tn = f"cf{k}t";
+                byte* nn = f"cf{k}n";
+                byte* cn = f"cf{k}c";
+                byte* sn = f"cf{k}s";
+                byte* mn = f"cf{k}m";
+                byte* kn = f"cf{k}k";
                 byte* txt;
                 FvmCap* cap;
                 this.ct_fold_n++;
@@ -30247,7 +30373,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 st.a = e;
                 r = this.ct_run(blk, o2);
                 res = (Node*)0;
-                if (r!?) { res = e; };
+                if (r !== 0) { res = e; };
                 if (r == 0 & want & o2.len >= 3)
                 {
                     cap = (FvmCap*)nm_get(this.ct_pidx, vn);
