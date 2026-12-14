@@ -19,18 +19,22 @@
 //   With a menu open, press the underlined letter of an item (Alt+F, then S saves; Alt+F, then X exits)
 //   Ctrl+G go to line (Edit menu), Ctrl+PageUp / Ctrl+PageDown previous / next tab
 //   F5 build, F6 run, F7 build and run, Shift+F5 stop
+//   Language server (src/lsp, in process): Ctrl+Space completion, F12 or Ctrl+click definition, Shift+F12 references,
+//   F2 rename, Ctrl+U add using, F8 next problem, Ctrl+T symbols, Ctrl+Shift+O outline, Ctrl+Shift+I inlay hints.
+//   Typing . or :: completes, ( and , show the signature, resting the pointer on a name shows its hover.
 //
 // Limits of this baseline:
 //   * idkgui has no text input events and no clipboard. Keys are polled and translated with a
 //     US layout, the clipboard is internal to the IDE, and the mouse wheel scrolls the editor
 //     and the bottom pane.
 //   * On Linux idkgui reports Delete, Insert and Right as the codes of '.', '-' and the
-//     apostrophe. Those three keys type the punctuation. Use Ctrl+D (delete) and Ctrl+F (right).
+//     apostrophe. Those three keys type the punctuation. Use Ctrl+D (delete).
 //   * Tabs inside a file are drawn as one blank cell.
 //   * The REPL tab is a placeholder.
 
 #import <standard.idk, idkgui.idk, filesystem.idk, threading.idk>;
 #import "src/ide/iide_font.idk, src/ide/iide_core.idk, src/ide/guide_data.idk";
+#import "src/lsp/ilsp_query.idk";
 
 using standard::system::idkgui,
       standard::io::console,
@@ -54,6 +58,7 @@ def now_ms() -> i64 -> ns_to_ms(time_now());
 #def CW 8;
 #def CH 16;
 #def MENU_H 24;
+#def MAXBTN 20;
 #def STATUS_H 20;
 #def LEFT_W 220;
 #def ARROW_W 20;
@@ -83,6 +88,9 @@ def now_ms() -> i64 -> ns_to_ms(time_now());
 #def COL_DIM      0x006A6A6A;
 #def COL_ACCENT   0x000E7FD4;
 #def COL_ERR      0x00F44747;
+#def COL_REPLALL     0x00FF9900;   // Replace All button: fixed orange, not tied to any syntax palette
+#def COL_REPLALL_HOT 0x00FFB03B;
+#def COL_REPLALL_TX  0x003C0B66;   // bold dark purple
 #def COL_COMMENT  0x006A9955;
 #def COL_BORDER   0x00333336;
 #def COL_SEL      0x002D4A7A;
@@ -117,6 +125,8 @@ def now_ms() -> i64 -> ns_to_ms(time_now());
 #def A_GEXEC 24;
 #def A_GBUILD 25;
 #def A_GLEAVE 26;
+#def A_FIND 27;
+#def A_FINDREP 28;
 
 #def P_NONE 0;
 #def P_OPEN 1;
@@ -124,6 +134,7 @@ def now_ms() -> i64 -> ns_to_ms(time_now());
 #def P_GOTO 3;
 #def P_CLOSE 4;
 #def P_QUIT 5;
+#def P_RENAME 6;
 
 // ================================================================
 // STATE
@@ -138,6 +149,9 @@ StrBuf* G_CLIP,
         G_LOG_C_ERR,       // console log, stderr
         G_CMD,             // console command line being typed
         G_SESS,            // the session text last written
+        G_FIND,            // the find window's query
+        G_REPL,            // the replacement text
+        G_WILD,            // the wildcard names, separated by commas
         G_LOG_B_HEAD,      // compiler output, command header and exit line
         G_LOG_B_OUT,
         G_LOG_B_ERR,
@@ -176,14 +190,34 @@ int[7] SN_O, SN_L, SN_Y, SN_X;
 bool[7] SN_GONE, SN_GR;
 int[256] FN_Y, FN_X;
 int gmode, gdx, gdy;
+// The pane whose graph takes the whole area of the panes, -1 when none. The other panes are hidden meanwhile.
+int gmax = -1;
+bool max_was;
 bool gdrag;
 i64 ct_t, g_esc_t;
 int ct_y, ct_x, ct_ay, ct_ax;
 bool ct_sel;
 double gcx0, gcy0;
-double[3] GCX, GCY, GZ;
+// a graph belongs to a pane: P_GM is each pane's mode (gmode holds the one of the pane in use) and each pane keeps a view per mode, index pane * 4 + mode
+int[6] P_GM;
+double[24] GCX, GCY, GZ;
 int[40] HELP_GY, HELP_GC;
 int  bottom_tab  = 1, focus_bottom, log_scroll;
+int  find_y, find_x;     // where the incremental find searches from
+bool find_miss;          // the last search found nothing
+bool find_win;           // the find window is open
+bool find_rep;           // the window is in Find & Replace form
+int  find_focus;         // which field takes typing: 0 find, 1 replace
+int  find_cnt;           // occurrences changed by the last Replace All
+bool find_case;          // matching is case sensitive
+bool find_adv;           // the Advanced Options section is open
+int  wild_n;             // wildcard names in use for this search
+int[8] WS, WL;           // where each wildcard name starts in the wildcard field, and its length
+int[8] cap_s, cap_l;     // what each wildcard matched in the current match: start column and length (-1 none)
+byte* cap_ln;            // the line of the current match
+int* pat_k;              // compiled pattern: 0 literal character, 1 wildcard
+int* pat_v;              // the character, or the wildcard number
+int  pat_n, pat_cap;
 byte*[64] HIST;      // console command history
 int hist_n, hist_i;
 bool log_follow  = true;
@@ -208,6 +242,17 @@ byte* proc_bin, proc_dir, proc_out_file, proc_bat_file, proc_err_file, IDE_DIR;
 // ================================================================
 // DRAWING
 // ================================================================
+
+i64 dbl_t;
+int dbl_x, dbl_y;
+
+// 0 identifier character, 1 blank, 2 anything else: a double click selects the run of one kind
+def word_kind(byte c) -> int
+{
+    if (is_identifier_char(c)) { -> 0; };
+    if (c == ' ' | c == '\t') { -> 1; };
+    -> 2;
+};
 
 def blink_on() -> bool -> ((now_ms() - BLINK_T) / 500) % 2 == 0;
 
@@ -344,8 +389,23 @@ def pane_row_cols(int row) -> int
 def pane_rect(int p, int* rx, int* ry, int* rw, int* rh) -> void
 {
     GuiWindow* W = G_W;
-    int ax = left_w(), ay = MENU_H, aw = W.width - ax, ah = top_area_h();
-    int rows = pane_rows(), row, c, cols, q = p;
+    int ax = left_w(),
+        ay = MENU_H,
+        aw = W.width - ax,
+        ah = top_area_h(),
+        rows = pane_rows(),
+        row,
+        c,
+        cols,
+        q = p;
+    if (gmax >= 0)
+    {
+        *rx = ax;
+        *ry = ay;
+        *rw = p == gmax ? aw : 0;
+        *rh = p == gmax ? ah : 0;
+        ->;
+    };
     while (row < rows - 1 & q >= pane_row_cols(row)) { q = q - pane_row_cols(row); row++; };
     cols = pane_row_cols(row);
     c = q;
@@ -358,7 +418,6 @@ def pane_rect(int p, int* rx, int* ry, int* rw, int* rh) -> void
 def pane_at(int mx, int my) -> int
 {
     int p, x, y, w, h;
-    if (gmode !== 0) { -> -1; };
     for (p = 0; p < pane_count(); p++)
     {
         pane_rect(p, @x, @y, @w, @h);
@@ -400,8 +459,10 @@ def use_pane(int p) -> void
             P_TS[cur_pane] = tab_scroll;
             P_TLC[cur_pane] = tab_last_cur;
             P_TLN[cur_pane] = tab_last_n;
+            P_GM[cur_pane] = gmode;
         };
         cur_pane = p;
+        gmode = P_GM[p];
         tab_scroll = P_TS[p];
         tab_last_cur = P_TLC[p];
         tab_last_n = P_TLN[p];
@@ -442,6 +503,7 @@ def set_layout(int n) -> void
     int i, last = n - 1;
     if (d!? & d.pane == cur_pane) { PANE_DOC[cur_pane] = d; };
     layout = n;
+    gmax = -1;
     // documents of panes that no longer exist go to the last pane
     for (i = 0; i < DS.count; i++)
     {
@@ -449,6 +511,8 @@ def set_layout(int n) -> void
         if (t.pane > last) { t.pane = last; };
     };
     if (active_pane > last) { active_pane = last; };
+    if (cur_pane >= 0) { P_GM[cur_pane] = gmode; };
+    for (i = last + 1; i < 6; i++) { P_GM[i] = 0; };
     cur_pane = -1;
     use_pane(active_pane);
     follow_cursor = true;
@@ -642,6 +706,8 @@ def build_menus() -> void
     add_item(1, "Copy\0", "Ctrl+C\0", A_COPY, 0);
     add_item(1, "Paste\0", "Ctrl+V\0", A_PASTE, 0);
     add_item(1, "Select All\0", "Ctrl+A\0", A_SELALL, 7);
+    add_item(1, "Find...\0", "Ctrl+F\0", A_FIND, 0);
+    add_item(1, "Find & Replace...\0", "Ctrl+R\0", A_FINDREP, 11);
     add_item(1, "Go to Line...\0", "Ctrl+G\0", A_GOTO, 0);
     MSTART[2] = n_items;
     add_item(2, "Build\0", "F5\0", A_BUILD, 0);
@@ -665,7 +731,7 @@ byte* EXE_SFX;
 def menu_title(int m) -> byte* -> MTTL[m];
 
 // Leave Graph Mode is grayed out until a graph is showing
-def menu_on(int act) -> bool -> act !== A_GLEAVE | gmode !== 0;
+def menu_on(int act) -> bool -> act !== A_GLEAVE | gmode!?;
 
 def menu_drop_w() -> int -> 30 * CW;
 
@@ -994,7 +1060,7 @@ def tick_process() -> void
             LOG_C_OUT.put_n(LOG_C_ERR.buf, LOG_C_ERR.len);
             LOG_C_ERR.clear();
         };
-        if (code !== 0)
+        if (code!?)
         {
             if (LOG_C_OUT.len > 0 & LOG_C_OUT.buf[LOG_C_OUT.len - 1] !== '\n') { LOG_C_OUT.put_byte('\n'); };
             LOG_C_OUT.put("Process exited with code \0");
@@ -1179,7 +1245,7 @@ def session_tick() -> void
     sess_t = now_ms();
     cur.__init();
     session_text(@cur);
-    if (cur.len !== SESS.len | strcmp(cur.buf, SESS.buf) !== 0)
+    if (cur.len !== SESS.len | strcmp(cur.buf, SESS.buf)!?)
     {
         f.__init();
         session_file(@f);
@@ -1199,7 +1265,7 @@ def session_load() -> void
     byte* t;
     Doc* d;
     i64 n;
-    int i, len, pn, lay, act = 0;
+    int i, len, pn, lay, act;
     bool sel;
     f.__init();
     session_file(@f);
@@ -1502,12 +1568,437 @@ def cmd_paste() -> void
     dirty = true;
 };
 
+// ================================================================
+// FIND (Ctrl+F)
+// A window of its own, like the help index. The search is incremental over the current file and case folded. Typing
+// searches from where the find began, Enter and F3 go to the next match, Shift+Enter and Shift+F3 to the previous
+// one, both wrapping. Esc or the x closes it with the match left selected.
+// ================================================================
+
+#def FIND_W 460;
+#def FIND_H 176;
+#def FR_H 282;
+#def FR_ADV 46;
+#def WILD_MAX 8;
+
+// Characters equal under the current case setting
+def find_ceq(byte a, byte b) -> bool
+{
+    if (find_case) { -> a == b; };
+    -> to_lower(a) == to_lower(b);
+};
+
+// True when the query matches line y of the document at column x
+def find_at(Doc* d, int y, int x, byte* q, int qn) -> bool
+{
+    int i;
+    if (x + qn > d.lens[y]) { -> false; };
+    for (i = 0; i < qn; i++)
+    {
+        if (!find_ceq(d.lines[y][x + i], q[i])) { -> false; };
+    };
+    -> true;
+};
+
+// The wildcard whose name is the n characters at s, or -1
+def wild_index(byte* s, int n) -> int
+{
+    StrBuf* WB = G_WILD;
+    int k, i;
+    bool same;
+    for (k = 0; k < wild_n; k++)
+    {
+        if (WL[k] !== n) { continue; };
+        same = true;
+        for (i = 0; i < n; i++)
+        {
+            if (WB.buf[WS[k] + i] !== s[i]) { same = false; };
+        };
+        if (same) { -> k; };
+    };
+    -> -1;
+};
+
+// True when the wildcard patterns are in use: Find & Replace, Advanced Options open, at least one wildcard named
+def find_adv_on() -> bool -> find_rep & find_adv & wild_n > 0;
+
+// Reads the wildcard names and, when they are in use, compiles the pattern. Call before matching.
+// A wildcard is a name from the list standing alone in the pattern (a whole identifier).
+def find_prepare() -> void
+{
+    StrBuf* F = G_FIND,
+            WB = G_WILD;
+    int i, j, k, t, n = WB.len;
+    wild_n = 0;
+    if (find_rep !& find_adv) { ->; };
+    i = 0;
+    while (i <= n & wild_n < WILD_MAX)
+    {
+        j = i;
+        while (j < n & WB.buf[j] !== ',') { j++; };
+        k = i;
+        t = j;
+        while (k < t & (WB.buf[k] == ' ' | WB.buf[k] == '\t')) { k++; };
+        while (t > k & (WB.buf[t - 1] == ' ' | WB.buf[t - 1] == '\t')) { t--; };
+        if (t > k) { WS[wild_n] = k; WL[wild_n] = t - k; wild_n++; };
+        i = j + 1;
+    };
+    if (wild_n == 0) { ->; };
+    if (pat_cap < F.len + 1)
+    {
+        if (pat_cap > 0) { ffree((u64)pat_k); ffree((u64)pat_v); };
+        pat_cap = F.len + 64;
+        pat_k = (int*)fmalloc((size_t)(pat_cap * 4 + 8));
+        pat_v = (int*)fmalloc((size_t)(pat_cap * 4 + 8));
+    };
+    pat_n = 0;
+    i = 0;
+    while (i < F.len)
+    {
+        if (is_identifier_char(F.buf[i]))
+        {
+            j = i;
+            while (j < F.len & is_identifier_char(F.buf[j])) { j++; };
+            k = wild_index(F.buf + i, j - i);
+            if (k >= 0)
+            {
+                pat_k[pat_n] = 1;
+                pat_v[pat_n] = k;
+                pat_n++;
+            }
+            else
+            {
+                for (t = i; t < j; t++) { pat_k[pat_n] = 0; pat_v[pat_n] = (int)F.buf[t]; pat_n++; };
+            };
+            i = j;
+        }
+        else
+        {
+            pat_k[pat_n] = 0;
+            pat_v[pat_n] = (int)F.buf[i];
+            pat_n++;
+            i++;
+        };
+    };
+};
+
+// Matches pattern element pi onwards against the line from column x. Gives the column the match ends at, or -1.
+// A wildcard takes the shortest run of one or more characters that lets the rest match. The run holds no ; and its
+// ( ), { } and [ ] are balanced, so it never reaches across a call, a block or a statement. A name used twice
+// must match the same text each time. A wildcard that ends the pattern takes the longest run of identifier characters.
+def pat_try(byte* ln, int len, int x, int pi) -> int
+{
+    int k, L, e, j, dp, db, dk;
+    byte c;
+    if (pi == pat_n) { -> x; };
+    if (pat_k[pi] == 0)
+    {
+        if (x >= len) { -> -1; };
+        if (!find_ceq(ln[x], (byte)pat_v[pi])) { -> -1; };
+        -> pat_try(ln, len, x + 1, pi + 1);
+    };
+    k = pat_v[pi];
+    if (cap_l[k] >= 0)
+    {
+        L = cap_l[k];
+        if (x + L > len) { -> -1; };
+        for (j = 0; j < L; j++)
+        {
+            if (!find_ceq(ln[x + j], ln[cap_s[k] + j])) { -> -1; };
+        };
+        -> pat_try(ln, len, x + L, pi + 1);
+    };
+    cap_s[k] = x;
+    if (pi + 1 == pat_n)
+    {
+        L = 0;
+        while (x + L < len & is_identifier_char(ln[x + L])) { L++; };
+        if (L == 0) { -> -1; };
+        cap_l[k] = L;
+        -> x + L;
+    };
+    // growing the capture one character at a time: it ends at a ; and never closes a bracket it did not open,
+    // and only a capture whose ( ), { } and [ ] are all balanced is tried
+    for (L = 1; x + L <= len; L++)
+    {
+        c = ln[x + L - 1];
+        if (c == ';') { break; };
+        if (c == '(') { dp++; } else if (c == ')') { dp--; };
+        if (c == '{') { db++; } else if (c == '}') { db--; };
+        if (c == '[') { dk++; } else if (c == ']') { dk--; };
+        if (dp < 0 | db < 0 | dk < 0) { break; };
+        if (dp > 0 | db > 0 | dk > 0) { continue; };
+        cap_l[k] = L;
+        e = pat_try(ln, len, x + L, pi + 1);
+        if (e >= 0) { -> e; };
+    };
+    cap_l[k] = -1;
+    -> -1;
+};
+
+// Length of the match of the query at column x of line y, or -1. Wildcard matches leave what they took in cap_s / cap_l.
+def find_match(Doc* d, int y, int x) -> int
+{
+    StrBuf* F = G_FIND;
+    int e, k;
+    if (find_adv_on())
+    {
+        for (k = 0; k < WILD_MAX; k++) { cap_l[k] = -1; };
+        cap_ln = d.lines[y];
+        e = pat_try(d.lines[y], d.lens[y], x, 0);
+        if (e < 0) { -> -1; };
+        -> e - x;
+    };
+    if (find_at(d, y, x, F.buf, F.len)) { -> F.len; };
+    -> -1;
+};
+
+// Scrolls sideways so that the whole of the match at column xx is on screen
+def find_reveal(Doc* d, int xx, int qn) -> void
+{
+    int cols = text_cols();
+    if (xx >= d.left & xx + qn <= d.left + cols) { ->; };
+    if (qn >= cols) { d.left = xx; }
+    else { d.left = xx - (cols - qn) / 2; };
+    if (d.left < 0) { d.left = 0; };
+};
+
+// Selects the match of m characters at (y, x)
+def find_select(Doc* d, int y, int x, int m) -> void
+{
+    d.set_cursor(y, x, false);
+    d.set_cursor(y, x + m, true);
+    find_reveal(d, x, m);
+    follow_cursor = true;
+    dirty = true;
+};
+
+// Selects the first match at or after (y, x) going down, or the last one before it going up, wrapping once
+def find_run(int y, int x, bool fwd) -> bool
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* F = G_FIND;
+    Doc* d = DS.current();
+    int qn = F.len, n, step, yy, xx, m;
+    find_miss = false;
+    if (d == 0 | qn == 0) { -> false; };
+    find_prepare();
+    n = d.nlines;
+    for (step = 0; step <= n; step++)
+    {
+        if (fwd)
+        {
+            yy = (y + step) % n;
+            xx = step == 0 ? x : 0;
+            while (xx < d.lens[yy])
+            {
+                m = find_match(d, yy, xx);
+                if (m > 0) { find_select(d, yy, xx, m); -> true; };
+                xx++;
+            };
+        }
+        else
+        {
+            yy = ((y - step) % n + n) % n;
+            xx = step == 0 ? x - 1 : d.lens[yy] - 1;
+            while (xx >= 0)
+            {
+                m = find_match(d, yy, xx);
+                if (m > 0) { find_select(d, yy, xx, m); -> true; };
+                xx--;
+            };
+        };
+    };
+    find_miss = true;
+    dirty = true;
+    -> false;
+};
+
+// Next or previous match from the current one
+def find_step(bool fwd) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* F = G_FIND;
+    Doc* d = DS.current();
+    int y1, x1, y2, x2;
+    if (d == 0 | F.len == 0) { ->; };
+    d.sel_range(@y1, @x1, @y2, @x2);
+    if (fwd) { find_run(y2, x2, true); } else { find_run(y1, x1, false); };
+    if (!find_miss & d.has_selection()) { find_y = d.ay; find_x = d.ax; };
+};
+
+// Opens the window, as plain Find or as Find & Replace. A selection on one line becomes the query; without one the last query stays.
+def find_open(bool rep) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* F = G_FIND;
+    Doc* d = DS.current();
+    int y1, x1, y2, x2, i;
+    if (d == 0) { ->; };
+    open_menu = -1;
+    find_win = true;
+    find_rep = rep;
+    find_focus = 0;
+    find_cnt = 0;
+    find_miss = false;
+    find_y = d.cy;
+    find_x = d.cx;
+    if (d.has_selection())
+    {
+        d.sel_range(@y1, @x1, @y2, @x2);
+        find_y = y1;
+        find_x = x1;
+        if (y1 == y2)
+        {
+            F.clear();
+            for (i = x1; i < x2; i++) { F.put_byte(d.lines[y1][i]); };
+        };
+    };
+    dirty = true;
+};
+
+// Window geometry, shared by drawing and the mouse
+def find_h() -> int -> find_rep ? (find_adv ? FR_H + FR_ADV : FR_H) : FIND_H;
+def find_px() -> int
+{
+    GuiWindow* W = G_W;
+    -> (W.width - FIND_W) / 2;
+};
+def find_py() -> int
+{
+    GuiWindow* W = G_W;
+    -> (W.height - find_h()) / 2;
+};
+// Top of the Previous / Next row. In Find & Replace the Replace All row sits below it.
+def find_by() -> int -> find_py() + find_h() - (find_rep ? 92 : 48);
+def find_ay() -> int -> find_py() + find_h() - 48;
+def find_ry() -> int -> find_py() + HELP_TB + 58;
+// The Advanced Options divider row, and the wildcard field under it when open
+def find_dy() -> int -> find_ry() + 40;
+def find_wy() -> int -> find_dy() + 28;
+def find_div_w() -> int -> strlen("v Advanced v Options v\0") * CW;
+def find_div_x() -> int -> find_px() + (FIND_W - find_div_w()) / 2;
+
+// The replacement text with each wildcard name swapped for what that wildcard matched
+def find_expand(StrBuf* out) -> void
+{
+    StrBuf* R = G_REPL;
+    int i, j, k, n = R.len;
+    out.clear();
+    while (i < n)
+    {
+        if (find_adv_on() & is_identifier_char(R.buf[i]))
+        {
+            j = i;
+            while (j < n & is_identifier_char(R.buf[j])) { j++; };
+            k = wild_index(R.buf + i, j - i);
+            if (k >= 0 & cap_l[k] >= 0) { out.put_n(cap_ln + cap_s[k], cap_l[k]); }
+            else { out.put_n(R.buf + i, j - i); };
+            i = j;
+        }
+        else
+        {
+            out.put_byte(R.buf[i]);
+            i++;
+        };
+    };
+};
+
+// Replaces the selected match with the replacement text and goes on to the next one.
+// With no match selected it just finds the next one.
+def find_replace_one() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* F = G_FIND;
+    Doc* d = DS.current();
+    StrBuf E;
+    int y1, x1, y2, x2, m;
+    find_cnt = 0;
+    if (d == 0 | F.len == 0) { ->; };
+    find_prepare();
+    if (d.has_selection())
+    {
+        d.sel_range(@y1, @x1, @y2, @x2);
+        m = y1 == y2 ? find_match(d, y1, x1) : -1;
+        if (m > 0 & x1 + m == x2)
+        {
+            E.__init();
+            find_expand(@E);
+            d.begin_edit(2);
+            d.line_cut(y1, x1, x2);
+            if (E.len > 0) { d.line_insert(y1, x1, E.buf, E.len); };
+            x2 = x1 + E.len;
+            E.__exit();
+            d.set_cursor(y1, x2, false);
+            find_run(y1, x2, true);
+            if (!find_miss & d.has_selection()) { find_y = d.ay; find_x = d.ax; };
+            follow_cursor = true;
+            dirty = true;
+            ->;
+        };
+    };
+    find_step(true);
+};
+
+// Replaces every occurrence in the document as one undo step
+def find_replace_all() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* F = G_FIND;
+    Doc* d = DS.current();
+    StrBuf E;
+    int y, x, ly, lx, m;
+    find_cnt = 0;
+    find_miss = false;
+    dirty = true;
+    if (d == 0 | F.len == 0) { ->; };
+    find_prepare();
+    E.__init();
+    for (y = 0; y < d.nlines; y++)
+    {
+        x = 0;
+        while (x < d.lens[y])
+        {
+            m = find_match(d, y, x);
+            if (m > 0)
+            {
+                find_expand(@E);
+                if (find_cnt == 0) { d.begin_edit(2); };
+                d.line_cut(y, x, x + m);
+                if (E.len > 0) { d.line_insert(y, x, E.buf, E.len); };
+                x += E.len;
+                find_cnt++;
+                ly = y;
+                lx = x;
+            }
+            else { x++; };
+        };
+    };
+    E.__exit();
+    if (find_cnt == 0) { find_miss = true; ->; };
+    d.set_cursor(ly, lx, false);
+    find_y = ly;
+    find_x = lx;
+    follow_cursor = true;
+};
+
+def graph_enter() -> void;
+
+def gfind_open() -> void;
+def graph_hide_toggle() -> void;
+
 def do_action(int act) -> void
 {
     DocSet* DS;
     DS = G_DS;
     RecentList* RL = G_RL;
     Doc* d = DS.current();
+    if (act == A_FIND & gmode == 2) { gfind_open(); ->; };
     if (act == A_NEW) { cmd_new(); };
     if (act == A_OPEN) { open_prompt(P_OPEN, "\0"); };
     if (act == A_CLEARREC) { RL.clear_all(); };
@@ -1521,6 +2012,8 @@ def do_action(int act) -> void
         if (act == A_REDO) { sn_on = false; d.redo_step(); follow_cursor = true; };
         if (act == A_SELALL) { d.select_all(); };
         if (act == A_GOTO) { open_prompt(P_GOTO, "\0"); };
+        if (act == A_FIND) { find_open(false); };
+        if (act == A_FINDREP) { find_open(true); };
     };
     if (act == A_CUT) { cmd_copy(true); };
     if (act == A_COPY) { cmd_copy(false); };
@@ -1531,9 +2024,9 @@ def do_action(int act) -> void
     if (act == A_STOP) { do_stop(); };
     if (act == A_REPL) { bottom_closed = false; bottom_tab = 2; };
     if (act == A_GLEAVE & gmode == 0) { ->; };
-    if (act == A_GEXEC) { gmode = 2; };
+    if (act == A_GEXEC) { gmode = 2; graph_enter(); };
     if (act == A_GBUILD) { gmode = 1; };
-    if (act == A_GLEAVE) { gmode = 0; gdrag = false; };
+    if (act == A_GLEAVE) { gmode = 0; gdrag = false; gmax = -1; };
     if (act == A_INDEX) { help_open = true; help_page = 0; help_scroll = 0; help_cscroll = 0; };
     if (act == A_ABOUT) { help_open = true; help_page = -1; open_menu = -1; };
     open_menu = -1;
@@ -1691,6 +2184,8 @@ def continue_quit() -> void
     W.running = false;
 };
 
+def lh_do_rename(byte* name) -> void;
+
 def finish_prompt(bool ok) -> void
 {
     DocSet* DS;
@@ -1717,12 +2212,69 @@ def finish_prompt(bool ok) -> void
         close_after = false;
         if (quit_after) { continue_quit(); };
     };
+    if (kind == P_RENAME) { if (PBUF.len > 0) { lh_do_rename(PBUF.buf); }; };
     if (kind == P_GOTO)
     {
         if (d!?)
         {
             d.set_cursor(str2i32(PBUF.buf) - 1, 0, false);
             follow_cursor = true;
+        };
+    };
+};
+
+def find_input() -> void
+{
+    GuiWindow* W = G_W;
+    StrBuf* F = G_FIND;
+    bool shift = W.key_held(16), edited;
+    int k, ch;
+    if (find_rep & find_focus == 1) { F = G_REPL; };
+    if (find_rep & find_focus == 2) { F = G_WILD; };
+    if (key_fire(27)) { find_win = false; dirty = true; ->; };
+    if (key_fire(9) & find_rep) { find_focus = (find_focus + 1) % (find_adv ? 3 : 2); dirty = true; ->; };
+    if (key_fire(13) | key_fire(114))
+    {
+        if (find_focus == 1 & find_rep & key_fire(13)) { find_replace_one(); } else { find_step(!shift); };
+        dirty = true;
+        ->;
+    };
+    if (key_fire(8) & F.len > 0)
+    {
+        if (W.key_held(17))
+        {
+            // Ctrl+Backspace: same rule as the editor, blanks first, then one run of word characters or of delimiters
+            while (F.len > 0 & (F.buf[F.len - 1] == ' ' | F.buf[F.len - 1] == '\t')) { F.len--; };
+            if (F.len > 0)
+            {
+                if (is_identifier_char(F.buf[F.len - 1])) { while (F.len > 0 & is_identifier_char(F.buf[F.len - 1])) { F.len--; }; }
+                else { while (F.len > 0 & !is_identifier_char(F.buf[F.len - 1]) & F.buf[F.len - 1] !== ' ' & F.buf[F.len - 1] !== '\t') { F.len--; }; };
+            };
+        }
+        else { F.len--; };
+        F.buf[F.len] = 0;
+        edited = true;
+    };
+    if (!W.key_held(17))
+    {
+        for (k = 0; k < 256; k++)
+        {
+            if (k == 8 | k == 9 | k == 13 | k == 27 | k == 114) { continue; };
+            if (key_fire(k))
+            {
+                ch = char_for(k, shift);
+                if (ch!?) { F.put_byte((byte)ch); edited = true; };
+            };
+        };
+    };
+    if (edited)
+    {
+        dirty = true;
+        find_cnt = 0;
+        if (find_focus !== 1 | !find_rep)
+        {
+            if (G_FIND.len == 0) { find_miss = false; }
+            else { find_run(find_y, find_x, true); };
         };
     };
 };
@@ -1817,14 +2369,14 @@ def hist_push(byte* s) -> void
 // Runs the typed line. cd and clear are the console's own; everything else goes to the system shell in the current directory.
 def cmd_exec() -> void
 {
-    StrBuf* CMD = G_CMD;
-    StrBuf* LOG_C_OUT = G_LOG_C_OUT;
-    StrBuf* LOG_C_ERR = G_LOG_C_ERR;
+    StrBuf* CMD = G_CMD,
+            LOG_C_OUT = G_LOG_C_OUT,
+            LOG_C_ERR = G_LOG_C_ERR;
     StrBuf echo, args;
     byte[2048] cwd;
     byte* p = CMD.buf;
     byte* a;
-    int i, n;
+    int n;
     bool ok;
     while (p[0] == ' ') { p++; };
     if (p[0] == 0) { log_line(" \0"); CMD.clear(); ->; };
@@ -1890,8 +2442,8 @@ def cmd_exec() -> void
 def cmd_input() -> void
 {
     GuiWindow* W = G_W;
-    StrBuf* CMD = G_CMD;
-    StrBuf* CLIP = G_CLIP;
+    StrBuf* CMD = G_CMD,
+            CLIP = G_CLIP;
     bool ctrl = W.key_held(17), shift = W.key_held(16);
     int k, ch, i;
     if (key_fire(13)) { cmd_exec(); ->; };
@@ -2222,6 +2774,8 @@ def sn_ctrl_tab(Doc* d) -> void
     fn_jump(d);
 };
 
+#import "src/ide/iide_lsp.idk";
+
 // Edits made while a stop is being typed in move the stops after it
 def sn_before() -> void
 {
@@ -2302,8 +2856,8 @@ def editor_input() -> void
     if (focus_bottom == 1)
     {
         if (bottom_tab == 0) { cmd_input(); };
-        if (key_fire(38) & bottom_tab !== 0) { log_scroll--; log_follow = false; dirty = true; };
-        if (key_fire(40) & bottom_tab !== 0) { log_scroll++; dirty = true; };
+        if (key_fire(38) & bottom_tab!?) { log_scroll--; log_follow = false; dirty = true; };
+        if (key_fire(40) & bottom_tab!?) { log_scroll++; dirty = true; };
         if (key_fire(33)) { log_scroll = log_scroll - 10; log_follow = false; dirty = true; };
         if (key_fire(34)) { log_scroll = log_scroll + 10; dirty = true; };
         if (key_fire(35)) { log_follow = true; dirty = true; };
@@ -2324,6 +2878,7 @@ def editor_input() -> void
         };
         ->;
     };
+    if (lh_keys(d)) { ->; };
     // movement
     if (key_fire(37)) { if (ctrl) { d.move_word_left(shift); } else { d.move_left(shift); }; follow_cursor = true; };
     #ifdef __WINDOWS__
@@ -2362,9 +2917,9 @@ def editor_input() -> void
         if (key_fire(87)) { do_action(A_CLOSE); };
         if (key_fire(81)) { do_action(A_QUIT); };
         if (key_fire(71)) { do_action(A_GOTO); };
-        if (key_fire(82)) { do_action(A_REPL); };
+        if (key_fire(82)) { do_action(A_FINDREP); };
         if (key_fire(72)) { do_action(A_INDEX); };
-        if (key_fire(70)) { d.move_right(shift); follow_cursor = true; };
+        if (key_fire(70)) { do_action(A_FIND); };
         if (key_fire(68)) { d.delete_fwd(); };
     }
     else
@@ -2375,7 +2930,7 @@ def editor_input() -> void
             if (key_fire(k))
             {
                 ch = char_for(k, shift);
-                if (ch!?) { d.type_char((byte)ch); follow_cursor = true; };
+                if (ch!?) { d.type_char((byte)ch); lh_typed(d, (byte)ch); follow_cursor = true; };
             };
         };
     };
@@ -2596,7 +3151,7 @@ def help_scroll_by(int n) -> void
 def help_hit(int mx, int my) -> int
 {
     int i, x, y;
-    if (help_page !== 0) { -> -1; };
+    if (help_page!?) { -> -1; };
     help_layout();
     if (!in_rect(mx, my, help_px(), help_by(), help_pw(), help_bh())) { -> -1; };
     for (i = 0; i < help_n(); i++)
@@ -2663,27 +3218,64 @@ def help_mouse() -> void
     if (in_rect(mx, my, help_paste_x(), help_btn_y(), 200, 32)) { help_paste(); };
 };
 
+// The find window takes the clicks inside it; a click anywhere else closes it and goes on to what it hit
+def find_mouse() -> bool
+{
+    GuiWindow* W = G_W;
+    int mx = W.mouse_x, my = W.mouse_y, px = find_px(), py = find_py(), h = find_h(), by = find_by(), fy = py + HELP_TB + 16, ry = find_ry(), fw = FIND_W - 2 * HELP_PAD;
+    bool inside = in_rect(mx, my, px, py, FIND_W, h);
+    if (!W.button_pressed(1)) { -> inside; };
+    dirty = true;
+    if (!inside) { find_win = false; -> false; };
+    if (in_rect(mx, my, px + FIND_W - HELP_TB, py, HELP_TB, HELP_TB)) { find_win = false; -> true; };
+    if (in_rect(mx, my, px + HELP_PAD, fy, fw, 30)) { find_focus = 0; };
+    if (find_rep)
+    {
+        if (in_rect(mx, my, px + HELP_PAD, ry, fw, 30)) { find_focus = 1; };
+        if (in_rect(mx, my, find_div_x(), find_dy(), find_div_w(), 20))
+        {
+            find_adv = !find_adv;
+            if (!find_adv & find_focus == 2) { find_focus = 0; };
+            -> true;
+        };
+        if (find_adv & in_rect(mx, my, px + HELP_PAD, find_wy(), fw, 30)) { find_focus = 2; };
+        if (in_rect(mx, my, px + HELP_PAD + 248, by, 112, 32)) { find_replace_one(); };
+        if (in_rect(mx, my, px + HELP_PAD + 372, by, 40, 32))
+        {
+            find_case = !find_case;
+            find_cnt = 0;
+            if (G_FIND.len > 0) { find_run(find_y, find_x, true); } else { find_miss = false; };
+        };
+        if (in_rect(mx, my, px + HELP_PAD, find_ay(), fw, 32)) { find_replace_all(); };
+    };
+    if (in_rect(mx, my, px + HELP_PAD, by, 112, 32)) { find_step(false); };
+    if (in_rect(mx, my, px + HELP_PAD + 124, by, 112, 32)) { find_step(true); };
+    -> true;
+};
+
 def mouse_input2() -> void
 {
     GuiWindow* W = G_W;
     DocSet* DS;
     DS = G_DS;
     RecentList* RL = G_RL;
-    int mx = W.mouse_x, my = W.mouse_y, m, i, tx, tw, col, row;
+    int mx = W.mouse_x, my = W.mouse_y, m, i, col, row;
     bool click = W.button_pressed(1),
          held = W.button_held(1);
     Doc* d = DS.current();
-    StrBuf ttl;
     int act;
     bool was_hot = sb_hot;
     if (!held) { drag = false; log_drag = false; sb_drag = false; gdrag = false; };
-    sb_hot = sb_drag | (open_menu < 0 & prompt == P_NONE & !help_open & d!? & mx >= editor_x() + editor_w() - SB_W - SB_NEAR
+    sb_hot = sb_drag | (gmode == 0 & open_menu < 0 & prompt == P_NONE & !help_open & d!? & mx >= editor_x() + editor_w() - SB_W - SB_NEAR
                         & in_rect(mx, my, editor_x(), text_y(), editor_w(), pn_h - TAB_AREA_H));
     if (sb_hot !== was_hot) { dirty = true; };
     if (arrow_hot() !== arrow_was) { arrow_was = arrow_hot(); dirty = true; };
     if (barrow_hot() !== barrow_was) { barrow_was = barrow_hot(); dirty = true; };
+    if (gbtn_hot_any() !== max_was) { max_was = gbtn_hot_any(); dirty = true; };
     if (prompt !== P_NONE) { ->; };
     if (help_open) { help_mouse(); ->; };
+    if (find_win) { if (find_mouse()) { ->; }; };
+    if (click & LH_MODE!?) { if (lh_mouse(mx, my)) { ->; }; };
 
     // mouse wheel: three lines per notch over the editor or the bottom pane
     if (W.wheel!? & open_menu < 0 & gmode == 0)
@@ -2768,7 +3360,11 @@ def mouse_input2() -> void
         };
         // fall through so a click on another menu title switches menus
     };
-    if (gmode !== 0 & !click & open_menu < 0) { graph_mouse(); ->; };
+    if (gmode!? & !click & open_menu < 0)
+    {
+        graph_mouse();
+        if (gdrag | in_rect(mx, my, pn_x, pn_y, pn_w, pn_h)) { ->; };
+    };
     if (click)
     {
         if (my < MENU_H)
@@ -2786,7 +3382,7 @@ def mouse_input2() -> void
             ->;
         };
         if (open_menu >= 0) { ->; };
-        if (gmode !== 0) { graph_mouse(); ->; };
+        if (gmode!? & in_rect(mx, my, pn_x, pn_y, pn_w, pn_h)) { graph_mouse(); ->; };
         if (in_rect(mx, my, 0, W.height - ARROW_W, W.width, ARROW_W))
         {
             bottom_closed = !bottom_closed;
@@ -2837,7 +3433,7 @@ def mouse_input2() -> void
                 if (mx >= 34 * CW & mx < 42 * CW) { bottom_tab = 2; };
                 log_sel_on = false;
             }
-            else if (bottom_tab !== 2 & !(bottom_tab == 0 & my >= cmd_line_y()))
+            else if (bottom_tab !== 2 & ((bottom_tab == 0) !& (my >= cmd_line_y())))
             {
                 // start a text selection in the output
                 row = (my - (bottom_y() + OPT_H + BTAB_H + 2)) / CH;
@@ -2870,7 +3466,30 @@ def mouse_input2() -> void
             log_sel_on = false;
             row = (my - text_y()) / ED_CH;
             col = (mx - text_x()) / ED_CW;
-            d.set_cursor(d.top + row, d.left + col, W.key_held(16));
+            row = d.top + row;
+            col = d.left + col;
+            if (now_ms() - dbl_t < 400 & row == dbl_y & col == dbl_x & row >= 0 & row < d.nlines & col < d.lens[row])
+            {
+                // double click: select the run of the same kind of character under the pointer
+                byte* wl = d.lines[row];
+                int ws = col, we = col + 1, wk = word_kind(wl[col]);
+                while (ws > 0 & word_kind(wl[ws - 1]) == wk) { ws--; };
+                while (we < d.lens[row] & word_kind(wl[we]) == wk) { we++; };
+                d.set_cursor(row, ws, false);
+                d.set_cursor(row, we, true);
+                dbl_t = 0;
+                dirty = true;
+                ->;
+            };
+            if (W.key_held(17) & row >= 0 & row < d.nlines & col <= d.lens[row])
+            {
+                lh_goto_def(d, row, col);
+                ->;
+            };
+            dbl_t = now_ms();
+            dbl_y = row;
+            dbl_x = col;
+            d.set_cursor(row, col, W.key_held(16));
             drag = true;
             dirty = true;
         };
@@ -2928,7 +3547,7 @@ def mouse_input() -> void
     GuiWindow* W = G_W;
     int pp = pane_at(W.mouse_x, W.mouse_y), use = active_pane;
     bool free = open_menu < 0 & prompt == P_NONE & !help_open;
-    if (free & pp >= 0 & !drag & !sb_drag & tdrag_doc == 0)
+    if (free & pp >= 0 & !drag & !sb_drag & !gdrag & tdrag_doc == 0)
     {
         use = pp;
         if (W.button_pressed(1) & pp !== active_pane) { active_pane = pp; dirty = true; };
@@ -3490,6 +4109,8 @@ def hl_line(byte* s, int n, bool ml, u32* out) -> bool
     -> false;
 };
 
+#import "src/ide/iide_lsp_draw.idk";
+
 def draw_editor() -> void
 {
     DocSet* DS;
@@ -3556,6 +4177,7 @@ def draw_editor() -> void
         s = d.lines[ln];
         ml = hl_line(s, d.lens[ln], ml, @HL[0]);
         if (ln == d.hl_valid) { d.hl_ml[ln + 1] = ml ? 1 : 0; d.hl_valid = ln + 1; };
+        lh_sem_apply(d, ln);
         for (c = d.left; c < d.lens[ln] & c < d.left + cols; c++)
         {
             hc = (c < HL_MAX) ? HL[c] : (u32)HC_FG;
@@ -3564,8 +4186,9 @@ def draw_editor() -> void
             draw_glyph(text_x() + (c - d.left) * ED_CW, y, (int)s[c], col, ED_CW, ED_CH);
             if ((hc `& (u32)HL_BOLD)!?) { draw_glyph(text_x() + (c - d.left) * ED_CW + 1, y, (int)s[c], col, ED_CW, ED_CH); };
         };
+        lh_line_decor(d, ln, y);
         // cursor
-        if (ln == d.cy & cur_pane == active_pane & focus_bottom == 0 & prompt == P_NONE & blink_on())
+        if (ln == d.cy & cur_pane == active_pane & focus_bottom == 0 & prompt == P_NONE & d.cx >= d.left & d.cx - d.left < cols & blink_on())
         {
             fillr(text_x() + (d.cx - d.left) * ED_CW, y, 2, ED_CH, EDIT_CARET);
         };
@@ -3738,6 +4361,7 @@ def draw_status() -> void
         s.put("Ln \0"); s.put_int(d.cy + 1); s.put(", Col \0"); s.put_int(d.cx + 1);
         draw_text(8, y + 2, s.buf, 0x00FFFFFF);
         if (d.path!?) { draw_n(20 * CW, y + 2, d.path, 90, 0x00FFFFFF); };
+        if (d.path!?) { lh_status(y, (20 + ((strlen(d.path) < 90) ? strlen(d.path) : 90)) * CW); } else { lh_status(y, 20 * CW); };
     };
     if (status_ttl > 0)
     {
@@ -3759,9 +4383,10 @@ def draw_prompt() -> void
     if (prompt == P_OPEN) { s.put("Open file: \0"); };
     if (prompt == P_SAVEAS) { s.put("Save as: \0"); };
     if (prompt == P_GOTO) { s.put("Go to line: \0"); };
+    if (prompt == P_RENAME) { s.put("Rename to: \0"); };
     if (prompt == P_CLOSE) { s.put("This file has unsaved changes. Save? (Y)es / (N)o / Esc cancels\0"); };
     if (prompt == P_QUIT) { s.put("Unsaved changes. Save all and quit? (Y)es / (N)o discard / Esc cancels\0"); };
-    if (prompt == P_OPEN | prompt == P_SAVEAS | prompt == P_GOTO)
+    if (prompt == P_OPEN | prompt == P_SAVEAS | prompt == P_GOTO | prompt == P_RENAME)
     {
         s.put(PBUF.buf);
         draw_text(8, y + 6, s.buf, COL_FG);
@@ -3901,6 +4526,90 @@ def draw_help() -> void
     else { draw_help_about(); };
 };
 
+// One single line text field of the find window
+def find_field(int x, int y, int w, StrBuf* B, bool focus, byte* name, byte* hint) -> void
+{
+    int lw = strlen(name) * CW, n = B.len, skip, cols = (w - 16 - lw) / CW;
+    fillr(x, y, w, 30, 0x00000000);
+    frame_rect(x, y, w, 30, focus ? COL_ACCENT : COL_BORDER);
+    if (n > cols - 1) { skip = n - (cols - 1); n = cols - 1; };
+    draw_text(x + 8, y + 7, name, COL_DIM);
+    if (B.len == 0 & hint[0]!?) { draw_text(x + 8 + lw, y + 7, hint, COL_DIM); };
+    draw_n(x + 8 + lw, y + 7, B.buf + skip, n, COL_FG);
+    if (focus & blink_on()) { fillr(x + 8 + lw + n * CW, y + 7, 2, CH, COL_FG); };
+};
+
+def draw_find() -> void
+{
+    GuiWindow* W = G_W;
+    int px = find_px(), py = find_py(), h = find_h(), fx = px + HELP_PAD, fy = py + HELP_TB + 16, fw = FIND_W - 2 * HELP_PAD, by = find_by(), ay = find_ay(), ry = find_ry(), sy, tx, tw, dv, dtx;
+    bool close_hot = in_rect(W.mouse_x, W.mouse_y, px + FIND_W - HELP_TB, py, HELP_TB, HELP_TB), hot, dhot;
+    StrBuf m;
+    fillr(px + 6, py + 8, FIND_W, h, 0x00000000);
+    fillr(px, py, FIND_W, h, COL_BG);
+    fillr(px, py, FIND_W, HELP_TB, COL_MENU);
+    fillr(px, py + HELP_TB - 2, FIND_W, 2, COL_ACCENT);
+    frame_rect(px, py, FIND_W, h, COL_BORDER);
+    if (find_rep) { draw_text_big(px + HELP_PAD, py + 10, "Find & Replace\0", COL_FG, 12, 24); }
+    else { draw_text_big(px + HELP_PAD, py + 10, "Find\0", COL_FG, 12, 24); };
+    if (close_hot) { fillr(px + FIND_W - HELP_TB, py, HELP_TB, HELP_TB - 2, COL_ERR); };
+    draw_text_big(px + FIND_W - HELP_TB + 14, py + 12, "x\0", COL_FG, 16, 20);
+    find_field(fx, fy, fw, G_FIND, find_focus == 0 | !find_rep, "\0", "\0");
+    sy = fy + 40;
+    if (find_rep)
+    {
+        find_field(fx, ry, fw, G_REPL, find_focus == 1, "\0", "\0");
+        dv = find_dy();
+        dtx = find_div_x();
+        dhot = in_rect(W.mouse_x, W.mouse_y, dtx, dv, find_div_w(), 20);
+        fillr(fx, dv + 9, dtx - 10 - fx, 1, COL_BORDER);
+        fillr(dtx + find_div_w() + 10, dv + 9, fx + fw - (dtx + find_div_w() + 10), 1, COL_BORDER);
+        draw_text(dtx, dv + (20 - CH) / 2, find_adv ? "^ Advanced ^ Options ^\0" : "v Advanced v Options v\0", dhot ? COL_FG : COL_DIM);
+        if (find_adv) { find_field(fx, find_wy(), fw, G_WILD, find_focus == 2, "Wildcards: \0", "names separated by commas, e.g. T, U\0"); };
+        sy = by - 26;
+    };
+    if (find_miss) { draw_text(fx, sy, "No match\0", COL_ERR); };
+    if (find_cnt > 0)
+    {
+        m.__init();
+        m.put("Replaced \0");
+        m.put_int(find_cnt);
+        m.put(find_cnt == 1 ? " occurrence\0" : " occurrences\0");
+        draw_text(fx, sy, m.buf, COL_FG);
+        m.__exit();
+    };
+    help_button(px + HELP_PAD, by, 112, "Previous\0", false);
+    help_button(px + HELP_PAD + 124, by, 112, "Next\0", true);
+    if (find_rep)
+    {
+        help_button(px + HELP_PAD + 248, by, 112, "Replace\0", false);
+        hot = in_rect(W.mouse_x, W.mouse_y, px + HELP_PAD + 372, by, 40, 32);
+        fillr(px + HELP_PAD + 372, by, 40, 32, hot ? COL_HOVER : COL_MENU);
+        frame_rect(px + HELP_PAD + 372, by, 40, 32, find_case ? COL_ACCENT : COL_BORDER);
+        tx = px + HELP_PAD + 372 + (40 - 2 * CW) / 2;
+        draw_text(tx, by + (32 - CH) / 2, "aA\0", COL_FG);
+        if (find_case)
+        {
+            // on: bold (struck twice) and underlined
+            draw_text(tx + 1, by + (32 - CH) / 2, "aA\0", COL_FG);
+            fillr(tx, by + (32 - CH) / 2 + CH, 2 * CW + 1, 2, COL_FG);
+        };
+        hot = in_rect(W.mouse_x, W.mouse_y, fx, ay, fw, 32);
+        fillr(fx, ay, fw, 32, hot ? COL_REPLALL_HOT : COL_REPLALL);
+        tx = fx + (fw - strlen("Replace All Occurrences\0") * CW) / 2;
+        draw_text(tx, ay + (32 - CH) / 2, "Replace All Occurrences\0", COL_REPLALL_TX);
+        draw_text(tx + 1, ay + (32 - CH) / 2, "Replace All Occurrences\0", COL_REPLALL_TX);
+        if (in_rect(W.mouse_x, W.mouse_y, px + HELP_PAD + 372, by, 40, 32))
+        {
+            // tooltip, right aligned to the button and above it
+            tw = strlen("Case-Sensitive\0") * CW + 16;
+            fillr(px + HELP_PAD + 412 - tw, by - 30, tw, 24, COL_MENU);
+            frame_rect(px + HELP_PAD + 412 - tw, by - 30, tw, 24, COL_BORDER);
+            draw_text(px + HELP_PAD + 412 - tw + 8, by - 30 + (24 - CH) / 2, "Case-Sensitive\0", COL_FG);
+        };
+    };
+};
+
 // Every pane draws its own tabs and text; the dividers and the dragged tab go on top
 def draw_panes() -> void
 {
@@ -3908,17 +4617,24 @@ def draw_panes() -> void
     DocSet* DS;
     DS = G_DS;
     StrBuf ttl;
-    int p, x, y, w, h, ax = left_w(), ay = MENU_H, ar = W.width, ab = bottom_y();
+    int p, x, y, w, h, ar = W.width, ab = bottom_y(); left_w();
     for (p = 0; p < pane_count(); p++)
     {
+        if (gmax >= 0 & p !== gmax) { continue; };
         use_pane(p);
-        draw_editor();
-        draw_tabs();
+        if (gmode!?) { draw_graph(); }
+        else
+        {
+            draw_editor();
+            draw_tabs();
+        };
         pane_rect(p, @x, @y, @w, @h);
         if (x + w < ar) { fillr(x + w - 1, y, 1, h, COL_BORDER); };
         if (y + h < ab) { fillr(x, y + h - 1, w, 1, COL_BORDER); };
     };
     use_pane(active_pane);
+    // the pane that has the focus is outlined in the graph view, over the dividers so every side shows
+    if (gmode!? & pane_count() > 1) { frame_rect(pn_x, pn_y, pn_w, pn_h, COL_ACCENT); };
     if (tdrag_on)
     {
         p = pane_at(W.mouse_x, W.mouse_y);
@@ -3944,19 +4660,17 @@ def draw_all() -> void
 {
     GuiWindow* W = G_W;
     W.clear(COL_BG);
-    if (gmode !== 0) { draw_graph(); }
-    else
-    {
-        draw_panes();
-        if (left_open) { draw_left(); };
-        draw_arrow();
-        if (!bottom_closed) { draw_bottom(); };
-        draw_barrow();
-        draw_status();
-    };
+    draw_panes();
+    if (left_open) { draw_left(); };
+    draw_arrow();
+    if (!bottom_closed) { draw_bottom(); };
+    draw_barrow();
+    draw_status();
+    lh_overlay();
     draw_menubar();
     draw_prompt();
     draw_dropdown();
+    if (find_win) { draw_find(); };
     if (help_open) { draw_help(); };
 };
 
@@ -4103,12 +4817,18 @@ def main(int argc, byte** argv) -> int
     G_LOG_B_HEAD = new_buf(); G_LOG_B_OUT = new_buf(); G_LOG_B_ERR = new_buf(); G_LOG_B_TAIL = new_buf();
     G_STATUS_MSG = new_buf();
     G_SESS = new_buf();
+    G_FIND = new_buf();
+    G_REPL = new_buf();
+    G_WILD = new_buf();
     proc_out_file = (byte*)0;
     proc_err_file = (byte*)0;
     fs_getcwd(@cwd[0], 2048);
     // main(int, byte**) is entered as argc 0 with a null argv when the program starts with no arguments
     if (argc > 0 & argv!?) { IDE_DIR = locate_ide_dir(argv[0], @cwd[0]); }
     else { IDE_DIR = locate_ide_dir((byte*)0, @cwd[0]); };
+    lsp_set_srcdir(IDE_DIR);
+    lh_worker();
+    gt_init();
     for (i = 0; i < 256; i++) { HOLD_T[i] = 0; };
     BLINK_T = now_ms();
     // keys already down at launch (the Enter that started the program) must not type into the first document
@@ -4116,8 +4836,7 @@ def main(int argc, byte** argv) -> int
     bool[256] kb_skip;   // keys already held when the window appeared, hidden until released
     int kk;
     build_menus();
-    GZ[1] = 1.0;
-    GZ[2] = 1.0;
+    for (i = 0; i < 24; i++) { GZ[i] = 1.0; };
     use_pane(0);
     session_load();
     autosave_start();
@@ -4157,11 +4876,14 @@ def main(int argc, byte** argv) -> int
         if (graph_chord()) { dirty = true; }
         else if (prompt !== P_NONE) { prompt_input(); }
         else if (help_open) { help_input(); }
+        else if (find_win) { find_input(); }
         else
         {
             if (open_menu >= 0 & key_fire(27)) { open_menu = -1; sub_open = false; };
             if (win.key_held(17) & win.key_held(18))
             {
+                // Ctrl+Alt+H hides the lines of a graph that do not touch the selected node
+                if (win.key_pressed(72) & gmode >= 2) { HOLD_T[72] = now_ms() + 400; graph_hide_toggle(); };
                 // Ctrl+Alt+1 to 6 choose the layout of the editor panes
                 for (kk = 49; kk <= 54; kk++)
                 {
@@ -4182,18 +4904,20 @@ def main(int argc, byte** argv) -> int
                 if (win.key_pressed(72)) { open_menu = (open_menu == 4) ? -1 : 4; sub_open = false; dirty = true; };
             }
             else if (open_menu >= 0 & !win.key_held(17)) { menu_keys(); }
-            else if (gmode !== 0) { graph_input(); }
+            else if (gmode!?) { graph_input(); }
             else { editor_input(); };
         };
+        if (gmax >= 0 & active_pane !== gmax) { gmax = -1; };
         mouse_input();
         pane_sync();
         autosave_poll();
         if (as_due == 1) { autosave_queue(); };
         session_tick();
+        lh_tick();
         sn_after();
         for (i = 0; i < 256; i++) { if (win.key_pressed(i)) { dirty = true; BLINK_T = now_ms(); }; };
         if (win.button_held(1) | win.button_pressed(1)) { dirty = true; };
-        if (win.mouse_x!? & (open_menu >= 0 | help_open)) { dirty = true; };
+        if (win.mouse_x!? & (open_menu >= 0 | help_open | find_win)) { dirty = true; };
         if (dirty)
         {
             draw_all();
@@ -4203,6 +4927,8 @@ def main(int argc, byte** argv) -> int
         sleep_ms(16);
     };
 
+    lh_stop();
+    gt_stop();
     if (proc_running()) { do_stop(); };
     session_tick();
     autosave_stop();

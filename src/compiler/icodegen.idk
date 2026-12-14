@@ -454,6 +454,7 @@ namespace IDEKA
             NameMap* enums;         // mangled name to IRType*
             NameMap* aliases;       // mangled name to IRType*
             NameMap* consts;        // global name to i64* (integer initializers)
+            NameMap* loc_str_consts;    // const local name to its Node* initializer in the function being generated, a string literal or an array of them (switch case labels)
             NameMap* str_consts;    // const global name to its Node* initializer, a string literal or an array of them (switch case labels)
             NameMap* ovi;           // overload key text and its __ suffixes to the first function carrying that key
             int ovi_n;              // functions of the module already indexed in ovi
@@ -516,6 +517,7 @@ namespace IDEKA
             int q_len;          // next_quoted results
             int q_end;
             PtrVec* defers;     // deferred statements of the block being generated
+            PtrVec* defer_outs; // deferred statements of the enclosing blocks, one entry per open block, outermost first
             PtrVec* fs_nodes;   // f-string nodes of the function being generated, each owns a heap buffer slot
             PtrVec* fs_pslots;  // buffer pointer slot of each f-string node, IRValue*
             PtrVec* fs_cslots;  // buffer capacity slot of each f-string node, IRValue*
@@ -547,6 +549,8 @@ namespace IDEKA
             PtrVec* untied_log; // names added to untied in order, so a branch can take its own moves back
             int jump_cnt;       // break, continue and goto statements visited so far
             int in_defer;       // above zero while deferred statements are being emitted
+            int ret_defers;     // above zero while the deferred statements of a return are being emitted: (void) keeps the name,
+                                // since the code after the return still uses the variable
             NameMap* dicts;     // DictInfo by variable name (module._dict_types)
             PtrVec* inited_unions;   // union variables assigned in the current function
             bool gmv_full;           // global_member_value text already carries its type
@@ -592,6 +596,7 @@ namespace IDEKA
                 this.aliases = nm_new();
                 this.consts = nm_new();
                 this.str_consts = nm_new();
+                this.loc_str_consts = nm_new();
                 this.ovi = nm_new();
                 this.ovk = nm_new();
                 this.ovi_n = 0;
@@ -631,6 +636,7 @@ namespace IDEKA
                 this.al_tmp = 0;
                 this.sc.__init();
                 this.defers = (PtrVec*)0;
+                this.defer_outs = pv_new();
                 this.fs_nodes = pv_new();
                 this.fs_pslots = pv_new();
                 this.fs_cslots = pv_new();
@@ -746,6 +752,7 @@ namespace IDEKA
                 nm_free(this.aliases);
                 nm_free(this.consts);
                 nm_free(this.str_consts);
+                nm_free(this.loc_str_consts);
                 nm_free(this.ovi);
                 nm_free(this.ovk);
                 nm_free(this.ovz_d);
@@ -8530,6 +8537,11 @@ namespace IDEKA
                     case (true) { -> v; }
                     default
                     {
+                        // The integer literal 0 passed for a pointer parameter is a null pointer of that type, as `-> 0;` is for a pointer return
+                        if (vt.kind == LK.INT & expected.kind == LK.PTR & v.is_const)
+                        {
+                            if (cstr_eq(v.text, g"0\0")) { -> this.mod.c_null(expected); };
+                        };
                         this.sc.clear();
                         switch (expected.kind == LK.PTR & expected.elem.kind == LK.INT & expected.elem.width == 8)
                         {
@@ -17226,6 +17238,18 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 Node* dimn;
                 IRValue* cv;
                 Node* ini = n.a;
+                if (this.fn!? & n.text!? & (n.flags `& NF_GLOBAL) == 0)
+                {
+                    // a local const string, or array of strings, can be named by a switch case label; any other local of the same name hides it
+                    nm_put(this.loc_str_consts, n.text, (void*)0);
+                    if (ts!? & ini!? & (ts.flags `& TS_CONST) !== 0)
+                    {
+                        if (ini.kind == NodeKind.STRING_LITERAL | (ini.kind == NodeKind.ARRAY_LITERAL & (ini.flags `& NF_IS_STRING) == 0))
+                        {
+                            nm_put(this.loc_str_consts, n.text, (void*)ini);
+                        };
+                    };
+                };
                 if (ts!? & this.fn!? & ini!?)
                 {
                     if ((ts.flags `& TS_BITPTR) !== 0 & ini.kind == NodeKind.ADDRESS_OF)
@@ -17524,6 +17548,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 int c = node_count(n, 0);
                 PtrVec* outer = this.defers;
                 this.defers = (PtrVec*)0;
+                pv_push(this.defer_outs, (void*)outer);
                 // names declared in a block end with it, an inner declaration shadows the outer one
                 this.push_scope();
                 while (i < c)
@@ -17556,7 +17581,30 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     default {};
                 };
                 this.defers = outer;
+                this.defer_outs.len--;
                 this.pop_scope();
+                ->;
+            };
+
+            // Emits the deferred statements of every open block, innermost first. A return leaves them all,
+            // so it runs these, where the end of a block runs only its own.
+            run_defers_all() -> void
+            {
+                int k;
+                PtrVec* inner = this.defers;
+                this.in_defer++;
+                this.ret_defers++;
+                this.run_defers_in();
+                k = this.defer_outs.len - 1;
+                while (k >= 0 & !this.bad)
+                {
+                    this.defers = (PtrVec*)this.defer_outs.items[k];
+                    this.run_defers_in();
+                    k--;
+                };
+                this.defers = inner;
+                this.ret_defers--;
+                this.in_defer--;
                 ->;
             };
 
@@ -18817,13 +18865,15 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 if (e.kind == NodeKind.STRING_LITERAL) { -> e; };
                 if (e.kind == NodeKind.IDENTIFIER & e.text!?)
                 {
-                    r = this.str_const_by_name(this.cur_ns, e.text);
+                    r = (Node*)nm_get(this.loc_str_consts, e.text);
+                    if (r == (Node*)0) { r = this.str_const_by_name(this.cur_ns, e.text); };
                     if (r!? & r.kind == NodeKind.STRING_LITERAL) { -> r; };
                     -> (Node*)0;
                 };
                 if (e.kind == NodeKind.ARRAY_ACCESS & e.a.kind == NodeKind.IDENTIFIER & e.a.text!?)
                 {
-                    arr = this.str_const_by_name(this.cur_ns, e.a.text);
+                    arr = (Node*)nm_get(this.loc_str_consts, e.a.text);
+                    if (arr == (Node*)0) { arr = this.str_const_by_name(this.cur_ns, e.a.text); };
                     if (arr == (Node*)0 | arr.kind !== NodeKind.ARRAY_LITERAL) { -> (Node*)0; };
                     if (!this.ginit_eval(e.b, this.cur_ns, @ix)) { -> (Node*)0; };
                     if (ix < (i64)0 | ix >= (i64)node_count(arr, 0)) { -> (Node*)0; };
@@ -20567,7 +20617,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         };
                     };
                 };
-                this.run_defers();
+                this.run_defers_all();
                 this.fs_release(this.fs_returned(val));
                 switch (this.bad | this.mod.is_terminated())
                 {
@@ -20705,7 +20755,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                     case (true) { ->; }
                                     default
                                     {
-                                        this.run_defers();
+                                        this.run_defers_all();
                                         this.fs_release(this.fs_returned(n.a));
                                         switch (this.bad)
                                         {
@@ -21860,7 +21910,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         ev = this.mod.load(lv.ptr, this.sc.mem);
                         this.emit_release(ev, e.text);
                         this.mod.store(this.mod.c_null(pt), lv.ptr);
-                        i = this.scopes.len - 1;
+                        i = this.ret_defers == 0 ? this.scopes.len - 1 : -1;
                         while (i >= 0)
                         {
                             switch (nm_get((NameMap*)this.scopes.items[i], e.text)!?)
@@ -21901,7 +21951,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         };
                         // all of the struct is cleared with memset, its whole width including padding
                         this.memset_object(lv.ptr, pt);
-                        i = this.scopes.len - 1;
+                        i = this.ret_defers == 0 ? this.scopes.len - 1 : -1;
                         while (i >= 0)
                         {
                             switch (nm_get((NameMap*)this.scopes.items[i], e.text)!?)
@@ -21930,7 +21980,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         default {};
                     };
                     this.mod.store(this.mod.c_null(pt), lv.ptr);
-                    i = this.scopes.len - 1;
+                    i = this.ret_defers == 0 ? this.scopes.len - 1 : -1;
                     while (i >= 0)
                     {
                         switch (nm_get((NameMap*)this.scopes.items[i], e.text)!?)
@@ -26983,6 +27033,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         this.mod.position(f, ebk);
                         this.mod.set_entry(ebk);
                         this.inited_unions.len = 0;
+                        nm_free(this.loc_str_consts);
+                        this.loc_str_consts = nm_new();
                         nm_free(this.labels);
                         this.labels = nm_new();
                         nm_free(this.untied);

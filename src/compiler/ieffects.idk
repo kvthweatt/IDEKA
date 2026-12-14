@@ -986,6 +986,40 @@ namespace IDEKA
         };
 
         // strict: raw violations; otherwise every violation is an EffectWarning wrapper
+        // One recorded violation: where it is (preprocessed line), its kind, the function it is in and its message
+        struct EfNote
+        {
+            int line, col, kind;
+            byte* fn, msg;
+        };
+
+        // When set, the effect check records every violation here (EfNote*, heap) instead of printing it. This is how
+        // an editor reads the result of the pass without parsing text.
+        PtrVec* EF_CAPTURE = (PtrVec*)0;
+
+        def ef_capture_violations(PtrVec* vs, PtrVec* out) -> void
+        {
+            int i;
+            EVio* v;
+            EfNote* nt;
+            Buf m;
+            while (i < vs.len)
+            {
+                v = (EVio*)vs.items[i];
+                i++;
+                m.__init();
+                ev_msg_buf(@m, false, v);
+                nt = (EfNote*)fmalloc((u64)((sizeof(EfNote) + 7) / 8));
+                nt.line = v.line;
+                nt.col = v.col;
+                nt.kind = v.kind;
+                if (v.s1!?) { nt.fn = ts_dup(v.s1); } else { nt.fn = ts_dup(g"\0"); };
+                nt.msg = ts_dup(m.mem);
+                pv_push(out, (void*)nt);
+                m.__exit();
+            };
+        };
+
         def ef_print_violations(PtrVec* vs, bool strict) -> void
         {
             int i;
@@ -3210,6 +3244,166 @@ namespace IDEKA
             ->;
         };
 
+        // ------------------------------------------------------------------
+        // The effect graph for an editor
+        // ------------------------------------------------------------------
+
+        // One function of the program: its name as the pass knows it, the effects it has itself, the ones it gains from what it calls
+        // (the names the --egraph text shows) and the functions it calls. Every string is heap.
+        struct EfFn
+        {
+            byte* name;
+            PtrVec* own,       // byte*
+                    gain,      // byte*
+                    calls;     // byte*
+        };
+
+        // One effect that a function has or gains, or an ancestor of one, with the effect it is below ("" for none)
+        struct EfFx
+        {
+            byte* name, parent;
+        };
+
+        // When set (both), the effect pass records the graph here instead of printing it: EfFn* for every function with a body and
+        // EfFx* for every effect that is shown. The caller owns what is put in and frees it with ef_graph_free.
+        PtrVec* EF_GRAPH = (PtrVec*)0;
+        PtrVec* EF_GRAPH_FX = (PtrVec*)0;
+
+        // Records the effect eff and the effects it is below: below by the hierarchy of the registry, else by the dots of its name
+        def ef_graph_note(EPass* p, byte* eff) -> void
+        {
+            EfFx* x;
+            byte* par;
+            int i, d;
+            while (eff!?)
+            {
+                i = 0;
+                while (i < EF_GRAPH_FX.len)
+                {
+                    if (cstr_eq(((EfFx*)EF_GRAPH_FX.items[i]).name, eff)) { return; };
+                    i++;
+                };
+                x = (EfFx*)fmalloc((u64)((sizeof(EfFx) + 7) / 8));
+                x.name = ts_dup(eff);
+                par = er_parent(p.reg, eff);
+                if (par == (byte*)0)
+                {
+                    d = ef_last_dot(eff, bc_len(eff));
+                    if (d > 0) { x.parent = ef_prefix_dup(eff, d); } else { x.parent = ts_dup(g"\0"); };
+                    pv_push(EF_GRAPH_FX, (void*)x);
+                    if (d > 0) { eff = x.parent; } else { eff = (byte*)0; };
+                }
+                else
+                {
+                    x.parent = ts_dup(par);
+                    pv_push(EF_GRAPH_FX, (void*)x);
+                    eff = par;
+                };
+            };
+        };
+
+        // Records the graph of the pass: every function that has a body
+        def ef_graph_capture(EPass* p) -> void
+        {
+            OMap* own, tr, cs;
+            EfFn* f;
+            byte* k;
+            int i, j;
+            while (i < p.calls.ks.len)
+            {
+                k = ss_key(p.calls, i);
+                i++;
+                own = ep_direct(p, k);
+                tr = (OMap*)om_get(p.transitive, k);
+                cs = (OMap*)om_get(p.calls, k);
+                f = (EfFn*)fmalloc((u64)((sizeof(EfFn) + 7) / 8));
+                f.name = ts_dup(k);
+                f.own = pv_new();
+                f.gain = pv_new();
+                f.calls = pv_new();
+                j = 0;
+                while (j < ss_len(own))
+                {
+                    if (ef_graph_shown(own, (OMap*)0, j))
+                    {
+                        pv_push(f.own, (void*)ts_dup(ss_key(own, j)));
+                        ef_graph_note(p, ss_key(own, j));
+                    };
+                    j++;
+                };
+                if (tr!?)
+                {
+                    j = 0;
+                    while (j < ss_len(tr))
+                    {
+                        if (ef_graph_shown(tr, own, j))
+                        {
+                            pv_push(f.gain, (void*)ts_dup(ss_key(tr, j)));
+                            ef_graph_note(p, ss_key(tr, j));
+                        };
+                        j++;
+                    };
+                };
+                if (cs!?)
+                {
+                    j = 0;
+                    while (j < ss_len(cs))
+                    {
+                        if (!cstr_eq(ss_key(cs, j), k)) { pv_push(f.calls, (void*)ts_dup(ss_key(cs, j))); };
+                        j++;
+                    };
+                };
+                om_free(own);
+                pv_push(EF_GRAPH, (void*)f);
+            };
+        };
+
+        def ef_graph_free_strs(PtrVec* v) -> void
+        {
+            int i;
+            while (i < v.len)
+            {
+                ffree((byte*)v.items[i]);
+                i++;
+            };
+            pv_free(v);
+        };
+
+        // Gives back what the pass recorded
+        def ef_graph_free(PtrVec* fns, PtrVec* fxs) -> void
+        {
+            EfFn* f;
+            EfFx* x;
+            int i;
+            if (fns!?)
+            {
+                while (i < fns.len)
+                {
+                    f = (EfFn*)fns.items[i];
+                    i++;
+                    ffree(f.name);
+                    ef_graph_free_strs(f.own);
+                    ef_graph_free_strs(f.gain);
+                    ef_graph_free_strs(f.calls);
+                    ffree((byte*)f);
+                };
+                pv_free(fns);
+            };
+            i = 0;
+            if (fxs!?)
+            {
+                while (i < fxs.len)
+                {
+                    x = (EfFx*)fxs.items[i];
+                    i++;
+                    ffree(x.name);
+                    ffree(x.parent);
+                    ffree((byte*)x);
+                };
+                pv_free(fxs);
+            };
+        };
+
         // The graph of every function that has a body: the ones nothing calls are the roots
         def ef_graph_emit(EPass* p) -> void
         {
@@ -3330,6 +3524,8 @@ namespace IDEKA
 
             ef_nsfx_fn = (PtrVec*)0;
             ef_nsfx_ex = (PtrVec*)0;
+            if (ef_extern!?) { om_free(ef_extern); ef_extern = (OMap*)0; };
+            if (ef_alien!?) { om_free(ef_alien); ef_alien = (OMap*)0; };
             c = bc_count(prog, 0);
             i = 0;
             while (i < c)
@@ -3849,6 +4045,7 @@ namespace IDEKA
             om_free(all_funcs);
 
             if (ef_graph_on) { ef_graph_emit(@p); };
+            if (EF_GRAPH!?) { ef_graph_capture(@p); };
 
             // Pass 6: exclusions
             i = 0;
@@ -3940,6 +4137,11 @@ namespace IDEKA
                 };
                 pv_free(p.vios);
                 p.vios = kept;
+            };
+            if (EF_CAPTURE!?)
+            {
+                ef_capture_violations(p.vios, EF_CAPTURE);
+                return p.vios.len;
             };
             ef_print_violations(p.vios, strict);
             ef_print_summary(p.vios, strict);

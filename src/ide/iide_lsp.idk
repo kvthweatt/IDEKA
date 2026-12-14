@@ -1,0 +1,1127 @@
+// Author: Karac V. Thweatt
+//
+// iide_lsp.idk - the language server library hooked into the praetor IDE (state, analysis, queries and keys).
+// Imported by praetor.idk after the editing helpers and before editor_input. The drawing half is iide_lsp_draw.idk.
+//
+// The library (src/lsp) runs inside the IDE, there is no server process. The standard heap is not thread safe and the
+// front end allocates all the time, so the analysis runs on the main thread: a moment after the last edit
+// (LH_DEBOUNCE) for the diagnostics, and at once when a query needs the text as it is now.
+//
+// Keys (editor):
+//   Ctrl+Space   completion               F12          go to definition (Ctrl+click too)
+//   Shift+F12    references               F2           rename the symbol under the caret
+//   Ctrl+U       add a using for the name F8           next diagnostic
+//   Ctrl+T       symbols of the file      Ctrl+Shift+O outline of the file
+//   Ctrl+Shift+I inlay hints on / off
+//   Typing . or :: opens completion, ( and , show the signature of the call. Hovering shows the symbol.
+
+#def LH_DEBOUNCE 600;
+#def LH_ROWS 10;
+
+struct LhItem
+{
+    byte* lbl, detail, insert;
+    int kind, line, col;
+    bool snippet;
+};
+
+LspResult* LH_RES;
+Doc* LH_DOC;
+u64 LH_DONE, LH_SEEN;
+i64 LH_CHG_T, LH_CHK_T;
+i64 GN_WAIT_T;   // when a graph last drew its throbber: the IDE keeps drawing while it is recent, so the throbber turns
+bool LH_HINTS_ON = true, LH_SEM_ON = true, LH_STALE;
+PtrVec* LH_HINTS;
+IntVec* LH_SEM;
+byte LH_PEND;
+
+// The list popup: 0 none, 1 completion, 2 outline, 3 symbols, 4 references, 5 using candidates
+int LH_MODE, LH_SEL, LH_TOP, LH_START, LH_LINE;
+PtrVec* LH_ALL;
+IntVec* LH_SHOW;
+StrBuf* LH_Q;
+
+// Signature help and hover
+bool LH_SG_ON;
+byte* LH_SG_TEXT;
+int LH_SG_ACT, LH_SG_LINE;
+byte* LH_HV_TEXT;
+int LH_HV_ROW, LH_HV_COL, LH_HV_X, LH_HV_Y;
+i64 LH_HV_T;
+bool LH_HV_SHOWN;
+
+// Where a rename started
+int LH_RN_LINE, LH_RN_COL;
+
+def lh_sg_update(Doc* d, bool fresh) -> void;
+
+// ---------------------------------------------------------------------------------------
+// Analysis
+// ---------------------------------------------------------------------------------------
+
+// A hash of the whole text, to see that it changed without keeping a copy
+def lh_hash(Doc* d) -> u64
+{
+    u64 h = 5381;
+    int i, j;
+    byte* s;
+    for (i = 0; i < d.nlines; i++)
+    {
+        s = d.lines[i];
+        for (j = 0; j < d.lens[i]; j++) { h = h * 33 + (u64)s[j]; };
+        h = h * 33 + 10;
+    };
+    -> h;
+};
+
+def lh_sg_clear() -> void
+{
+    if (LH_SG_TEXT!?) { ffree(LH_SG_TEXT); LH_SG_TEXT = (byte*)0; };
+    LH_SG_ON = false;
+    dirty = true;
+};
+
+def lh_hv_clear() -> void
+{
+    if (LH_HV_TEXT!?) { ffree(LH_HV_TEXT); LH_HV_TEXT = (byte*)0; };
+    LH_HV_SHOWN = false;
+    dirty = true;
+};
+
+def lh_pl_clear() -> void
+{
+    int i;
+    LhItem* it;
+    if (LH_ALL!?)
+    {
+        while (i < LH_ALL.len)
+        {
+            it = (LhItem*)LH_ALL.items[i];
+            ffree(it.lbl);
+            ffree(it.detail);
+            ffree(it.insert);
+            ffree((byte*)it);
+            i++;
+        };
+        pv_free(LH_ALL);
+        LH_ALL = (PtrVec*)0;
+    };
+    if (LH_SHOW!?)
+    {
+        IntVec* sh = LH_SHOW;
+        sh.__exit();
+        ffree((byte*)sh);
+        LH_SHOW = (IntVec*)0;
+    };
+    LH_MODE = 0;
+    LH_SEL = 0;
+    LH_TOP = 0;
+    dirty = true;
+};
+
+// ---------------------------------------------------------------------------------------
+// The analysis thread
+// One async task lives as long as the IDE. It takes a job from the slot below, runs the analysis on the text copy the job
+// holds and hands the result back. The IDE thread never waits for it: it submits a job, and takes the result when LH_JS says
+// it is done. The slot is the only thing the two threads share, handed over by LH_JS: 0 free, 1 submitted, 2 running, 3 done.
+// ---------------------------------------------------------------------------------------
+
+// The job: path, text, hash, document, result, kind and pane in this order, every one read and written with atomic operations
+// on both threads
+#def LHJ_PATH 0;
+#def LHJ_TEXT 1;
+#def LHJ_HASH 2;
+#def LHJ_DOC  3;
+#def LHJ_RES  4;
+#def LHJ_KIND 5;
+#def LHJ_PANE 6;
+#def LHJ_HINTS 7;
+#def LHJ_SEM  8;
+#def LHJ_GRAPH 9;
+
+// A graph of the execution graph view: every node and every row of it in arrays, made whole by the analysis thread
+struct GnSet
+{
+    int n, rn, ncap, rcap;
+    int* x, y, w, h, nr, r0, depth, kind, pins, tgt, ind, ry;
+    bool* placed;
+    byte** title, txt;
+    Doc* doc;
+    byte* msg;
+    bool wait;         // the message is the one of an analysis that is not done
+    int sel;           // the selected node, -1 for none
+    bool hide;         // only the lines of the selected node are drawn
+    byte** nsp,        // the namespace of every node while the layout is made, null after
+           own;        // the object a node is a method of, empty for none: same lifetime as nsp
+    int* ln;
+    int bn;            // the namespace boxes: bn counts the root, which has none, so they are 1 to bn - 1
+    int* bx,
+         by,
+         bw,
+         bh,
+         bd,
+         cl;           // the column and file of the function of every node: what a double click goes to. ln, the line, is kept
+    byte** fl;         // too; fl is empty for a function of the file the graph is of
+    int* nb,           // the box of every node, and the box a box is in
+         bp;
+    byte** btitle;
+};
+
+// The graph of a result, made by the analysis thread; the result is freed by it (iide_graph.idk)
+def gn_build(LspResult* r) -> GnSet*;
+def gn_build_fx(LspResult* r) -> GnSet*;
+
+i64[10] LH_SL;
+i32 LH_JS, LH_QUIT;
+
+def lh_put(int k, i64 v) -> void
+{
+    standard::atomic::store64(@LH_SL[k], v);
+};
+
+def lh_get(int k) -> i64 -> standard::atomic::load64(@LH_SL[k]);
+
+// The blocks of the job: the IDE thread owns the path and the text and frees them when it submits the next job. The thread that
+// analyzes only reads them through the slots. The result is made by the analyzing thread and taken by the IDE thread, which
+// frees it; LH_W_RES is only the analyzing thread's record of the last one it made.
+byte* LH_OWN_PATH;
+byte* LH_OWN_TEXT;
+LspResult* LH_W_RES;
+PtrVec* LH_W_HINTS;
+IntVec* LH_W_SEM;
+
+// Takes the inlay hints and decodes the semantic tokens of an analysis into rows of (line, column, length, type).
+// This is the analyzing thread's work: on a large program it takes longer than a frame, and only it owns the results
+// until the IDE thread takes them with the analysis.
+def lh_make(LspResult* r) -> void
+{
+    IntVec t;
+    IntVec* sem;
+    int i, ln, col, dl, dc;
+    LH_W_HINTS = lsp_inlay_hints(r, 0, r.doc.nl);
+    LH_W_SEM = (IntVec*)fmalloc((u64)(sizeof(IntVec) / 8));
+    sem = LH_W_SEM;
+    sem.__init();
+    t.__init();
+    lsp_semantic_tokens(r, @t);
+    while (i + 4 < t.len)
+    {
+        dl = t.arr[i];
+        dc = t.arr[i + 1];
+        if (dl > 0) { ln = ln + dl; col = dc; } else { col = col + dc; };
+        sem.push(ln);
+        sem.push(col);
+        sem.push(t.arr[i + 2]);
+        sem.push(t.arr[i + 3]);
+        i = i + 5;
+    };
+    t.__exit();
+};
+
+async lh_worker() -> void
+{
+    lsp_effect_init();
+    while (standard::atomic::load32(@LH_QUIT) == 0)
+    {
+        if (standard::atomic::load32(@LH_JS) == 1)
+        {
+            standard::atomic::store32(@LH_JS, 2);
+            LSP_FXGRAPH = lh_get(LHJ_KIND) == 2;
+            LH_W_RES = lsp_analyze((byte*)lh_get(LHJ_PATH), (byte*)lh_get(LHJ_TEXT));
+            LSP_FXGRAPH = false;
+            LH_W_HINTS = (PtrVec*)0;
+            LH_W_SEM = (IntVec*)0;
+            if (lh_get(LHJ_KIND) == 1)
+            {
+                // a graph asked for: the graph is built here, the result goes with it
+                lh_put(LHJ_GRAPH, (i64)gn_build(LH_W_RES));
+                LH_W_RES = (LspResult*)0;
+            }
+            elif (lh_get(LHJ_KIND) == 2)
+            {
+                lh_put(LHJ_GRAPH, (i64)gn_build_fx(LH_W_RES));
+                LH_W_RES = (LspResult*)0;
+            }
+            elif (LH_W_RES.ok) { lh_make(LH_W_RES); };
+            lh_put(LHJ_HINTS, (i64)LH_W_HINTS);
+            lh_put(LHJ_SEM, (i64)LH_W_SEM);
+            lh_put(LHJ_RES, (i64)LH_W_RES);
+            standard::atomic::store32(@LH_JS, 3);
+        }
+        else { sleep_ms(5); };
+    };
+};
+
+// Tells the thread to end, the join at the end of main then returns
+def lh_stop() -> void
+{
+    standard::atomic::store32(@LH_QUIT, 1);
+};
+
+// Hands the text of d to the thread. False when it is still busy with a job, or with a result nobody took yet.
+def lh_submit(Doc* d, int kind) -> bool
+{
+    StrBuf sb;
+    if (standard::atomic::load32(@LH_JS)!?) { -> false; };
+    if (LH_OWN_PATH!?) { ffree(LH_OWN_PATH); };
+    if (LH_OWN_TEXT!?) { ffree(LH_OWN_TEXT); };
+    sb.__init();
+    d.get_text(@sb);
+    LH_OWN_TEXT = lsp_dup(sb.buf);
+    sb.__exit();
+    if (d.path!?) { LH_OWN_PATH = lsp_dup(d.path); } else { LH_OWN_PATH = lsp_dup("untitled.idk\0"); };
+    lh_put(LHJ_TEXT, (i64)LH_OWN_TEXT);
+    lh_put(LHJ_PATH, (i64)LH_OWN_PATH);
+    lh_put(LHJ_HASH, (i64)lh_hash(d));
+    lh_put(LHJ_DOC, (i64)d);
+    lh_put(LHJ_RES, 0);
+    lh_put(LHJ_HINTS, 0);
+    lh_put(LHJ_SEM, 0);
+    lh_put(LHJ_GRAPH, 0);
+    lh_put(LHJ_KIND, (i64)kind);
+    lh_put(LHJ_PANE, (i64)(cur_pane + (kind == 2 ? 6 : 0)));
+    standard::atomic::store32(@LH_JS, 1);
+    -> true;
+};
+
+// Forgets the analysis, when the current document changes or goes away
+def lh_drop() -> void
+{
+    if (LH_RES!?) { lsp_free(LH_RES); LH_RES = (LspResult*)0; };
+    if (LH_HINTS!?) { lsp_hints_free(LH_HINTS); LH_HINTS = (PtrVec*)0; };
+    if (LH_SEM!?) { LH_SEM.len = 0; };
+    LH_DOC = (Doc*)0;
+    LH_DONE = 0;
+    LH_SEEN = 0;
+    LH_STALE = false;
+    lh_pl_clear();
+    lh_sg_clear();
+    lh_hv_clear();
+};
+
+// Analyzes the text of d as it is now
+// Asks for an analysis of d. The thread may be busy: the tick asks again while the text is ahead of the result.
+def lh_run(Doc* d) -> void
+{
+    lh_submit(d, 0);
+};
+
+// Asks for an analysis of d when the text moved on since the last one, what the features use is the last result
+def lh_fresh(Doc* d) -> void
+{
+    if (LH_DOC !== d) { lh_drop(); };
+    if (LH_RES == (LspResult*)0 | lh_hash(d) !== LH_DONE) { lh_run(d); };
+};
+
+// ---------------------------------------------------------------------------------------
+// The list popup
+// ---------------------------------------------------------------------------------------
+
+def lh_lc(byte c) -> byte
+{
+    if (c >= 'A' & c <= 'Z') { -> (byte)(c + 32); };
+    -> c;
+};
+
+def lh_prefix(byte* lbl, byte* pre, int n) -> bool
+{
+    int i;
+    while (i < n)
+    {
+        if (lbl[i] == 0) { -> false; };
+        if (lh_lc(lbl[i]) !== lh_lc(pre[i])) { -> false; };
+        i++;
+    };
+    -> true;
+};
+
+def lh_add(byte* lbl, byte* detail, byte* insert, int kind, int line, int col, bool snippet) -> void
+{
+    LhItem* it = (LhItem*)fmalloc((u64)(sizeof(LhItem) / 8));
+    it.lbl = lsp_dup(lbl);
+    it.detail = lsp_dup(detail);
+    it.insert = lsp_dup(insert);
+    it.kind = kind;
+    it.line = line;
+    it.col = col;
+    it.snippet = snippet;
+    pv_push(LH_ALL, (void*)it);
+};
+
+def lh_begin(int mode) -> void
+{
+    lh_pl_clear();
+    LH_ALL = pv_new();
+    LH_SHOW = (IntVec*)fmalloc((u64)(sizeof(IntVec) / 8));
+    IntVec* sh = LH_SHOW;
+    sh.__init();
+    LH_MODE = mode;
+    LH_SEL = 0;
+    LH_TOP = 0;
+    if (LH_Q == (StrBuf*)0)
+    {
+        LH_Q = (StrBuf*)fmalloc((u64)(sizeof(StrBuf) / 8));
+        StrBuf* nq = LH_Q;
+        nq.__init();
+    };
+    StrBuf* q = LH_Q;
+    q.clear();
+};
+
+// The rows that pass the filter: the word typed so far for completion, the query for the pickers
+def lh_refilter(Doc* d) -> void
+{
+    int i, n;
+    byte* pre;
+    bool ok;
+    LhItem* it;
+    IntVec* sh = LH_SHOW;
+    StrBuf* q = LH_Q;
+    if (LH_SHOW == (IntVec*)0 | LH_ALL == (PtrVec*)0) { ->; };
+    sh.len = 0;
+    if (LH_MODE == 1)
+    {
+        if (d.cy !== LH_LINE | d.cx < LH_START | LH_START > d.lens[LH_LINE]) { lh_pl_clear(); ->; };
+        n = d.cx - LH_START;
+        pre = d.lines[LH_LINE] + LH_START;
+    };
+    while (i < LH_ALL.len)
+    {
+        it = (LhItem*)LH_ALL.items[i];
+        ok = true;
+        if (LH_MODE == 1) { ok = lh_prefix(it.lbl, pre, n); };
+        if ((LH_MODE == 2 | LH_MODE == 3) & q.len > 0) { ok = lsp_has_nocase(it.lbl, q.buf); };
+        if (ok) { sh.push(i); };
+        i++;
+    };
+    if (LH_SEL >= LH_SHOW.len) { LH_SEL = LH_SHOW.len - 1; };
+    if (LH_SEL < 0) { LH_SEL = 0; };
+    if (LH_SEL < LH_TOP) { LH_TOP = LH_SEL; };
+    if (LH_SEL >= LH_TOP + LH_ROWS) { LH_TOP = LH_SEL - LH_ROWS + 1; };
+    if (LH_TOP < 0) { LH_TOP = 0; };
+    dirty = true;
+};
+
+def lh_move(int by) -> void
+{
+    if (LH_SHOW == (IntVec*)0 | LH_SHOW.len == 0) { ->; };
+    LH_SEL = LH_SEL + by;
+    if (LH_SEL < 0) { LH_SEL = 0; };
+    if (LH_SEL >= LH_SHOW.len) { LH_SEL = LH_SHOW.len - 1; };
+    if (LH_SEL < LH_TOP) { LH_TOP = LH_SEL; };
+    if (LH_SEL >= LH_TOP + LH_ROWS) { LH_TOP = LH_SEL - LH_ROWS + 1; };
+    dirty = true;
+};
+
+// Puts the caret on a line of d with the line in the middle of the view
+def lh_goto(Doc* d, int line, int col) -> void
+{
+    if (line >= d.nlines) { line = d.nlines - 1; };
+    if (line < 0) { line = 0; };
+    d.set_cursor(line, col, false);
+    d.top = line - text_rows() / 2;
+    if (d.top < 0) { d.top = 0; };
+    follow_cursor = true;
+    dirty = true;
+};
+
+// Snippet text with the default text of its stops: ${1:name} gives name, $1 gives nothing. stop and stop_end
+// bound the first stop, that is what is selected after the text goes in.
+def lh_flat(byte* s, StrBuf* out, int* stop, int* stop_end) -> void
+{
+    int i, n = strlen(s);
+    *stop = 0 - 1;
+    *stop_end = 0 - 1;
+    while (i < n)
+    {
+        if (s[i] == '$' & i + 1 < n & s[i + 1] == '{')
+        {
+            if (*stop < 0) { *stop = out.len; };
+            while (i < n & s[i] !== ':' & s[i] !== '}') { i++; };
+            if (s[i] == ':') { i++; };
+            while (i < n & s[i] !== '}') { out.put_byte(s[i]); i++; };
+            i++;
+            if (*stop_end < 0) { *stop_end = out.len; };
+            continue;
+        };
+        if (s[i] == '$' & i + 1 < n & s[i + 1] >= '0' & s[i + 1] <= '9')
+        {
+            if (*stop < 0) { *stop = out.len; *stop_end = out.len; };
+            i = i + 2;
+            continue;
+        };
+        out.put_byte(s[i]);
+        i++;
+    };
+};
+
+def lh_insert_using(Doc* d, byte* ns) -> void
+{
+    int ul = lsp_using_line(LH_RES), cy = d.cy, cx = d.cx;
+    StrBuf t;
+    t.__init();
+    if (ul >= d.nlines)
+    {
+        ul = d.nlines - 1;
+        d.set_cursor(ul, d.lens[ul], false);
+        t.put("\nusing \0");
+        t.put(ns);
+        t.put(";\0");
+    }
+    else
+    {
+        d.set_cursor(ul, 0, false);
+        t.put("using \0");
+        t.put(ns);
+        t.put(";\n\0");
+    };
+    d.insert_text(t.buf, t.len);
+    d.set_cursor(cy + 1, cx, false);
+    t.__exit();
+    say2("Added using \0", ns);
+    follow_cursor = true;
+};
+
+// Takes the selected row
+def lh_accept(Doc* d) -> void
+{
+    LhItem* it;
+    StrBuf t;
+    byte* ns;
+    int stop, stop_end, q, nl, ls, y, x, k, tl, tc, mode = LH_MODE;
+    if (LH_SHOW == (IntVec*)0 | LH_SHOW.len == 0) { lh_pl_clear(); ->; };
+    it = (LhItem*)LH_ALL.items[LH_SHOW.arr[LH_SEL]];
+    if (mode == 1)
+    {
+        t.__init();
+        stop = 0 - 1;
+        if (it.insert[0]!?)
+        {
+            if (it.snippet) { lh_flat(it.insert, @t, @stop, @stop_end); } else { t.put(it.insert); };
+        }
+        else { t.put(it.lbl); };
+        y = LH_LINE;
+        k = LH_START;
+        x = d.cx;
+        lh_pl_clear();
+        d.set_cursor(y, k, false);
+        d.set_cursor(y, x, true);
+        d.insert_text(t.buf, t.len);
+        if (stop >= 0)
+        {
+            // the caret goes back to the first stop of the snippet
+            ls = 0 - 1;
+            for (q = 0; q < stop; q++) { if (t.buf[q] == '\n') { ls = q; }; };
+            for (q = stop; q < t.len; q++) { if (t.buf[q] == '\n') { nl++; }; };
+            tl = d.cy - nl;
+            if (ls < 0) { tc = k + stop; } else { tc = stop - ls - 1; };
+            d.set_cursor(tl, tc, false);
+            if (stop_end > stop) { d.set_cursor(tl, tc + stop_end - stop, true); };
+        };
+        t.__exit();
+        follow_cursor = true;
+        ->;
+    };
+    if (mode == 5)
+    {
+        ns = lsp_dup(it.lbl);
+        lh_pl_clear();
+        lh_insert_using(d, ns);
+        ffree(ns);
+        ->;
+    };
+    y = it.line;
+    x = it.col;
+    lh_pl_clear();
+    lh_goto(d, y, x);
+};
+
+// ---------------------------------------------------------------------------------------
+// Completion
+// ---------------------------------------------------------------------------------------
+
+def lh_complete(Doc* d, byte trig, bool quiet) -> void
+{
+    int s = d.cx, i;
+    byte* l;
+    PtrVec* v;
+    LspItem* it;
+    lh_fresh(d);
+    if (LH_RES == (LspResult*)0) { ->; };
+    l = d.lines[d.cy];
+    while (s > 0 & is_identifier_char(l[s - 1])) { s--; };
+    v = lsp_complete(LH_RES, d.cy, d.cx, trig);
+    lh_begin(1);
+    LH_START = s;
+    LH_LINE = d.cy;
+    while (i < v.len)
+    {
+        it = (LspItem*)v.items[i];
+        lh_add(it.lbl, it.detail, it.insert, it.kind, 0, 0, it.snippet);
+        i++;
+    };
+    lsp_items_free(v);
+    lh_refilter(d);
+    if (LH_MODE == 1 & LH_SHOW.len == 0)
+    {
+        lh_pl_clear();
+        if (!quiet) { say("No completions here.\0"); };
+    };
+};
+
+// ---------------------------------------------------------------------------------------
+// Signature help
+// ---------------------------------------------------------------------------------------
+
+def lh_sg_update(Doc* d, bool fresh) -> void
+{
+    int act;
+    byte* s;
+    if (fresh) { lh_fresh(d); };
+    if (LH_RES == (LspResult*)0) { ->; };
+    s = lsp_signature_help(LH_RES, d.cy, d.cx, @act);
+    if (LH_SG_TEXT!?) { ffree(LH_SG_TEXT); };
+    LH_SG_TEXT = s;
+    LH_SG_ACT = act;
+    LH_SG_LINE = d.cy;
+    LH_SG_ON = LH_SG_TEXT!?;
+    dirty = true;
+};
+
+// ---------------------------------------------------------------------------------------
+// Definition, references, rename, using, symbols
+// ---------------------------------------------------------------------------------------
+
+def lh_goto_def(Doc* d, int row, int col) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    LspSym* s;
+    Doc* t;
+    byte* l;
+    int c, n, m;
+    lh_fresh(d);
+    if (LH_RES == (LspResult*)0) { ->; };
+    s = lsp_definition(LH_RES, row, col);
+    if (s == (LspSym*)0) { say("No definition found.\0"); ->; };
+    if (s.in_doc) { lh_goto(d, s.line, lsp_name_col(LH_RES, s)); ->; };
+    t = DS.open_path(s.file);
+    if (t == (Doc*)0) { say2("Could not open \0", s.file); ->; };
+    // the column of the name on its line of the other file
+    c = s.col;
+    if (s.line < t.nlines)
+    {
+        l = t.lines[s.line];
+        n = t.lens[s.line];
+        m = strlen(s.name);
+        c = 0;
+        while (c + m <= n)
+        {
+            if (strncmp(l + c, s.name, m) == 0 & (c == 0 | !is_identifier_char(l[c - 1])) & (c + m >= n | !is_identifier_char(l[c + m]))) { break; };
+            c++;
+        };
+        if (c + m > n) { c = s.col; };
+    };
+    lh_goto(t, s.line, c);
+};
+
+def lh_refs(Doc* d) -> void
+{
+    PtrVec* v;
+    LspRange* g;
+    StrBuf t;
+    byte* l;
+    int i, q, n;
+    lh_fresh(d);
+    if (LH_RES == (LspResult*)0) { ->; };
+    v = lsp_references(LH_RES, d.cy, d.cx);
+    if (v.len == 0) { say("No references found.\0"); lsp_ranges_free(v); ->; };
+    lh_begin(4);
+    t.__init();
+    while (i < v.len)
+    {
+        g = (LspRange*)v.items[i];
+        t.clear();
+        t.put_int(g.line + 1);
+        t.put(": \0");
+        if (g.line < d.nlines)
+        {
+            l = d.lines[g.line];
+            n = d.lens[g.line];
+            q = 0;
+            while (q < n & (l[q] == ' ' | l[q] == '\t')) { q++; };
+            if (n - q > 90) { n = q + 90; };
+            t.put_n(l + q, n - q);
+        };
+        lh_add(t.buf, "\0", "\0", 0, g.line, g.col, false);
+        i++;
+    };
+    t.__exit();
+    lsp_ranges_free(v);
+    lh_refilter(d);
+    LH_SEL = 0;
+};
+
+def lh_rename_open(Doc* d) -> void
+{
+    LspSym* s;
+    byte* w;
+    lh_fresh(d);
+    if (LH_RES == (LspResult*)0) { ->; };
+    w = LH_RES.doc.word_at(d.cy, d.cx);
+    s = lsp_definition(LH_RES, d.cy, d.cx);
+    if (w[0] == 0 | s == (LspSym*)0) { ffree(w); say("Nothing to rename here.\0"); ->; };
+    if (!s.in_doc) { ffree(w); say("That name is declared in another file, rename it there.\0"); ->; };
+    LH_RN_LINE = d.cy;
+    LH_RN_COL = d.cx;
+    open_prompt(P_RENAME, w);
+    ffree(w);
+};
+
+// Runs when the rename prompt is accepted
+def lh_do_rename(byte* name) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    PtrVec* v;
+    LspRange* g;
+    StrBuf msg;
+    int i, nl = strlen(name);
+    bool good = nl > 0;
+    if (d == (Doc*)0 | d !== LH_DOC | LH_RES == (LspResult*)0) { ->; };
+    while (i < nl)
+    {
+        if (!is_identifier_char(name[i])) { good = false; };
+        i++;
+    };
+    if (!good) { say("That is not a valid name.\0"); ->; };
+    lh_fresh(d);
+    if (LH_RES == (LspResult*)0) { ->; };
+    v = lsp_references(LH_RES, LH_RN_LINE, LH_RN_COL);
+    if (v.len == 0) { say("No references found.\0"); lsp_ranges_free(v); ->; };
+    // last to first, so an edit does not move the places still to change
+    i = v.len - 1;
+    while (i >= 0)
+    {
+        g = (LspRange*)v.items[i];
+        d.set_cursor(g.line, g.col, false);
+        d.set_cursor(g.line, g.end, true);
+        d.insert_text(name, nl);
+        i--;
+    };
+    msg.__init();
+    msg.put("Renamed \0");
+    msg.put_int(v.len);
+    msg.put(" place(s) to \0");
+    msg.put(name);
+    say(msg.buf);
+    msg.__exit();
+    lsp_ranges_free(v);
+    d.set_cursor(LH_RN_LINE, LH_RN_COL, false);
+    follow_cursor = true;
+};
+
+def lh_using(Doc* d) -> void
+{
+    PtrVec* v;
+    int i;
+    lh_fresh(d);
+    if (LH_RES == (LspResult*)0) { ->; };
+    v = lsp_using_candidates(LH_RES, d.cy, d.cx);
+    if (v.len == 0) { say("No using found for the name here.\0"); pv_free(v); ->; };
+    if (v.len == 1) { lh_insert_using(d, (byte*)v.items[0]); }
+    else
+    {
+        lh_begin(5);
+        while (i < v.len) { lh_add((byte*)v.items[i], "\0", "\0", 0, 0, 0, false); i++; };
+        lh_refilter(d);
+    };
+    i = 0;
+    while (i < v.len) { ffree((byte*)v.items[i]); i++; };
+    pv_free(v);
+};
+
+// The outline (mode 2) and the symbols (mode 3) of the file
+def lh_picker(Doc* d, int mode) -> void
+{
+    PtrVec* v;
+    LspSym* s;
+    StrBuf t;
+    int i;
+    lh_fresh(d);
+    if (LH_RES == (LspResult*)0) { ->; };
+    if (mode == 2) { v = lsp_document_symbols(LH_RES); } else { v = lsp_workspace_symbols(LH_RES, "\0"); };
+    lh_begin(mode);
+    t.__init();
+    while (i < v.len)
+    {
+        s = (LspSym*)v.items[i];
+        t.clear();
+        t.put(lsp_kind_label(s.kind));
+        if (s.owner[0]!?) { t.put(" in \0"); t.put(s.owner); }
+        else if (s.ns[0]!?) { t.put(" in \0"); t.put(s.ns); };
+        lh_add(s.name, t.buf, "\0", lsp_item_kind(s.kind), s.line, lsp_name_col(LH_RES, s), false);
+        i++;
+    };
+    t.__exit();
+    pv_free(v);
+    lh_refilter(d);
+};
+
+def lh_next_diag(Doc* d) -> void
+{
+    LspDiag* g, b;
+    int i, pass, better;
+    lh_fresh(d);
+    if (LH_RES == (LspResult*)0 | LH_RES.diags.len == 0) { say("No problems in this file.\0"); ->; };
+    // the first one after the caret, else the first of the file
+    while (pass < 2 & b == (LspDiag*)0)
+    {
+        i = 0;
+        while (i < LH_RES.diags.len)
+        {
+            g = (LspDiag*)LH_RES.diags.items[i];
+            i++;
+            if (pass == 0 & (g.line < d.cy | (g.line == d.cy & g.col <= d.cx))) { continue; };
+            better = 0;
+            if (b == (LspDiag*)0) { better = 1; }
+            else if (g.line < b.line | (g.line == b.line & g.col < b.col)) { better = 1; };
+            if (better == 1) { b = g; };
+        };
+        pass++;
+    };
+    lh_goto(d, b.line, b.col);
+    say(b.msg);
+};
+
+// ---------------------------------------------------------------------------------------
+// Hover text
+// ---------------------------------------------------------------------------------------
+
+// The hover markdown as plain lines: markers dropped, the effect violation marker shown as a "!" line
+def lh_plain(byte* md) -> byte*
+{
+    StrBuf o;
+    int i, n = strlen(md), ls, le, q, lines;
+    byte* r;
+    o.__init();
+    while (i < n & lines < 16)
+    {
+        ls = i;
+        while (i < n & md[i] !== '\n') { i++; };
+        le = i;
+        i++;
+        if (lsp_starts(md + ls, "<!-- fx:violation:\0"))
+        {
+            o.put("! \0");
+            o.put_n(md + ls + 18, le - ls - 18 - 4);
+            o.put_byte('\n');
+            lines++;
+            continue;
+        };
+        if (lsp_starts(md + ls, "<!--\0") | lsp_starts(md + ls, "```\0")) { continue; };
+        if (le == ls & (o.len == 0 | o.buf[o.len - 1] == '\n')) { continue; };
+        for (q = ls; q < le; q++)
+        {
+            if (md[q] !== '*' & md[q] !== '`') { o.put_byte(md[q]); };
+        };
+        o.put_byte('\n');
+        lines++;
+    };
+    while (o.len > 0 & o.buf[o.len - 1] == '\n') { o.len--; o.buf[o.len] = 0; };
+    r = lsp_dup(o.buf);
+    o.__exit();
+    -> r;
+};
+
+// ---------------------------------------------------------------------------------------
+// Popup geometry (shared by the mouse and the drawing)
+// ---------------------------------------------------------------------------------------
+
+def lh_extra() -> int
+{
+    if (LH_MODE == 2 | LH_MODE == 3) { -> 1; };
+    -> 0;
+};
+
+def lh_rect(Doc* d, int* rx, int* ry, int* rw, int* rh) -> void
+{
+    int n = LH_SHOW.len, rows, i, w, m, below, right, ax;
+    LhItem* it;
+    rows = n;
+    if (rows > LH_ROWS) { rows = LH_ROWS; };
+    m = 24;
+    for (i = 0; i < n; i++)
+    {
+        it = (LhItem*)LH_ALL.items[LH_SHOW.arr[i]];
+        w = 4 + strlen(it.lbl) + 2 + strlen(it.detail);
+        if (w > m) { m = w; };
+    };
+    if (m > 80) { m = 80; };
+    *rw = m * ED_CW + 8;
+    *rh = (rows + lh_extra()) * ED_CH + 4;
+    ax = 2;
+    if (LH_MODE == 1) { ax = LH_START - d.left; };
+    *rx = text_x() + ax * ED_CW;
+    right = editor_x() + editor_w() - SB_W;
+    if (*rx + *rw > right) { *rx = right - *rw; };
+    if (*rx < text_x()) { *rx = text_x(); };
+    below = text_y() + (d.cy - d.top + 1) * ED_CH;
+    *ry = below;
+    if (below + *rh > text_y() + text_rows() * ED_CH)
+    {
+        *ry = text_y() + (d.cy - d.top) * ED_CH - *rh;
+        if (*ry < text_y()) { *ry = below; };
+    };
+};
+
+// A click while the popup is open. True when the click was for the popup.
+def lh_mouse(int mx, int my) -> bool
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    int x, y, w, h, r;
+    if (LH_MODE == 0 | d == (Doc*)0 | LH_SHOW == (IntVec*)0) { -> false; };
+    lh_rect(d, @x, @y, @w, @h);
+    if (!in_rect(mx, my, x, y, w, h)) { lh_pl_clear(); -> false; };
+    r = (my - y - 2) / ED_CH - lh_extra();
+    if (r < 0) { -> true; };
+    r = LH_TOP + r;
+    if (r < LH_SHOW.len) { LH_SEL = r; lh_accept(d); };
+    -> true;
+};
+
+// ---------------------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------------------
+
+// Called first by editor_input. True when the keys of this frame were taken.
+def lh_keys(Doc* d) -> bool
+{
+    GuiWindow* W = G_W;
+    bool ctrl = W.key_held(17), shift = W.key_held(16);
+    int k, ch;
+    StrBuf* q = LH_Q;
+    if (LH_MODE!?)
+    {
+        if (key_fire(27)) { lh_pl_clear(); -> true; };
+        if (key_fire(38)) { lh_move(0 - 1); -> true; };
+        if (key_fire(40)) { lh_move(1); -> true; };
+        if (key_fire(33)) { lh_move(0 - LH_ROWS); -> true; };
+        if (key_fire(34)) { lh_move(LH_ROWS); -> true; };
+        if (key_fire(13)) { lh_accept(d); -> true; };
+        if (LH_MODE == 1)
+        {
+            if (key_fire(9)) { lh_accept(d); -> true; };
+            // every other key edits the text, the popup follows the word
+            -> false;
+        };
+        if (LH_MODE == 2 | LH_MODE == 3)
+        {
+            if (key_fire(8))
+            {
+                if (q.len > 0) { q.len--; q.buf[q.len] = 0; lh_refilter(d); };
+                -> true;
+            };
+            for (k = 0; k < 256; k++)
+            {
+                if (k == 8 | k == 9 | k == 13 | k == 27 | (k >= 33 & k <= 40)) { continue; };
+                if (key_fire(k))
+                {
+                    ch = char_for(k, shift);
+                    if (ch!?)
+                    {
+                        q.put_byte((byte)ch);
+                        LH_SEL = 0;
+                        LH_TOP = 0;
+                        lh_refilter(d);
+                    };
+                };
+            };
+            -> true;
+        };
+        -> true;
+    };
+    if (LH_SG_ON & key_fire(27)) { lh_sg_clear(); -> true; };
+    if (key_fire(123))
+    {
+        if (shift) { lh_refs(d); } else { lh_goto_def(d, d.cy, d.cx); };
+        -> true;
+    };
+    if (key_fire(113)) { lh_rename_open(d); -> true; };
+    if (key_fire(119)) { lh_next_diag(d); -> true; };
+    if (ctrl)
+    {
+        if (key_fire(32)) { lh_complete(d, 0, false); -> true; };
+        if (key_fire(85)) { lh_using(d); -> true; };
+        if (key_fire(84)) { lh_picker(d, 3); -> true; };
+        if (shift & key_fire(79)) { lh_picker(d, 2); -> true; };
+        if (shift & key_fire(73))
+        {
+            LH_HINTS_ON = !LH_HINTS_ON;
+            if (LH_HINTS_ON) { say("Inlay hints on.\0"); } else { say("Inlay hints off.\0"); };
+            dirty = true;
+            -> true;
+        };
+    };
+    -> false;
+};
+
+// A character was typed into d: the characters that open completion and signature help
+def lh_typed(Doc* d, byte ch) -> void
+{
+    if (ch == '.') { LH_PEND = '.'; };
+    if (ch == ':' & d.cx >= 2) { if (d.lines[d.cy][d.cx - 2] == ':') { LH_PEND = ':'; }; };
+    if (ch == '<' | ch == '"') { if (d.lens[d.cy] >= 7) { if (strncmp(d.lines[d.cy], "#import\0", 7) == 0) { LH_PEND = ch; }; }; };
+    if (ch == '(' | ch == ',') { LH_PEND = ch; };
+    if (ch == ')') { lh_sg_clear(); };
+};
+
+// ---------------------------------------------------------------------------------------
+// The tick, once a frame
+// ---------------------------------------------------------------------------------------
+
+def lh_hover_tick(Doc* d) -> void
+{
+    GuiWindow* W = G_W;
+    int mx = W.mouse_x, my = W.mouse_y, row, col;
+    byte* t;
+    bool inside = open_menu < 0 & prompt == P_NONE & !help_open & !find_win & LH_MODE == 0 & !W.button_held(1) &
+                  in_rect(mx, my, text_x(), text_y(), text_cols() * ED_CW, text_rows() * ED_CH);
+    if (!inside)
+    {
+        if (LH_HV_TEXT!? | LH_HV_SHOWN) { lh_hv_clear(); };
+        LH_HV_ROW = 0;
+        ->;
+    };
+    row = d.top + (my - text_y()) / ED_CH;
+    col = d.left + (mx - text_x()) / ED_CW;
+    if (row + 1 !== LH_HV_ROW | col !== LH_HV_COL)
+    {
+        if (LH_HV_TEXT!? | LH_HV_SHOWN) { lh_hv_clear(); };
+        LH_HV_ROW = row + 1;
+        LH_HV_COL = col;
+        LH_HV_T = now_ms();
+        ->;
+    };
+    if (LH_HV_SHOWN | now_ms() - LH_HV_T < 550) { ->; };
+    // one try each time the pointer comes to rest
+    LH_HV_SHOWN = true;
+    if (LH_RES == (LspResult*)0 | LH_DOC !== d | LH_STALE) { ->; };
+    if (row >= d.nlines | col >= d.lens[row]) { ->; };
+    if (!is_identifier_char(d.lines[row][col])) { ->; };
+    t = lsp_hover(LH_RES, row, col);
+    if (t!?)
+    {
+        LH_HV_TEXT = lh_plain(t);
+        LH_HV_X = mx;
+        LH_HV_Y = my;
+        ffree(t);
+    };
+    dirty = true;
+};
+
+def gn_apply(Doc* d, int pane, GnSet* g) -> void;
+
+// Takes the result of the thread when there is one
+// Takes the hints and the token rows the thread made with an analysis. Without a good analysis the old ones stay.
+def lh_take(bool good, PtrVec* nh, IntVec* ns) -> void
+{
+    IntVec* os;
+    if (good)
+    {
+        if (LH_HINTS!?) { lsp_hints_free(LH_HINTS); };
+        LH_HINTS = nh;
+        os = LH_SEM;
+        if (os!?) { os.__exit(); ffree((byte*)os); };
+        LH_SEM = ns;
+        ->;
+    };
+    if (nh!?) { lsp_hints_free(nh); };
+    if (ns!?) { ns.__exit(); ffree((byte*)ns); };
+};
+
+def lh_poll() -> void
+{
+    bool good;
+    PtrVec* nh;
+    IntVec* ns;
+    DocSet* DS;
+    DS = G_DS;
+    Doc* cur = DS.current();
+    Doc* jd;
+    LspResult* r;
+    if (standard::atomic::load32(@LH_JS) !== 3) { ->; };
+    r = (LspResult*)lh_get(LHJ_RES);
+    jd = (Doc*)lh_get(LHJ_DOC);
+    nh = (PtrVec*)lh_get(LHJ_HINTS);
+    ns = (IntVec*)lh_get(LHJ_SEM);
+    lh_put(LHJ_RES, 0);
+    dirty = true;
+    if (lh_get(LHJ_KIND) >= 1)
+    {
+        standard::atomic::store32(@LH_JS, 0);
+        gn_apply(jd, (int)lh_get(LHJ_PANE), (GnSet*)lh_get(LHJ_GRAPH));
+        ->;
+    };
+    if (gmode!? | jd !== cur)
+    {
+        standard::atomic::store32(@LH_JS, 0);
+        lh_take(false, nh, ns);
+        lsp_free(r);
+        ->;
+    };
+    if (LH_DOC !== jd) { lh_drop(); };
+    good = r.ok;
+    if (LH_RES == (LspResult*)0) { LH_RES = r; } else { lsp_update(LH_RES, r); };
+    LH_DOC = jd;
+    LH_DONE = (u64)lh_get(LHJ_HASH);
+    LH_STALE = false;
+    lh_take(good, nh, ns);
+    if (LH_SG_ON) { lh_sg_update(cur, false); };
+    standard::atomic::store32(@LH_JS, 0);
+};
+
+def lh_tick() -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    i64 t = now_ms();
+    u64 h;
+    byte c;
+    lh_poll();
+    if (t - GN_WAIT_T < 100) { dirty = true; };
+    if (d == (Doc*)0 | gmode!?)
+    {
+        if (LH_DOC!? | LH_RES!?) { lh_drop(); };
+        ->;
+    };
+    if (d !== LH_DOC)
+    {
+        lh_drop();
+        LH_DOC = d;
+        LH_CHG_T = t - 10000;
+        LH_CHK_T = 0;
+    };
+    if (LH_PEND!? & prompt == P_NONE)
+    {
+        c = LH_PEND;
+        LH_PEND = 0;
+        if (c == '(' | c == ',') { lh_sg_update(d, true); }
+        else { lh_complete(d, c, true); };
+    };
+    if (t - LH_CHK_T >= 150)
+    {
+        LH_CHK_T = t;
+        h = lh_hash(d);
+        if (h !== LH_SEEN) { LH_SEEN = h; LH_CHG_T = t; };
+        LH_STALE = h !== LH_DONE;
+        if (LH_STALE & t - LH_CHG_T >= LH_DEBOUNCE & prompt == P_NONE) { lh_run(d); };
+    };
+    if (LH_MODE == 1) { lh_refilter(d); if (LH_MODE == 1 & LH_SHOW.len == 0) { lh_pl_clear(); }; };
+    if (LH_SG_ON & d.cy !== LH_SG_LINE) { lh_sg_clear(); };
+    lh_hover_tick(d);
+};

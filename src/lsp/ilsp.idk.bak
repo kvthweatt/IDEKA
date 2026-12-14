@@ -1,0 +1,1491 @@
+// Author: Karac V. Thweatt
+//
+// ilsp.idk - IDEKA language server library (port of scripts/ilsp.py)
+//
+// The library has no protocol and no process of its own. A caller (the IDE, or the stdio wrapper in ilsp_stdio.idk)
+// hands it a file path and the current text and gets an LspResult back: diagnostics and every symbol of the
+// program, copied out of the compiler so the front end is released before the call returns. All queries (hover,
+// definition, completion, ...) run on an LspResult and the document text.
+//
+// Positions are zero based (line, column) as in the language server protocol.
+//
+// Usage:
+//     LspResult* r = lsp_analyze(path, text);
+//     lsp_free(r);
+
+#ifndef IDEKA_LSP
+#def IDEKA_LSP 1;
+
+#ifndef IDEKA_STANDARD
+#import <standard.idk>;
+#endif;
+
+#import <filesystem.idk>;
+#import "../compiler/ilexer.idk";
+#import "../compiler/ipreprocess.idk";
+#import "../compiler/ierrors.idk";
+#import "../compiler/iast.idk";
+#import "../compiler/iparser.idk";
+#import "../compiler/itypesys.idk";
+#import "../compiler/icheck.idk";
+#import "../compiler/ityper.idk";
+#import "../compiler/iunused.idk";
+#import "../compiler/iborrow.idk";
+#import "../compiler/imodules.idk";
+#import "../compiler/ieffects.idk";
+#import "ilsp_text.idk";
+
+using IDEKA::lexer;
+using IDEKA::preprocessor;
+using IDEKA::errors;
+using IDEKA::ast;
+using IDEKA::parser;
+using IDEKA::types;
+using IDEKA::check;
+using IDEKA::typer;
+using IDEKA::unused;
+using IDEKA::borrow;
+using IDEKA::modules;
+using IDEKA::modules;
+using IDEKA::effects;
+
+namespace IDEKA
+{
+    namespace lsp
+    {
+        // The directory the compiler sources live in (where src/stdlib is). A caller sets it with lsp_set_srcdir;
+        // otherwise IDEKA_SRCDIR is used, and without either the current directory, as the compiler does.
+        byte* LSP_SRCDIR = (byte*)0;
+
+        def lsp_set_srcdir(byte* dir) -> void
+        {
+            if (LSP_SRCDIR!?) { ffree(LSP_SRCDIR); };
+            LSP_SRCDIR = lsp_dup(dir);
+        };
+
+        // The source directory in effect, null when the current directory stands in
+        def lsp_srcdir() -> byte*
+        {
+            if (LSP_SRCDIR!?) { -> LSP_SRCDIR; };
+            -> getenv(g"IDEKA_SRCDIR\0");
+        };
+
+        // Symbol kinds
+        const int LSK_FUNCTION = 0, LSK_STRUCT = 1, LSK_OBJECT = 2, LSK_ENUM = 3, LSK_UNION = 4, LSK_NAMESPACE = 5,
+                  LSK_VARIABLE = 6, LSK_TRAIT = 7, LSK_INTERFACE = 8, LSK_METHOD = 9, LSK_FIELD = 10,
+                  LSK_ENUM_MEMBER = 11, LSK_EFFECT = 12, LSK_PARAM = 13, LSK_LOCAL = 14, LSK_CONSTRAINT = 15;
+
+        // Kinds of a step of a function body
+        const int LST_CALL = 0, LST_FLOW = 1;
+
+        // One step of a function body, in source order: a call, or the head of a control flow construct. All strings are owned
+        // by the LspResult.
+        struct LspStep
+        {
+            int kind, depth,     // depth is the number of control flow constructs the step is inside of
+                line, col,       // file local, 0 based
+                recv,            // a call: 0 its value is not received, 1 the value is received, 2 the value and the error are
+                nargs;           // a call: the number of arguments
+            byte* text,          // a call as written, with what receives it when it is assigned; the head of a control flow construct
+                  callee,        // "a::b" form of the function, the bare name of a method, empty for a head
+                  rtype;         // the type of the object a method is called on, empty when unknown or not a method call
+        };
+
+        // One symbol. All strings are owned by the LspResult.
+        struct LspSym
+        {
+            byte* name,       // bare name
+                  ns,         // enclosing namespace in "a::b" form, empty at top level
+                  owner,      // enclosing struct, object, union or enum, empty when none
+                  file,       // path of the file that declares it
+                  type,       // declared type of a variable or field, return type of a function, as text
+                  params,     // "int a, byte* b" of a function
+                  err_type,   // second return type of a dual return function, empty when none
+                  effects,    // effect annotation text, empty when none
+                  mod;        // the module the declaration is in, empty when none
+            int kind, line, col, nparams, flags, nret,
+                end_line;     // last line of the body of a function, of the block a local lives in; line for the rest
+            bool in_doc;      // declared in the analyzed file itself
+            PtrVec* calls,    // byte*, the name of every call in the body ("a::b" form), repeats kept, null without a body
+                    steps;    // LspStep*, the calls and control flow heads of the body in source order, null without a body
+        };
+
+        struct LspDiag
+        {
+            int line, col, severity;   // severity 1 error, 2 warning
+            byte* msg;
+        };
+
+        // An effect violation found in a function
+        struct LspViol
+        {
+            byte* fn, msg;
+        };
+
+        struct LspResult
+        {
+            PtrVec* viol,     // LspViol*, the effect violations of the program, by function
+                    syms,     // LspSym*
+                    diags,    // LspDiag*
+                    usings;   // byte*, "a::b" of every using statement of the analyzed file
+            LspText* doc;
+            byte* path;
+            bool ok;          // false when the latest text did not parse; syms then holds the last good program (lsp_keep) or nothing
+            PtrVec* efn,      // EfFn*, the effect graph of the program: only when LSP_FXGRAPH was set for the analysis
+                    efx;      // EfFx*, the effects in it
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Type text
+        // ---------------------------------------------------------------------------------------
+
+        // Source-like text of a type spec, heap string (_type_spec_str)
+        def lsp_type(TypeSpec* t) -> byte*
+        {
+            int i, n, k, a, d;
+            byte* base, r;
+            if (t == (TypeSpec*)0) { -> lsp_copy("\0", 0); };
+            if (t.custom_typename!?) { base = lsp_unmangle(t.custom_typename); }
+            else { base = lsp_dup(datatype_text(t.base_type)); };
+            n = strlen(base);
+            d = 0;
+            if (ts_is_array(t)) { d = 1; };
+            if (t.array_dims!?) { if (t.array_dims.len > 0) { d = t.array_dims.len; }; };
+            r = (byte*)fmalloc((u64)(n + 12 + d * 2 + t.pointer_depth));
+            k = 0;
+            if (ts_is_signed(t) & t.base_type == DataType.DATA)
+            {
+                r[0] = 's'; r[1] = 'i'; r[2] = 'g'; r[3] = 'n'; r[4] = 'e'; r[5] = 'd'; r[6] = ' ';
+                k = 7;
+            };
+            i = 0;
+            while (i < n) { r[k] = base[i]; k++; i++; };
+            if (ts_is_array(t))
+            {
+                a = 0;
+                while (a < d) { r[k] = '['; r[k + 1] = ']'; k = k + 2; a++; };
+            };
+            if (ts_is_pointer(t))
+            {
+                i = 0;
+                while (i < t.pointer_depth) { r[k] = '*'; k++; i++; };
+            };
+            r[k] = (byte)0;
+            ffree(base);
+            -> r;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Result
+        // ---------------------------------------------------------------------------------------
+
+        def lsp_sym_free(LspSym* s) -> void
+        {
+            ffree(s.mod);
+            ffree(s.name);
+            ffree(s.ns);
+            ffree(s.owner);
+            ffree(s.file);
+            ffree(s.type);
+            ffree(s.params);
+            ffree(s.err_type);
+            ffree(s.effects);
+            if (s.calls!?)
+            {
+                int i;
+                while (i < s.calls.len) { ffree((byte*)s.calls.items[i]); i++; };
+                pv_free(s.calls);
+            };
+            if (s.steps!?)
+            {
+                int j;
+                LspStep* st;
+                while (j < s.steps.len)
+                {
+                    st = (LspStep*)s.steps.items[j];
+                    ffree(st.text);
+                    ffree(st.callee);
+                    ffree(st.rtype);
+                    ffree((byte*)st);
+                    j++;
+                };
+                pv_free(s.steps);
+            };
+            ffree((byte*)s);
+        };
+
+        // Releases everything an LspResult holds, not the LspResult itself
+        def lsp_clear(LspResult* r) -> void
+        {
+            int i;
+            if (r == (LspResult*)0) { -> void; };
+            if (r.syms!?)
+            {
+                while (i < r.syms.len) { lsp_sym_free((LspSym*)r.syms.items[i]); i++; };
+                pv_free(r.syms);
+            };
+            i = 0;
+            if (r.diags!?)
+            {
+                while (i < r.diags.len)
+                {
+                    ffree(((LspDiag*)r.diags.items[i]).msg);
+                    ffree((byte*)r.diags.items[i]);
+                    i++;
+                };
+                pv_free(r.diags);
+            };
+            i = 0;
+            if (r.viol!?)
+            {
+                while (i < r.viol.len)
+                {
+                    ffree(((LspViol*)r.viol.items[i]).fn);
+                    ffree(((LspViol*)r.viol.items[i]).msg);
+                    ffree((byte*)r.viol.items[i]);
+                    i++;
+                };
+                pv_free(r.viol);
+            };
+            i = 0;
+            if (r.usings!?)
+            {
+                while (i < r.usings.len) { ffree((byte*)r.usings.items[i]); i++; };
+                pv_free(r.usings);
+            };
+            if (r.doc!?)
+            {
+                r.doc.__exit();
+                ffree((byte*)r.doc);
+            };
+            ffree(r.path);
+            r.syms = (PtrVec*)0;
+            r.viol = (PtrVec*)0;
+            r.diags = (PtrVec*)0;
+            r.usings = (PtrVec*)0;
+            ef_graph_free(r.efn, r.efx);
+            r.efn = (PtrVec*)0;
+            r.efx = (PtrVec*)0;
+            r.doc = (LspText*)0;
+            r.path = (byte*)0;
+        };
+
+        def lsp_free(LspResult* r) -> void
+        {
+            if (r == (LspResult*)0) { -> void; };
+            lsp_clear(r);
+            ffree((byte*)r);
+        };
+
+        // Merges a new analysis into the last good one, in place, and releases the new one. A program that parsed
+        // replaces everything the last one held. One that did not parse leaves the last good symbols in place (stale
+        // positions, like the Python server's last good program) and takes over the new text and the new
+        // diagnostics, so completion keeps working while a line is half typed.
+        def lsp_update(LspResult* last, LspResult* now) -> void
+        {
+            int i;
+            if (now.ok)
+            {
+                lsp_clear(last);
+                last.syms = now.syms;
+                last.viol = now.viol;
+                last.diags = now.diags;
+                last.usings = now.usings;
+                last.efn = now.efn;
+                last.efx = now.efx;
+                last.doc = now.doc;
+                last.path = now.path;
+                last.ok = true;
+                ffree((byte*)now);
+                -> void;
+            };
+            last.doc.__exit();
+            ffree((byte*)last.doc);
+            last.doc = now.doc;
+            now.doc = (LspText*)0;
+            while (i < last.diags.len)
+            {
+                ffree(((LspDiag*)last.diags.items[i]).msg);
+                ffree((byte*)last.diags.items[i]);
+                i++;
+            };
+            pv_free(last.diags);
+            last.diags = now.diags;
+            now.diags = (PtrVec*)0;
+            last.ok = false;
+            lsp_free(now);
+        };
+
+        def lsp_add_diag(LspResult* r, int line, int col, int sev, byte* msg) -> void
+        {
+            LspDiag* d = (LspDiag*)fmalloc((u64)(sizeof(LspDiag) / 8));
+            d.line = line;
+            d.col = col;
+            d.severity = sev;
+            d.msg = lsp_dup(msg);
+            pv_push(r.diags, (void*)d);
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Collecting symbols from the program
+        // ---------------------------------------------------------------------------------------
+
+        // The state of one collection pass
+        // The lines a module takes in the program after its modules are flattened into it, in the lines of the preprocessed text:
+        // what the imports inside the module bring in is in them
+        struct LspModRange
+        {
+            byte* name;
+            int lo, hi;
+        };
+
+        struct LspCtx
+        {
+            LspResult* r;
+            PtrVec* mr;      // LspModRange*, the modules of the program
+            Preprocessor* pp;
+            byte* ns;        // current namespace "a::b"
+            byte* owner;     // current owner type
+            byte* src;       // the path the preprocessor read the text from
+            byte* real;      // the path of the document as the caller gave it
+            int block_end;   // the last preprocessed line of the block being walked
+            LspSym* fn;      // the function whose body is being walked, null outside one
+            int fn_first;    // the index of the first symbol of that function in the symbol list
+            int depth;       // the control flow constructs the walk is inside of
+            Node* rcall;     // the call that is the value of the statement being walked, null when none
+            int rmode, rline, rcol;   // how that statement receives it, and where it starts
+            byte* tp;        // the preprocessed program
+            int tl;          // its length
+            int* ls;         // the offset of each line of it
+            int nls;
+        };
+
+        // The file local position of a node of the preprocessed program. False when the line is unknown.
+        def lsp_where(LspCtx* c, Node* n, int* line, int* col, byte** file) -> bool
+        {
+            int ln = n.line;
+            if (ln < 1 | ln > c.pp.map_line.len) { -> false; };
+            *line = c.pp.map_line.arr[ln - 1] - 1;
+            if (*line < 0) { *line = 0; };
+            *col = n.col - 1;
+            if (*col < 0) { *col = 0; };
+            *file = c.pp.map_path(ln - 1);
+            -> true;
+        };
+
+        def lsp_join_ns(byte* a, byte* b) -> byte*
+        {
+            int la = strlen(a), lb = strlen(b);
+            byte* r = (byte*)fmalloc((u64)(la + lb + 3));
+            int i, k;
+            while (i < la) { r[k] = a[i]; k++; i++; };
+            if (la > 0 & lb > 0) { r[k] = ':'; r[k + 1] = ':'; k = k + 2; };
+            i = 0;
+            while (i < lb) { r[k] = b[i]; k++; i++; };
+            r[k] = (byte)0;
+            -> r;
+        };
+
+        // Text of a parameter list "int a, byte* b"
+        def lsp_params(Node* f) -> byte*
+        {
+            int i, n = node_count(f, 0);
+            byte* t, p, res;
+            Node* pa;
+            Buf b;
+            b.__init();
+            while (i < n)
+            {
+                pa = node_child(f, 0, i);
+                t = lsp_type(pa.ts);
+                p = pa.text;
+                if (p == (byte*)0) { p = "\0"; };
+                if (i > 0) { b.put_str(", \0"); };
+                b.put_str(t);
+                if (p[0]!?) { b.put(' '); b.put_str(p); };
+                ffree(t);
+                i++;
+            };
+            res = lsp_dup(b.mem);
+            b.__exit();
+            -> res;
+        };
+
+        // Text of the effect expression of an EFFECT_ANNOTATION node: names joined by their operators
+        def lsp_effect_text(Node* e, Buf* out) -> void
+        {
+            if (e == (Node*)0) { -> void; };
+            if (e.kind == NodeKind.EFFECT_NAME)
+            {
+                if (e.text!?) { out.put_str(e.text); };
+                -> void;
+            };
+            if (e.kind == NodeKind.EFFECT_EXPR)
+            {
+                if (e.b!?)
+                {
+                    lsp_effect_text(e.a, out);
+                    out.put(' ');
+                    out.put_str(e.text);
+                    out.put(' ');
+                    lsp_effect_text(e.b, out);
+                }
+                else
+                {
+                    out.put_str(e.text);
+                    lsp_effect_text(e.a, out);
+                };
+                -> void;
+            };
+            lsp_effect_text(e.a, out);
+        };
+
+        def lsp_add_sym(LspCtx* c, Node* n, byte* name, int kind, byte* type) -> LspSym*
+        {
+            int line, col;
+            byte* file;
+            LspSym* s;
+            if (name == (byte*)0) { -> (LspSym*)0; };
+            if (!lsp_where(c, n, @line, @col, @file)) { -> (LspSym*)0; };
+            s = (LspSym*)fmalloc((u64)(sizeof(LspSym) / 8));
+            s.name = lsp_dup(name);
+            s.ns = lsp_dup(c.ns);
+            s.owner = lsp_dup(c.owner);
+            s.in_doc = cstr_eq(file, c.src);
+            if (s.in_doc) { s.file = lsp_dup(c.real); } else { s.file = lsp_dup(file); };
+            s.type = lsp_dup(type);
+            s.params = lsp_dup("\0");
+            s.err_type = lsp_dup("\0");
+            s.effects = lsp_dup("\0");
+            s.mod = lsp_dup("\0");
+            s.kind = kind;
+            s.line = line;
+            s.col = col;
+            s.nparams = 0;
+            s.nret = 0;
+            s.end_line = line;
+            s.calls = (PtrVec*)0;
+            s.steps = (PtrVec*)0;
+            s.flags = n.flags;
+            int mk;
+            LspModRange* mg;
+            while (mk < c.mr.len)
+            {
+                mg = (LspModRange*)c.mr.items[mk];
+                mk++;
+                if (n.line >= mg.lo & n.line <= mg.hi)
+                {
+                    ffree(s.mod);
+                    s.mod = lsp_dup(mg.name);
+                };
+            };
+            pv_push(c.r.syms, (void*)s);
+            -> s;
+        };
+
+        // The largest preprocessed line of any node under n
+        def lsp_max_line(Node* n) -> int
+        {
+            int m, k, i, j, c;
+            if (n == (Node*)0) { -> 0; };
+            m = n.line;
+            c = lsp_max_line(n.a); if (c > m) { m = c; };
+            c = lsp_max_line(n.b); if (c > m) { m = c; };
+            c = lsp_max_line(n.c); if (c > m) { m = c; };
+            c = lsp_max_line(n.d); if (c > m) { m = c; };
+            c = lsp_max_line(n.e); if (c > m) { m = c; };
+            i = 0;
+            while (i < 6)
+            {
+                k = node_count(n, i);
+                j = 0;
+                while (j < k)
+                {
+                    c = lsp_max_line(node_child(n, i, j));
+                    if (c > m) { m = c; };
+                    j++;
+                };
+                i++;
+            };
+            -> m;
+        };
+
+        // The file local line of a preprocessed line, zero based
+        def lsp_file_line(LspCtx* c, int ln) -> int
+        {
+            if (ln < 1 | ln > c.pp.map_line.len) { -> 0; };
+            -> c.pp.map_line.arr[ln - 1] - 1;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Steps of a body: what the execution graph is built from
+        // ---------------------------------------------------------------------------------------
+
+        // The offset in the preprocessed program of line ln (1 based), -1 when there is no such line
+        def lsp_ls(LspCtx* c, int ln) -> int
+        {
+            if (ln < 1 | ln > c.nls) { -> -1; };
+            -> c.ls[ln - 1];
+        };
+
+        // The offset of a node position, line and column 1 based
+        def lsp_pos(LspCtx* c, int ln, int col) -> int
+        {
+            int a = lsp_ls(c, ln);
+            if (a < 0) { -> 0; };
+            -> a + col - 1;
+        };
+
+        // Appends the program text of the span first, last to b, every run of white space as one space
+        def lsp_put_span(LspCtx* c, Buf* b, int first, int last) -> void
+        {
+            int i = first;
+            bool sp;
+            byte ch;
+            while (i < last & i < c.tl)
+            {
+                ch = c.tp[i];
+                if (ch == ' ' | ch == 9 | ch == 10 | ch == 13) { sp = true; }
+                else
+                {
+                    if (sp & b.len > 0) { b.put(' '); };
+                    sp = false;
+                    b.put(ch);
+                };
+                i++;
+            };
+        };
+
+        // The text of b as a heap string, cut to 100 bytes with "..." when longer
+        def lsp_clip(Buf* b) -> byte*
+        {
+            if (b.len > 100)
+            {
+                b.mem[97] = '.';
+                b.mem[98] = '.';
+                b.mem[99] = '.';
+                b.mem[100] = (byte)0;
+            };
+            -> lsp_dup(b.mem);
+        };
+
+        // The offset after the parenthesis that closes the one at p
+        def lsp_close(LspCtx* c, int p) -> int
+        {
+            int d, i = p;
+            byte ch, q;
+            while (i < c.tl)
+            {
+                ch = c.tp[i];
+                if (ch == 34 | ch == 39)
+                {
+                    q = ch;
+                    i++;
+                    while (i < c.tl & c.tp[i] !== q)
+                    {
+                        if (c.tp[i] == 92) { i++; };
+                        i++;
+                    };
+                }
+                elif (ch == '(') { d++; }
+                elif (ch == ')')
+                {
+                    d--;
+                    if (d == 0) { -> i + 1; };
+                };
+                i++;
+            };
+            -> c.tl;
+        };
+
+        // The offset where the name written before the parenthesis at p starts, not before lo
+        def lsp_name_start(LspCtx* c, int p, int lo) -> int
+        {
+            int i = p;
+            byte ch;
+            while (i > lo)
+            {
+                ch = c.tp[i - 1];
+                if (ch == ' ' | ch == 9 | ch == 10 | ch == 13 | ch == '=' | ch == '(' | ch == ',' | ch == ';' | ch == '{' | ch == '}' |
+                    ch == '!' | ch == '&' | ch == '|' | ch == '+' | ch == '*' | ch == '/' | ch == '<' | ch == '>' | ch == '?' |
+                    ch == '~' | ch == '@' | ch == '-') { break; };
+                i--;
+            };
+            -> i;
+        };
+
+        // A call as written. The parser puts the position of a call at its opening parenthesis. A call that is the value of a
+        // statement is written from the start of the statement, so what receives it shows.
+        def lsp_call_text(LspCtx* c, Node* n, bool assigned) -> byte*
+        {
+            int p = lsp_pos(c, n.line, n.col), a, e;
+            Buf b;
+            byte* r;
+            a = lsp_name_start(c, p, lsp_ls(c, n.line));
+            if (assigned) { a = lsp_pos(c, c.rline, c.rcol); };
+            e = lsp_close(c, p);
+            b.__init();
+            lsp_put_span(c, @b, a, e);
+            r = lsp_clip(@b);
+            b.__exit();
+            -> r;
+        };
+
+        // The head of a control flow construct: the line from col, without a leading brace, up to the opening brace. dflt when
+        // that leaves nothing.
+        def lsp_head_text(LspCtx* c, int ln, int col, byte* dflt) -> byte*
+        {
+            int a = lsp_ls(c, ln), p, e;
+            Buf b;
+            byte* r;
+            if (a < 0) { -> lsp_dup(dflt); };
+            p = a;
+            if (col > 1) { p = a + col - 1; };
+            e = p;
+            while (e < c.tl & c.tp[e] !== 10 & c.tp[e] !== '{') { e++; };
+            while (p < e & (c.tp[p] == ' ' | c.tp[p] == 9 | c.tp[p] == '}')) { p++; };
+            while (e > p & (c.tp[e - 1] == ' ' | c.tp[e - 1] == 9 | c.tp[e - 1] == 13 | c.tp[e - 1] == ';')) { e--; };
+            if (e <= p) { -> lsp_dup(dflt); };
+            b.__init();
+            lsp_put_span(c, @b, p, e);
+            r = lsp_clip(@b);
+            b.__exit();
+            -> r;
+        };
+
+        // The name of the type text t without pointers, array brackets and template arguments
+        def lsp_base_type(byte* t) -> byte*
+        {
+            int i;
+            while (t[i]!? & t[i] !== '*' & t[i] !== '[' & t[i] !== ' ' & t[i] !== '<') { i++; };
+            -> lsp_copy(t, i);
+        };
+
+        // The type of the object a method call is made on, when it is a variable or this
+        def lsp_recv_type(LspCtx* c, Node* n) -> byte*
+        {
+            Node* o = n.a;
+            int i;
+            LspSym* s;
+            if (o == (Node*)0) { -> lsp_dup("\0"); };
+            if (o.kind !== NodeKind.IDENTIFIER | o.text == (byte*)0) { -> lsp_dup("\0"); };
+            if (cstr_eq(o.text, "this\0")) { -> lsp_dup(c.fn.owner); };
+            i = c.r.syms.len - 1;
+            while (i >= c.fn_first)
+            {
+                s = (LspSym*)c.r.syms.items[i];
+                if ((s.kind == LSK_LOCAL | s.kind == LSK_PARAM) & cstr_eq(s.name, o.text)) { -> lsp_base_type(s.type); };
+                i--;
+            };
+            i = c.fn_first - 1;
+            while (i >= 0)
+            {
+                s = (LspSym*)c.r.syms.items[i];
+                if (s.kind == LSK_VARIABLE & cstr_eq(s.name, o.text)) { -> lsp_base_type(s.type); };
+                i--;
+            };
+            -> lsp_dup("\0");
+        };
+
+        // Cuts the overload suffix off a call name: main::2::intE1 is main
+        def lsp_strip_overload(byte* s) -> void
+        {
+            int i;
+            while (s[i]!?)
+            {
+                if (s[i] == ':' & s[i + 1] == ':' & s[i + 2] >= '0' & s[i + 2] <= '9') { s[i] = (byte)0; -> void; };
+                i++;
+            };
+        };
+
+        // Appends a step to the function being walked, the step takes the strings
+        def lsp_step(LspCtx* c, int kind, Node* n, byte* text, byte* callee, byte* rtype, int recv, int nargs) -> void
+        {
+            LspStep* st = (LspStep*)fmalloc((u64)(sizeof(LspStep) / 8));
+            st.kind = kind;
+            st.depth = c.depth;
+            st.line = lsp_file_line(c, n.line);
+            st.col = n.col - 1;
+            if (st.col < 0) { st.col = 0; };
+            st.recv = recv;
+            st.nargs = nargs;
+            st.text = text;
+            st.callee = callee;
+            st.rtype = rtype;
+            pv_push(c.fn.steps, (void*)st);
+        };
+
+        def lsp_call_step(LspCtx* c, Node* n) -> void
+        {
+            bool asg = n == c.rcall;
+            int rm;
+            byte* rt, cn;
+            if (asg) { rm = c.rmode; };
+            if (n.kind == NodeKind.METHOD_CALL)
+            {
+                rt = lsp_recv_type(c, n);
+                cn = lsp_dup(n.text);
+            }
+            else
+            {
+                rt = lsp_dup("\0");
+                cn = lsp_unmangle(n.text);
+                lsp_strip_overload(cn);
+            };
+            lsp_step(c, LST_CALL, n, lsp_call_text(c, n, asg), cn, rt, rm, node_count(n, 0));
+        };
+
+        // The head row of a control flow construct
+        def lsp_head(LspCtx* c, Node* n, int ln, int col, byte* dflt) -> void
+        {
+            lsp_step(c, LST_FLOW, n, lsp_head_text(c, ln, col, dflt), lsp_dup("\0"), lsp_dup("\0"), 0, 0);
+        };
+
+        // The call that is the value of a statement, null when the statement is not one that receives a call. mode is 2 when
+        // the value and the error are both received.
+        def lsp_value_call(Node* n, int* mode) -> Node*
+        {
+            Node* v;
+            *mode = 1;
+            switch (n.kind)
+            {
+                case (NodeKind.DUAL_ASSIGN_DECLARATION) { v = n.a; *mode = 2; }
+                case (NodeKind.DESTRUCTURING_ASSIGNMENT)
+                {
+                    v = n.a;
+                    if (node_count(n, 0) > 1) { *mode = 2; };
+                }
+                case (NodeKind.VARIABLE_DECLARATION) { v = n.a; }
+                case (NodeKind.ASSIGNMENT) { v = n.b; }
+                case (NodeKind.COMPOUND_ASSIGNMENT) { v = n.b; }
+                default {};
+            };
+            if (v == (Node*)0) { -> (Node*)0; };
+            if (v.kind == NodeKind.FUNCTION_CALL | v.kind == NodeKind.METHOD_CALL) { -> v; };
+            -> (Node*)0;
+        };
+
+        def lsp_body(LspCtx* c, Node* n) -> void;
+
+        def lsp_body_list(LspCtx* c, Node* n, int slot) -> void
+        {
+            int i, k = node_count(n, slot);
+            while (i < k) { lsp_body(c, node_child(n, slot, i)); i++; };
+        };
+
+        // Control flow constructs: the head is a row at the depth of the construct, what is inside it one deeper. The calls in the
+        // condition of an if or a switch and in the start of a for are made before the construct is entered, so they stay outside.
+        // Returns false for a node that is not one.
+        def lsp_flow(LspCtx* c, Node* n) -> bool
+        {
+            int d = c.depth, i, k;
+            Node* m;
+            bool done = true;
+            switch (n.kind)
+            {
+                case (NodeKind.IF_STATEMENT)
+                {
+                    lsp_body(c, n.a);
+                    lsp_head(c, n, n.line, n.col, "if\0");
+                    c.depth = d + 1;
+                    lsp_body(c, n.b);
+                    k = node_count(n, 0);
+                    while (i < k)
+                    {
+                        m = node_child(n, 0, i);
+                        c.depth = d;
+                        lsp_head(c, m, m.line, 1, "elif\0");
+                        c.depth = d + 1;
+                        lsp_body(c, m);
+                        lsp_body(c, node_child(n, 1, i));
+                        i++;
+                    };
+                    if (n.c!?)
+                    {
+                        c.depth = d;
+                        lsp_step(c, LST_FLOW, n.c, lsp_dup("else\0"), lsp_dup("\0"), lsp_dup("\0"), 0, 0);
+                        c.depth = d + 1;
+                        lsp_body(c, n.c);
+                    };
+                }
+                case (NodeKind.WHILE_LOOP)
+                {
+                    lsp_head(c, n, n.line, n.col, "while\0");
+                    c.depth = d + 1;
+                    lsp_body(c, n.a);
+                    lsp_body(c, n.b);
+                }
+                case (NodeKind.DO_LOOP)
+                {
+                    lsp_head(c, n, n.line, n.col, "do\0");
+                    c.depth = d + 1;
+                    lsp_body(c, n.b);
+                }
+                case (NodeKind.DO_WHILE_LOOP)
+                {
+                    lsp_head(c, n, n.line, n.col, "do\0");
+                    c.depth = d + 1;
+                    lsp_body(c, n.b);
+                    lsp_body(c, n.a);
+                }
+                case (NodeKind.FOR_LOOP)
+                {
+                    lsp_body(c, n.a);
+                    lsp_head(c, n, n.line, n.col, "for\0");
+                    c.depth = d + 1;
+                    lsp_body(c, n.b);
+                    lsp_body(c, n.c);
+                    lsp_body(c, n.d);
+                }
+                case (NodeKind.FOR_IN_LOOP)
+                {
+                    lsp_body(c, n.a);
+                    lsp_head(c, n, n.line, n.col, "for\0");
+                    c.depth = d + 1;
+                    lsp_body(c, n.b);
+                }
+                case (NodeKind.SWITCH_STATEMENT)
+                {
+                    lsp_body(c, n.a);
+                    lsp_head(c, n, n.line, n.col, "switch\0");
+                    k = node_count(n, 0);
+                    while (i < k)
+                    {
+                        m = node_child(n, 0, i);
+                        c.depth = d + 1;
+                        lsp_head(c, m, m.line, m.col, "case\0");
+                        c.depth = d + 2;
+                        lsp_body(c, m.b);
+                        i++;
+                    };
+                }
+                case (NodeKind.SWITCH_ON_CASE)
+                {
+                    lsp_body(c, n.a);
+                    lsp_body(c, n.b);
+                    lsp_head(c, n, n.line, n.col, "switch\0");
+                    k = node_count(n, 0);
+                    while (i < k)
+                    {
+                        m = node_child(n, 0, i);
+                        c.depth = d + 1;
+                        lsp_head(c, m, m.line, m.col, "case\0");
+                        c.depth = d + 2;
+                        lsp_body(c, m.b);
+                        i++;
+                    };
+                }
+                case (NodeKind.SWITCH_LOOP)
+                {
+                    lsp_body(c, n.a);
+                    lsp_head(c, n, n.line, n.col, "switch\0");
+                    k = node_count(n, 1);
+                    while (i < k)
+                    {
+                        m = node_child(n, 1, i);
+                        c.depth = d + 1;
+                        lsp_head(c, m, m.line, m.col, "case\0");
+                        c.depth = d + 2;
+                        lsp_body(c, m.b);
+                        i++;
+                    };
+                }
+                case (NodeKind.TRY_BLOCK)
+                {
+                    lsp_head(c, n, n.line, n.col, "try\0");
+                    c.depth = d + 1;
+                    lsp_body(c, n.a);
+                    k = node_count(n, 0);
+                    while (i < k)
+                    {
+                        m = node_child(n, 0, i);
+                        c.depth = d;
+                        lsp_head(c, m, m.line, 1, "catch\0");
+                        c.depth = d + 1;
+                        lsp_body(c, m.a);
+                        i++;
+                    };
+                }
+                default { done = false; };
+            };
+            c.depth = d;
+            -> done;
+        };
+
+        // Walks a function body: records the calls and return sites on the function and every local declaration
+        def lsp_body(LspCtx* c, Node* n) -> void
+        {
+            byte* t;
+            LspSym* l;
+            Node* rc;
+            int rm;
+            if (n == (Node*)0) { -> void; };
+            int saved_end;
+            if (n.kind == NodeKind.PARAMETER) { -> void; };
+            saved_end = c.block_end;
+            if (n.kind == NodeKind.BLOCK) { c.block_end = lsp_max_line(n); };
+            if (lsp_flow(c, n)) { c.block_end = saved_end; -> void; };
+            rc = lsp_value_call(n, @rm);
+            if (rc!?)
+            {
+                c.rcall = rc;
+                c.rmode = rm;
+                c.rline = n.line;
+                c.rcol = n.col;
+            };
+            if (n.kind == NodeKind.FUNCTION_CALL | n.kind == NodeKind.METHOD_CALL)
+            {
+                if (n.text!?)
+                {
+                    pv_push(c.fn.calls, (void*)lsp_unmangle(n.text));
+                    lsp_call_step(c, n);
+                };
+            };
+            if (n.kind == NodeKind.RETURN_STATEMENT | n.kind == NodeKind.ERROR_RETURN_STATEMENT) { c.fn.nret++; };
+            if (n.kind == NodeKind.VARIABLE_DECLARATION)
+            {
+                t = lsp_type(n.ts);
+                l = lsp_add_sym(c, n, n.text, LSK_LOCAL, t);
+                ffree(t);
+                if (l!?)
+                {
+                    ffree(l.owner);
+                    l.owner = lsp_dup(c.fn.name);
+                    l.end_line = lsp_file_line(c, c.block_end);
+                };
+            };
+            lsp_body(c, n.a);
+            lsp_body(c, n.b);
+            lsp_body(c, n.c);
+            lsp_body(c, n.d);
+            lsp_body(c, n.e);
+            lsp_body_list(c, n, 0);
+            lsp_body_list(c, n, 1);
+            lsp_body_list(c, n, 2);
+            lsp_body_list(c, n, 3);
+            lsp_body_list(c, n, 4);
+            lsp_body_list(c, n, 5);
+            c.block_end = saved_end;
+        };
+
+        def lsp_function(LspCtx* c, Node* f, int kind) -> void
+        {
+            byte* t = lsp_type(f.ts);
+            LspSym* s = lsp_add_sym(c, f, f.text, kind, t);
+            Buf eb;
+            ffree(t);
+            if (s == (LspSym*)0) { -> void; };
+            ffree(s.params);
+            s.params = lsp_params(f);
+            s.nparams = node_count(f, 0);
+            if (f.ts2!?)
+            {
+                ffree(s.err_type);
+                s.err_type = lsp_type(f.ts2);
+            };
+            if (f.b!?)
+            {
+                if (f.b.kind == NodeKind.EFFECT_ANNOTATION)
+                {
+                    eb.__init();
+                    lsp_effect_text(f.b.a, @eb);
+                    ffree(s.effects);
+                    s.effects = lsp_dup(eb.mem);
+                    eb.__exit();
+                };
+            };
+            if (f.a!?)
+            {
+                if (node_count(f.a, 0) > 0 | (f.flags `& NF_PROTOTYPE) == 0)
+                {
+                    s.calls = pv_new();
+                    s.steps = pv_new();
+                    s.end_line = lsp_file_line(c, lsp_max_line(f.a));
+                    c.fn_first = c.r.syms.len;
+                    // The parameters live as long as the body
+                    int pi;
+                    Node* pa;
+                    LspSym* ps2;
+                    byte* pt;
+                    while (pi < node_count(f, 0))
+                    {
+                        pa = node_child(f, 0, pi);
+                        pi++;
+                        if (pa.text == (byte*)0) { continue; };
+                        pt = lsp_type(pa.ts);
+                        ps2 = lsp_add_sym(c, pa, pa.text, LSK_PARAM, pt);
+                        ffree(pt);
+                        if (ps2!?)
+                        {
+                            ffree(ps2.owner);
+                            ps2.owner = lsp_dup(f.text);
+                            ps2.end_line = s.end_line;
+                        };
+                    };
+                    c.block_end = lsp_max_line(f.a);
+                    c.fn = s;
+                    c.depth = 0;
+                    c.rcall = (Node*)0;
+                    lsp_body(c, f.a);
+                    c.fn = (LspSym*)0;
+                };
+            };
+        };
+
+        def lsp_collect(LspCtx* c, Node* n) -> void;
+
+        def lsp_collect_list(LspCtx* c, Node* n, int slot) -> void
+        {
+            int i, k = node_count(n, slot);
+            while (i < k) { lsp_collect(c, node_child(n, slot, i)); i++; };
+        };
+
+        def lsp_with_owner(LspCtx* c, byte* owner, Node* n) -> void
+        {
+            byte* saved = c.owner;
+            c.owner = owner;
+            lsp_collect_list(c, n, 0);
+            lsp_collect_list(c, n, 1);
+            c.owner = saved;
+        };
+
+        def lsp_collect(LspCtx* c, Node* n) -> void
+        {
+            byte* saved, joined, t;
+            int i, k;
+            Node* m;
+            LspSym* s;
+            if (n == (Node*)0) { -> void; };
+            switch (n.kind)
+            {
+                case (NodeKind.FUNCTION_DEF)
+                {
+                    if (c.owner[0]!?) { lsp_function(c, n, LSK_METHOD); }
+                    else { lsp_function(c, n, LSK_FUNCTION); };
+                }
+                case (NodeKind.OBJECT_METHOD) { lsp_function(c, n, LSK_METHOD); }
+                case (NodeKind.VARIABLE_DECLARATION)
+                {
+                    t = lsp_type(n.ts);
+                    lsp_add_sym(c, n, n.text, LSK_VARIABLE, t);
+                    ffree(t);
+                }
+                case (NodeKind.STRUCT_MEMBER)
+                {
+                    t = lsp_type(n.ts);
+                    lsp_add_sym(c, n, n.text, LSK_FIELD, t);
+                    ffree(t);
+                }
+                case (NodeKind.UNION_MEMBER)
+                {
+                    t = lsp_type(n.ts);
+                    lsp_add_sym(c, n, n.text, LSK_FIELD, t);
+                    ffree(t);
+                }
+                case (NodeKind.STRUCT_DEF)
+                {
+                    lsp_add_sym(c, n, n.text, LSK_STRUCT, "\0");
+                    lsp_with_owner(c, n.text, n);
+                }
+                case (NodeKind.OBJECT_DEF)
+                {
+                    lsp_add_sym(c, n, n.text, LSK_OBJECT, "\0");
+                    lsp_with_owner(c, n.text, n);
+                }
+                case (NodeKind.UNION_DEF_STATEMENT) { lsp_collect(c, n.a); }
+                case (NodeKind.UNION_DEF)
+                {
+                    lsp_add_sym(c, n, n.text, LSK_UNION, "\0");
+                    lsp_with_owner(c, n.text, n);
+                }
+                case (NodeKind.ENUM_DEF_STATEMENT) { lsp_collect(c, n.a); }
+                case (NodeKind.ENUM_DEF)
+                {
+                    lsp_add_sym(c, n, n.text, LSK_ENUM, "\0");
+                    saved = c.owner;
+                    c.owner = n.text;
+                    k = node_count(n, 0);
+                    while (i < k)
+                    {
+                        m = node_child(n, 0, i);
+                        lsp_add_sym(c, m, m.text, LSK_ENUM_MEMBER, "\0");
+                        i++;
+                    };
+                    c.owner = saved;
+                }
+                case (NodeKind.TRAIT_DEF) { lsp_add_sym(c, n, n.text, LSK_TRAIT, "\0"); }
+                case (NodeKind.INTERFACE_DEF) { lsp_add_sym(c, n, n.text, LSK_INTERFACE, "\0"); }
+                case (NodeKind.EFFECT_DEF) { lsp_add_sym(c, n, n.text, LSK_EFFECT, "\0"); }
+                case (NodeKind.CONSTRA_DEF)
+                {
+                    Buf cb, rb;
+                    int ri, rk;
+                    Node* rl;
+                    cb.__init();
+                    rb.__init();
+                    while (i < node_count(n, 0))
+                    {
+                        if (i > 0) { cb.put_str(", \0"); };
+                        cb.put_str(node_child(n, 0, i).text);
+                        i++;
+                    };
+                    while (ri < node_count(n, 1))
+                    {
+                        rl = node_child(n, 1, ri);
+                        if (ri > 0) { rb.put_str("; \0"); };
+                        rk = 0;
+                        while (rk < node_count(rl, 0))
+                        {
+                            if (rk > 0) { rb.put_str(" & \0"); };
+                            rb.put_str(node_child(rl, 0, rk).text);
+                            rk++;
+                        };
+                        rb.put(' ');
+                        rb.put_str(rl.text);
+                        rb.put(' ');
+                        rk = 0;
+                        while (rk < node_count(rl, 1))
+                        {
+                            if (rk > 0) { rb.put_str(" & \0"); };
+                            rb.put_str(node_child(rl, 1, rk).text);
+                            rk++;
+                        };
+                        ri++;
+                    };
+                    s = lsp_add_sym(c, n, n.text, LSK_CONSTRAINT, rb.mem);
+                    if (s!?)
+                    {
+                        ffree(s.params);
+                        s.params = lsp_dup(cb.mem);
+                    };
+                    cb.__exit();
+                    rb.__exit();
+                }
+                case (NodeKind.EXTERN_BLOCK) { lsp_collect_list(c, n, 0); }
+                case (NodeKind.EXPORT_BLOCK) { lsp_collect_list(c, n, 0); }
+                case (NodeKind.NAMESPACE_DEF)
+                {
+                    lsp_add_sym(c, n, n.text, LSK_NAMESPACE, "\0");
+                    saved = c.ns;
+                    joined = lsp_join_ns(c.ns, n.text);
+                    c.ns = joined;
+                    lsp_collect_list(c, n, 0);
+                    lsp_collect_list(c, n, 1);
+                    lsp_collect_list(c, n, 2);
+                    lsp_collect_list(c, n, 3);
+                    lsp_collect_list(c, n, 4);
+                    lsp_collect_list(c, n, 5);
+                    if (n.a!?) { lsp_collect(c, n.a); };
+                    if (n.b!?) { lsp_collect(c, n.b); };
+                    c.ns = saved;
+                    ffree(joined);
+                }
+                case (NodeKind.NODE_LIST) { lsp_collect_list(c, n, 0); }
+                case (NodeKind.MODULE_DEF) { lsp_collect_list(c, n, 0); }
+                case (NodeKind.USING_STATEMENT)
+                {
+                    if (n.text!?)
+                    {
+                        t = lsp_unmangle(n.text);
+                        pv_push(c.r.usings, (void*)t);
+                    };
+                }
+                default {};
+            };
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Analysis
+        // ---------------------------------------------------------------------------------------
+
+        // The file local position of a front end error line in the preprocessed stream
+        def lsp_err_pos(Preprocessor* pp, int line, int col, int* oline, int* ocol) -> void
+        {
+            *oline = 0;
+            if (line >= 1 & line <= pp.map_line.len) { *oline = pp.map_line.arr[line - 1] - 1; };
+            if (*oline < 0) { *oline = 0; };
+            *ocol = col - 1;
+            if (*ocol < 0) { *ocol = 0; };
+        };
+
+        // Runs the front end on the file at path. The text is what the editor shows; the preprocessor reads it in place
+        // of the file on disk, so unsaved edits are analyzed and no file is written.
+        // Set by the caller before an analysis that must record the effect graph, so the ones that do not need it do not pay for it
+        bool LSP_FXGRAPH = false;
+
+        def lsp_analyze(byte* path, byte* text) -> LspResult*
+        {
+            LspResult* r = (LspResult*)fmalloc((u64)(sizeof(LspResult) / 8));
+            LspCtx cx;
+            Node* prog;
+
+            r.syms = pv_new();
+            r.viol = pv_new();
+            r.diags = pv_new();
+            r.usings = pv_new();
+            r.efn = (PtrVec*)0;
+            r.efx = (PtrVec*)0;
+            r.doc = (LspText*)fmalloc((u64)(sizeof(LspText) / 8));
+            r.doc.__init(text);
+            r.path = lsp_dup(path);
+            r.ok = false;
+
+            Preprocessor pp(r.path);
+            defer pp.__exit();
+            pp.set_text(r.doc.s, r.doc.len);
+            pp.add_default_macros();
+            byte* srcdir = lsp_srcdir();
+            if (srcdir!?) { pp.set_srcdir(srcdir); };
+
+            if (!pp.process())
+            {
+                lsp_add_diag(r, 0, 0, 1, pp.err_text());
+                -> r;
+            };
+
+            Lexer lx(pp.text_ptr(), pp.text_len());
+            defer lx.__exit();
+            if (!lx.tokenize())
+            {
+                int ll, lc;
+                lsp_err_pos(@pp, lx.err_line, lx.err_col, @ll, @lc);
+                lsp_add_diag(r, ll, lc, 1, error_message(lx.err_code));
+                -> r;
+            };
+
+            Parser ps(@lx);
+            defer ps.__exit();
+            ps.lmap = pp.map_line.arr;
+            ps.lmapn = pp.map_line.len;
+            ps.lfiles = pp.line_files();
+            IDEKA::errors::DIAG_COLOR_ON = false;
+            ps.diag_color = false;
+            ps.st = st_new();
+            defer st_free(ps.st);
+            prog = ps.parse();
+            if (ps.failed)
+            {
+                int pl2, pc2;
+                lsp_err_pos(@pp, ps.err_line, ps.err_col, @pl2, @pc2);
+                if (ps.err_msg!?) { lsp_add_diag(r, pl2, pc2, 1, ps.err_msg); }
+                else { lsp_add_diag(r, pl2, pc2, 1, "syntax error\0"); };
+                -> r;
+            };
+
+            // Modules: pull in the ones the program requires and flatten their bodies into it, as the compiler does, so the
+            // checks see ordinary declarations. The first program of the file is the one analyzed.
+            ModUnit* munit = (ModUnit*)0;
+            defer mu_free(munit);
+            PtrVec* mranges = pv_new();
+            defer pv_free(mranges);
+            Buf csrc;
+            csrc.__init();
+            defer csrc.__exit();
+            byte* mtext = pp.text_ptr();
+            int mtextlen = pp.text_len();
+            if (mu_has_modules(prog))
+            {
+                munit = mu_load(prog, r.path, (byte*)0, "main\0", srcdir);
+                if (munit.err!?)
+                {
+                    lsp_add_diag(r, 0, 0, 1, munit.err);
+                    -> r;
+                };
+                mu_register(munit, r.path, ps.lx.src, ps.lx.length, ps.lmap, ps.lmapn, ps.lfiles);
+                #ifdef __WINDOWS__
+                byte* plat_name = "Windows\0";
+                #elif __MACOS__
+                byte* plat_name = "Darwin\0";
+                #else
+                byte* plat_name = "Linux\0";
+                #endif;
+                byte* merr = mu_resolve_settings(munit, false, plat_name);
+                if (merr!?)
+                {
+                    lsp_add_diag(r, 0, 0, 1, merr);
+                    ffree(merr);
+                    -> r;
+                };
+                mu_flatten(prog, munit, "main\0");
+                // where each module is now: flattening moved its lines
+                ModInfo* mi;
+                LspModRange* mrg;
+                int mk, mlo, mhi;
+                while (mk < munit.order.len)
+                {
+                    mi = (ModInfo*)munit.order.items[mk];
+                    mk++;
+                    if (mi.node == (Node*)0) { continue; };
+                    mlo = 2147483647;
+                    mhi = 0;
+                    mu_line_range(mi.node, @mlo, @mhi);
+                    if (mhi < 1) { continue; };
+                    mrg = (LspModRange*)fmalloc((u64)(sizeof(LspModRange) / 8));
+                    mrg.name = lsp_dup(mi.name);
+                    mrg.lo = mlo;
+                    mrg.hi = mhi;
+                    pv_push(mranges, (void*)mrg);
+                };
+                if (munit.an > 0)
+                {
+                    // the lines of the module files follow the root file's, with their text
+                    pp.append_map(munit.amap, munit.afiles, munit.an);
+                    ps.lmap = pp.map_line.arr;
+                    ps.lmapn = pp.map_line.len;
+                    ps.lfiles = pp.line_files();
+                    csrc.put_n(ps.lx.src, ps.lx.length);
+                    csrc.put(10);
+                    csrc.put_n(munit.asrc, munit.asrclen);
+                    mtext = csrc.mem;
+                    mtextlen = csrc.len;
+                };
+            };
+
+            cx.r = r;
+            cx.mr = mranges;
+            cx.pp = @pp;
+            cx.ns = "\0";
+            cx.owner = "\0";
+            cx.fn = (LspSym*)0;
+            cx.block_end = 0;
+            cx.real = r.path;
+            // The root file is the first one the preprocessor processed
+            cx.src = pp.pool.mem + pp.files.arr[0];
+            cx.tp = mtext;
+            cx.tl = mtextlen;
+            cx.nls = pp.map_line.len;
+            cx.ls = (int*)fmalloc((u64)((cx.nls + 1) * 4));
+            defer ffree((byte*)cx.ls);
+            int lo, lk = 1;
+            cx.ls[0] = 0;
+            while (lo < cx.tl & lk < cx.nls)
+            {
+                if (cx.tp[lo] == 10) { cx.ls[lk] = lo + 1; lk++; };
+                lo++;
+            };
+            lsp_collect_list(@cx, prog, 0);
+            // Constraints are consumed by the parser, which keeps them by name
+            int qi;
+            while (qi < ps.constras.count)
+            {
+                lsp_collect(@cx, (Node*)ps.constras.vals[qi]);
+                qi++;
+            };
+            int rk;
+            LspModRange* sr;
+            rk = 0;
+            while (rk < mranges.len)
+            {
+                sr = (LspModRange*)mranges.items[rk];
+                ffree(sr.name);
+                ffree((byte*)sr);
+                rk++;
+            };
+            r.ok = true;
+
+            // The symbol and type checks: the diagnostics that belong to the analyzed file
+            // The type pass rewrites the tree it walks, so it walks a copy
+            Node* cprog = node_clone(prog);
+            defer node_free(cprog);
+            IDKC_SYMTABLE* cst = st_new();
+            defer st_free(cst);
+            Checker ck(cst);
+            defer ck.__exit();
+            ck.declare_program(cprog);
+            ExprTyper ty(cst);
+            defer ty.__exit();
+            ty.ck = @ck;
+            ty.walk_program(cprog);
+            // The effect pass over the typed copy; its violations are recorded, not printed
+            PtrVec* en = pv_new();
+            EF_CAPTURE = en;
+            if (LSP_FXGRAPH)
+            {
+                EF_GRAPH = pv_new();
+                EF_GRAPH_FX = pv_new();
+            };
+            effects_check_program(cprog, true);
+            EF_CAPTURE = (PtrVec*)0;
+            r.efn = EF_GRAPH;
+            r.efx = EF_GRAPH_FX;
+            EF_GRAPH = (PtrVec*)0;
+            EF_GRAPH_FX = (PtrVec*)0;
+            int di, dl, dc;
+            Diag* cd;
+            byte* df;
+            while (di < ck.diags.len)
+            {
+                cd = (Diag*)ck.diags.items[di];
+                di++;
+                if (cd.line < 1 | cd.line > pp.map_line.len) { continue; };
+                df = pp.map_path(cd.line - 1);
+                if (!cstr_eq(df, cx.src)) { continue; };
+                lsp_err_pos(@pp, cd.line, cd.col, @dl, @dc);
+                if (cd.severity == Severity.ERROR) { lsp_add_diag(r, dl, dc, 1, cd.msg); }
+                else { lsp_add_diag(r, dl, dc, 2, cd.msg); };
+            };
+
+            EfNote* nt;
+            LspViol* vi;
+            di = 0;
+            while (di < en.len)
+            {
+                nt = (EfNote*)en.items[di];
+                di++;
+                vi = (LspViol*)fmalloc((u64)(sizeof(LspViol) / 8));
+                vi.fn = lsp_dup(nt.fn);
+                vi.msg = lsp_dup(nt.msg);
+                pv_push(r.viol, (void*)vi);
+                if (nt.line >= 1 & nt.line <= pp.map_line.len)
+                {
+                    if (cstr_eq(pp.map_path(nt.line - 1), cx.src))
+                    {
+                        lsp_err_pos(@pp, nt.line, nt.col, @dl, @dc);
+                        lsp_add_diag(r, dl, dc, 1, nt.msg);
+                    };
+                };
+                ffree(nt.fn);
+                ffree(nt.msg);
+                ffree((byte*)nt);
+            };
+            pv_free(en);
+
+            // Unused local variables
+            Buf um;
+            FuState us;
+            FuEnt* ue;
+            PtrVec* uv;
+            int ui, uc;
+            us.src = pp.text_ptr();
+            us.n = pp.text_len();
+            us.lmap = pp.map_line.arr;
+            us.lmapn = pp.map_line.len;
+            us.lfiles = ps.lfiles;
+            us.color = false;
+            uv = unused_find(@us, prog);
+            while (ui < uv.len)
+            {
+                ue = (FuEnt*)uv.items[ui];
+                ui++;
+                if (ue.node.line < 1 | ue.node.line > pp.map_line.len) { continue; };
+                if (!cstr_eq(pp.map_path(ue.node.line - 1), cx.src)) { continue; };
+                uc = fu_name_col(@us, ue.node.line, ue.node.col, ue.name);
+                lsp_err_pos(@pp, ue.node.line, uc, @dl, @dc);
+                um.__init();
+                um.put_str("unused variable '\0");
+                um.put_str(ue.name);
+                um.put('\'');
+                lsp_add_diag(r, dl, dc, 2, um.mem);
+                um.__exit();
+            };
+            ui = 0;
+            while (ui < us.found.len) { ffree((byte*)us.found.items[ui]); ui++; };
+            pv_free(us.found);
+            pv_free(us.scopes);
+            pv_free(uv);
+            -> r;
+        };
+    };
+};
+
+#endif;
