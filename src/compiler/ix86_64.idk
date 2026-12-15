@@ -1269,7 +1269,15 @@ struct MI
             // written through a hidden pointer in rdi
             s_isag(IRType* t) -> bool
             {
-                -> this.s_isagg(t);
+                -> this.s_isagg(t) & !this.s_isf80(t);
+            };
+
+            // The x87 extended precision value: a 16 byte aggregate that is returned in st0 (System V) and not through a hidden pointer
+            s_isf80(IRType* t) -> bool
+            {
+                if (t.kind !== LK.ISTRUCT) { -> false; };
+                if (t.name == (byte*)0) { -> false; };
+                -> cstr_eq(t.name, g"f80\0");
             };
 
             // True when t is a type the selector passes in an integer register
@@ -7240,7 +7248,7 @@ struct MI
                 wsh = 0;
                 if (this.a_pre(callee.text, g"asm\0")) { this.s_inline(x, callee); ->; };
                 if (fty.kind !== LK.FUNC) { this.s_fail(g"callee type\0"); ->; };
-                if (rt.kind !== LK.VOID & !this.s_isarg(rt) & !this.s_isag(rt)) { this.s_fail(g"call result type\0"); ->; };
+                if (rt.kind !== LK.VOID & !this.s_isarg(rt) & !this.s_isag(rt) & !this.s_isf80(rt)) { this.s_fail(g"call result type\0"); ->; };
                 if (rt.kind == LK.INT)
                 {
                     if (rt.width > 64) { this.s_fail(g"wide call result\0"); ->; };
@@ -7265,7 +7273,7 @@ struct MI
                 while (i < x.n)
                 {
                     a = this.s_res(x.args[i]);
-                    if (!this.s_isarg(a.ty) & !this.s_isag(a.ty)) { this.s_fail(g"call argument type\0"); ->; };
+                    if (!this.s_isarg(a.ty) & !this.s_isagg(a.ty)) { this.s_fail(g"call argument type\0"); ->; };
                     i++;
                 };
                 // operands first: they may need instructions of their own
@@ -7289,6 +7297,8 @@ struct MI
                     {
                         sv[i] = (MO*)0;
                         ploc[i] = 0 - 1;
+                        // a long double sits on a 16 byte boundary of the argument area
+                        if (this.s_isf80(a.ty)) { st[2] = (st[2] + 15) / 16 * 16; };
                         poff[i] = st[2];
                         st[2] = st[2] + (this.a_size(a.ty) + 7) / 8 * 8;
                     }
@@ -7436,6 +7446,17 @@ struct MI
                     ->;
                 };
                 if (rfo > 0) { x.res.fo = rfo; };
+                if (this.s_isf80(rt))
+                {
+                    // the long double result is in st0: store it into a frame object, the value of the call
+                    rfo = this.s_newfo(16, 16);
+                    this.s_mi2(M_LEA, 8, this.s_mo_mem(0 - 1, 0 - 1, 1, (i64)0, (byte*)0, rfo - 1), this.s_mo_r(1, 8));
+                    m = this.s_mi(M_ASM, 8);
+                    m.text = g"\tfstpt (%rcx)\n\0";
+                    m.iu = 2;
+                    m.clob = 0;
+                    x.res.fo = rfo;
+                };
                 if (rt.kind !== LK.VOID & rfo == 0)
                 {
                     sz = this.s_vsz(rt);
@@ -7506,8 +7527,23 @@ struct MI
                 IRType* t = x.ty;
                 MO* s;
                 MI* m;
-                int sz, k;
-                if (!this.s_isarg(t) & !this.s_isag(t)) { this.s_fail(g"return type\0"); ->; };
+                int sz, k, fo;
+                if (!this.s_isarg(t) & !this.s_isagg(t)) { this.s_fail(g"return type\0"); ->; };
+                if (this.s_isf80(t))
+                {
+                    // a long double is returned in st0
+                    fo = this.s_newfo(16, 16);
+                    this.s_agg_to(this.s_res(x.a), this.s_mo_mem(0 - 1, 0 - 1, 1, (i64)0, (byte*)0, fo - 1));
+                    this.s_mi2(M_LEA, 8, this.s_mo_mem(0 - 1, 0 - 1, 1, (i64)0, (byte*)0, fo - 1), this.s_mo_r(1, 8));
+                    m = this.s_mi(M_ASM, 8);
+                    m.text = g"\tfldt (%rcx)\n\0";
+                    m.iu = 2;
+                    m.clob = 0;
+                    k = this.s_kprestore();
+                    m = this.s_mi(M_RET, 0);
+                    m.iu = k;
+                    ->;
+                };
                 if (this.s_isagg(t))
                 {
                     this.s_agg_to(this.s_res(x.a), this.s_mo_mem(((XGF*)this.sf.tg).sretv, 0 - 1, 1, (i64)0, (byte*)0, 0 - 1));
@@ -7702,6 +7738,7 @@ struct MI
                     if (this.s_isagg(t) & this.gwhy == 0)
                     {
                         // the argument stays where the caller put it
+                        if (this.s_isf80(t)) { st[2] = (st[2] + 15) / 16 * 16; };
                         sz = this.a_size(t);
                         xo = (XFO*)this.s_ar((int)(((sizeof(XFO) + 7) / 8) * 2));
                         xo.size = sz;
@@ -7714,7 +7751,7 @@ struct MI
                         i++;
                         continue;
                     };
-                    if (!this.s_isarg(t) & !this.s_isag(t)) { this.s_fail(g"parameter type\0"); this.s_ifree(st); ->; };
+                    if (!this.s_isarg(t) & !this.s_isagg(t)) { this.s_fail(g"parameter type\0"); this.s_ifree(st); ->; };
                     fp = this.s_isfp(t);
                     sz = this.s_vsz(t);
                     if (sz < 8 & !fp) { sz = 4; };
@@ -7854,7 +7891,7 @@ struct MI
                 GB* gb;
                 SI* x;
                 IRType* rt = f.ftype.elem;
-                if (rt.kind !== LK.VOID & !this.s_isarg(rt) & !this.s_isag(rt)) { this.s_fail(g"function return type\0"); -> false; };
+                if (rt.kind !== LK.VOID & !this.s_isarg(rt) & !this.s_isag(rt) & !this.s_isf80(rt)) { this.s_fail(g"function return type\0"); -> false; };
                 
                 // the per register arrays exist even when the function needs no virtual register
                 k = this.s_nv(0);

@@ -175,8 +175,8 @@ namespace IDEKA
             IRType* kl, vl;
             int cap;
             IRType* st;
-            byte** kc;      // constant text of each key slot (global dicts only)
-            byte** vc;      // constant text of each value slot (global dicts only)
+            byte** kc,      // constant text of each key slot (global dicts only)
+                   vc;      // constant text of each value slot (global dicts only)
         };
 
         // Layout of a struct or object: field names, declared specs, LLVM types and
@@ -506,6 +506,7 @@ namespace IDEKA
             int pend_col;           // column handed to the next fail() by fail_at
             byte* err_msg;
             IRType* t_i1, t_i8, t_i32, t_i64, t_void, t_float, t_double, t_i8p;
+            IRType* t_f80;          // x87 extended precision: a 16 byte value held in memory, see the f80 helpers
             IRValue* bpe;           // bit pointer helper results: element pointer and shift
             IRValue* bps;
             IRType* bpt;            // integer type the bit pointer points into
@@ -632,6 +633,11 @@ namespace IDEKA
                 this.t_void = this.mod.t_void();
                 this.t_float = this.mod.t_float();
                 this.t_double = this.mod.t_double();
+                this.t_f80 = this.mod.t_named(g"f80\0");
+                IRType** f80b = (IRType**)this.zbuf(2);
+                f80b[0] = this.t_i64;
+                f80b[1] = this.t_i64;
+                this.mod.set_body(this.t_f80, f80b, 2);
                 this.t_i8p = this.mod.t_ptr(this.t_i8);
                 this.al_tmp = 0;
                 this.sc.__init();
@@ -1477,6 +1483,8 @@ namespace IDEKA
                 bool wrap_i8;
 
                 bt = t.base_type;
+                bool is80 = bt == DataType.F80;
+                if (is80) { bt = DataType.SINT; };
                 switch (bt == DataType.FUNC_PTR)
                 {
                     case (true) {
@@ -1646,6 +1654,7 @@ namespace IDEKA
                             };
                         };
 
+                        if (is80) { base = this.t_f80; };
                         el = base;
                         switch (ts_is_pointer(t))
                         {
@@ -1961,6 +1970,8 @@ namespace IDEKA
                             if (nat > 64) { nat = 64; };
                             al = nat;
                         };
+                        // a long double is aligned to 16 bytes in a C layout; a native struct keeps its own rule
+                        if (el == this.t_f80) { al = 128; };
                     };
                 };
                 *bwo = bw;
@@ -4590,6 +4601,11 @@ namespace IDEKA
                     r = this.global_struct_init(ini, lt);
                     if (r!?) { -> r; };
                 };
+                if (lt == this.t_f80 & ini!?)
+                {
+                    r = this.f80_global(ini);
+                    if (r!?) { -> r; };
+                };
                 switch (ini == (Node*)0)
                 {
                     case (true) { -> this.mod.c_null(lt).text; }
@@ -6466,6 +6482,11 @@ namespace IDEKA
                             case (true) { -> true; }
                             default
                             {
+                                switch (s.base_type == DataType.ULONG)
+                                {
+                                    case (true) { -> true; }
+                                    default {};
+                                };
                                 switch (s.base_type == DataType.BYTE)
                                 {
                                     case (true) { -> true; }
@@ -6511,6 +6532,709 @@ namespace IDEKA
             };
 
             int_ty(int w) -> IRType* -> this.mod.t_int(w);
+
+            // ----------------------------------------------------------
+            // f80: the x87 extended precision type
+            // ----------------------------------------------------------
+            // An f80 value is 16 bytes (the identified struct f80), so loads, stores, copies, arguments and results are the ones
+            // of any struct. Arithmetic, comparison and conversion are x87 instructions in an inline asm block over addresses:
+            // an operand is stored to a slot, the asm reads and writes slots, and the result is loaded back.
+
+            // True when v is an f80 value
+            is_f80v(IRValue* v) -> bool -> v.ty == this.t_f80;
+
+            // The address of a slot holding the f80 value v
+            f80_addr(IRValue* v) -> IRValue*
+            {
+                IRValue* sl = this.mod.alloca(this.t_f80, g"f80_slot\0");
+                this.mod.store(v, sl);
+                -> sl;
+            };
+
+            // The f80 value held in the slot sl
+            f80_val(IRValue* sl) -> IRValue*
+            {
+                IRValue* r = this.mod.load(sl, g"f80_val\0");
+                r.spec = this.lit_spec(DataType.F80);
+                -> r;
+            };
+
+            // A call of an inline asm block: body text, constraint text, the operands and the result type
+            f80_asm(byte* body, byte* cons, IRValue** ops, int n, IRType* rty) -> IRValue*
+            {
+                IRType** itys = (IRType**)this.zbuf(8);
+                IRType* ft;
+                IRValue* callee;
+                int i;
+                while (i < n)
+                {
+                    itys[i] = ops[i].ty;
+                    i++;
+                };
+                ft = this.mod.t_func(rty, itys, n, false);
+                this.sc.clear();
+                this.sc.put_str(g"asm sideeffect \"\0");
+                this.sc.put_str(body);
+                this.sc.put_str(g"\", \"\0");
+                this.sc.put_str(cons);
+                this.sc.put_str(g"\"\n\0");
+                callee = this.mod.new_value(this.mod.t_ptr(ft), this.sc.mem);
+                -> this.mod.call(callee, ops, n, (byte*)0);
+            };
+
+            // A fresh f80 storage slot
+            f80_tmp() -> IRValue* -> this.mod.alloca(this.t_f80, g"f80_tmp\0");
+
+            // The f80 value of v: v itself when it is one, else the integer, float or double converted
+            f80_from(IRValue* v, Node* site) -> IRValue*
+            {
+                IRValue** ops = (IRValue**)this.zbuf(4);
+                IRValue* d, sl, x;
+                bool uns;
+                if (this.is_f80v(v)) { -> v; };
+                d = this.f80_tmp();
+                ops[0] = d;
+                switch (v.ty.kind)
+                {
+                    case (LK.INT)
+                    {
+                        if (v.ty.width > 64)
+                        {
+                            this.unsup(site, g"f80 conversion from an integer wider than 64 bits\0");
+                            -> (IRValue*)0;
+                        };
+                        uns = this.is_uns(v) | v.ty.width == 1;
+                        x = this.int_resize(v, this.t_i64, uns);
+                        sl = this.mod.alloca(this.t_i64, g"f80_i\0");
+                        this.mod.store(x, sl);
+                        ops[1] = sl;
+                        if (uns & v.ty.width == 64)
+                        {
+                            // an unsigned 64 bit value with its top bit set is 2^64 more than the signed load reads: add 2^64 (float 0x5f800000) under a sign mask
+                            this.f80_asm(g"fildll ($1)\nmovq ($1), %rax\nsarq $$63, %rax\nandq $$0x5f800000, %rax\npushq %rax\nfadds (%rsp)\naddq $$8, %rsp\nfstpt ($0)\0",
+                                         g"r,r,~{memory},~{cc},~{rax}\0", ops, 2, this.t_void);
+                        }
+                        else
+                        {
+                            this.f80_asm(g"fildll ($1)\nfstpt ($0)\0", g"r,r,~{memory}\0", ops, 2, this.t_void);
+                        };
+                    }
+                    case (LK.FLOAT)
+                    {
+                        sl = this.mod.alloca(this.t_float, g"f80_f\0");
+                        this.mod.store(v, sl);
+                        ops[1] = sl;
+                        this.f80_asm(g"flds ($1)\nfstpt ($0)\0", g"r,r,~{memory}\0", ops, 2, this.t_void);
+                    }
+                    case (LK.DOUBLE)
+                    {
+                        sl = this.mod.alloca(this.t_double, g"f80_d\0");
+                        this.mod.store(v, sl);
+                        ops[1] = sl;
+                        this.f80_asm(g"fldl ($1)\nfstpt ($0)\0", g"r,r,~{memory}\0", ops, 2, this.t_void);
+                    }
+                    default
+                    {
+                        this.unsup(site, g"cannot convert this value to f80\0");
+                        -> (IRValue*)0;
+                    };
+                };
+                -> this.f80_val(d);
+            };
+
+            // The value of the f80 v as target: an integer (truncated toward zero), float, double or bool
+            f80_to(IRValue* v, IRType* target, Node* site) -> IRValue*
+            {
+                IRValue** ops = (IRValue**)this.zbuf(4);
+                IRValue* sl, r;
+                switch (target.kind)
+                {
+                    case (LK.INT)
+                    {
+                        if (target.width == 1) { -> this.f80_cmp(Operator.NOT_EQUAL, v, this.f80_zero()); };
+                        if (target.width > 64)
+                        {
+                            this.unsup(site, g"f80 conversion to an integer wider than 64 bits\0");
+                            -> (IRValue*)0;
+                        };
+                        sl = this.mod.alloca(this.t_i64, g"f80_i\0");
+                        ops[0] = sl;
+                        ops[1] = this.f80_addr(v);
+                        this.f80_asm(g"fldt ($1)\nfisttpll ($0)\0", g"r,r,~{memory}\0", ops, 2, this.t_void);
+                        r = this.mod.load(sl, g"f80_int\0");
+                        -> this.int_resize(r, target, false);
+                    }
+                    case (LK.FLOAT)
+                    {
+                        sl = this.mod.alloca(this.t_float, g"f80_f\0");
+                        ops[0] = sl;
+                        ops[1] = this.f80_addr(v);
+                        this.f80_asm(g"fldt ($1)\nfstps ($0)\0", g"r,r,~{memory}\0", ops, 2, this.t_void);
+                        -> this.mod.load(sl, g"f80_float\0");
+                    }
+                    case (LK.DOUBLE)
+                    {
+                        sl = this.mod.alloca(this.t_double, g"f80_d\0");
+                        ops[0] = sl;
+                        ops[1] = this.f80_addr(v);
+                        this.f80_asm(g"fldt ($1)\nfstpl ($0)\0", g"r,r,~{memory}\0", ops, 2, this.t_void);
+                        -> this.mod.load(sl, g"f80_double\0");
+                    }
+                    default
+                    {
+                        this.unsup(site, g"cannot convert f80 to this type\0");
+                        -> (IRValue*)0;
+                    };
+                };
+            };
+
+            // An f80 zero
+            f80_zero() -> IRValue*
+            {
+                IRValue** ops = (IRValue**)this.zbuf(4);
+                IRValue* d = this.f80_tmp();
+                ops[0] = d;
+                this.f80_asm(g"fldz\nfstpt ($0)\0", g"r,~{memory}\0", ops, 1, this.t_void);
+                -> this.f80_val(d);
+            };
+
+            // ----------------------------------------------------------
+            // Decimal text to the 80 bit extended format (exact big number arithmetic, rounded to nearest even)
+            // A big number is a run of 32 bit limbs held in 64 bit cells, least significant first.
+            // ----------------------------------------------------------
+
+            // l * m + a over n limbs, the new limb count
+            f80_mula(u64* l, int n, u64 m, u64 a) -> int
+            {
+                u64 carry = a;
+                u64 t;
+                int i;
+                while (i < n)
+                {
+                    t = l[i] * m + carry;
+                    l[i] = t `& (u64)4294967295;
+                    carry = t >> 32;
+                    i++;
+                };
+                if (carry !== (u64)0)
+                {
+                    l[n] = carry;
+                    n++;
+                };
+                -> n;
+            };
+
+            // l / d in place, the remainder; the caller trims the limb count
+            f80_divs(u64* l, int n, u64 d) -> u64
+            {
+                u64 rem, cur;
+                int i = n - 1;
+                while (i >= 0)
+                {
+                    cur = (rem << 32) `| l[i];
+                    l[i] = cur / d;
+                    rem = cur % d;
+                    i--;
+                };
+                -> rem;
+            };
+
+            // The limb count without leading zero limbs
+            f80_trim(u64* l, int n) -> int
+            {
+                while (n > 0 & l[n - 1] == (u64)0) { n--; };
+                -> n;
+            };
+
+            // Number of bits of the number (0 for zero)
+            f80_bits(u64* l, int n) -> int
+            {
+                int b;
+                u64 t;
+                if (n == 0) { -> 0; };
+                t = l[n - 1];
+                while (t !== (u64)0)
+                {
+                    b++;
+                    t = t >> 1;
+                };
+                -> (n - 1) * 32 + b;
+            };
+
+            // Bit i of the number, 0 outside of it
+            f80_bit(u64* l, int n, int i) -> u64
+            {
+                if (i < 0 | i >= n * 32) { -> (u64)0; };
+                -> (l[i / 32] >> (i % 32)) `& (u64)1;
+            };
+
+            // Decodes the decimal text s (digits, a point, an exponent; anything after is ignored) into a 64 bit mantissa
+            // and a biased exponent. A zero has mantissa 0; an overflow is the infinity (mantissa 2^63, exponent 32767).
+            f80_decode(byte* s, u64* mant, int* sexp) -> void
+            {
+                u64* l = (u64*)this.zbuf(620);
+                int n, i, nd, fd, dropi, e10, esign, ex, k, bl, top, lo, e2, n10;
+                bool seen_dot, sticky;
+                u64 m, c;
+                int ch;
+                *mant = (u64)0;
+                *sexp = 0;
+                while (s[i]!?)
+                {
+                    ch = (int)s[i];
+                    if (ch >= 48 & ch <= 57)
+                    {
+                        if (nd == 0 & ch == 48 & !seen_dot) { i++; continue; };
+                        if (nd == 0 & ch == 48 & seen_dot) { fd++; i++; continue; };
+                        if (nd < 40)
+                        {
+                            n = this.f80_mula(l, n, (u64)10, (u64)(ch - 48));
+                            nd++;
+                            if (seen_dot) { fd++; };
+                        }
+                        else
+                        {
+                            if (!seen_dot) { dropi++; };
+                            if (ch !== 48) { sticky = true; };
+                        };
+                        i++;
+                        continue;
+                    };
+                    if (ch == 46 & !seen_dot) { seen_dot = true; i++; continue; };
+                    break;
+                };
+                if (s[i] == 'e' | s[i] == 'E')
+                {
+                    i++;
+                    esign = 1;
+                    if (s[i] == '-') { esign = 0 - 1; i++; }
+                    elif (s[i] == '+') { i++; };
+                    while (s[i] >= '0' & s[i] <= '9')
+                    {
+                        if (ex < 100000) { ex = ex * 10 + ((int)s[i] - 48); };
+                        i++;
+                    };
+                    ex = ex * esign;
+                };
+                n = this.f80_trim(l, n);
+                if (n == 0) { ->; };
+                e10 = ex - fd + dropi;
+                if (e10 >= 0)
+                {
+                    if (e10 > 5000) { *mant = (u64)1 << 63; *sexp = 32767; ->; };
+                    while (e10 >= 9)
+                    {
+                        n = this.f80_mula(l, n, (u64)1000000000, (u64)0);
+                        e10 = e10 - 9;
+                    };
+                    while (e10 > 0)
+                    {
+                        n = this.f80_mula(l, n, (u64)10, (u64)0);
+                        e10--;
+                    };
+                    k = 0;
+                }
+                else
+                {
+                    n10 = 0 - e10;
+                    if (n10 > 5200) { ->; };
+                    bl = this.f80_bits(l, n);
+                    k = (n10 * 3322) / 1000 + 72 - bl;
+                    if (k < 0) { k = 0; };
+                    // shift left by k bits: whole limbs, then the rest by a multiplication
+                    c = (u64)1 << (k % 32);
+                    if (k % 32 !== 0) { n = this.f80_mula(l, n, c, (u64)0); };
+                    i = n - 1;
+                    while (i >= 0)
+                    {
+                        l[i + k / 32] = l[i];
+                        i--;
+                    };
+                    i = 0;
+                    while (i < k / 32) { l[i] = (u64)0; i++; };
+                    n = n + k / 32;
+                    // dividing by ten n10 times gives the floor of the quotient, and a nonzero remainder anywhere is the sticky bit
+                    while (n10 > 0)
+                    {
+                        if (this.f80_divs(l, n, (u64)10) !== (u64)0) { sticky = true; };
+                        n = this.f80_trim(l, n);
+                        n10--;
+                    };
+                };
+                bl = this.f80_bits(l, n);
+                if (bl == 0) { ->; };
+                top = bl - 1;
+                lo = top - 63;
+                i = 0;
+                m = (u64)0;
+                while (i < 64)
+                {
+                    m = (m << 1) `| this.f80_bit(l, n, top - i);
+                    i++;
+                };
+                // round to nearest, ties to even
+                e2 = top - k;
+                if (this.f80_bit(l, n, lo - 1) !== (u64)0)
+                {
+                    i = 0;
+                    while (i < lo - 1 & !sticky)
+                    {
+                        if (this.f80_bit(l, n, i) !== (u64)0) { sticky = true; };
+                        i++;
+                    };
+                    if (sticky | (m `& (u64)1) !== (u64)0)
+                    {
+                        m = m + (u64)1;
+                        if (m == (u64)0)
+                        {
+                            m = (u64)1 << 63;
+                            e2++;
+                        };
+                    };
+                };
+                e2 = e2 + 16383;
+                if (e2 >= 32767) { *mant = (u64)1 << 63; *sexp = 32767; ->; };
+                if (e2 <= 0) { ->; };
+                *mant = m;
+                *sexp = e2;
+            };
+
+            // The mantissa and the biased exponent (with the sign in bit 15) of a numeric literal node, false when it has none
+            f80_words(Node* e, bool neg, u64* mant, int* sexp) -> bool
+            {
+                byte* buf;
+                u64 v;
+                int i, j;
+                byte t;
+                if (e.op == DataType.SINT | e.op == DataType.UINT | e.op == DataType.SLONG | e.op == DataType.ULONG | e.op == DataType.BYTE |
+                    e.op == DataType.CHAR)
+                {
+                    buf = (byte*)this.zbuf(4);
+                    v = (u64)e.ival;
+                    if ((e.op == DataType.SINT | e.op == DataType.SLONG) & e.ival < (i64)0)
+                    {
+                        v = (u64)0 - v;
+                        neg = !neg;
+                    };
+                    if (v == (u64)0) { buf[0] = '0'; i = 1; };
+                    while (v !== (u64)0)
+                    {
+                        buf[i] = (byte)(48 + (int)(v % (u64)10));
+                        v = v / (u64)10;
+                        i++;
+                    };
+                    j = 0;
+                    i--;
+                    while (j < i)
+                    {
+                        t = buf[j];
+                        buf[j] = buf[i];
+                        buf[i] = t;
+                        j++;
+                        i--;
+                    };
+                    this.f80_decode(buf, mant, sexp);
+                }
+                elif ((e.op == DataType.F80 | e.op == DataType.DOUBLE | e.op == DataType.FLOAT) & e.text!?)
+                {
+                    this.f80_decode(e.text, mant, sexp);
+                }
+                else { -> false; };
+                if (neg) { *sexp = *sexp `| 32768; };
+                -> true;
+            };
+
+            // The f80 value of a literal node (an f80 token, or a number a global f80 starts from)
+            f80_lit_value(Node* e, bool neg) -> IRValue*
+            {
+                u64 mant;
+                int sx;
+                IRValue* sl = this.f80_tmp();
+                IRValue* p;
+                if (!this.f80_words(e, neg, @mant, @sx)) { -> (IRValue*)0; };
+                this.mod.ia[0] = this.ci32(0);
+                this.mod.ia[1] = this.ci32(0);
+                p = this.mod.gep(sl, this.mod.ia, 2, true, g"f80_w0\0");
+                this.mod.store(this.mod.c_int(this.t_i64, (i64)mant), p);
+                this.mod.ia[0] = this.ci32(0);
+                this.mod.ia[1] = this.ci32(1);
+                p = this.mod.gep(sl, this.mod.ia, 2, true, g"f80_w1\0");
+                this.mod.store(this.mod.c_int(this.t_i64, (i64)sx), p);
+                -> this.f80_val(sl);
+            };
+
+            // The initializer text of a global f80 from a literal (with an optional minus sign); null for anything else
+            f80_global(Node* ini) -> byte*
+            {
+                Node* e = ini;
+                bool neg;
+                u64 mant;
+                int sx;
+                Buf ab;
+                byte* r;
+                if (ini.kind == NodeKind.UNARY_OP & ini.op == Operator.SUB & ini.a!?)
+                {
+                    neg = true;
+                    e = ini.a;
+                };
+                if (e.kind !== NodeKind.LITERAL) { -> (byte*)0; };
+                if (!this.f80_words(e, neg, @mant, @sx)) { -> (byte*)0; };
+                ab.__init();
+                ab.put_str(g"{ i64 \0");
+                ab.put_str(this.mod.c_int(this.t_i64, (i64)mant).text);
+                ab.put_str(g", i64 \0");
+                ab.put_str(this.mod.c_int(this.t_i64, (i64)sx).text);
+                ab.put_str(g" }\0");
+                r = this.mod.own(ab.mem);
+                ab.__exit();
+                -> r;
+            };
+
+            // Remainder of two f80 values (fprem, repeated while the reduction is incomplete)
+            f80_rem(IRValue* a, IRValue* b) -> IRValue*
+            {
+                IRValue** ops = (IRValue**)this.zbuf(4);
+                IRValue* sl = this.f80_addr(a),
+                         bs = this.f80_addr(b);
+                IRValue* ax;
+                IRBlock* hb = this.mod.append_block(this.fn, g"f80rem_head\0"),
+                         db = this.mod.append_block(this.fn, g"f80rem_done\0");
+                this.mod.br(hb);
+                this.mod.position(this.fn, hb);
+                ops[0] = sl;
+                ops[1] = bs;
+                ax = this.f80_asm(g"fldt ($2)\nfldt ($1)\nfprem\nfnstsw %ax\nfstpt ($1)\nfstp %st(0)\0", g"={rax},r,r,~{memory},~{cc}\0", ops, 2, this.t_i64);
+                this.mod.cbr(this.mod.icmp(g"ne\0", this.mod.binop(g"and\0", ax, this.mod.c_int(this.t_i64, (i64)1024), (byte*)0), this.mod.c_int(this.t_i64, (i64)0), (byte*)0), hb, db);
+                this.mod.position(this.fn, db);
+                -> this.f80_val(sl);
+            };
+
+            // An f80 constant
+            f80_const(double d) -> IRValue* -> this.f80_from(this.mod.c_fp(this.t_double, d), (Node*)0);
+
+            // One x87 instruction sequence over one f80 operand: $1 is its address, $0 the address of the result
+            f80_un(byte* body, IRValue* v) -> IRValue*
+            {
+                IRValue** ops = (IRValue**)this.zbuf(4);
+                IRValue* d = this.f80_tmp();
+                ops[0] = d;
+                ops[1] = this.f80_addr(v);
+                this.f80_asm(body, g"r,r,~{memory}\0", ops, 2, this.t_void);
+                -> this.f80_val(d);
+            };
+
+            // x ^ e for an integer e: repeated squaring, the reciprocal for a negative exponent
+            f80_powi(Node* n, IRValue* x, IRValue* e) -> IRValue*
+            {
+                IRValue* rs = this.f80_tmp(),
+                         bs = this.f80_tmp(),
+                         es = this.mod.alloca(this.t_i64, g"f80pw_e\0"),
+                         e64 = this.int_resize(e, this.t_i64, this.is_uns(e));
+                IRValue* sg, ng, ev;
+                IRBlock* hb = this.mod.append_block(this.fn, g"f80pw_head\0"),
+                         bb = this.mod.append_block(this.fn, g"f80pw_body\0"),
+                         mb = this.mod.append_block(this.fn, g"f80pw_mul\0"),
+                         nb = this.mod.append_block(this.fn, g"f80pw_next\0"),
+                         db = this.mod.append_block(this.fn, g"f80pw_done\0"),
+                         ib = this.mod.append_block(this.fn, g"f80pw_inv\0"),
+                         fb = this.mod.append_block(this.fn, g"f80pw_fin\0");
+                bool uns = this.is_uns(e);
+                this.mod.store(this.f80_const(1.0), rs);
+                this.mod.store(x, bs);
+                if (uns) { ev = e64; }
+                else
+                {
+                    // the magnitude of the exponent: (e xor s) - s with s the sign mask
+                    sg = this.mod.binop(g"ashr\0", e64, this.mod.c_int(this.t_i64, (i64)63), (byte*)0);
+                    ev = this.mod.binop(g"sub\0", this.mod.binop(g"xor\0", e64, sg, (byte*)0), sg, (byte*)0);
+                };
+                this.mod.store(ev, es);
+                this.mod.br(hb);
+                this.mod.position(this.fn, hb);
+                this.mod.cbr(this.mod.icmp(g"ne\0", this.mod.load(es, g"f80pw_ld\0"), this.mod.c_int(this.t_i64, (i64)0), (byte*)0), bb, db);
+                this.mod.position(this.fn, bb);
+                this.mod.cbr(this.mod.icmp(g"ne\0", this.mod.binop(g"and\0", this.mod.load(es, g"f80pw_ld\0"), this.mod.c_int(this.t_i64, (i64)1), (byte*)0), this.mod.c_int(this.t_i64, (i64)0), (byte*)0), mb, nb);
+                this.mod.position(this.fn, mb);
+                this.mod.store(this.f80_binop(n, Operator.MUL, this.f80_val(rs), this.f80_val(bs)), rs);
+                this.mod.br(nb);
+                this.mod.position(this.fn, nb);
+                this.mod.store(this.f80_binop(n, Operator.MUL, this.f80_val(bs), this.f80_val(bs)), bs);
+                this.mod.store(this.mod.binop(g"lshr\0", this.mod.load(es, g"f80pw_ld\0"), this.mod.c_int(this.t_i64, (i64)1), (byte*)0), es);
+                this.mod.br(hb);
+                this.mod.position(this.fn, db);
+                if (uns) { this.mod.br(fb); }
+                else
+                {
+                    ng = this.mod.icmp(g"slt\0", e64, this.mod.c_int(this.t_i64, (i64)0), (byte*)0);
+                    this.mod.cbr(ng, ib, fb);
+                    this.mod.position(this.fn, ib);
+                    this.mod.store(this.f80_binop(n, Operator.DIV, this.f80_const(1.0), this.f80_val(rs)), rs);
+                    this.mod.br(fb);
+                };
+                this.mod.position(this.fn, fb);
+                -> this.f80_val(rs);
+            };
+
+            // 2^(y * log2 x) for x > 0
+            f80_powpos(IRValue* x, IRValue* y) -> IRValue*
+            {
+                IRValue** ops = (IRValue**)this.zbuf(4);
+                IRValue* d = this.f80_tmp();
+                ops[0] = d;
+                ops[1] = this.f80_addr(x);
+                ops[2] = this.f80_addr(y);
+                this.f80_asm(g"fldt ($2)\nfldt ($1)\nfyl2x\nfld %st(0)\nfrndint\nfxch %st(1)\nfsub %st(1), %st\nf2xm1\nfld1\nfaddp %st, %st(1)\nfscale\nfstp %st(1)\nfstpt ($0)\0", g"r,r,r,~{memory}\0", ops, 3, this.t_void);
+                -> this.f80_val(d);
+            };
+
+            // x ^ y for a real y, with the special cases of a zero or negative x
+            f80_powg(IRValue* x0, IRValue* y0) -> IRValue*
+            {
+                IRValue* xs = this.f80_addr(x0),
+                         ys = this.f80_addr(y0),
+                         rs = this.f80_tmp(),
+                         zero = this.f80_zero();
+                IRValue* p, h;
+                IRBlock* by0 = this.mod.append_block(this.fn, g"f80pg_y0\0"),
+                         bn1 = this.mod.append_block(this.fn, g"f80pg_n1\0"),
+                         bx0 = this.mod.append_block(this.fn, g"f80pg_x0\0"),
+                         bxz = this.mod.append_block(this.fn, g"f80pg_xz\0"),
+                         bxi = this.mod.append_block(this.fn, g"f80pg_xi\0"),
+                         bn2 = this.mod.append_block(this.fn, g"f80pg_n2\0"),
+                         bpos = this.mod.append_block(this.fn, g"f80pg_pos\0"),
+                         bneg = this.mod.append_block(this.fn, g"f80pg_neg\0"),
+                         bnan = this.mod.append_block(this.fn, g"f80pg_nan\0"),
+                         bint = this.mod.append_block(this.fn, g"f80pg_int\0"),
+                         bodd = this.mod.append_block(this.fn, g"f80pg_odd\0"),
+                         bev = this.mod.append_block(this.fn, g"f80pg_even\0"),
+                         bdone = this.mod.append_block(this.fn, g"f80pg_done\0");
+                this.mod.cbr(this.f80_cmp(Operator.EQUAL, this.f80_val(ys), zero), by0, bn1);
+                this.mod.position(this.fn, by0);
+                this.mod.store(this.f80_const(1.0), rs);
+                this.mod.br(bdone);
+                this.mod.position(this.fn, bn1);
+                this.mod.cbr(this.f80_cmp(Operator.EQUAL, this.f80_val(xs), zero), bx0, bn2);
+                this.mod.position(this.fn, bx0);
+                this.mod.cbr(this.f80_cmp(Operator.GREATER_THAN, this.f80_val(ys), zero), bxz, bxi);
+                this.mod.position(this.fn, bxz);
+                this.mod.store(zero, rs);
+                this.mod.br(bdone);
+                this.mod.position(this.fn, bxi);
+                this.mod.store(this.f80_binop((Node*)0, Operator.DIV, this.f80_const(1.0), zero), rs);
+                this.mod.br(bdone);
+                this.mod.position(this.fn, bn2);
+                this.mod.cbr(this.f80_cmp(Operator.LESS_THAN, this.f80_val(xs), zero), bneg, bpos);
+                this.mod.position(this.fn, bpos);
+                this.mod.store(this.f80_powpos(this.f80_val(xs), this.f80_val(ys)), rs);
+                this.mod.br(bdone);
+                this.mod.position(this.fn, bneg);
+                // a negative base needs a whole exponent
+                this.mod.cbr(this.f80_cmp(Operator.EQUAL, this.f80_un(g"fldt ($1)\nfrndint\nfstpt ($0)\0", this.f80_val(ys)), this.f80_val(ys)), bint, bnan);
+                this.mod.position(this.fn, bnan);
+                this.mod.store(this.f80_binop((Node*)0, Operator.DIV, zero, zero), rs);
+                this.mod.br(bdone);
+                this.mod.position(this.fn, bint);
+                p = this.f80_powpos(this.f80_un(g"fldt ($1)\nfabs\nfstpt ($0)\0", this.f80_val(xs)), this.f80_val(ys));
+                this.mod.store(p, rs);
+                h = this.f80_binop((Node*)0, Operator.DIV, this.f80_val(ys), this.f80_const(2.0));
+                this.mod.cbr(this.f80_cmp(Operator.NOT_EQUAL, this.f80_un(g"fldt ($1)\nfrndint\nfstpt ($0)\0", h), h), bodd, bev);
+                this.mod.position(this.fn, bodd);
+                this.mod.store(this.f80_neg(this.f80_val(rs)), rs);
+                this.mod.br(bdone);
+                this.mod.position(this.fn, bev);
+                this.mod.br(bdone);
+                this.mod.position(this.fn, bdone);
+                -> this.f80_val(rs);
+            };
+
+            // The negation of an f80 value
+            f80_neg(IRValue* v) -> IRValue*
+            {
+                IRValue** ops = (IRValue**)this.zbuf(4);
+                IRValue* d = this.f80_tmp();
+                ops[0] = d;
+                ops[1] = this.f80_addr(v);
+                this.f80_asm(g"fldt ($1)\nfchs\nfstpt ($0)\0", g"r,r,~{memory}\0", ops, 2, this.t_void);
+                -> this.f80_val(d);
+            };
+
+            // Comparison of two f80 values: an i1. An unordered pair is false for everything but not equal.
+            f80_cmp(int op, IRValue* a, IRValue* b) -> IRValue*
+            {
+                IRValue** ops = (IRValue**)this.zbuf(4);
+                IRValue* r;
+                byte* body = g"\0";
+                // the second loaded value is st0, compared with st1: seta and setae are false when unordered
+                switch (op)
+                {
+                    case (Operator.EQUAL) { body = g"fldt ($2)\nfldt ($1)\nfucompi %st(1), %st\nfstp %st(0)\nsete %al\nsetnp %cl\nandb %cl, %al\nmovzbl %al, %eax\0"; }
+                    case (Operator.NOT_EQUAL) { body = g"fldt ($2)\nfldt ($1)\nfucompi %st(1), %st\nfstp %st(0)\nsetne %al\nsetp %cl\norb %cl, %al\nmovzbl %al, %eax\0"; }
+                    case (Operator.LESS_THAN) { body = g"fldt ($1)\nfldt ($2)\nfucompi %st(1), %st\nfstp %st(0)\nseta %al\nmovzbl %al, %eax\0"; }
+                    case (Operator.LESS_EQUAL) { body = g"fldt ($1)\nfldt ($2)\nfucompi %st(1), %st\nfstp %st(0)\nsetae %al\nmovzbl %al, %eax\0"; }
+                    case (Operator.GREATER_THAN) { body = g"fldt ($2)\nfldt ($1)\nfucompi %st(1), %st\nfstp %st(0)\nseta %al\nmovzbl %al, %eax\0"; }
+                    default { body = g"fldt ($2)\nfldt ($1)\nfucompi %st(1), %st\nfstp %st(0)\nsetae %al\nmovzbl %al, %eax\0"; };
+                };
+                ops[0] = this.f80_addr(a);
+                ops[1] = this.f80_addr(b);
+                r = this.f80_asm(body, g"={rax},r,r,~{memory},~{rcx},~{cc}\0", ops, 2, this.t_i64);
+                r = this.mod.icmp(g"ne\0", r, this.mod.c_int(this.t_i64, 0), g"f80_cmp\0");
+                r.spec = this.lit_spec(DataType.BOOL);
+                -> r;
+            };
+
+            // A binary operation where an operand is f80: the other operand converts to f80
+            f80_binop(Node* n, int op, IRValue* lhs, IRValue* rhs) -> IRValue*
+            {
+                IRValue** ops = (IRValue**)this.zbuf(4);
+                IRValue* a = this.f80_from(lhs, n);
+                IRValue* b, d;
+                byte* body;
+                if (a == (IRValue*)0) { -> (IRValue*)0; };
+                b = this.f80_from(rhs, n);
+                if (b == (IRValue*)0) { -> (IRValue*)0; };
+                if (op == Operator.EQUAL | op == Operator.NOT_EQUAL | op == Operator.LESS_THAN | op == Operator.LESS_EQUAL |
+                    op == Operator.GREATER_THAN | op == Operator.GREATER_EQUAL)
+                {
+                    -> this.f80_cmp(op, a, b);
+                };
+                if (op == Operator.MOD) { -> this.f80_rem(a, b); };
+                if (op == Operator.POWER)
+                {
+                    // a whole number exponent multiplies, any other real exponent goes through the logarithm
+                    if (rhs.ty.kind == LK.INT) { -> this.f80_powi(n, a, rhs); };
+                    -> this.f80_powg(a, b);
+                };
+                // st0 is the left operand, st1 the right one
+                switch (op)
+                {
+                    case (Operator.ADD) { body = g"fldt ($2)\nfldt ($1)\nfadd %st(1), %st\nfstpt ($0)\nfstp %st(0)\0"; }
+                    case (Operator.SUB) { body = g"fldt ($2)\nfldt ($1)\nfsub %st(1), %st\nfstpt ($0)\nfstp %st(0)\0"; }
+                    case (Operator.MUL) { body = g"fldt ($2)\nfldt ($1)\nfmul %st(1), %st\nfstpt ($0)\nfstp %st(0)\0"; }
+                    case (Operator.DIV) { body = g"fldt ($2)\nfldt ($1)\nfdiv %st(1), %st\nfstpt ($0)\nfstp %st(0)\0"; }
+                    default
+                    {
+                        this.unsup(n, g"this operator on f80\0");
+                        -> (IRValue*)0;
+                    };
+                };
+                d = this.f80_tmp();
+                ops[0] = d;
+                ops[1] = this.f80_addr(a);
+                ops[2] = this.f80_addr(b);
+                this.f80_asm(body, g"r,r,r,~{memory}\0", ops, 3, this.t_void);
+                -> this.f80_val(d);
+            };
+
+            // Conversion between f80 and another scalar when exactly one side is f80; null when neither is
+            f80_convert(IRValue* v, IRType* target, Node* site) -> IRValue*
+            {
+                bool vf = this.is_f80v(v),
+                     tf = target == this.t_f80;
+                if (vf & tf) { -> v; };
+                if (tf) { -> this.f80_from(v, site); };
+                if (vf) { -> this.f80_to(v, target, site); };
+                -> (IRValue*)0;
+            };
 
             ci32(int v) -> IRValue* -> this.mod.c_int(this.t_i32, (i64)v);
 
@@ -7659,6 +8383,44 @@ namespace IDEKA
                 -> (IRValue*)0;
             };
 
+            // Types the raw numeric literals of an argument expression as dt: the literal, under a sign, in arithmetic
+            raw_retype(Node* e, int dt) -> void
+            {
+                if (e == (Node*)0) { ->; };
+                switch (e.kind)
+                {
+                    case (NodeKind.LITERAL)
+                    {
+                        if ((e.flags `& NF_RAWNUM) !== 0)
+                        {
+                            e.op = dt;
+                            e.flags = e.flags `& (`!NF_RAWNUM);
+                        };
+                    }
+                    case (NodeKind.UNARY_OP)
+                    {
+                        if (e.op == Operator.SUB | e.op == Operator.ADD) { this.raw_retype(e.a, dt); };
+                    }
+                    case (NodeKind.BINARY_OP)
+                    {
+                        if (e.op == Operator.ADD | e.op == Operator.SUB | e.op == Operator.MUL | e.op == Operator.DIV | e.op == Operator.MOD | e.op == Operator.POWER)
+                        {
+                            this.raw_retype(e.a, dt);
+                            this.raw_retype(e.b, dt);
+                        };
+                    }
+                    default {};
+                };
+            };
+
+            // An argument for a floating parameter: its raw numeric literals take the parameter's type
+            arg_raw(Node* an, IRType* pt) -> void
+            {
+                if (pt == this.t_f80) { this.raw_retype(an, DataType.F80); }
+                elif (pt.kind == LK.DOUBLE) { this.raw_retype(an, DataType.DOUBLE); }
+                elif (pt.kind == LK.FLOAT) { this.raw_retype(an, DataType.FLOAT); };
+            };
+
             // Call of a function with the packed variadic ABI: the fixed arguments as usual, then the count
             // and a stack array of {tag, value} pairs
             x_vacall(Node* n, IRFunc* f, int argc) -> IRValue*
@@ -7666,8 +8428,7 @@ namespace IDEKA
                 IRType* ft = f.ftype;
                 int nf = ft.nitems - 2;
                 int i, cnt, ne;
-                IRValue** all;
-                IRValue** args;
+                IRValue** all, args;
                 IRValue* v, r, arr, ep, sv;
                 Node* an, dn;
                 TypeSpec* rts;
@@ -7691,6 +8452,7 @@ namespace IDEKA
                         case (true) { switch (this.is_aggregate_ty(ft.items[i])) { case (true) { this.want_obj = ft.items[i]; } default {}; }; }
                         default {};
                     };
+                    if (i < nf) { this.arg_raw(an, ft.items[i]); };
                     v = this.visit(an);
                     this.want_obj = (IRType*)0;
                     switch (this.bad | v == (IRValue*)0)
@@ -8015,8 +8777,9 @@ namespace IDEKA
                         };
                         };
                         ty = this.int_ty(w);
-                        this.nra = this.int_resize(a, ty, uns);
-                        this.nrb = this.int_resize(b, ty, uns);
+                        // each operand is extended by its own signedness: signed sign-extends, unsigned zero-extends
+                        this.nra = this.int_resize(a, ty, this.is_uns(a));
+                        this.nrb = this.int_resize(b, ty, this.is_uns(b));
                         ->;
                     };
                 };
@@ -8026,6 +8789,7 @@ namespace IDEKA
             to_bool(IRValue* v) -> IRValue*
             {
                 IRType* t = v.ty;
+                if (this.is_f80v(v)) { -> this.f80_cmp(Operator.NOT_EQUAL, v, this.f80_zero()); };
                 switch (t.kind == LK.INT)
                 {
                     case (true) {
@@ -8070,6 +8834,11 @@ namespace IDEKA
             {
                 IRType* src = v.ty;
                 IRValue* r;
+                if (this.is_f80v(v) | expected == this.t_f80)
+                {
+                    r = this.f80_convert(v, expected, site);
+                    if (r!?) { -> r; };
+                };
                 switch (lt_eq(src, expected))
                 {
                     case (true) { -> v; }
@@ -8199,6 +8968,17 @@ namespace IDEKA
                 IRValue* v = iv;
                 IRType* vt = v.ty;
                 int ik = ini.kind;
+                IRValue* f80c;
+                if (this.is_f80v(v) | llvm_type == this.t_f80)
+                {
+                    f80c = this.f80_convert(v, llvm_type, site);
+                    if (this.bad) { ->; };
+                    if (f80c!?)
+                    {
+                        v = f80c;
+                        vt = v.ty;
+                    };
+                };
                 switch (ik == NodeKind.CAST_EXPRESSION & vt.kind == LK.PTR & llvm_type.kind == LK.ARRAY)
                 {
                     case (true) {
@@ -8378,6 +9158,11 @@ namespace IDEKA
             convert_assign(IRValue* v, IRType* target) -> IRValue*
             {
                 IRType* vt = v.ty;
+                if (this.is_f80v(v) | target == this.t_f80)
+                {
+                    IRValue* f80r = this.f80_convert(v, target, (Node*)0);
+                    if (f80r!?) { -> f80r; };
+                };
                 if (this.bp_is_ty(vt) & this.bp_is_ty(target) & !lt_eq(vt, target)) { -> this.bp_cast(v, target, (Node*)0); };
                 switch (lt_eq(vt, target))
                 {
@@ -8523,6 +9308,11 @@ namespace IDEKA
             {
                 IRType* vt = v.ty;
                 IRValue* d;
+                if (this.is_f80v(v) | expected == this.t_f80)
+                {
+                    d = this.f80_convert(v, expected, site);
+                    if (d!?) { -> d; };
+                };
                 // ffree(p) on a pointer to a struct that owns tied members releases the struct and what
                 // it owns; the plain ffree that follows then receives a null address
                 if (site.text!? & expected.kind == LK.INT & expected.width == 64 & this.owner_of(v)!?)
@@ -8744,6 +9534,11 @@ namespace IDEKA
                         }
                             default
                             {
+                                if (dt == DataType.F80)
+                                {
+                                    r = this.f80_lit_value(n, false);
+                                    if (r!?) { -> r; };
+                                };
                                 switch (dt == DataType.FLOAT)
                                 {
                                     case (true) { -> this.mod.c_fp(this.t_float, n.fval); }
@@ -10330,6 +11125,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             // Truth value of a scalar as an i1: pointers are non-null, integers are non-zero.
             truthy(IRValue* v) -> IRValue*
             {
+                if (this.is_f80v(v)) { -> this.f80_cmp(Operator.NOT_EQUAL, v, this.f80_zero()); };
                 switch (v.ty.kind == LK.PTR)
                 {
                     case (true) { -> this.mod.icmp(g"ne\0", v, this.mod.c_null(v.ty), (byte*)0); }
@@ -10466,6 +11262,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                 }
                                                     default
                                                     {
+                                                        if (this.is_f80v(lhs) | this.is_f80v(rhs)) { -> this.f80_binop(n, op, lhs, rhs); };
                                                         if (this.bp_is(lhs) | this.bp_is(rhs))
                                                         {
                                                             if ((op == Operator.ADD | op == Operator.SUB) & this.bp_is(lhs) & !this.bp_is(rhs) & rhs.ty.kind == LK.INT) { -> this.bp_step(lhs, rhs, op); };
@@ -10820,6 +11617,29 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                     op == Operator.MOD | op == Operator.POWER)
                                                                 {
                                                                     case (true) {
+                                                                    // an integer beside a floating operand is converted to that floating type
+                                                                    switch (lhs.ty.kind == LK.INT & (rhs.ty.kind == LK.FLOAT | rhs.ty.kind == LK.DOUBLE))
+                                                                    {
+                                                                        case (true) {
+                                                                        switch (this.is_uns(lhs) | lhs.ty.width == 1)
+                                                                        {
+                                                                            case (true) { lhs = this.mod.cast(g"uitofp\0", lhs, rhs.ty, (byte*)0); }
+                                                                            default { lhs = this.mod.cast(g"sitofp\0", lhs, rhs.ty, (byte*)0); };
+                                                                        };
+                                                                    }
+                                                                        default {};
+                                                                    };
+                                                                    switch (rhs.ty.kind == LK.INT & (lhs.ty.kind == LK.FLOAT | lhs.ty.kind == LK.DOUBLE) & op !== Operator.POWER)
+                                                                    {
+                                                                        case (true) {
+                                                                        switch (this.is_uns(rhs) | rhs.ty.width == 1)
+                                                                        {
+                                                                            case (true) { rhs = this.mod.cast(g"uitofp\0", rhs, lhs.ty, (byte*)0); }
+                                                                            default { rhs = this.mod.cast(g"sitofp\0", rhs, lhs.ty, (byte*)0); };
+                                                                        };
+                                                                    }
+                                                                        default {};
+                                                                    };
                                                                     switch (lhs.ty.kind == LK.FLOAT & rhs.ty.kind == LK.DOUBLE)
                                                                     {
                                                                         case (true) {
@@ -10841,8 +11661,19 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                         switch (op == Operator.POWER)
                                                                         {
                                                                             case (true) {
-                                                                            this.unsup(n, g"float power\0");
-                                                                            -> (IRValue*)0;
+                                                                            // computed in extended precision, then narrowed to the operand type
+                                                                            IRValue* pwx = this.f80_from(lhs, n);
+                                                                            if (pwx == (IRValue*)0) { -> (IRValue*)0; };
+                                                                            if (rhs.ty.kind == LK.INT) { pwx = this.f80_powi(n, pwx, rhs); }
+                                                                            else
+                                                                            {
+                                                                                IRValue* pwy = this.f80_from(rhs, n);
+                                                                                if (pwy == (IRValue*)0) { -> (IRValue*)0; };
+                                                                                pwx = this.f80_powg(pwx, pwy);
+                                                                            };
+                                                                            r = this.f80_to(pwx, lhs.ty, n);
+                                                                            r.spec = lhs.spec;
+                                                                            -> r;
                                                                         }
                                                                             default {};
                                                                         };
@@ -11334,6 +12165,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                 while (i < argc)
                                                 {
                                                     an = node_child(n, 0, i);
+                                                    if (i < ft.nitems) { this.arg_raw(an, ft.items[i]); };
                                                     v = this.visit(an);
                                                     switch (this.bad)
                                                     {
@@ -11609,6 +12441,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                         case (true) { switch (this.is_aggregate_ty(ft.items[i])) { case (true) { this.want_obj = ft.items[i]; } default {}; }; }
                                         default {};
                                     };
+                                    if (i < ft.nitems) { this.arg_raw(an, ft.items[i]); };
                                     v = this.visit(an);
                                     this.want_obj = (IRType*)0;
                                     switch (this.bad)
@@ -13099,6 +13932,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                 i = 0;
                                                 while (i < argc)
                                                 {
+                                                    if (i + 1 < ft.nitems) { this.arg_raw(node_child(n, 0, i), ft.items[i + 1]); };
                                                     v = this.visit(node_child(n, 0, i));
                                                     switch (this.bad) { case (true) { -> (IRValue*)0; } default
                                                         {
@@ -13295,6 +14129,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                         case (true) { -> (IRValue*)0; }
                                                         default {};
                                                     };
+                                                    if (i + 1 < ft.nitems) { this.arg_raw(node_child(n, 0, i), ft.items[i + 1]); };
                                                     v = this.visit(node_child(n, 0, i));
                                                     switch (this.bad)
                                                     {
@@ -15294,6 +16129,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                         {
                                             case (true) { c = this.mod.icmp(g"ne\0", v, this.mod.c_int(v.ty, 0), g"not_zero\0"); }
                                             default {
+                                                if (this.is_f80v(v)) { c = this.f80_cmp(Operator.NOT_EQUAL, v, this.f80_zero()); };
                                                 switch (v.ty.kind == LK.FLOAT | v.ty.kind == LK.DOUBLE)
                                                 {
                                                     case (true) { c = this.mod.fcmp(g"one\0", v, this.mod.c_fp(v.ty, 0.0), g"not_zero_f\0"); }
@@ -15366,7 +16202,22 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 case (true) { -> (IRValue*)0; }
                                 default
                                 {
-                                    pre = this.visit(n.b);
+                                    // the right side is generated again by the assignment below: only an operand without
+                                    // effects is generated here, anything else would run twice
+                                    switch (n.b.kind == NodeKind.ARRAY_LITERAL)
+                                    {
+                                        case (true) {
+                                        this.unsup(n, g"array concatenation\0");
+                                        -> (IRValue*)0;
+                                    }
+                                        default {};
+                                    };
+                                    pre = (IRValue*)0;
+                                    switch (n.b.kind == NodeKind.IDENTIFIER)
+                                    {
+                                        case (true) { pre = this.visit(n.b); }
+                                        default {};
+                                    };
                                     switch (this.bad)
                                     {
                                         case (true) { -> (IRValue*)0; }
@@ -18936,7 +19787,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 byte* m;
                 if (n.text == (byte*)0 | n.ts == (TypeSpec*)0 | ini == (Node*)0) { ->; };
                 if ((n.ts.flags `& TS_CONST) == 0) { ->; };
-                if (ini.kind !== NodeKind.STRING_LITERAL & !(ini.kind == NodeKind.ARRAY_LITERAL & (ini.flags `& NF_IS_STRING) == 0)) { ->; };
+                if (ini.kind !== NodeKind.STRING_LITERAL & ((ini.kind == NodeKind.ARRAY_LITERAL) !& ((ini.flags `& NF_IS_STRING) == 0))) { ->; };
                 m = mangle_namespace_name(ns, n.text);
                 nm_put(this.str_consts, m, (void*)ini);
                 ffree(m);
@@ -18975,8 +19826,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             // element of a const array of strings picked by a constant index. Null when it is none of those.
             case_string(Node* e) -> Node*
             {
-                Node* r;
-                Node* arr;
+                Node* r, arr;
                 i64 ix;
                 if (e.kind == NodeKind.STRING_LITERAL) { -> e; };
                 if (e.kind == NodeKind.IDENTIFIER & e.text!?)
@@ -19024,17 +19874,13 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 int i, j, k, m, nd, tn, cnt, di;
                 u32 seed;
                 bool hit, same;
-                Node* c;
-                Node* d;
-                IRValue* p, iv, ch, hv, cv, eq;
-                IRValue* hp;
-                IRValue* ip;
+                Node* c, d;
+                IRValue* p, iv, ch, hv, cv, eq, hp, ip;
                 IRValue** vals;
                 Node** lit;
                 IRBlock** bodies, vers, blocks;
-                IRBlock* merge_b, dflt_b, cond_b, ld_b, body_b, done_b, ver_b;
-                int* clen, dup, slot, ord;
-                int* used;
+                IRBlock* merge_b, dflt_b, cond_b, ld_b, body_b, done_b;
+                int* clen, dup, slot, ord, used;
                 di = -1;
                 lit = (Node**)fmalloc((u64)(nc + 1) * (u64)((sizeof(Node*) + 7) / 8));
                 this.keep((void*)lit);
@@ -19099,7 +19945,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         while (hit & k < nd)
                         {
                             slot[k] = (int)(this.sw_hash(lit[ord[k]].text, clen[ord[k]], seed) `& (u32)(tn - 1));
-                            if (used[slot[k]] !== 0) { hit = false; } else { used[slot[k]] = 1; };
+                            if (used[slot[k]]!?) { hit = false; } else { used[slot[k]] = 1; };
                             k++;
                         };
                         if (!hit) { seed++; };
@@ -21025,6 +21871,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                             }
                                                 default {};
                                             };
+                                            if (this.is_f80v(v)) { -> this.f80_cmp(Operator.EQUAL, v, this.f80_zero()); };
                                             switch (v.ty.kind !== LK.INT)
                                             {
                                                 case (true) {
@@ -21040,6 +21887,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                 switch (op == Operator.SUB)
                                                 {
                                                     case (true) {
+                                                    if (this.is_f80v(v)) { -> this.f80_neg(v); };
                                                     switch (v.ty.kind == LK.FLOAT | v.ty.kind == LK.DOUBLE)
                                                     {
                                                         case (true) {
@@ -21102,6 +21950,37 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                                 default { nv = this.mod.binop(g"sub\0", v, off, (byte*)0); };
                                                                             };
                                                                         }
+                                                                        case (LK.FLOAT)
+                                                                        {
+                                                                            off = this.mod.c_fp(v.ty, 1.0);
+                                                                            switch (op)
+                                                                            {
+                                                                                case (Operator.INCREMENT) { nv = this.mod.binop(g"fadd\0", v, off, (byte*)0); }
+                                                                                default { nv = this.mod.binop(g"fsub\0", v, off, (byte*)0); };
+                                                                            };
+                                                                        }
+                                                                        case (LK.DOUBLE)
+                                                                        {
+                                                                            off = this.mod.c_fp(v.ty, 1.0);
+                                                                            switch (op)
+                                                                            {
+                                                                                case (Operator.INCREMENT) { nv = this.mod.binop(g"fadd\0", v, off, (byte*)0); }
+                                                                                default { nv = this.mod.binop(g"fsub\0", v, off, (byte*)0); };
+                                                                            };
+                                                                        }
+                                                                        case (LK.ISTRUCT)
+                                                                        {
+                                                                            if (!this.is_f80v(v))
+                                                                            {
+                                                                                this.unsup(n, g"increment of non-integer\0");
+                                                                                -> (IRValue*)0;
+                                                                            };
+                                                                            switch (op)
+                                                                            {
+                                                                                case (Operator.INCREMENT) { nv = this.f80_binop(n, Operator.ADD, v, this.ci32(1)); }
+                                                                                default { nv = this.f80_binop(n, Operator.SUB, v, this.ci32(1)); };
+                                                                            };
+                                                                        }
                                                                         default
                                                                         {
                                                                             this.unsup(n, g"increment of non-integer\0");
@@ -21136,6 +22015,26 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                         case (NodeKind.ARRAY_ACCESS)
                                                                         {
                                                                             mpv = this.index_ptr(opd);
+                                                                            switch (this.bad)
+                                                                            {
+                                                                                case (true) { -> (IRValue*)0; }
+                                                                                case (NodeKind.POINTER_DEREF)
+                                                                        {
+                                                                            mpv = this.visit(opd.a);
+                                                                            switch (this.bad)
+                                                                            {
+                                                                                case (true) { -> (IRValue*)0; }
+                                                                                default {};
+                                                                            };
+                                                                            this.mod.store(nv, mpv);
+                                                                        }
+                                                                        default {};
+                                                                            };
+                                                                            this.mod.store(nv, mpv);
+                                                                        }
+                                                                        case (NodeKind.POINTER_DEREF)
+                                                                        {
+                                                                            mpv = this.visit(opd.a);
                                                                             switch (this.bad)
                                                                             {
                                                                                 case (true) { -> (IRValue*)0; }
@@ -22494,6 +23393,16 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                     default
                                                     {
                                                         st = v.ty;
+                                                        if (this.is_f80v(v) | tt == this.t_f80)
+                                                        {
+                                                            IRValue* f80c = this.f80_convert(v, tt, n);
+                                                            if (this.bad) { -> (IRValue*)0; };
+                                                            if (f80c!?)
+                                                            {
+                                                                if (!this.is_f80v(f80c)) { f80c.spec = tsp; };
+                                                                -> f80c;
+                                                            };
+                                                        };
                                                         if (this.bp_is(v)) { -> this.bp_cast(v, tt, n); };
                                                         if (this.bp_is_ty(tt) & st.kind == LK.PTR) { -> this.bp_from_ptr(v, tt); };
                 if (st.kind == LK.ARRAY & tt.kind == LK.INT & st.elem.kind == LK.INT & st.elem.width == tt.width)
@@ -23124,6 +24033,24 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 }
                                     default
                                     {
+                                        // a member is measured by its own type: visiting it decays an array member to a pointer
+                                        switch (n.a.kind == NodeKind.MEMBER_ACCESS)
+                                        {
+                                            case (true) {
+                                            v = this.member_ptr(n.a);
+                                            switch (this.bad)
+                                            {
+                                                case (true) { -> (IRValue*)0; }
+                                                default {};
+                                            };
+                                            switch (v!?)
+                                            {
+                                                case (true) { -> this.mod.c_int(this.t_i32, (i64)bits_of(v.ty.elem)); }
+                                                default {};
+                                            };
+                                        }
+                                            default {};
+                                        };
                                         v = this.visit(n.a);
                                         switch (this.bad)
                                         {
@@ -23682,8 +24609,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             // typeof(...[i]) == typeof(T) and !==: the stored tag against the tag of T (or of another argument)
             va_typeof_cmp(Node* n, int op) -> IRValue*
             {
-                Node* vn;
-                Node* on;
+                Node* vn, on;
                 IRValue* a, b;
                 LVar* lv;
                 TypeSpec* s;
@@ -24006,6 +24932,22 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
             };
 
+            // Declared type of a union member, null when absent
+            union_member_spec(byte* key, byte* name) -> TypeSpec*
+            {
+                Node* ud = (Node*)nm_get(this.union_defs, key);
+                Node* mem;
+                int i;
+                int c = node_count(ud, 0);
+                while (i < c)
+                {
+                    mem = node_child(ud, 0, i);
+                    if (cstr_eq(mem.text, name)) { -> mem.ts; };
+                    i++;
+                };
+                -> (TypeSpec*)0;
+            };
+
             // _member_access_union
             union_read(Node* n, IRValue* obj, byte* key) -> IRValue*
             {
@@ -24052,6 +24994,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 }
                                     default {
                                     cp = this.mod.cast(g"bitcast\0", obj, this.mod.t_ptr(mt), this.sc.mem);
+                                    // an f80 member is read as a value, like any scalar
+                                    if (mt == this.t_f80) { -> this.f80_val(cp); };
                                     switch (this.sty(mt))
                                     {
                                         case (true) {
@@ -24066,7 +25010,10 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 switch (mt.kind == LK.ARRAY) { case (true) { -> cp; } default {}; };
                                 this.sc.clear();
                                 this.sc.put_str(f"union_{n.text}_value\0");
-                                -> this.mod.load(cp, this.sc.mem);
+                                IRValue* mv = this.mod.load(cp, this.sc.mem);
+                                // the value keeps the member's declared type, so its signedness is known
+                                mv.spec = this.union_member_spec(key, n.text);
+                                -> mv;
                             };
                         };
                     };
@@ -24181,6 +25128,21 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 }
                                     default { cp = this.mod.cast(g"bitcast\0", obj, this.mod.t_ptr(mt), this.sc.mem); };
                                 };
+                                // a struct valued expression arrives as the address of its value: store the value
+                                switch (val.ty.kind == LK.PTR & mt.kind !== LK.PTR)
+                                {
+                                    case (true) {
+                                    switch (lt_eq(val.ty.elem, mt))
+                                    {
+                                        case (true) { val = this.mod.load(val, g"union_val_deref\0"); }
+                                        default {};
+                                    };
+                                }
+                                    default {};
+                                };
+                                // convert to the member's type like any other member store (signed sign-extends)
+                                val = this.convert_assign(val, mt);
+                                switch (this.bad) { case (true) { -> (IRValue*)0; } default {}; };
                                 this.mod.store(val, cp);
                                 // A tagged union's tag follows the member written: member k selects element k of the tag enum
                                 switch (tagged)
@@ -24491,9 +25453,15 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             };
 
             // StructFieldAccess for a field of a struct reached through a pointer
-            struct_field(Node* n, Node* objn, byte* field) -> IRValue*
+            struct_field(Node* n, Node* objn, byte* field, IRValue* pre) -> IRValue*
             {
-                IRValue* inst = this.visit(objn);
+                IRValue* inst = pre;
+                // a call has been generated already by the caller: generating it again would run it twice
+                switch (pre == (IRValue*)0)
+                {
+                    case (true) { inst = this.visit(objn); }
+                    default {};
+                };
                 IRValue* fp;
                 LVar* lv;
                 SInfo* si;
@@ -24562,6 +25530,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                     this.sc.clear();
                                     this.sc.put_str(f"{field}_ptr\0");
                                     fp = this.mod.gep_field(inst, idx, true, this.sc.mem);
+                                    // an f80 field reads as a value, like every other f80 expression
+                                    if (fp.ty.elem == this.t_f80) { -> this.f80_val(fp); };
                                     switch (fp.ty.elem.kind == LK.ARRAY | this.sty(fp.ty.elem))
                                     {
                                         case (true) {
@@ -24670,13 +25640,22 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 switch (this.is_struct_val(obj.ty))
                                 {
                                     case (true) {
-                                    r = this.struct_field(n, o, n.text);
+                                    switch (o.kind == NodeKind.FUNCTION_CALL | o.kind == NodeKind.METHOD_CALL)
+                                    {
+                                        case (true) { r = this.struct_field(n, o, n.text, obj); }
+                                        default { r = this.struct_field(n, o, n.text, (IRValue*)0); };
+                                    };
                                     this.in_member = prev;
                                     -> r;
                                 }
                                     default
                                     {
-                                        obj2 = this.visit(o);
+                                        // a call has been generated already: generating it again would run it twice
+                                        switch (o.kind == NodeKind.FUNCTION_CALL | o.kind == NodeKind.METHOD_CALL)
+                                        {
+                                            case (true) { obj2 = obj; }
+                                            default { obj2 = this.visit(o); };
+                                        };
                                         this.in_member = prev;
                                         switch (this.bad)
                                         {
@@ -30055,8 +31034,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             ct_merge(Node* host, Node* w, int at) -> int
             {
                 int s, j, k, added;
-                NodeVec* src;
-                NodeVec* dst;
+                NodeVec* src, dst;
                 Node* d = w;
                 if (w.kind == NodeKind.STRUCT_DEF_STATEMENT | w.kind == NodeKind.UNION_DEF_STATEMENT | w.kind == NodeKind.OBJECT_DEF_STATEMENT) { d = w.a; };
                 if (d == (Node*)0) { -> 0; };
@@ -30311,7 +31289,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             ct_is_cexpr(Node* e) -> bool
             {
                 Node* x = e;
-                int i;
                 while (x!?)
                 {
                     if (x.kind == NodeKind.IDENTIFIER) { -> x.text!? & idkvm_streq(x.text, g"compiler\0"); };
@@ -30330,20 +31307,17 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             // are kept and null comes back. Otherwise the value comes back as a literal expression.
             ct_fold_value(Node* e, bool want) -> Node*
             {
-                int k = this.ct_fold_n, r, i, tag;
-                PtrVec* o1 = pv_new();
-                PtrVec* o2 = pv_new();
-                Node* blk;
-                Node* st;
-                Node* res;
-                Node* pick;
-                byte* vn = f"cf{k}v";
-                byte* tn = f"cf{k}t";
-                byte* nn = f"cf{k}n";
-                byte* cn = f"cf{k}c";
-                byte* sn = f"cf{k}s";
-                byte* mn = f"cf{k}m";
-                byte* kn = f"cf{k}k";
+                int k = this.ct_fold_n, r, i;
+                PtrVec* o1 = pv_new(),
+                        o2 = pv_new();
+                Node* blk, st, res, pick;
+                byte* vn = f"cf{k}v",
+                      tn = f"cf{k}t",
+                      nn = f"cf{k}n",
+                      cn = f"cf{k}c",
+                      sn = f"cf{k}s",
+                      mn = f"cf{k}m",
+                      kn = f"cf{k}k";
                 byte* txt;
                 FvmCap* cap;
                 this.ct_fold_n++;
@@ -30373,7 +31347,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 st.a = e;
                 r = this.ct_run(blk, o2);
                 res = (Node*)0;
-                if (r !== 0) { res = e; };
+                if (r!?) { res = e; };
                 if (r == 0 & want & o2.len >= 3)
                 {
                     cap = (FvmCap*)nm_get(this.ct_pidx, vn);

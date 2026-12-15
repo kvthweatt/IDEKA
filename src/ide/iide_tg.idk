@@ -1,0 +1,1342 @@
+// Author: Karac V. Thweatt
+//
+// iide_tg.idk - type geometry viewer of the praetor IDE (port of tg.py and the type part of vizcore.py).
+// Imported by praetor.idk after the drawing helpers. A relation expression of the template constraint operators is drawn as a graph of
+// types on a sphere: a node for each type, an edge for each relation. The mini view is the one in the hover tooltip of a constraint,
+// the full view is a window with the expression to edit, the legend of the operators and the relations of a selected type.
+
+#import <math.idk>;
+
+#def TG_N 24;
+#def TG_R 400;
+#def TG_NODE_R 20;
+#def TG_LANE 14;
+#def TG_TOP 46;
+#def TG_PANEL 240;
+#def TG_INFO_H 200;
+#def TG_BG 0x0012121400;
+
+struct TgGraph
+{
+    int n, nr, nexp, sel;
+    byte[576] nm;
+    double[24] x, y, z, sx, sy, sz;
+    int[400] ra, rb, rop;
+    bool[400] rinf, rbk;
+};
+
+// the full window and the tooltip
+TgGraph TGF, TGM;
+
+// the drawing target: the frame buffer and the rectangle drawing is kept inside (right and bottom one past the end)
+u32* tgpx;
+int tgw, tgc_l, tgc_t, tgc_r, tgc_b;
+
+// the camera of the window
+double tg_rx = 0.2, tg_ry = 0.4, tg_zoom = 1.0, tg_ease = 1.0;
+bool tg_auto = true, tg_drag, tg_act;
+i64 tg_idle_t, tg_last_t;
+int tg_dx, tg_dy;
+
+// the expression being edited
+byte[512] tg_in;
+int tg_n, tg_c, tg_ss, tg_se;
+
+// ---------------------------------------------------------------------------------------
+// The operators
+// ---------------------------------------------------------------------------------------
+
+// 0 ~=, 1 !~=, 2 !@, 3 !`<, 4 !`<=, 5 !`>, 6 !`>=, 7 !-=
+def tgo_nm(int k) -> byte*
+{
+    if (k == 0) { -> g"~=\0"; };
+    if (k == 1) { -> g"!~=\0"; };
+    if (k == 2) { -> g"!@\0"; };
+    if (k == 3) { -> g"!`<\0"; };
+    if (k == 4) { -> g"!`<=\0"; };
+    if (k == 5) { -> g"!`>\0"; };
+    if (k == 6) { -> g"!`>=\0"; };
+    -> g"!-=\0";
+};
+
+def tgo_mean(int k) -> byte*
+{
+    if (k == 0) { -> g"compatible\0"; };
+    if (k == 1) { -> g"incompatible\0"; };
+    if (k == 2) { -> g"no address-of\0"; };
+    if (k == 3) { -> g"no narrowing\0"; };
+    if (k == 4) { -> g"no narrowing (pair)\0"; };
+    if (k == 5) { -> g"no widening\0"; };
+    if (k == 6) { -> g"no widening (pair)\0"; };
+    -> g"no signed ops\0";
+};
+
+def tg_rgb(int r, int gr, int b) -> u32 -> (u32)((r << 16) `| (gr << 8) `| b);
+
+def tgo_col(int k) -> u32
+{
+    if (k == 0) { -> tg_rgb(76, 175, 80); };
+    if (k == 1) { -> tg_rgb(244, 67, 54); };
+    if (k == 2) { -> tg_rgb(255, 152, 0); };
+    if (k == 3) { -> tg_rgb(156, 39, 176); };
+    if (k == 4) { -> tg_rgb(123, 31, 162); };
+    if (k == 5) { -> tg_rgb(33, 150, 243); };
+    if (k == 6) { -> tg_rgb(21, 101, 192); };
+    -> tg_rgb(96, 125, 139);
+};
+
+// An independent operator applies to one type alone
+def tgo_ind(int k) -> bool -> k == 2 | k == 3 | k == 5;
+
+// ---------------------------------------------------------------------------------------
+// Parsing the expression
+// ---------------------------------------------------------------------------------------
+
+#def TGT_LB 0;
+#def TGT_RB 1;
+#def TGT_AMP 2;
+#def TGT_OP 3;
+#def TGT_ID 4;
+#def TGT_SEP 5;
+
+struct TgP
+{
+    byte* s;
+    int nt, idx;
+    int[256] tt, tv, ts, tl;
+    TgGraph* g;
+};
+
+def tg_is_id0(byte c) -> bool -> (c >= 'a' & c <= 'z') | (c >= 'A' & c <= 'Z') | c == '_';
+
+def tg_is_id(byte c) -> bool -> tg_is_id0(c) | (c >= '0' & c <= '9');
+
+// The operator that starts at s[i], longest first, -1 when none; its length in ln
+def tg_op_at(byte* s, int i, int n, int* ln) -> int
+{
+    int k, o, l;
+    int[8] ord;
+    ord[0] = 4; ord[1] = 6; ord[2] = 1; ord[3] = 7; ord[4] = 3; ord[5] = 5; ord[6] = 0; ord[7] = 2;
+    for (k = 0; k < 8; k++)
+    {
+        o = ord[k];
+        l = strlen(tgo_nm(o));
+        if (i + l <= n & strncmp(s + i, tgo_nm(o), l) == 0)
+        {
+            *ln = l;
+            -> o;
+        };
+    };
+    -> -1;
+};
+
+def tg_tokenize(TgP* p) -> void
+{
+    int i, n = strlen(p.s), o, l, j;
+    while (i < n & p.nt < 250)
+    {
+        if (p.s[i] == ' ' | p.s[i] == '\t') { i++; continue; };
+        if (p.s[i] == '[') { p.tt[p.nt] = TGT_LB; p.nt++; i++; continue; };
+        if (p.s[i] == ']') { p.tt[p.nt] = TGT_RB; p.nt++; i++; continue; };
+        if (p.s[i] == '&') { p.tt[p.nt] = TGT_AMP; p.nt++; i++; continue; };
+        if (p.s[i] == ',' | p.s[i] == ';') { p.tt[p.nt] = TGT_SEP; p.nt++; i++; continue; };
+        o = tg_op_at(p.s, i, n, @l);
+        if (o >= 0)
+        {
+            p.tt[p.nt] = TGT_OP;
+            p.tv[p.nt] = o;
+            p.nt++;
+            i = i + l;
+            continue;
+        };
+        if (tg_is_id0(p.s[i]))
+        {
+            j = i;
+            while (j < n & tg_is_id(p.s[j])) { j++; };
+            p.tt[p.nt] = TGT_ID;
+            p.ts[p.nt] = i;
+            p.tl[p.nt] = j - i;
+            p.nt++;
+            i = j;
+            continue;
+        };
+        i++;
+    };
+};
+
+// The index of the type called s (n bytes), made when new; -1 when the graph is full
+def tg_intern(TgGraph* g, byte* s, int n) -> int
+{
+    int i, k;
+    if (n > 23) { n = 23; };
+    for (i = 0; i < g.n; i++)
+    {
+        k = 0;
+        while (k < n & g.nm[i * 24 + k] == s[k]) { k++; };
+        if (k == n & g.nm[i * 24 + n] == 0) { -> i; };
+    };
+    if (g.n >= TG_N) { -> -1; };
+    for (k = 0; k < n; k++) { g.nm[g.n * 24 + k] = s[k]; };
+    g.nm[g.n * 24 + n] = 0;
+    g.n++;
+    -> g.n - 1;
+};
+
+def tg_add(TgGraph* g, int a, int op, int b, bool inf, bool brk) -> void
+{
+    if (a < 0 | b < 0 | g.nr >= TG_R) { ->; };
+    g.ra[g.nr] = a;
+    g.rb[g.nr] = b;
+    g.rop[g.nr] = op;
+    g.rinf[g.nr] = inf;
+    g.rbk[g.nr] = brk;
+    g.nr++;
+};
+
+def tg_has(int* a, int n, int v) -> bool
+{
+    int i;
+    for (i = 0; i < n; i++) { if (a[i] == v) { -> true; }; };
+    -> false;
+};
+
+def tg_peek(TgP* p, int o) -> int -> p.idx + o < p.nt ? p.tt[p.idx + o] : -1;
+
+// A list of names joined by &, the names added to out; the count
+def tg_p_idlist(TgP* p, int* out) -> int
+{
+    int n;
+    if (tg_peek(p, 0) !== TGT_ID) { -> 0; };
+    out[0] = tg_intern(p.g, p.s + p.ts[p.idx], p.tl[p.idx]);
+    n = 1;
+    p.idx++;
+    while (tg_peek(p, 0) == TGT_AMP & tg_peek(p, 1) == TGT_ID)
+    {
+        p.idx++;
+        out[n] = tg_intern(p.g, p.s + p.ts[p.idx], p.tl[p.idx]);
+        n++;
+        p.idx++;
+        if (n >= TG_N) { break; };
+    };
+    -> n;
+};
+
+// Adds the relations of lhs op rhs
+def tg_rel(TgP* p, int* lhs, int ln, int op, int* rhs, int rn, bool brk) -> void
+{
+    int i, j;
+    if (tgo_ind(op))
+    {
+        for (i = 0; i < ln; i++) { tg_add(p.g, lhs[i], op, lhs[i], false, brk); };
+        for (i = 0; i < rn; i++) { tg_add(p.g, rhs[i], op, rhs[i], false, brk); };
+        ->;
+    };
+    for (i = 0; i < ln; i++)
+    {
+        for (j = 0; j < rn; j++) { tg_add(p.g, lhs[i], op, rhs[j], false, brk); };
+    };
+};
+
+// [ names op names op ... ]; every name met is added to out and the count returned
+def tg_p_bracket(TgP* p, int* out) -> int
+{
+    int[24] sl, sr;
+    int sln, srn, all, i, op;
+    p.idx++;
+    sln = tg_p_idlist(p, @sl[0]);
+    for (i = 0; i < sln; i++) { out[i] = sl[i]; };
+    all = sln;
+    while (tg_peek(p, 0) == TGT_OP)
+    {
+        op = p.tv[p.idx];
+        p.idx++;
+        if (tg_peek(p, 0) == TGT_LB) { srn = tg_p_bracket(p, @sr[0]); }
+        else { srn = tg_p_idlist(p, @sr[0]); };
+        for (i = 0; i < srn; i++)
+        {
+            if (!tg_has(out, all, sr[i]) & all < TG_N) { out[all] = sr[i]; all++; };
+        };
+        tg_rel(p, @sl[0], sln, op, @sr[0], srn, true);
+        for (i = 0; i < srn; i++) { sl[i] = sr[i]; };
+        sln = srn;
+    };
+    if (tg_peek(p, 0) == TGT_RB) { p.idx++; };
+    -> all;
+};
+
+// One side of a chain: a bracket group, or names joined with & that may take bracket groups too. brk is true when a group took part.
+def tg_p_segment(TgP* p, int* out, bool* brk) -> int
+{
+    int[24] t;
+    int n, k, i;
+    *brk = false;
+    if (tg_peek(p, 0) == TGT_LB)
+    {
+        *brk = true;
+        -> tg_p_bracket(p, out);
+    };
+    n = tg_p_idlist(p, out);
+    while (tg_peek(p, 0) == TGT_AMP)
+    {
+        if (tg_peek(p, 1) == TGT_LB)
+        {
+            p.idx++;
+            k = tg_p_bracket(p, @t[0]);
+            for (i = 0; i < k; i++) { if (!tg_has(out, n, t[i]) & n < TG_N) { out[n] = t[i]; n++; }; };
+            *brk = true;
+        }
+        else if (tg_peek(p, 1) == TGT_ID)
+        {
+            p.idx++;
+            k = tg_p_idlist(p, @t[0]);
+            for (i = 0; i < k & n < TG_N; i++) { out[n] = t[i]; n++; };
+        }
+        else { break; };
+    };
+    -> n;
+};
+
+// A chain: a op b op c ...
+def tg_p_chain(TgP* p) -> void
+{
+    int[24] lhs, rhs;
+    int ln, rn, op;
+    bool lb, rb;
+    ln = tg_p_segment(p, @lhs[0], @lb);
+    if (ln == 0) { ->; };
+    while (tg_peek(p, 0) == TGT_OP)
+    {
+        op = p.tv[p.idx];
+        p.idx++;
+        rn = tg_p_segment(p, @rhs[0], @rb);
+        if (rn == 0) { break; };
+        tg_rel(p, @lhs[0], ln, op, @rhs[0], rn, lb | rb);
+        ln = rn;
+        lb = rb;
+        for (op = 0; op < rn; op++) { lhs[op] = rhs[op]; };
+    };
+};
+
+// Puts the types in alphabetical order, the order the layout and the inference go by
+def tg_sort(TgGraph* g) -> void
+{
+    int[24] ord, inv;
+    byte[576] cp;
+    int i, j, t, k;
+    for (i = 0; i < g.n; i++) { ord[i] = i; };
+    for (i = 0; i < g.n; i++)
+    {
+        for (j = i + 1; j < g.n; j++)
+        {
+            if (strcmp(@g.nm[ord[j] * 24], @g.nm[ord[i] * 24]) < 0) { t = ord[i]; ord[i] = ord[j]; ord[j] = t; };
+        };
+    };
+    for (i = 0; i < g.n * 24; i++) { cp[i] = g.nm[i]; };
+    for (i = 0; i < g.n; i++)
+    {
+        inv[ord[i]] = i;
+        for (k = 0; k < 24; k++) { g.nm[i * 24 + k] = cp[ord[i] * 24 + k]; };
+    };
+    for (i = 0; i < g.nr; i++)
+    {
+        g.ra[i] = inv[g.ra[i]];
+        g.rb[i] = inv[g.rb[i]];
+    };
+};
+
+// A ~= C follows from A !~= B and B !~= C unless A !~= C is written
+def tg_infer(TgGraph* g) -> void
+{
+    bool[576] inc, cmp, expi;
+    int i, j, k, r, a, b, ab, bc, ac;
+    bool changed;
+    for (r = 0; r < g.nr; r++)
+    {
+        a = g.ra[r];
+        b = g.rb[r];
+        if (a > b) { i = a; a = b; b = i; };
+        if (g.rop[r] == 1) { inc[a * 24 + b] = true; expi[a * 24 + b] = true; };
+        if (g.rop[r] == 0) { cmp[a * 24 + b] = true; };
+    };
+    changed = true;
+    while (changed)
+    {
+        changed = false;
+        for (i = 0; i < g.n; i++)
+        {
+            for (j = 0; j < g.n; j++)
+            {
+                if (j == i) { continue; };
+                for (k = 0; k < g.n; k++)
+                {
+                    if (k == i | k == j) { continue; };
+                    ab = (i < j ? i : j) * 24 + (i < j ? j : i);
+                    bc = (j < k ? j : k) * 24 + (j < k ? k : j);
+                    ac = (i < k ? i : k) * 24 + (i < k ? k : i);
+                    if (inc[ab] & inc[bc] & !cmp[ac] & !expi[ac])
+                    {
+                        tg_add(g, i, 0, k, true, false);
+                        cmp[ac] = true;
+                        changed = true;
+                    };
+                };
+            };
+        };
+    };
+};
+
+def tg_layout(TgGraph* g) -> void
+{
+    int i, n = g.n;
+    double golden = 3.141592653589793 * (3.0 - standard::math::sqrt(5.0));
+    double yy, rr, th, q;
+    for (i = 0; i < n; i++)
+    {
+        yy = 1.0 - ((double)i / (double)(n > 1 ? n - 1 : 1)) * 2.0;
+        q = 1.0 - yy * yy;
+        if (q < 0.0) { q = 0.0; };
+        rr = standard::math::sqrt(q);
+        th = golden * (double)i;
+        g.x[i] = standard::math::cos(th) * rr * 2.0;
+        g.y[i] = yy * 2.0;
+        g.z[i] = standard::math::sin(th) * rr * 2.0;
+    };
+};
+
+// Builds the graph of an expression: the types, the written relations and the inferred ones
+def tg_load(TgGraph* g, byte* expr) -> void
+{
+    TgP p;
+    g.n = 0;
+    g.nr = 0;
+    g.nexp = 0;
+    g.sel = -1;
+    p.s = expr;
+    p.g = g;
+    tg_tokenize(@p);
+    while (p.idx < p.nt)
+    {
+        tg_p_chain(@p);
+        // whatever is left of a statement is skipped up to its separator
+        while (p.idx < p.nt & p.tt[p.idx] !== TGT_SEP) { p.idx++; };
+        if (p.idx < p.nt) { p.idx++; };
+    };
+    tg_sort(g);
+    g.nexp = g.nr;
+    tg_infer(g);
+    tg_layout(g);
+};
+
+// ---------------------------------------------------------------------------------------
+// Drawing: antialiased pieces, clipped to a rectangle
+// ---------------------------------------------------------------------------------------
+
+def tg_clip(int l, int t, int r, int b) -> void
+{
+    GuiWindow* W = G_W;
+    tgpx = W.pixels;
+    tgw = W.width;
+    tgc_l = l < 0 ? 0 : l;
+    tgc_t = t < 0 ? 0 : t;
+    tgc_r = r > W.width ? W.width : r;
+    tgc_b = b > W.height ? W.height : b;
+};
+
+def tg_fl(double v) -> int
+{
+    int i = (int)v;
+    if ((double)i > v) { i--; };
+    -> i;
+};
+
+def tg_abs(double v) -> double -> v < 0.0 ? 0.0 - v : v;
+
+def tg_plot(int x, int y, u32 col, double cov, int alpha) -> void
+{
+    int a;
+    if (x < tgc_l | y < tgc_t | x >= tgc_r | y >= tgc_b) { ->; };
+    a = (int)(cov * (double)alpha);
+    if (a <= 0) { ->; };
+    if (a > 255) { a = 255; };
+    blend_px(tgpx, y * tgw + x, col, a);
+};
+
+// A thin antialiased line
+def tg_wu(double x0, double y0, double x1, double y1, u32 col, int alpha) -> void
+{
+    bool steep = tg_abs(y1 - y0) > tg_abs(x1 - x0);
+    double t, grad, y, f;
+    int x, ix0, ix1, fy;
+    if (steep) { t = x0; x0 = y0; y0 = t; t = x1; x1 = y1; y1 = t; };
+    if (x0 > x1) { t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t; };
+    grad = 0.0;
+    if (x1 - x0 >= 0.0001) { grad = (y1 - y0) / (x1 - x0); };
+    ix0 = tg_fl(x0 + 0.5);
+    ix1 = tg_fl(x1 + 0.5);
+    if (ix1 - ix0 > 4000) { ->; };
+    for (x = ix0; x <= ix1; x++)
+    {
+        y = y0 + grad * ((double)x - x0);
+        fy = tg_fl(y);
+        f = y - (double)fy;
+        if (steep)
+        {
+            tg_plot(fy, x, col, 1.0 - f, alpha);
+            tg_plot(fy + 1, x, col, f, alpha);
+        }
+        else
+        {
+            tg_plot(x, fy, col, 1.0 - f, alpha);
+            tg_plot(x, fy + 1, col, f, alpha);
+        };
+    };
+};
+
+def tg_line(double x1, double y1, double x2, double y2, u32 col, int width, int alpha) -> void
+{
+    double dx = x2 - x1, dy = y2 - y1, len = standard::math::sqrt(dx * dx + dy * dy), px, py;
+    int w;
+    if (width <= 1) { tg_wu(x1, y1, x2, y2, col, alpha); ->; };
+    if (len < 0.001) { len = 1.0; };
+    px = 0.0 - dy / len;
+    py = dx / len;
+    for (w = 0 - width / 2; w <= width / 2; w++)
+    {
+        tg_wu(x1 + px * (double)w, y1 + py * (double)w, x2 + px * (double)w, y2 + py * (double)w, col, alpha);
+    };
+};
+
+// A line in dashes of 10 with gaps of 6
+def tg_dashed(double x1, double y1, double x2, double y2, u32 col, int width, int alpha) -> void
+{
+    double dx = x2 - x1, dy = y2 - y1, len = standard::math::sqrt(dx * dx + dy * dy), t, t1;
+    if (len < 1.0) { ->; };
+    while (t < 1.0)
+    {
+        t1 = t + 10.0 / len;
+        if (t1 > 1.0) { t1 = 1.0; };
+        tg_line(x1 + dx * t, y1 + dy * t, x1 + dx * t1, y1 + dy * t1, col, width, alpha);
+        t = t + 16.0 / len;
+    };
+};
+
+// A filled triangle
+def tg_tri(double ax, double ay, double bx, double by, double cx, double cy, u32 col, int alpha) -> void
+{
+    double area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax), sg, d0, d1, d2, l0, l1, l2, cov, px, py;
+    int x0, x1, y0, y1, x, y;
+    if (tg_abs(area) < 0.01) { ->; };
+    sg = area < 0.0 ? 0.0 - 1.0 : 1.0;
+    x0 = tg_fl(ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx)) - 1;
+    x1 = tg_fl(ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx)) + 1;
+    y0 = tg_fl(ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy)) - 1;
+    y1 = tg_fl(ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy)) + 1;
+    l0 = standard::math::sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+    l1 = standard::math::sqrt((cx - bx) * (cx - bx) + (cy - by) * (cy - by));
+    l2 = standard::math::sqrt((ax - cx) * (ax - cx) + (ay - cy) * (ay - cy));
+    for (y = y0; y <= y1; y++)
+    {
+        for (x = x0; x <= x1; x++)
+        {
+            px = (double)x + 0.5;
+            py = (double)y + 0.5;
+            d0 = sg * ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) / l0;
+            d1 = sg * ((cx - bx) * (py - by) - (cy - by) * (px - bx)) / l1;
+            d2 = sg * ((ax - cx) * (py - cy) - (ay - cy) * (px - cx)) / l2;
+            cov = d0 < d1 ? (d0 < d2 ? d0 : d2) : (d1 < d2 ? d1 : d2);
+            cov = cov + 0.5;
+            if (cov > 1.0) { cov = 1.0; };
+            if (cov > 0.0) { tg_plot(x, y, col, cov, alpha); };
+        };
+    };
+};
+
+// A filled antialiased disc
+def tg_disc(double cx, double cy, double r, u32 col, int alpha) -> void
+{
+    int x, y, x0 = tg_fl(cx - r) - 1, x1 = tg_fl(cx + r) + 1, y0 = tg_fl(cy - r) - 1, y1 = tg_fl(cy + r) + 1;
+    double dx, dy, d, cov;
+    for (y = y0; y <= y1; y++)
+    {
+        for (x = x0; x <= x1; x++)
+        {
+            dx = (double)x + 0.5 - cx;
+            dy = (double)y + 0.5 - cy;
+            d = standard::math::sqrt(dx * dx + dy * dy);
+            cov = r + 0.5 - d;
+            if (cov > 1.0) { cov = 1.0; };
+            if (cov > 0.0) { tg_plot(x, y, col, cov, alpha); };
+        };
+    };
+};
+
+// A one pixel antialiased ring
+def tg_ring(double cx, double cy, double r, u32 col, int alpha) -> void
+{
+    int x, y, x0 = tg_fl(cx - r) - 2, x1 = tg_fl(cx + r) + 2, y0 = tg_fl(cy - r) - 2, y1 = tg_fl(cy + r) + 2;
+    double dx, dy, d, cov;
+    for (y = y0; y <= y1; y++)
+    {
+        for (x = x0; x <= x1; x++)
+        {
+            dx = (double)x + 0.5 - cx;
+            dy = (double)y + 0.5 - cy;
+            d = standard::math::sqrt(dx * dx + dy * dy) - r;
+            cov = 1.0 - tg_abs(d);
+            if (cov > 0.0) { tg_plot(x, y, col, cov, alpha); };
+        };
+    };
+};
+
+// A circle of dashes, every other 18 degrees
+def tg_dashed_circle(double cx, double cy, double r, u32 col, int alpha) -> void
+{
+    int i, t;
+    double a0, a1, a;
+    for (i = 1; i < 20; i = i + 2)
+    {
+        a0 = (double)i * 18.0 * 3.141592653589793 / 180.0;
+        a1 = (double)(i + 1) * 18.0 * 3.141592653589793 / 180.0;
+        for (t = 0; t < 16; t++)
+        {
+            a = a0 + (a1 - a0) * ((double)t / 15.0);
+            tg_plot(tg_fl(cx + standard::math::cos(a) * r), tg_fl(cy + standard::math::sin(a) * r), col, 1.0, alpha);
+        };
+    };
+};
+
+def tg_arrowhead(double tx, double ty, double ux, double uy, u32 col, int alpha) -> void
+{
+    double px = 0.0 - uy * 5.0, py = ux * 5.0, bx = tx - ux * 12.0, by = ty - uy * 12.0;
+    tg_tri(tx, ty, bx + px, by + py, bx - px, by - py, col, alpha);
+};
+
+// A line with an arrowhead at each end
+def tg_arrow2(double x1, double y1, double x2, double y2, u32 col, int width, int alpha, bool dash) -> void
+{
+    double dx = x2 - x1, dy = y2 - y1, len = standard::math::sqrt(dx * dx + dy * dy), ux, uy;
+    if (len < 0.001) { len = 1.0; };
+    ux = dx / len;
+    uy = dy / len;
+    if (dash) { tg_dashed(x1 + ux * 12.0, y1 + uy * 12.0, x2 - ux * 12.0, y2 - uy * 12.0, col, width, alpha); }
+    else { tg_line(x1 + ux * 12.0, y1 + uy * 12.0, x2 - ux * 12.0, y2 - uy * 12.0, col, width, alpha); };
+    tg_arrowhead(x2, y2, ux, uy, col, alpha);
+    tg_arrowhead(x1, y1, 0.0 - ux, 0.0 - uy, col, alpha);
+};
+
+// Text of a given size in pixels, antialiased. mode 0 centers it on x, y, 1 puts the top left there.
+def tg_text(double fx, double fy, byte* s, u32 col, int size, int mode) -> void
+{
+    GlyphSel gs;
+    int n = strlen(s), w = (size * 3 + 2) / 5, h, i, dx, dy, a, x, y, gx;
+    if (w < 5) { w = 5; };
+    h = 2 * w;
+    x = (int)fx;
+    y = (int)fy;
+    if (mode == 0) { x = x - n * w / 2; y = y - h / 2; };
+    for (i = 0; i < n; i++)
+    {
+        gx = x + i * w;
+        if (!glyph_prep(@gs, (int)s[i], w, h)) { continue; };
+        for (dy = 0; dy < h; dy++)
+        {
+            if (y + dy < tgc_t | y + dy >= tgc_b) { continue; };
+            for (dx = 0; dx < w; dx++)
+            {
+                if (gx + dx < tgc_l | gx + dx >= tgc_r) { continue; };
+                a = glyph_a(@gs, dx, dy);
+                if (a > 0) { blend_px(tgpx, (y + dy) * tgw + gx + dx, col, a); };
+            };
+        };
+    };
+};
+
+// One character in the cell of size 12
+def tg_char(int x, int y, byte c, u32 col) -> void
+{
+    byte[2] s;
+    s[0] = c;
+    s[1] = 0;
+    tg_text((double)x, (double)y, @s[0], col, 12, 1);
+};
+
+def tg_text_w(byte* s, int size) -> int
+{
+    int w = (size * 3 + 2) / 5;
+    if (w < 5) { w = 5; };
+    -> strlen(s) * w;
+};
+
+// The fill of a rectangle inside the clip
+def tg_rect(int x, int y, int w, int h, u32 col) -> void
+{
+    int x0 = x < tgc_l ? tgc_l : x, y0 = y < tgc_t ? tgc_t : y, x1 = x + w > tgc_r ? tgc_r : x + w, y1 = y + h > tgc_b ? tgc_b : y + h, yy, xx;
+    for (yy = y0; yy < y1; yy++) { for (xx = x0; xx < x1; xx++) { tgpx[yy * tgw + xx] = col; }; };
+};
+
+// ---------------------------------------------------------------------------------------
+// The picture
+// ---------------------------------------------------------------------------------------
+
+def tg_fade(u32 c, double dz, u32 bg) -> u32
+{
+    double t = (dz - 3.0) / 9.0, a;
+    int r, gr, b;
+    if (t < 0.0) { t = 0.0; };
+    if (t > 1.0) { t = 1.0; };
+    a = 1.0 - t * 0.65;
+    r = (int)((double)((c >> 16) `& 255) * a + (double)((bg >> 16) `& 255) * (1.0 - a));
+    gr = (int)((double)((c >> 8) `& 255) * a + (double)((bg >> 8) `& 255) * (1.0 - a));
+    b = (int)((double)(c `& 255) * a + (double)(bg `& 255) * (1.0 - a));
+    -> tg_rgb(r, gr, b);
+};
+
+def tg_size(int base, double dz) -> int
+{
+    double t = (dz - 3.0) / 9.0;
+    int s;
+    if (t < 0.0) { t = 0.0; };
+    if (t > 1.0) { t = 1.0; };
+    s = (int)((double)base * (1.6 - t * 0.8) + 0.5);
+    if (s < 7) { s = 7; };
+    -> s;
+};
+
+def tg_fade_alpha(double dz, int lo, double k) -> int
+{
+    double t = (dz - 3.0) / 9.0;
+    int a;
+    if (t < 0.0) { t = 0.0; };
+    a = (int)(255.0 * (1.0 - t * k));
+    if (a < lo) { a = lo; };
+    -> a;
+};
+
+def tg_node_r(double dz) -> int
+{
+    double f = 6.0 / dz;
+    if (f < 0.5) { f = 0.5; };
+    if (f > 1.3) { f = 1.3; };
+    -> (int)((double)TG_NODE_R * f);
+};
+
+// The colour of a type, from its name
+def tg_node_col(byte* nm) -> u32
+{
+    u64 h = 2166136261;
+    int i, hi;
+    double hue, f, p, q, t, v = 0.9, s = 0.65, r, gr, b;
+    for (i = 0; nm[i]!?; i++) { h = ((h `^| (u64)nm[i]) * 16777619) `& 0xFFFFFFFF; };
+    hue = (double)((int)((h >> 7) % 360)) / 60.0;
+    hi = (int)hue;
+    f = hue - (double)hi;
+    p = v * (1.0 - s);
+    q = v * (1.0 - s * f);
+    t = v * (1.0 - s * (1.0 - f));
+    if (hi == 0) { r = v; gr = t; b = p; }
+    else if (hi == 1) { r = q; gr = v; b = p; }
+    else if (hi == 2) { r = p; gr = v; b = t; }
+    else if (hi == 3) { r = p; gr = q; b = v; }
+    else if (hi == 4) { r = t; gr = p; b = v; }
+    else { r = v; gr = p; b = q; };
+    -> tg_rgb((int)(r * 255.0), (int)(gr * 255.0), (int)(b * 255.0));
+};
+
+// Turns the nodes by the camera and puts them on the screen
+def tg_project(TgGraph* g, double rx, double ry, double fov, double cx, double cy) -> void
+{
+    int i;
+    double x, y, z, t, c, s, dz;
+    for (i = 0; i < g.n; i++)
+    {
+        x = g.x[i]; y = g.y[i]; z = g.z[i];
+        c = standard::math::cos(rx); s = standard::math::sin(rx);
+        t = y * c - z * s; z = y * s + z * c; y = t;
+        c = standard::math::cos(ry); s = standard::math::sin(ry);
+        t = x * c + z * s; z = 0.0 - x * s + z * c; x = t;
+        dz = z + 6.0;
+        if (dz < 0.01) { dz = 0.01; };
+        g.sx[i] = x * fov / dz + cx;
+        g.sy[i] = 0.0 - y * fov / dz + cy;
+        g.sz[i] = dz;
+    };
+};
+
+def tg_edges(TgGraph* g) -> void
+{
+    int i, j, r, k, n, cnt;
+    int[8] hop;
+    int[400] ent;
+    double dx, dy, len, px, py, avg, x1, y1, x2, y2, ax, ay, bx, by, ss, se, t, lx, ly, ang, off, dz, ncx, ncy, lr;
+    int alpha, la, nr, lbl, w;
+    u32 col, fade, lc, bg = tg_rgb(30, 30, 30);
+    // the halo of each type with a relation to itself
+    for (i = 0; i < g.n; i++)
+    {
+        cnt = 0;
+        for (r = 0; r < g.nr; r++)
+        {
+            if (g.ra[r] == i & g.rb[r] == i & !tg_has(@hop[0], cnt, g.rop[r])) { hop[cnt] = g.rop[r]; cnt++; };
+        };
+        if (cnt == 0) { continue; };
+        dz = g.sz[i];
+        alpha = tg_fade_alpha(dz, 60, 0.65);
+        nr = tg_node_r(dz);
+        ncx = (double)(int)g.sx[i];
+        ncy = (double)(int)g.sy[i];
+        lr = (double)(nr + 22);
+        for (k = 0; k < cnt; k++)
+        {
+            fade = tg_fade(tgo_col(hop[k]), dz, bg);
+            if (k == 0) { tg_dashed_circle(ncx, ncy, (double)(nr + 12), fade, alpha); };
+            ang = (0.0 - 45.0 + (double)k * (360.0 / (double)cnt)) * 3.141592653589793 / 180.0;
+            lx = ncx + standard::math::cos(ang) * lr;
+            ly = ncy + standard::math::sin(ang) * lr;
+            tg_wu(ncx + standard::math::cos(ang) * (double)(nr + 13), ncy + standard::math::sin(ang) * (double)(nr + 13), lx, ly, fade, alpha - 60 < 40 ? 40 : alpha - 60);
+            tg_text(lx, ly, tgo_nm(hop[k]), fade, tg_size(10, dz), 0);
+        };
+    };
+    // the relations between two types, a lane for each of the ones between the same two
+    for (i = 0; i < g.n; i++)
+    {
+        for (j = i + 1; j < g.n; j++)
+        {
+            n = 0;
+            for (r = 0; r < g.nr; r++)
+            {
+                if ((g.ra[r] == i & g.rb[r] == j) | (g.ra[r] == j & g.rb[r] == i)) { ent[n] = r; n++; };
+            };
+            if (n == 0) { continue; };
+            x1 = g.sx[i]; y1 = g.sy[i]; x2 = g.sx[j]; y2 = g.sy[j];
+            dx = x2 - x1; dy = y2 - y1;
+            len = standard::math::sqrt(dx * dx + dy * dy);
+            if (len < 0.001) { len = 1.0; };
+            px = 0.0 - dy / len;
+            py = dx / len;
+            avg = (g.sz[i] + g.sz[j]) / 2.0;
+            alpha = tg_fade_alpha(avg, 40, 0.65);
+            for (k = 0; k < n; k++)
+            {
+                r = ent[k];
+                col = tgo_col(g.rop[r]);
+                fade = tg_fade(col, avg, bg);
+                la = g.rinf[r] ? (alpha - 60 < 30 ? 30 : alpha - 60) : alpha;
+                w = g.rinf[r] ? 1 : 2;
+                off = ((double)k - (double)(n - 1) / 2.0) * (double)TG_LANE;
+                ax = x1 + px * off; ay = y1 + py * off;
+                bx = x2 + px * off; by = y2 + py * off;
+                ss = (double)TG_NODE_R / len;
+                se = (len - (double)TG_NODE_R) / len;
+                if (ss < 0.0) { ss = 0.0; };
+                if (ss > 1.0) { ss = 1.0; };
+                if (se < 0.0) { se = 0.0; };
+                if (se > 1.0) { se = 1.0; };
+                tg_arrow2(ax + (bx - ax) * ss, ay + (by - ay) * ss, ax + (bx - ax) * se, ay + (by - ay) * se, fade, w, la, g.rinf[r]);
+                t = (double)(k + 1) / (double)(n + 1);
+                lx = ax + (bx - ax) * t + px * 13.0;
+                ly = ay + (by - ay) * t + py * 13.0;
+                lc = g.rinf[r] ? tg_rgb(70, 70, 70) : fade;
+                lbl = tg_size(10, avg);
+                tg_text(lx, ly, tgo_nm(g.rop[r]), lc, lbl, 0);
+                if (g.rbk[r]) { tg_text(lx, ly + (double)(lbl + 3), g"[grp]\0", tg_rgb(60, 60, 60), lbl - 2 < 7 ? 7 : lbl - 2, 0); };
+            };
+        };
+    };
+};
+
+def tg_node(TgGraph* g, int i) -> void
+{
+    double dz = g.sz[i], ncx = (double)(int)g.sx[i], ncy = (double)(int)g.sy[i];
+    int nr = tg_node_r(dz), alpha = tg_fade_alpha(dz, 80, 0.55), rr, a;
+    u32 base = tg_node_col(@g.nm[i * 24]), fade = tg_fade(base, dz, tg_rgb(30, 30, 30));
+    bool sel = g.sel == i;
+    if (sel)
+    {
+        for (rr = nr + 8; rr > nr + 3; rr--)
+        {
+            a = (int)(60.0 * (1.0 - (double)(rr - nr) / 8.0));
+            if (a > 0) { tg_ring(ncx, ncy, (double)rr, tg_rgb(255, 255, 255), a); };
+        };
+    };
+    tg_disc(ncx, ncy, (double)nr, fade, alpha);
+    tg_ring(ncx, ncy, (double)nr, fade, alpha + 40 > 255 ? 255 : alpha + 40);
+    tg_ring(ncx, ncy, (double)nr, sel ? tg_rgb(255, 255, 255) : tg_rgb(80, 80, 80), alpha);
+    tg_text(ncx, ncy, @g.nm[i * 24], tg_rgb(255, 255, 255), 14, 0);
+};
+
+// The nodes far to near
+def tg_nodes(TgGraph* g) -> void
+{
+    int[24] ord;
+    int i, j, t;
+    for (i = 0; i < g.n; i++) { ord[i] = i; };
+    for (i = 0; i < g.n; i++)
+    {
+        for (j = i + 1; j < g.n; j++)
+        {
+            if (g.sz[ord[j]] > g.sz[ord[i]]) { t = ord[i]; ord[i] = ord[j]; ord[j] = t; };
+        };
+    };
+    for (i = 0; i < g.n; i++) { tg_node(g, ord[i]); };
+};
+
+// The picture of a graph in a rectangle: the mini frame of the tooltip when mini is set
+def tg_picture(TgGraph* g, int x, int y, int w, int h, double rx, double ry, double zoom, double fov) -> void
+{
+    tg_clip(x, y, x + w, y + h);
+    tg_rect(x, y, w, h, tg_rgb(18, 18, 20));
+    if (g.n == 0) { ->; };
+    tg_project(g, rx, ry, fov * zoom, (double)x + (double)w / 2.0, (double)y + (double)h / 2.0);
+    tg_edges(g);
+    tg_nodes(g);
+};
+
+// The mini view of the tooltip
+def tg_mini(int x, int y, int w, int h) -> void -> tg_picture(@TGM, x, y, w, h, 0.3, 0.6, 0.9, (double)(h * 11 / 10));
+
+// ---------------------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------------------
+
+def tgw_w() -> int
+{
+    GuiWindow* W = G_W;
+    int w = W.width - 80;
+    if (w > 1180) { w = 1180; };
+    if (w < 640) { w = 640; };
+    -> w;
+};
+
+def tgw_h() -> int
+{
+    GuiWindow* W = G_W;
+    int h = W.height - 80;
+    if (h > 780) { h = 780; };
+    if (h < 420) { h = 420; };
+    -> h;
+};
+
+def tgw_x() -> int
+{
+    GuiWindow* W = G_W;
+    int x = (W.width - tgw_w()) / 2;
+    -> x < 0 ? 0 : x;
+};
+
+def tgw_y() -> int
+{
+    GuiWindow* W = G_W;
+    int y = (W.height - tgw_h()) / 2;
+    -> y < 0 ? 0 : y;
+};
+
+// The area under the title bar
+def tgw_cy() -> int -> tgw_y() + HELP_TB;
+def tgw_ch() -> int -> tgw_h() - HELP_TB;
+def tgw_barw() -> int -> tgw_w() - TG_PANEL;
+
+// The canvas: left of the panel, under the bar
+def tgw_canvas_y() -> int -> tgw_cy() + TG_TOP;
+def tgw_canvas_h() -> int -> tgw_ch() - TG_TOP;
+
+def tgw_in_x() -> int -> tgw_x() + 10 + 11 * 7 + 16;
+def tgw_in_w() -> int -> tgw_barw() - (tgw_in_x() - tgw_x()) - 120 - 150;
+def tgw_btn_x() -> int -> tgw_x() + tgw_barw() - 115;
+def tgw_ar_x() -> int -> tgw_btn_x() - 150;
+
+// Starts the window on an expression
+def tg_open_full(byte* expr) -> void
+{
+    int n = strlen(expr), i;
+    if (n > 500) { n = 500; };
+    for (i = 0; i < n; i++) { tg_in[i] = expr[i]; };
+    tg_in[n] = 0;
+    tg_n = n;
+    tg_c = n;
+    tg_ss = n;
+    tg_se = n;
+    tg_act = false;
+    tg_rx = 0.2;
+    tg_ry = 0.4;
+    tg_zoom = 1.0;
+    tg_auto = true;
+    tg_ease = 1.0;
+    tg_drag = false;
+    tg_last_t = now_ms();
+    tg_idle_t = now_ms();
+    tg_load(@TGF, @tg_in[0]);
+    tg_open = true;
+    open_menu = -1;
+    dirty = true;
+};
+
+def tg_close() -> void
+{
+    tg_open = false;
+    tg_act = false;
+    tg_drag = false;
+    dirty = true;
+};
+
+def tg_reload() -> void
+{
+    tg_in[tg_n] = 0;
+    tg_load(@TGF, @tg_in[0]);
+};
+
+def tg_sel_lo() -> int -> tg_ss < tg_se ? tg_ss : tg_se;
+def tg_sel_hi() -> int -> tg_ss < tg_se ? tg_se : tg_ss;
+
+def tg_sel_del() -> void
+{
+    int lo = tg_sel_lo(), hi = tg_sel_hi(), i;
+    if (lo == hi) { ->; };
+    for (i = hi; i <= tg_n; i++) { tg_in[i - (hi - lo)] = tg_in[i]; };
+    tg_n = tg_n - (hi - lo);
+    tg_c = lo;
+    tg_ss = lo;
+    tg_se = lo;
+};
+
+def tg_ins(byte c) -> void
+{
+    int i;
+    tg_sel_del();
+    if (tg_n >= 500) { ->; };
+    for (i = tg_n; i >= tg_c; i--) { tg_in[i + 1] = tg_in[i]; };
+    tg_in[tg_c] = c;
+    tg_n++;
+    tg_c++;
+    tg_ss = tg_c;
+    tg_se = tg_c;
+};
+
+def tg_move(int to, bool extend) -> void
+{
+    if (to < 0) { to = 0; };
+    if (to > tg_n) { to = tg_n; };
+    tg_c = to;
+    tg_se = to;
+    if (!extend) { tg_ss = to; };
+};
+
+def tg_word_left() -> int
+{
+    int p = tg_c - 1;
+    while (p > 0 & !tg_is_id(tg_in[p - 1])) { p--; };
+    while (p > 0 & tg_is_id(tg_in[p - 1])) { p--; };
+    -> p < 0 ? 0 : p;
+};
+
+def tg_word_right() -> int
+{
+    int p = tg_c;
+    while (p < tg_n & !tg_is_id(tg_in[p])) { p++; };
+    while (p < tg_n & tg_is_id(tg_in[p])) { p++; };
+    -> p;
+};
+
+def tg_input() -> void
+{
+    GuiWindow* W = G_W;
+    StrBuf* CLIP = G_CLIP;
+    bool ctrl = W.key_held(17), shift = W.key_held(16), ed;
+    int k, ch, lo, hi, i;
+    if (key_fire(27))
+    {
+        if (tg_act) { tg_act = false; tg_n = 0; tg_in[0] = 0; tg_c = 0; tg_ss = 0; tg_se = 0; tg_reload(); }
+        else { tg_close(); };
+        dirty = true;
+        ->;
+    };
+    if (!tg_act)
+    {
+        if (key_fire(82)) { tg_rx = 0.2; tg_ry = 0.4; tg_zoom = 1.0; };
+        ->;
+    };
+    if (key_fire(13)) { tg_reload(); tg_act = false; TGF.sel = -1; ->; };
+    if (key_fire(8)) { if (tg_sel_lo() == tg_sel_hi()) { if (ctrl) { tg_ss = tg_word_left(); tg_se = tg_c; } else if (tg_c > 0) { tg_ss = tg_c - 1; tg_se = tg_c; }; }; tg_sel_del(); ed = true; };
+    #ifdef __WINDOWS__
+    if (key_fire(46)) { if (tg_sel_lo() == tg_sel_hi()) { if (ctrl) { tg_ss = tg_c; tg_se = tg_word_right(); } else if (tg_c < tg_n) { tg_ss = tg_c; tg_se = tg_c + 1; }; }; tg_sel_del(); ed = true; };
+    #endif;
+    if (key_fire(37)) { tg_move(ctrl ? tg_word_left() : tg_c - 1, shift); };
+    if (key_fire(39)) { tg_move(ctrl ? tg_word_right() : tg_c + 1, shift); };
+    if (key_fire(36)) { tg_move(0, shift); };
+    if (key_fire(35)) { tg_move(tg_n, shift); };
+    if (ctrl)
+    {
+        if (key_fire(65)) { tg_ss = 0; tg_se = tg_n; tg_c = tg_n; };
+        if (key_fire(67) | key_fire(88))
+        {
+            lo = tg_sel_lo();
+            hi = tg_sel_hi();
+            if (hi > lo)
+            {
+                CLIP.clear();
+                CLIP.put_n(@tg_in[lo], hi - lo);
+                if (key_fire(88)) { tg_sel_del(); ed = true; };
+            };
+        };
+        if (key_fire(86))
+        {
+            for (i = 0; i < CLIP.len; i++)
+            {
+                if (CLIP.buf[i] >= 32 & CLIP.buf[i] < 127) { tg_ins(CLIP.buf[i]); };
+            };
+            ed = true;
+        };
+    }
+    else
+    {
+        for (k = 0; k < 256; k++)
+        {
+            if (k == 8 | k == 9 | k == 13 | k == 27) { continue; };
+            if (key_fire(k))
+            {
+                ch = char_for(k, shift);
+                if (ch >= 32) { tg_ins((byte)ch); ed = true; };
+            };
+        };
+    };
+    if (ed) { tg_reload(); };
+    dirty = true;
+};
+
+// A click inside the window; false for a click outside it
+def tg_mouse() -> void
+{
+    GuiWindow* W = G_W;
+    int mx = W.mouse_x, my = W.mouse_y, px = tgw_x(), py = tgw_y(), pw = tgw_w(), ph = tgw_h(), cy = tgw_cy(), i, best;
+    double d, bd;
+    i64 t = now_ms();
+    dirty = true;
+    if (W.wheel!? & in_rect(mx, my, px, tgw_canvas_y(), tgw_barw(), tgw_canvas_h()))
+    {
+        for (i = 0; i < (W.wheel > 0 ? W.wheel : 0 - W.wheel); i++)
+        {
+            if (W.wheel > 0) { tg_zoom = tg_zoom * 1.1; if (tg_zoom > 5.0) { tg_zoom = 5.0; }; }
+            else { tg_zoom = tg_zoom * 0.9; if (tg_zoom < 0.15) { tg_zoom = 0.15; }; };
+        };
+    };
+    if (tg_drag)
+    {
+        if (W.button_held(1))
+        {
+            tg_ry = tg_ry + (double)(mx - tg_dx) * 0.007;
+            tg_rx = tg_rx + (double)(my - tg_dy) * 0.007;
+            tg_dx = mx;
+            tg_dy = my;
+        }
+        else { tg_drag = false; tg_idle_t = t; tg_ease = 0.0; };
+    };
+    if (W.button_pressed(2) & in_rect(mx, my, px, tgw_canvas_y(), tgw_barw(), tgw_canvas_h()))
+    {
+        best = -1;
+        bd = 35.0;
+        for (i = 0; i < TGF.n; i++)
+        {
+            d = standard::math::sqrt((TGF.sx[i] - (double)mx) * (TGF.sx[i] - (double)mx) + (TGF.sy[i] - (double)my) * (TGF.sy[i] - (double)my));
+            if (d < bd) { bd = d; best = i; };
+        };
+        TGF.sel = best;
+    };
+    if (!W.button_pressed(1)) { ->; };
+    if (in_rect(mx, my, px + pw - HELP_TB, py, HELP_TB, HELP_TB)) { tg_close(); ->; };
+    if (!in_rect(mx, my, px, py, pw, ph)) { ->; };
+    if (in_rect(mx, my, tgw_btn_x(), cy + 8, 105, TG_TOP - 16))
+    {
+        tg_reload();
+        TGF.sel = -1;
+        tg_act = false;
+        ->;
+    };
+    if (in_rect(mx, my, tgw_ar_x(), cy + 8, 140, TG_TOP - 16))
+    {
+        tg_auto = !tg_auto;
+        tg_idle_t = t;
+        tg_ease = tg_auto ? 1.0 : 0.0;
+        ->;
+    };
+    if (in_rect(mx, my, tgw_in_x(), cy + 7, tgw_in_w(), TG_TOP - 14))
+    {
+        tg_act = true;
+        i = (mx - tgw_in_x() - 6 + 3) / 7;
+        tg_move(i, W.key_held(16));
+        BLINK_T = t;
+        ->;
+    };
+    if (my < cy + TG_TOP) { tg_act = false; ->; };
+    if (in_rect(mx, my, px, tgw_canvas_y(), tgw_barw(), tgw_canvas_h()))
+    {
+        tg_act = false;
+        tg_drag = true;
+        tg_dx = mx;
+        tg_dy = my;
+        tg_auto = false;
+        tg_idle_t = t;
+        tg_ease = 0.0;
+    };
+};
+
+// The camera turns on its own while nobody holds it, as in the old viewer
+def tg_tick() -> void
+{
+    i64 t = now_ms();
+    double dt = (double)(t - tg_last_t), e;
+    tg_last_t = t;
+    if (dt > 100.0) { dt = 100.0; };
+    if (!tg_auto & !tg_drag & t - tg_idle_t >= 5000) { tg_auto = true; };
+    if (tg_auto & !tg_drag)
+    {
+        if (tg_ease < 1.0) { tg_ease = tg_ease + dt / 1500.0; if (tg_ease > 1.0) { tg_ease = 1.0; }; };
+        e = tg_ease * tg_ease * (3.0 - 2.0 * tg_ease);
+        tg_ry = tg_ry + 0.006 * e * dt / 16.67;
+    };
+};
+
+def tg_legend(int x, int y, int w, int h) -> void
+{
+    int k, yy = y + 12;
+    u32 dim = tg_rgb(130, 130, 130);
+    tg_rect(x, y, w, h, tg_rgb(22, 22, 22));
+    tg_text((double)(x + 10), (double)yy, g"Operators\0", tg_rgb(210, 210, 210), 13, 1);
+    yy = yy + 22;
+    for (k = 0; k < 8; k++)
+    {
+        tg_rect(x + 10, yy - 1, 6, 13, tgo_col(k));
+        tg_text((double)(x + 22), (double)yy, tgo_nm(k), tgo_col(k), 11, 1);
+        tg_text((double)(x + 72), (double)yy, tgo_mean(k), dim, 10, 1);
+        if (tgo_ind(k)) { tg_text((double)(x + 72 + tg_text_w(tgo_mean(k), 10) + 4), (double)yy, g"[ind]\0", dim, 10, 1); };
+        yy = yy + 16;
+    };
+    yy = yy + 4;
+    tg_rect(x + 8, yy, w - 16, 1, tg_rgb(55, 55, 55));
+    yy = yy + 8;
+    tg_text((double)(x + 10), (double)yy, g"-- inferred relation\0", tg_rgb(80, 80, 80), 10, 1);
+    yy = yy + 15;
+    tg_text((double)(x + 10), (double)yy, g"[ ] bracket group\0", tg_rgb(100, 100, 100), 10, 1);
+    yy = yy + 20;
+    tg_rect(x + 8, yy, w - 16, 1, tg_rgb(55, 55, 55));
+    yy = yy + 8;
+    tg_text((double)(x + 10), (double)yy, g"Controls\0", tg_rgb(180, 180, 180), 12, 1);
+    yy = yy + 18;
+    tg_text((double)(x + 10), (double)yy, g"LMB drag: rotate\0", tg_rgb(90, 90, 90), 10, 1); yy = yy + 14;
+    tg_text((double)(x + 10), (double)yy, g"Scroll: zoom\0", tg_rgb(90, 90, 90), 10, 1); yy = yy + 14;
+    tg_text((double)(x + 10), (double)yy, g"RMB: select node\0", tg_rgb(90, 90, 90), 10, 1); yy = yy + 14;
+    tg_text((double)(x + 10), (double)yy, g"R: reset\0", tg_rgb(90, 90, 90), 10, 1); yy = yy + 14;
+    tg_text((double)(x + 10), (double)yy, g"Enter: visualize\0", tg_rgb(90, 90, 90), 10, 1);
+};
+
+// The relations of the selected type
+def tg_info(int x, int y, int w, int h) -> void
+{
+    TgGraph* g = @TGF;
+    StrBuf sb;
+    int r, yy = y + 8, o;
+    if (g.sel < 0)
+    {
+        tg_text((double)(x + 8), (double)yy, g"RMB a node to inspect\0", tg_rgb(80, 80, 80), 10, 1);
+        ->;
+    };
+    sb.__init();
+    sb.put("Type: \0");
+    sb.put(@g.nm[g.sel * 24]);
+    tg_text((double)(x + 8), (double)yy, sb.buf, tg_rgb(180, 210, 255), 12, 1);
+    yy = yy + 20;
+    for (r = 0; r < g.nr; r++)
+    {
+        if (g.ra[r] !== g.sel & g.rb[r] !== g.sel) { continue; };
+        o = g.rop[r];
+        sb.clear();
+        sb.put(@g.nm[g.ra[r] * 24]);
+        sb.put_byte(' ');
+        sb.put(tgo_nm(o));
+        if (g.ra[r] !== g.rb[r]) { sb.put_byte(' '); sb.put(@g.nm[g.rb[r] * 24]); };
+        if (g.rinf[r]) { sb.put(" (inf)\0"); };
+        if (g.rbk[r]) { sb.put(" [brk]\0"); };
+        tg_text((double)(x + 8), (double)yy, sb.buf, tgo_col(o), 10, 1);
+        yy = yy + 13;
+        sb.clear();
+        sb.put("  -> \0");
+        sb.put(tgo_mean(o));
+        tg_text((double)(x + 8), (double)yy, sb.buf, tg_rgb(90, 90, 90), 9, 1);
+        yy = yy + 13;
+        if (yy > y + h - 16) { break; };
+    };
+    sb.__exit();
+};
+
+def draw_tgwin() -> void
+{
+    GuiWindow* W = G_W;
+    int px = tgw_x(), py = tgw_y(), pw = tgw_w(), ph = tgw_h(), cy = tgw_cy(), bw = tgw_barw(), k, cw, chh, ix, iw, sx;
+    bool close_hot = in_rect(W.mouse_x, W.mouse_y, px + pw - HELP_TB, py, HELP_TB, HELP_TB);
+    StrBuf sb;
+    tg_tick();
+    // dim everything behind the window, as the help does
+    for (k = 0; k < W.width * W.height; k++) { W.pixels[k] = (W.pixels[k] >> 1) `& 0x007F7F7F; };
+    fillr(px + 6, py + 8, pw, ph, 0x00000000);
+    fillr(px, py, pw, ph, COL_BG);
+    fillr(px, py, pw, HELP_TB, COL_MENU);
+    fillr(px, py + HELP_TB - 2, pw, 2, COL_ACCENT);
+    frame_rect(px, py, pw, ph, COL_BORDER);
+    draw_text_big(px + HELP_PAD, py + 10, "Type Geometry\0", COL_FG, 12, 24);
+    if (close_hot) { fillr(px + pw - HELP_TB, py, HELP_TB, HELP_TB - 2, COL_ERR); };
+    draw_text_big(px + pw - HELP_TB + 14, py + 12, "x\0", COL_FG, 16, 20);
+    // the graph
+    cw = bw;
+    chh = tgw_canvas_h();
+    tg_picture(@TGF, px, tgw_canvas_y(), cw, chh, tg_rx, tg_ry, tg_zoom, 480.0);
+    // the ring behind the graph is drawn over, as faint as in the old viewer
+    tg_clip(px, tgw_canvas_y(), px + cw, tgw_canvas_y() + chh);
+    tg_ring((double)(px + cw / 2), (double)(tgw_canvas_y() + chh / 2), (double)((cw < chh ? cw : chh) * 42 / 100), tg_rgb(45, 45, 45), 120);
+    sb.__init();
+    sb.put_int(TGF.n);
+    sb.put(" types  |  \0");
+    sb.put_int(TGF.nexp);
+    sb.put(" explicit  |  \0");
+    sb.put_int(TGF.nr - TGF.nexp);
+    sb.put(" inferred\0");
+    if (TGF.n == 0) { sb.clear(); sb.put("Enter a type constraint expression\0"); };
+    tg_text((double)(px + cw / 2), (double)(tgw_canvas_y() + chh - 14), sb.buf, tg_rgb(80, 80, 80), 10, 0);
+    sb.__exit();
+    // the panel
+    tg_clip(px + cw, tgw_canvas_y(), px + pw, py + ph);
+    tg_legend(px + cw, tgw_canvas_y(), TG_PANEL, chh);
+    tg_rect(px + cw, tgw_canvas_y(), 1, chh, tg_rgb(45, 45, 50));
+    tg_info(px + cw, py + ph - TG_INFO_H, TG_PANEL, TG_INFO_H);
+    // the bar
+    tg_clip(px, cy, px + pw, cy + TG_TOP);
+    tg_rect(px, cy, bw, TG_TOP, tg_rgb(28, 28, 32));
+    tg_rect(px, cy + TG_TOP - 1, bw, 1, tg_rgb(50, 50, 55));
+    tg_text((double)(px + 10), (double)(cy + TG_TOP / 2 - 7), g"Type expr:\0", tg_rgb(150, 150, 150), 12, 1);
+    ix = tgw_in_x();
+    iw = tgw_in_w();
+    tg_rect(ix, cy + 7, iw, TG_TOP - 14, tg_act ? tg_rgb(45, 50, 60) : tg_rgb(35, 35, 40));
+    tg_rect(ix, cy + 7, iw, 1, tg_act ? tg_rgb(80, 130, 200) : tg_rgb(55, 55, 60));
+    tg_rect(ix, cy + TG_TOP - 8, iw, 1, tg_act ? tg_rgb(80, 130, 200) : tg_rgb(55, 55, 60));
+    tg_rect(ix, cy + 7, 1, TG_TOP - 14, tg_act ? tg_rgb(80, 130, 200) : tg_rgb(55, 55, 60));
+    tg_rect(ix + iw - 1, cy + 7, 1, TG_TOP - 14, tg_act ? tg_rgb(80, 130, 200) : tg_rgb(55, 55, 60));
+    // the text shows from the column that keeps the caret in view
+    sx = 0;
+    if ((tg_c + 1) * 7 > iw - 12) { sx = tg_c + 1 - (iw - 12) / 7; };
+    tg_clip(ix + 4, cy + 9, ix + iw - 4, cy + TG_TOP - 9);
+    if (tg_act & tg_sel_lo() !== tg_sel_hi())
+    {
+        tg_rect(ix + 6 + (tg_sel_lo() - sx) * 7, cy + 12, (tg_sel_hi() - tg_sel_lo()) * 7, 22, tg_rgb(60, 100, 180));
+    };
+    tg_in[tg_n] = 0;
+    for (k = sx; k < tg_n; k++)
+    {
+        tg_char(ix + 6 + (k - sx) * 7, cy + 14, tg_in[k], tg_rgb(210, 220, 235));
+    };
+    if (tg_act & tg_sel_lo() == tg_sel_hi() & blink_on()) { tg_rect(ix + 6 + (tg_c - sx) * 7, cy + 13, 1, 20, tg_rgb(200, 220, 255)); };
+    tg_clip(px, cy, px + pw, cy + TG_TOP);
+    tg_rect(tgw_btn_x(), cy + 8, 105, TG_TOP - 16, tg_rgb(45, 80, 130));
+    tg_text((double)(tgw_btn_x() + 52), (double)(cy + TG_TOP / 2), g"Visualize\0", tg_rgb(200, 220, 255), 12, 0);
+    tg_text((double)tgw_ar_x(), (double)(cy + TG_TOP / 2 - 7), tg_auto ? g"Auto-rotate: ON\0" : g"Auto-rotate: OFF\0", tg_auto ? tg_rgb(100, 200, 120) : tg_rgb(160, 80, 80), 11, 1);    // the camera keeps turning, so the next frame is wanted
+    if (tg_auto & !tg_drag) { dirty = true; };
+};
+
+// The tooltip graph of a constraint
+def tg_load_mini(byte* expr) -> void -> tg_load(@TGM, expr);

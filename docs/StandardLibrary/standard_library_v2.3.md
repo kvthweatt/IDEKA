@@ -62,10 +62,19 @@ Date: June 2026
    - [xml.idk](#xmlfx)
    - [csv.idk](#csvfx)
    - [encodings.idk](#encodingsfx)
-9. [Security](#security)
+9. [Additional Libraries](#additional-libraries)
+   - [filesystem.idk](#filesystemidk), [streams.idk](#streamsidk), [file_object_raw.idk](#builtinsfile_object_rawidk)
+   - [argparse.idk](#argparseidk), [regex.idk](#regexidk), [toml.idk](#tomlidk), [containers.idk](#containersidk), [search.idk](#searchidk), [sorting.idk](#sortingidk), [rle.idk](#rleidk), [gzip.idk](#gzipgzipidk)
+   - [concurrency.idk](#concurrencyidk), [eventloop.idk](#eventloopidk), [watchdog.idk](#watchdogidk)
+   - [net_linux.idk](#net_linuxidk), [tls.idk](#tlsidk), [webclient.idk](#webclientidk), [discord.idk](#discordidk)
+   - [idkgui.idk](#idkguiidk), [x11.idk](#x11idk), [wayland.idk](#platformwaylandidk), [directx.idk](#directxidk), [vulkan.idk](#vulkanidk), [d2d_graphing.idk](#d2d_graphingidk)
+   - [neuralnet.idk](#neuralnetidk), [autograd_vis.idk](#autograd_visidk), [neuralnet_vis.idk](#neuralnet_visidk)
+   - [SQLite](#sqlite-sqliteidk-sqlite_coreidk-sqlite_writeidk-sqlite_sqlidk)
+   - [linux.idk](#linuxidk), [exceptions.idk](#runtimeexceptionsidk), [disasm.idk](#disasmidk), [disasm_x86-64.idk](#disasm_x86-64idk), [fhf](#fhf-ideka-hotpatch-framework), [fpm.idk](#fpmfpmidk), [dostypes / doslib](#dostypesidk-and-runtimedoslibidk)
+10. [Security](#security)
    - [shadowstack.idk](#shadowstackfx)
-10. [Import Guidelines](#import-guidelines)
-11. [Platform Support](#platform-support)
+11. [Import Guidelines](#import-guidelines)
+12. [Platform Support](#platform-support)
 
 ---
 
@@ -139,6 +148,34 @@ stdlib/
   `----/ csv.idk                   # CSV parse, write, and cleanup (RFC 4180)
   `----/ encoding.idk              # Hex, Base32, Base58, Base64, Base64URL, URL percent-encoding
   `----/runtime/shadowstack.idk    # Opt-in shadow stack protection (Windows x86-64)
+  `----/ filesystem.idk           # Paths, files, directories, environment, processes
+  `----/ streams.idk              # Reader/Writer traits and stream objects
+  `----/ argparse.idk             # Command-line argument parser
+  `----/ regex.idk                # NFA regular expressions
+  `----/ toml.idk                 # TOML parser
+  `----/ containers.idk           # Typed generic containers
+  `----/ search.idk, sorting.idk  # Generic search and sort algorithms
+  `----/ rle.idk, gzip/gzip.idk   # RLE and gzip/DEFLATE
+  `----/ concurrency.idk          # Channels and thread pool
+  `----/ eventloop.idk            # poll-based event loop with timers
+  `----/ watchdog.idk             # Execution time watchdog
+  `----/ net_linux.idk            # Linux socket primitives
+  `----/ tls.idk, webclient.idk   # TLS 1.3, HTTP and WebSocket client
+  `----/ discord.idk              # Discord bot library
+  `----/ idkgui.idk               # Window API over x11.idk / windows.idk
+  `----/ x11.idk                  # X11 client (wire protocol)
+  `----/platform/wayland.idk      # Wayland client
+  `----/ directx.idk, vulkan.idk  # Direct3D 11 and Vulkan (Windows)
+  `----/ d2d_graphing.idk         # Direct2D graphing overloads
+  `----/ neuralnet.idk            # Layers and optimizers on autograd
+  `----/ autograd_vis.idk, neuralnet_vis.idk  # OpenGL visualizers
+  `----/ sqlite*.idk              # Native SQLite 3 engine (reader, SQL, writer)
+  `----/ linux.idk                # Linux syscalls and primitives
+  `----/runtime/exceptions.idk    # Hardware exception delivery
+  `----/ disasm.idk, disasm_x86-64.idk  # Instruction length disassembler
+  `----/fhf/                      # Hotpatch framework (11 files)
+  `----/fpm/fpm.idk               # Package manager
+  `----/ dostypes.idk, runtime/doslib.idk  # MS-DOS target support
 ```
 
 ---
@@ -4257,6 +4294,383 @@ def main() -> int
     return 0;
 };
 ```
+
+---
+
+## Additional Libraries
+
+Modules added after the sections above. Each entry is a short description taken from the module's own header; open the `.idk` file for the full API. Paths are relative to `src/stdlib/`.
+
+---
+
+### Files, Streams and Processes
+
+### filesystem.idk
+
+**Purpose**: Paths, files, directories, environment variables and child processes.
+
+**Namespace**: `standard::fs`
+
+Path helpers are pure string functions that work on both `/` and `\` separators: `path_join`, `path_basename`, `path_dirname`, `path_ext`, `path_normalize`, `path_is_absolute`. File and directory functions: `fs_exists`, `fs_is_file`, `fs_is_dir`, `fs_size`, `fs_mkdir`, `fs_mkdir_all`, `fs_rmdir`, `fs_remove`, `fs_remove_all`, `fs_rename`, `fs_copy`, `fs_read_all`, `fs_read_from`, `fs_write_all`, `fs_append`, `fs_getcwd`, `fs_chdir`, `fs_temp_dir`, and the `DirIter` object for listing a directory. `env_get`, `env_set`, `env_unset` cover the environment, and `proc_spawn` and friends run child processes with optional output capture (`proc_capture`).
+
+Functions taking `out, cap` write a null-terminated result and return its length, or -1 when `cap` is too small. Boolean functions report failure with `false`; no exceptions are used. Functions that allocate (`fs_read_all`, `proc_capture`) return memory from `fmalloc`.
+
+---
+
+### streams.idk
+
+**Purpose**: Byte stream traits and generic stream algorithms.
+
+**Namespace**: `standard::streams`
+
+Traits `Reader` (`read(byte*, i64) -> i64`) and `Writer` (`write`, `flush`). Objects: `FileReader` / `FileWriter` (over a C `FILE*`), `MemReader` (caller-owned buffer), `MemWriter` (growable in-memory sink) and `BufReader<R>` (buffered wrapper adding `read_byte` / `read_line`). The generic algorithms work with any object that applies the traits.
+
+---
+
+### builtins/file_object_raw.idk
+
+**Purpose**: The `file` object, an object-oriented interface to C stdio file operations (`object file`, trait `BaseSTDFileTraits`).
+
+**Namespace**: `standard::io::file`
+
+---
+
+### builtins/default_main_stub.idk
+
+**Purpose**: A two-line placeholder from early testing. It defines nothing and is not part of the public library.
+
+---
+
+### Text, Data and Algorithms
+
+### argparse.idk
+
+**Purpose**: Command-line argument parser.
+
+**Namespace**: `argparse`
+
+Objects and structs `Parser`, `ArgDef`, `ArgResult`. Callers work with named arguments; the library hides that `argv[0]` is the program name. Convention: `argc == 0` means no arguments and `argv` must not be read.
+
+---
+
+### regex.idk
+
+**Purpose**: NFA-based regular expression engine (Thompson simulation: O(n*m) time, O(m) space, no backtracking, no heap allocation).
+
+**Namespace**: `standard::regex`
+
+Syntax: `.` `*` `+` `?` `|` `( )` (grouping only, no captures), `[ ]` and `[^ ]` classes, `^` and `$` anchors, `\d \D \w \W \s \S`, `\n \t \r`, `\\`.
+
+```IDEKA
+def regex_compile(byte* pattern, RegexProgram* prog) -> bool
+def regex_match(RegexProgram* prog, byte* text) -> bool        // whole text, anchored both ends
+def regex_search(RegexProgram* prog, byte* text, int* match_start, int* match_len) -> bool
+def regex_find(RegexProgram* prog, byte* text, int start, ...) -> bool
+def regex_replace(RegexProgram* prog, byte* src, byte* repl, ...) -> ...
+```
+
+---
+
+### toml.idk
+
+**Purpose**: TOML v1.0 parser.
+
+**Namespace**: `toml`
+
+`toml_parse(byte* src, int len, TomlTable* out) -> bool` builds a tree of `TomlVal` (string, int, float, bool, datetime stored as string, array, table). Access with `toml_get`, `toml_get_str`, `toml_get_int`, `toml_get_float`, `toml_get_bool`, `toml_get_table`, `toml_get_array`; release with `toml_free`. Supports bare, quoted and dotted keys, multi-line strings, inline tables, standard tables and arrays of tables. Imports `standard.idk` and `allocators.idk`.
+
+---
+
+### containers.idk
+
+**Purpose**: Typed generic containers. Unlike `collections.idk` (void* / byte payloads), each is a template over its element type, so no casts are needed and elements are stored by value.
+
+**Namespace**: `standard::containers`
+
+`DynArray<T>` (growable array), `RingBuffer<T>` (growable double-ended ring), `MinHeap<T>` (ordered by `<`, which user types may overload), `HashMap<K,V>` and `HashSet<K>` (open addressing, integer-like keys), `StrHashMap<V>` (string keys, copied and owned by the map).
+
+---
+
+### search.idk
+
+**Purpose**: Generic search algorithms over arrays.
+
+**Namespace**: `standard::search`
+
+`search_linear<T>`, `search_binary<T>` (sorted ascending, any matching index), `search_binary_first<T>` (lowest matching index); each returns the index or -1.
+
+---
+
+### sorting.idk
+
+**Purpose**: Generic sorting algorithms.
+
+**Namespace**: `standard::sorting`
+
+Templates taking `(T* arr, int n)`: `sort_insertion` (stable), `sort_shell`, `sort_heap`, `sort_quick`, `sort_merge` (stable, needs a scratch buffer); the insertion, heap, quick and merge sorts also have `_cmp` variants taking a comparator. `sort_radix_u32` sorts `u32` arrays with a scratch buffer.
+
+---
+
+### rle.idk
+
+**Purpose**: Run-length encoding.
+
+**Namespace**: `standard::rle`
+
+Byte RLE in PackBits framing: `rle_encode`, `rle_decode`, with `rle_encode_size` / `rle_decode_size` to size the output buffer (each returns the bytes written, or -1 when the destination is too small). `rle_encode_generic` / `rle_decode_generic` work on arrays of any element size as value and run-count pairs.
+
+---
+
+### gzip/gzip.idk
+
+**Purpose**: gzip (RFC 1952) compression and decompression with DEFLATE.
+
+**Namespace**: `gzip`
+
+`gzip_compress` and `gzip_decompress` work on caller-supplied buffers and return a `GzipError` (`OK`, `BAD_HEADER`, `BAD_BLOCK`, `BAD_HUFFMAN`, `BAD_CRC`, `BAD_LEN`, `OOM`, `OVERFLOW`). Includes its own CRC32 and the bit reader / writer and Huffman helpers it is built on. Guard macro `IDEKA_GZIP`.
+
+---
+
+### Concurrency and Events
+
+### concurrency.idk
+
+**Purpose**: Channels and a thread pool built on `threading.idk`.
+
+**Namespace**: `standard::concurrency`
+
+`CHANNEL`: bounded blocking queue of `u64` values (`channel_init`, `channel_send`, `channel_recv`, `channel_try_recv`, `channel_close`, `channel_destroy`). `THREAD_POOL`: fixed worker threads running submitted jobs (`pool_init(pool, workers, queue_capacity)` with 1 to 64 workers, `pool_submit(pool, job, arg)` where `job` is `def(void*) -> void`, plus shutdown functions).
+
+---
+
+### eventloop.idk
+
+**Purpose**: Single-threaded I/O event loop with timers (`poll` on Linux, `WSAPoll` on Windows).
+
+**Namespace**: `standard::eventloop`
+
+`EVLOOP` with `evloop_init`, `evloop_add` / `evloop_modify` / `evloop_remove` (handlers are `def(int fd, int events, void* ctx) -> void`, events `EV_READ` / `EV_WRITE`, `EV_ERROR` on error), `evloop_timer` / `evloop_cancel_timer` (one-shot or repeating), `evloop_poll` (one pass), `evloop_run` (until `evloop_stop`).
+
+---
+
+### watchdog.idk
+
+**Purpose**: Execution watchdog: stops runaway loops by checking a time limit every N ticks.
+
+**Namespace**: `standard::watchdog`
+
+`Watchdog wd(); wd.configure(seconds, ticks_between_clock_reads); wd.arm();` then call `wd.tick()` in the loop; it returns true once the limit is exceeded. `wd.elapsed_sec()` and `wd.count` report how far it got.
+
+---
+
+### Networking
+
+### net_linux.idk
+
+**Purpose**: Linux half of the socket library. Implements the primitives that the neutral `builtins/socket_object_raw.idk` is written against and keeps the Linux-only extras (Unix domain sockets, fd passing, epoll) in `standard::net`. Socket externs come from `linux.idk`. The Windows counterpart is `net_windows.idk`.
+
+**Namespace**: `standard::sockets, standard::net`
+
+---
+
+### tls.idk
+
+**Purpose**: TLS library with X.509 handling and RSA / ECDSA key operations.
+
+**Namespace**: `standard (TLS 1.3 client and server)`
+
+Wraps Windows Schannel and CNG through FFI (the stated goal is to become fully native). The TLS 1.3 API: `tls13_client_connect`, `tls13_server_accept`, `tls13_send`, `tls13_recv`, `tls13_close`, `tls13_load_key_pem`, `tls13_load_key_der`; X.509 helpers include `x509_load_pem_bundle` for trusted roots.
+
+---
+
+### webclient.idk
+
+**Purpose**: HTTP/1.1 client and WebSocket client (RFC 6455) over plain TCP or native TLS 1.3. Built on the neutral socket layer, `tls.idk` and `cryptography.idk`.
+
+**Namespace**: `standard::web`
+
+`web_connect`, `web_send_all`, `web_recv`, `web_close` on a `WEB_STREAM`, and `http_request(stream, method, host, path, headers, body, body_len, out, out_cap, &status)`, which returns the body bytes stored or -1 and handles Content-Length, chunked and read-until-close bodies.
+
+---
+
+### discord.idk
+
+**Purpose**: Discord bot library: REST and Gateway (API v10) over native TLS 1.3. Built on `webclient.idk`, `tls.idk`, `cryptography.idk` and `json.idk`.
+
+**Namespace**: `standard::discord`
+
+`discord_init`, `discord_connect`, `discord_poll` (returns 1 when a `MESSAGE_CREATE` event is stored, 0 on timeout with heartbeats sent automatically, -1 to reconnect), `discord_send_message`, `discord_close`. The caller supplies the bot token and trusted root certificates.
+
+---
+
+### Windowing and Graphics
+
+### idkgui.idk
+
+**Purpose**: One window API over the platform backend: `x11.idk` on Linux, `windows.idk` on Windows.
+
+**Namespace**: `standard::system::idkgui`
+
+`GuiWindow` gives a software framebuffer of `0x00RRGGBB` pixels (row 0 at the top) with polled keyboard and mouse state. Draw with the methods or directly into `pixels`, call `present()` to show it and `process_messages()` once per frame (false once the window is closed). Input: `mouse_x`, `mouse_y`, `button_held(mask)`, `button_pressed(mask)`, `button_released(mask)`, `wheel`, key state, with the `IdkGuiButton` and `IdkGuiKey` enums. The IDE (`praetor`) is built on it.
+
+---
+
+### x11.idk
+
+**Purpose**: X11 client over the wire protocol on a Unix domain socket; no Xlib and no libc beyond the externs in `linux.idk`.
+
+**Namespace**: `standard::system::x11`
+
+Reads `$DISPLAY` (local `:N` or `:N.S`) and authenticates with the MIT-MAGIC-COOKIE-1 from `$XAUTHORITY` or `$HOME/.Xauthority`. The `Window` object draws into a client-side `0x00RRGGBB` framebuffer that `present()` uploads with PutImage.
+
+---
+
+### platform/wayland.idk
+
+**Purpose**: Wayland client library: window creation using only `fmalloc` / `ffree`, with no X11, no malloc and no CRT init collisions. Exposes a `Window` object.
+
+**Namespace**: `standard::system::wayland`
+
+---
+
+### directx.idk
+
+**Purpose**: Direct3D 11 context setup and rendering helpers through DXGI / D3D11 (Windows). Provides the handle types, enums, feature levels, driver types and descriptor structs (`DXGI_SWAP_CHAIN_DESC`, `D3D11_BUFFER_DESC`, `D3D11_TEXTURE2D_DESC`, ...).
+
+---
+
+### vulkan.idk
+
+**Purpose**: Vulkan instance and device setup, swapchain and compute pipeline helpers. Windows only: loads `vulkan-1.dll` at runtime with `LoadLibraryA` / `GetProcAddress`. Provides the base types, result codes, `sType` enums and create-info structs.
+
+---
+
+### d2d_graphing.idk
+
+**Purpose**: Direct2D overloads of the drawing and plot functions of `graphing.idk`.
+
+**Namespace**: `standard::graphing`
+
+Each function has the same body as its `graphing.idk` counterpart with `Canvas*` replaced by `D2DCanvas*`, so a graph program can switch to Direct2D rendering without other code changes. The `Graph` struct and coordinate helpers are shared from `graphing.idk`, which must be imported first.
+
+---
+
+### Machine Learning
+
+### neuralnet.idk
+
+**Purpose**: Neural network layers and optimizers built on `autograd.idk`, in the spirit of `torch.nn` / `torch.optim`.
+
+**Namespace**: `standard::neuralnet`
+
+Layers `Linear` and `Sequential` (up to `NN_MAX_LAYERS` linear layers), activation functions that wrap autograd ops and return `GradTensor*` (`nn_relu` and others), and the optimizers `SGD` and `Adam`.
+
+---
+
+### autograd_vis.idk
+
+**Purpose**: Computation graph and training curve visualizer for `autograd.idk`.
+
+**Namespace**: `standard::autograd_vis`
+
+Renders the autograd tape as a rotating 3D graph (X is tape slot, Y the spread within an op group, Z the layer depth) with a rolling loss curve overlaid in 2D, using OpenGL through WGL on Windows. Provides the `VisBackend` trait, `GLVisBackend` and `AutogradVis`.
+
+---
+
+### neuralnet_vis.idk
+
+**Purpose**: Live 3D network-state visualizer, opened alongside the `autograd_vis` graph.
+
+**Namespace**: `standard::nn_vis`
+
+`NNVisBar` (predictions against targets), `NNVisCurve` (predicted against true curve over a 1D input) and `NNVisSurface` (3D mesh of the output over a 2D input grid).
+
+---
+
+### SQLite (sqlite.idk, sqlite_core.idk, sqlite_write.idk, sqlite_sql.idk)
+
+**Purpose**: Native SQLite 3 engine. It reads and writes ordinary SQLite 3 database files (rollback journal mode) with no C library.
+
+**Namespace**: `standard::sqlite`
+
+Import `sqlite_sql.idk` to get everything; the others are its layers.
+
+- `sqlite.idk`: file reader: `sq_open`, `sq_close`, `sq_page`, `sq_schema_load`, `sq_find_table`, and `SQ_CURSOR` for walking a table b-tree in rowid order.
+- `sqlite_core.idk`: SQL engine: lexer, parser, binder, expression evaluator and the SELECT executor, with `sq_prep_query` / `sq_step_query`, the `sq_column_*` accessors and the `sq_bind_*` functions.
+- `sqlite_write.idk`: write path: page allocation, table and index b-trees, constraint checking, CREATE / DROP / ALTER, INSERT / UPDATE / DELETE and transactions; `sq_open_rw(db, path, create)`.
+- `sqlite_sql.idk`: public entry points: `sq_open`, `sq_open_rw`, `sq_close`, `sq_schema_load`, `sq_exec`, `sq_prepare`, `sq_step`, `sq_finalize`. `sq_exec` returns 0 on success, otherwise `st.err` holds the message; `st.changes` and `st.last_rowid` report the effect of a write.
+
+---
+
+### System, Binary and Tooling Libraries
+
+### linux.idk
+
+**Purpose**: Linux system primitives: syscall wrappers, file I/O, signals, epoll and process control, with the enums and structs for flags, mmap, sockets and signals. No GUI; windowing is in `x11.idk` and `platform/wayland.idk`.
+
+**Namespace**: `standard::system::linux`
+
+---
+
+### runtime/exceptions.idk
+
+**Purpose**: Hardware exception system: fault detection and delivery that shares the `catch` syntax of software `throw`.
+
+Windows x86-64 only for now (POSIX and stack-underflow detection are out of scope). Defines `ExceptionState` (per-architecture register snapshot, filled field by field rather than overlaying the real `CONTEXT`), `Exception`, the Windows exception record and context structs, and the jump buffer used for delivery. Fault-class tags must match the reserved exception types of the compiler.
+
+---
+
+### disasm.idk
+
+**Purpose**: Architecture-agnostic disassembler facade. Imports the backend for the build target and re-exports one surface, e.g. `disasm::insn_len(byte* p) -> int`, which returns the length of the instruction at `p` (1 on unrecognised input so callers can always advance).
+
+**Namespace**: `disasm`
+
+---
+
+### disasm_x86-64.idk
+
+**Purpose**: x86-64 instruction length decoder. It decodes enough of the encoding to find the length of each instruction (prefixes, REX, opcode maps, ModRM, SIB, displacement, immediates); it does not produce mnemonics. Used for trampoline construction (stolen-byte copy) and linear sweep.
+
+**Namespace**: `disasm::x86_64`
+
+---
+
+### fhf/ (IDEKA Hotpatch Framework)
+
+**Purpose**: Live patching of a running process with signed patch bundles. Import `fhf/fhf.idk` for everything except the CLI.
+
+| File | Role |
+|---|---|
+| `fhf.idk` | umbrella import of the modules below |
+| `fhf_types.idk` | error codes, constants, `FHFBundleHeader`, `FHFEntryHeader`, `FHFPatchRecord`, `FHFManager` |
+| `fhf_crypto.idk` | HMAC-SHA256 signing and verification of entries and bundles |
+| `fhf_sym.idk` | target resolution by RVA, name, pattern or absolute address |
+| `fhf_tramp.idk` | pool of 14-byte absolute-jump trampoline slots in one RWX page |
+| `fhf_threads.idk` | suspends every other thread while bytes are written |
+| `fhf_engine.idk` | atomic apply and rollback of one entry |
+| `fhf_runtime.idk` | manager: `fhf_init`, `fhf_load_bundle`, `fhf_apply_bundle`, `fhf_apply_entry`, `fhf_rollback`, `fhf_rollback_all`, `fhf_inspect`, `fhf_shutdown` |
+| `fhf_bundle.idk` | `FHFBundleBuilder`: builds bundles in memory |
+| `fhf_remote.idk` | TCP delivery of bundles from a patch server to clients |
+| `fhf_cli.idk` | the `IDEKApatch` command-line tool; defines `main()`, so it is compiled separately and not part of the umbrella |
+
+Windows x86-64. It uses `cryptography.idk`, `threading.idk`, `atomics.idk` and `memory.idk`.
+
+---
+
+### fpm/fpm.idk
+
+**Purpose**: IDEKA package manager, a program with its own `main`.
+
+Commands: `fpm install <package>`, `install --stdlib`, `install --all`, `remove <package>`, `update [package]`, `update --all`, `list`, `list --available`, `info <package>`, `addsource <url>`, `removesource <url>`, `sources`. Downloads over HTTPS from the repository's `src/stdlib` by default, using `socket_object_raw.idk` and `json.idk`.
+
+---
+
+### dostypes.idk and runtime/doslib.idk
+
+**Purpose**: Reduced-specification support for MS-DOS targets (`__DOS__` / `__MSDOS__`). `dostypes.idk` provides the 16-bit type set; `doslib.idk` provides `strlen` and a `print` built on the DOS `int 21h` string call. Both do nothing on other targets.
+
+**Namespace**: `standard::types (dostypes)`
 
 ---
 

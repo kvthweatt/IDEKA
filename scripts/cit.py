@@ -111,6 +111,82 @@ def _find_libclang():
     return None
 
 
+_STDLIB_NAMES = None
+
+_VA_BUILTINS = ("__builtin_va_start", "__builtin_va_end", "__builtin_va_copy")
+
+
+def _stdlib_declared_names():
+    """Names the IDEKA standard library already declares at namespace or file scope as
+    a global variable or a #def, over everything standard.idk imports. A C macro of one
+    of these names would, as a #def, rewrite the stdlib's own declaration, so such a
+    definition is left out of the translation."""
+    global _STDLIB_NAMES
+    if _STDLIB_NAMES is not None:
+        return _STDLIB_NAMES
+    names = set()
+    root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "..", "src", "stdlib"))
+    seen = set()
+    todo = [os.path.join(root, "standard.idk")]
+    while todo:
+        path = os.path.normpath(todo.pop())
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        # preprocessor lines stand alone; the rest is cut into statements at `;`
+        stmts = []
+        buf = ""
+        for line in text.split("\n"):
+            code = line.split("//", 1)[0].strip()
+            if not code:
+                continue
+            if code.startswith("#") and not buf.strip():
+                stmts.append(code)
+                continue
+            buf += " " + code
+            while ";" in buf:
+                st, buf = buf.split(";", 1)
+                stmts.append(st.strip())
+        for st in stmts:
+            words = st.split()
+            if not words:
+                continue
+            if words[0] == "#def" and len(words) > 1:
+                names.add(words[1].rstrip(";"))
+            elif words[0] == "#import":
+                for part in st[len("#import"):].split(","):
+                    part = part.strip().rstrip(";").strip()
+                    if len(part) > 2 and part[0] in "<\"" and part[-1] in ">\"":
+                        rel = part[1:-1].replace("\\", "/")
+                        for base in (os.path.dirname(path), root):
+                            cand = os.path.join(base, rel)
+                            if os.path.isfile(cand):
+                                todo.append(cand)
+                                break
+            elif "global" in words:
+                # global T a = 1, b = 2, c;   a declarator's name is the last word before its `=`
+                body = " ".join(words[words.index("global") + 1:])
+                depth = 0
+                item = ""
+                for ch in body + ",":
+                    if ch in "([{":
+                        depth += 1
+                    elif ch in ")]}":
+                        depth -= 1
+                    if ch == "," and depth == 0:
+                        decl = item.split("=", 1)[0].split()
+                        if decl:
+                            names.add(decl[-1].rstrip("[]"))
+                        item = ""
+                    else:
+                        item += ch
+    _STDLIB_NAMES = {n for n in names if n.isidentifier()}
+    return _STDLIB_NAMES
+
+
 def _load_config():
     """Load and return a CftConfig instance."""
     cfg_path = _find_config()
@@ -181,7 +257,7 @@ _TYPEKIND_MAP = {
     TypeKind.ULONGLONG: "ulong",
     TypeKind.FLOAT:     "float",
     TypeKind.DOUBLE:    "double",
-    TypeKind.LONGDOUBLE:"double",   # IDEKA has no 80-bit float; map to double
+    TypeKind.LONGDOUBLE:"f80",
 }
 
 _INTEGRAL_KINDS = (TypeKind.CHAR_U, TypeKind.UCHAR, TypeKind.CHAR_S, TypeKind.SCHAR,
@@ -210,7 +286,7 @@ _TYPEDEF_MAP = {
 # C binary operator token -> IDEKA operator
 _BINOP_MAP = {
     "+": "+", "-": "-", "*": "*", "/": "/", "%": "%",
-    "==": "==", "!=": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">=",
+    "==": "==", "!=": "!==", "<": "<", "<=": "<=", ">": ">", ">=": ">=",
     "&&": "&", "||": "|", "!": "!",
     "&": "`&", "|": "`|", "^": "`^|", "~": "`!",
     "<<": "<<", ">>": ">>",
@@ -633,19 +709,136 @@ def _with_name(type_text, name):
     return f"{type_text} {name}".strip()
 
 
+def _guard_member_after_paren(text):
+    """In IDEKA `(name).member` reads as a cast to `name` of an enum member `.member`, so a
+    parenthesized name that member access follows is parenthesized once more:
+    `((name)).member`. A call `f(name).member` is no such case."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "(":
+            j = i + 1
+            while j < n and text[j] == " ":
+                j += 1
+            k = j
+            while k < n and (text[k].isalnum() or text[k] == "_"):
+                k += 1
+            ident = text[j:k]
+            m = k
+            while m < n and text[m] == " ":
+                m += 1
+            prev = "".join(out).rstrip()[-1:]
+            if (ident and not ident[0].isdigit() and m < n and text[m] == ")"
+                    and m + 1 < n and text[m + 1] == "." and text[m + 2:m + 3] != "."
+                    and not (prev.isalnum() or prev in ("_", ")", "]"))):
+                out.append("((" + ident + "))")
+                i = m + 1
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+_ESC_FIXED = {"a": 7, "b": 8, "f": 12, "v": 11, "e": 27}
+
+
+def _idk_escapes(text):
+    """IDEKA's lexer knows the escapes n t r 0 backslash quote and xHH only: any other
+    escaped letter is read as the letter itself ('\\f' would be 'f'). Inside the quoted parts
+    of text, write the others (a b f v e and octal) as xHH escapes."""
+    out = []
+    i = 0
+    n = len(text)
+    quote = None
+    while i < n:
+        ch = text[i]
+        if quote is None:
+            if text.startswith("///", i):
+                end = text.find("///", i + 3)
+                end = n if end == -1 else end + 3
+                out.append(text[i:end])
+                i = end
+                continue
+            if ch in "\"'":
+                quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            c = text[i + 1]
+            if c in _ESC_FIXED:
+                out.append("\\x%02X" % _ESC_FIXED[c])
+                i += 2
+                continue
+            if c in "01234567":
+                j = i + 1
+                while j < n and j < i + 4 and text[j] in "01234567":
+                    j += 1
+                v = int(text[i + 1:j], 8) & 255
+                out.append("\\0" if v == 0 else "\\x%02X" % v)
+                i = j
+                continue
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if ch == quote:
+            quote = None
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+_ROOT_SOURCES = set()
+
+
+def _is_root_source(path):
+    return os.path.normcase(os.path.abspath(path)) in _ROOT_SOURCES
+
+
 def _idk_name(path, base_dir=None):
-    """The .idk file name for a C source or header. A header and a source with the same
-    stem would otherwise write the same file, so the source of such a pair becomes
-    <stem>_c.idk and the header keeps <stem>.idk. path may be relative to base_dir."""
+    """The .idk file name for a C source or header. A source translated on its own (one
+    given to cit) and the header of its name are one module in IDEKA: both name
+    <stem>.idk (see _write_unit). A source that only an #include reaches is no such
+    module, since the include is not the header's, so it becomes <stem>_c.idk when a
+    header of its name exists. path may be relative to base_dir."""
     stem, ext = os.path.splitext(path)
     if ext.lower() == ".c":
         full = os.path.join(base_dir, stem + ".h") if base_dir else stem + ".h"
-        if os.path.isfile(full):
+        if os.path.isfile(full) and not _is_root_source(os.path.join(base_dir, path) if base_dir else path):
             return stem + "_c.idk"
         return stem + ".idk"
     if ext.lower() == ".h":
         return stem + ".idk"
     return path
+
+
+_UNIT_PARTS = {}
+
+
+def _write_unit(path, content, source_path):
+    """Write the translation of one C file. A header and a source of the same stem share
+    one .idk file: the header's part comes first, the source's after it, and whichever
+    is written second joins the first. The source's import of its own header is the
+    file itself, so it goes."""
+    key = os.path.normcase(os.path.abspath(path))
+    parts = _UNIT_PARTS.setdefault(key, {})
+    is_source = os.path.splitext(source_path)[1].lower() == ".c"
+    if is_source:
+        own = os.path.basename(path)
+        kept = []
+        for line in content.split("\n"):
+            st = line.strip()
+            if st.startswith('#import "') and st.endswith('";'):
+                tgt = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)),
+                                                    st[len('#import "'):-2]))
+                if os.path.normcase(tgt) == key:
+                    continue
+            kept.append(line)
+        content = "\n".join(kept)
+    parts["c" if is_source else "h"] = content
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(parts[k] for k in ("h", "c") if k in parts))
 
 
 PART2_SUFFIX = "_part2"
@@ -803,6 +996,7 @@ class CTranslator:
         with open(filepath, 'rb') as _f:
             self._src_bytes = _f.read()
         self._shared_tu = tu is not None
+        self._global_init = False
         self._part = None   # 0 or 1 when one file is written as two parts (see _split_info)
 
     def _file_extent(self):
@@ -888,6 +1082,18 @@ class CTranslator:
             and c.kind != CursorKind.MACRO_DEFINITION
         ]
         ast_cursors.sort(key=lambda c: c.extent.start.offset)
+
+        # A file the unit includes twice, with a different part of it taken each time, is
+        # written as two parts: the first inclusion's part holds the declarations it kept, the
+        # second holds the ones it skipped.
+        if self._part == 1 or (self._part is None and self._split_info()):
+            self._skipped_cache = None
+            self._skipped_ranges()
+            raw = list(getattr(self, '_raw_skipped', []))
+            want_skipped = self._part == 1
+            ast_cursors = [c for c in ast_cursors
+                           if any(a <= c.extent.start.offset < b for a, b in raw) == want_skipped]
+            self._skipped_cache = None
 
         # Merge: emit pp events and AST nodes in source order.
         pp_idx = 0
@@ -1610,7 +1816,7 @@ class CTranslator:
             'signed int':         'int',
             'int unsigned':       'uint',
             'int signed':         'int',
-            'long double':        'double',
+            'long double':        'f80',
             'unsigned':           'uint',
             'signed':             'int',
             'long':               'long',
@@ -1742,6 +1948,9 @@ class CTranslator:
         macro_name_only = rest[:_k0] if _k0 else None
         if macro_name_only:
             mname = macro_name_only
+            if mname in _stdlib_declared_names():
+                self._emit(f"// {mname}: already declared by the IDEKA standard library")
+                return
             if mname in _MACRO_DISCARD_SILENT:
                 return
             if mname in _MACRO_DISCARD_STUB:
@@ -2004,6 +2213,12 @@ class CTranslator:
                 i += 1
                 continue
 
+            # not-equal: IDEKA writes it !==, a plain != would assign the negation
+            if body[i] == '!' and i + 1 < n and body[i+1] == '=':
+                out.append('!==')
+                i += 2
+                continue
+
             # Bitwise NOT: ~ only when not preceded by an identifier char
             if body[i] == '~':
                 prev = out[-1][-1] if out and out[-1] else ''
@@ -2087,7 +2302,7 @@ class CTranslator:
             out.append(body[i])
             i += 1
 
-        return _num_suffixes(''.join(out).strip())
+        return _guard_member_after_paren(_idk_escapes(_num_suffixes(''.join(out).strip())))
 
     # -----------------------------------------------------------------------
     # Top-level dispatcher
@@ -2293,7 +2508,12 @@ class CTranslator:
             return
         self._emitted_types.add(name)
         anon_members = self._pre_members(fields)
-        self._emit(f"union {name}")
+        # IDEKA wants two members at least in a union. One member sits at offset 0 of a
+        # record of its own all the same, so that is a cstruct.
+        if sum(1 for f in fields if f.kind == CursorKind.FIELD_DECL) < 2:
+            self._emit(f"cstruct {name}")
+        else:
+            self._emit(f"union {name}")
         self._emit("{")
         for field in fields:
             if field.hash in anon_members:
@@ -2369,6 +2589,8 @@ class CTranslator:
                                                 and e.spelling not in self._macro_expand_set()):
                     # a macro of the same name already stands for this value (an expanded
                     # macro writes nothing out, `#define X X` leaves the enumerator to it)
+                    continue
+                if e.spelling in _stdlib_declared_names():
                     continue
                 # a constant of the program, so a #def: variables are no constant
                 # expression for an array size, an initializer or a case label
@@ -2557,6 +2779,16 @@ class CTranslator:
             self._emit(f"{conv} {name}({param_str}) -> {ret_str}{noreturn_comment}")
             self._union_last = {}
             self._gt_analyze(body)
+            # a value-returning function whose last statement leaves by every path (an if
+            # with a return in both branches) still has the end of the function after it,
+            # which IDEKA wants either a return or an unreachable marker for
+            self._tail_marker = None
+            if cursor.result_type.kind != TypeKind.VOID:
+                last = list(body.get_children())[-1:]
+                if (last and last[0].kind in (CursorKind.IF_STMT, CursorKind.COMPOUND_STMT,
+                                              CursorKind.FOR_STMT, CursorKind.WHILE_STMT)
+                        and self._always_leaves(last[0])):
+                    self._tail_marker = body.hash
             self._emit_compound(body)
             self._gt_reset()
             self._emit("")
@@ -2583,8 +2815,16 @@ class CTranslator:
         declarator's top level '='. Array size expressions such as
         `char buf[SIZE + 1];` are also children of the VAR_DECL and must not be taken
         as initializers."""
+        # text an #include brings in the middle of the initializer lies in another file: the
+        # declaration has no tokens then, and the offsets of the text say nothing about the `=`
+        cf = child.extent.start.file
+        df = decl.extent.start.file
+        if cf is not None and df is not None and cf.name != df.name:
+            return child
         depth = 0
+        seen = False
         for t in decl.get_tokens():
+            seen = True
             sp = t.spelling
             if sp in ('[', '(', '{'):
                 depth += 1
@@ -2592,7 +2832,15 @@ class CTranslator:
                 depth -= 1
             elif sp == '=' and depth == 0:
                 return child if child.extent.start.offset >= t.extent.end.offset else None
-        return None
+        # libclang gives no tokens for a declaration whose extent begins inside a macro
+        # expansion (ST_DATA); the callers already dropped the array size children
+        if seen:
+            return None
+        if child.kind in (CursorKind.PARM_DECL, CursorKind.TYPE_REF, CursorKind.TEMPLATE_REF):
+            return None
+        if decl.type.get_canonical().kind in (TypeKind.CONSTANTARRAY, TypeKind.INCOMPLETEARRAY):
+            return child if child.kind in (CursorKind.INIT_LIST_EXPR, CursorKind.STRING_LITERAL) else None
+        return child
 
     def _emit_global_var(self, cursor):
         name = cursor.spelling
@@ -2609,6 +2857,20 @@ class CTranslator:
             if (rdecl is not None and rdecl.is_definition() and self._is_anon_decl(rdecl)
                     and not self._pending_typedefs.get(rdecl.hash)):
                 self._emit_anon_decl(rdecl)
+        # A header's `T x;` is a tentative definition of the variable the source file later
+        # defines with an initializer. IDEKA keeps only the first global of a name, so the
+        # initialized definition is written at the first one's place and skipped at its own.
+        if cursor.storage_class != cx.StorageClass.EXTERN:
+            canon_decl = cursor.canonical
+            if (canon_decl is not None and canon_decl != cursor
+                    and canon_decl.storage_class != cx.StorageClass.EXTERN
+                    and cursor.is_definition()
+                    and not canon_decl.location.is_in_system_header):
+                return
+            if not cursor.is_definition():
+                defn = cursor.get_definition()
+                if defn is not None and defn != cursor:
+                    cursor = defn
         ftype = self._IDEKA_type(cursor.type, name)
         # Find actual initializer -- skip TYPE_REF, TEMPLATE_REF, array
         # size INTEGER_LITERAL children, and attribute nodes.
@@ -2667,7 +2929,11 @@ class CTranslator:
                 self._emit(f"{decl_txt};")
             return
         if init:
-            val = self._emit_expr(init)
+            self._global_init = True
+            try:
+                val = self._emit_expr(init)
+            finally:
+                self._global_init = False
             self._emit(f"{_with_name(ftype, name)} = {val};")
         elif cursor.storage_class == cx.StorageClass.EXTERN:
             # C's `extern T x;` declares a variable defined in another file
@@ -2707,10 +2973,10 @@ class CTranslator:
         value libclang reports."""
         toks = [t for t in cursor.get_tokens() if t.kind != cx.TokenKind.COMMENT]
         if len(toks) == 1 and toks[0].kind == cx.TokenKind.LITERAL:
-            return toks[0].spelling
+            return _idk_escapes(toks[0].spelling)
         sp = cursor.spelling
         if sp.startswith('"') and sp.endswith('"') and len(sp) >= 2:
-            return sp
+            return _idk_escapes(sp)
         return toks[0].spelling if toks else '""'
 
     def _emit_codegen_macro(self, name, params, body_toks):
@@ -2893,9 +3159,13 @@ class CTranslator:
                 result.append('`!')
                 i += 1
                 continue
+            if s == '!=':
+                result.append('!==')
+                i += 1
+                continue
             result.append(s)
             i += 1
-        return " ".join(result).strip()
+        return _guard_member_after_paren(_idk_escapes(" ".join(result).strip()))
 
     # -----------------------------------------------------------------------
     # Macro
@@ -3119,8 +3389,69 @@ class CTranslator:
             for nm in self._gt_labels:
                 self._emit(f"{'    ' * self._indent}bool _gt_{nm} = false;")
         self._emit_stmt_seq(list(cursor.get_children()), self._gt_path.get(cursor.hash))
+        if getattr(self, "_tail_marker", None) == cursor.hash:
+            self._emit(f"{'    ' * self._indent}noreturn;")
         self._indent -= 1
         self._emit(f"{pad}}};")
+
+    def _always_leaves(self, cursor):
+        """True when control cannot run off the end of the statement: a return, a call that
+        never returns, a block with such a statement in it, or an if whose two branches do."""
+        kind = cursor.kind
+        if kind == CursorKind.RETURN_STMT:
+            return True
+        if kind == CursorKind.COMPOUND_STMT:
+            return any(self._always_leaves(c) for c in cursor.get_children())
+        if kind == CursorKind.IF_STMT:
+            kids = list(cursor.get_children())
+            return len(kids) == 3 and self._always_leaves(kids[1]) and self._always_leaves(kids[2])
+        if kind in (CursorKind.FOR_STMT, CursorKind.WHILE_STMT):
+            return self._loop_is_endless(cursor)
+        return self._call_is_noreturn(cursor)
+
+    @staticmethod
+    def _has_own_break(cursor):
+        """True when a break in the statement leaves the loop that holds the statement."""
+        for c in cursor.get_children():
+            if c.kind == CursorKind.BREAK_STMT:
+                return True
+            if c.kind in (CursorKind.FOR_STMT, CursorKind.WHILE_STMT, CursorKind.DO_STMT,
+                          CursorKind.SWITCH_STMT):
+                continue        # a break in there belongs to that statement
+            if CTranslator._has_own_break(c):
+                return True
+        return False
+
+    def _loop_is_endless(self, cursor):
+        """True for `for (...; ; ...)` and `while (1)` with no break out of the loop: the
+        statement after it can be reached by no path."""
+        toks = [t.spelling for t in cursor.get_tokens()]
+        kids = list(cursor.get_children())
+        if not kids:
+            return False
+        if cursor.kind == CursorKind.FOR_STMT:
+            if len(toks) < 3 or toks[1] != "(":
+                return False
+            depth = 0
+            parts = [[]]
+            for t in toks[2:]:
+                if t == "(":
+                    depth += 1
+                elif t == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                if t == ";" and depth == 0:
+                    parts.append([])
+                else:
+                    parts[-1].append(t)
+            if len(parts) != 3 or parts[1]:
+                return False
+        else:
+            cond = [t.spelling for t in kids[0].get_tokens()]
+            if len(cond) != 1 or not cond[0].isdigit() or int(cond[0]) == 0:
+                return False
+        return not self._has_own_break(kids[-1])
 
     def _call_is_noreturn(self, cursor):
         """True when the statement is a call to a function declared noreturn."""
@@ -3224,6 +3555,13 @@ class CTranslator:
             operand = (self._src_slice(kids[-1]) if kids else "") or "x"
             operand = operand.replace('"', "'")
             self._emit(f'{pad}#warn "(void){operand}; would be discarded by C, manual review advised";')
+
+        elif kind == CursorKind.CALL_EXPR and cursor.spelling in _VA_BUILTINS:
+            # IDEKA variadics are `...` indexing, with no va_list to start, end or copy,
+            # so the call is left for a manual translation.
+            args = ", ".join(self._src_slice(a) or a.spelling for a in cursor.get_arguments())
+            call = f"{cursor.spelling}({args})".replace('"', "'")
+            self._emit(f'{pad}#warn "{call}; C varargs, manual translation needed";')
 
         elif kind == CursorKind.RETURN_STMT:
             children = list(cursor.get_children())
@@ -4199,7 +4537,22 @@ class CTranslator:
 
     def _norm(self, s):
         """Normalise a raw C expression string to IDEKA conventions."""
-        s = s.replace("->", ".")
+        # `->` is a member access outside of a string or character literal only
+        parts = []
+        i = 0
+        n0 = len(s)
+        while i < n0:
+            if s[i] in '"\'':
+                j = _skip_quoted(s, i)
+                parts.append(s[i:j])
+                i = j
+                continue
+            j = i
+            while j < n0 and s[j] not in '"\'':
+                j += 1
+            parts.append(s[i:j].replace("->", "."))
+            i = j
+        s = "".join(parts)
         out = []
         i = 0
         n = len(s)
@@ -4704,9 +5057,16 @@ class CTranslator:
         np = self._null_pointer_conv(cursor)
         if np is not None:
             return np
+        if self._global_init and kind in (CursorKind.BINARY_OPERATOR, CursorKind.UNARY_OPERATOR,
+                                          CursorKind.PAREN_EXPR, CursorKind.CONDITIONAL_OPERATOR):
+            # IDEKA generates a global initializer only from literals: write the value of
+            # a constant expression
+            val = _eval_int(cursor)
+            if val is not None:
+                return str(val)
         if kind not in (CursorKind.UNEXPOSED_EXPR, CursorKind.UNEXPOSED_STMT):
             inv = self._macro_invocation_text(cursor)
-            if inv:
+            if inv and not (self._global_init and inv in _stdlib_declared_names()):
                 return inv
 
         if kind == CursorKind.INTEGER_LITERAL:
@@ -4742,7 +5102,7 @@ class CTranslator:
 
         if kind == CursorKind.CHARACTER_LITERAL:
             tokens = list(cursor.get_tokens())
-            return tokens[0].spelling if tokens else "'\\0'"
+            return _idk_escapes(tokens[0].spelling) if tokens else "'\\0'"
 
         if kind == CursorKind.DECL_REF_EXPR:
             if cursor.referenced is not None and cursor.referenced.kind == CursorKind.FUNCTION_DECL:
@@ -4936,12 +5296,28 @@ class CTranslator:
                     rhs = self._ptr_truth(rhs_cursor, rhs) if rhs_cursor is not None else rhs
                     return f"{lhs} {IDEKA_op} {rhs}"
                 if c_op == "=" and self._hoist_shortcircuit == 0:
+                    if "++" in lhs or "--" in lhs or "(" in lhs:
+                        # the value of the assignment is read after the store: a target with
+                        # effects (`*--p = c`) must not be evaluated a second time
+                        self._union_tmp += 1
+                        tmp = f"_cit_u{self._union_tmp}"
+                        self._hoist_pending.append(f"{self._IDEKA_type(cursor.type, '')} {tmp} = {rhs};")
+                        self._hoist_pending.append(f"{lhs} = {tmp};")
+                        return tmp
                     self._hoist_pending.append(f"{lhs} = {rhs};")
                     return lhs
                 if c_op == "=":
                     # an assignment under the right of && / || or in a ?: arm: the
                     # caller rebuilds the whole condition as guarded statements
                     self._hoist_blocked = True
+            if c_op == "-" and len(children) > 1:
+                # pointer minus pointer is an address difference in IDEKA, C counts elements
+                t0 = children[0].type.get_canonical()
+                t1 = children[1].type.get_canonical()
+                if t0.kind == TypeKind.POINTER and t1.kind == TypeKind.POINTER:
+                    esz = t0.get_pointee().get_size()
+                    if esz > 1:
+                        return f"(({lhs} - {rhs}) / {esz})"
             return f"{lhs} {IDEKA_op} {rhs}"
 
         if kind == CursorKind.COMPOUND_ASSIGNMENT_OPERATOR:
@@ -5029,8 +5405,12 @@ class CTranslator:
             # Try raw source slice first -- preserves macro names like stderr/stdout/stdin
             # before they get expanded to platform internals
             raw = self._src_slice(cursor)
+            # A global is initialized by constants. A macro the stdlib already declares is
+            # written as that declaration, a variable, so such an initializer takes the
+            # macro's own expansion.
+            keep_name = not (self._global_init and raw in _stdlib_declared_names())
             if (raw and raw.isidentifier() and raw not in self._macro_expand_set()
-                    and not self._is_enum_member_ref(cursor)):
+                    and keep_name and not self._is_enum_member_ref(cursor)):
                 fc = cursor
                 while fc.kind in (CursorKind.UNEXPOSED_EXPR, CursorKind.PAREN_EXPR):
                     fk = list(fc.get_children())
@@ -5416,8 +5796,7 @@ class CTranslator:
             try:
                 t = CTranslator(inc_abs, args=clang_args, tu=self.tu)
                 content = t.translate()
-                with open(out_path, "w", encoding="utf-8") as f:
-                    f.write(content)
+                _write_unit(out_path, content, inc_abs)
                 print(f"cit: include -> {out_path}", file=sys.stderr)
                 written.add(inc_abs)
 
@@ -5531,15 +5910,14 @@ def translate_pair(c_path, h_path, out_path, clang_args=None,
     if (c_path and h_path and os.path.isfile(h_path) and already_translated is not None
             and os.path.abspath(h_path) not in already_translated):
         h_out = os.path.join(os.path.dirname(out_path), _idk_name(os.path.basename(h_path)))
-        with open(h_out, "w", encoding="utf-8") as f:
-            f.write(translate_file(h_path, clang_args=clang_args,
-                                   already_translated=already_translated,
-                                   local_root=local_root, local_out=local_out))
+        _write_unit(h_out, translate_file(h_path, clang_args=clang_args,
+                                          already_translated=already_translated,
+                                          local_root=local_root, local_out=local_out),
+                    h_path)
         already_translated.add(os.path.abspath(h_path))
         print(f"cit: wrote {h_out}", file=sys.stderr)
 
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(result)
+    _write_unit(out_path, result, primary)
     print(f"cit: wrote {out_path}", file=sys.stderr)
 
 
@@ -5572,6 +5950,8 @@ def translate_directory(dir_path, out_dir=None, clang_args=None):
     for stem, files in sorted(stems.items()):
         c_path = files.get("c")
         h_path = files.get("h")
+        if c_path:
+            _ROOT_SOURCES.add(os.path.normcase(os.path.abspath(c_path)))
         out_name = _idk_name(os.path.basename(c_path or h_path), dir_path)
         out_path = os.path.join(out_dir if out_dir else dir_path, out_name)
         try:
@@ -5656,6 +6036,7 @@ def main():
         print(f"cit: file not found: {input_path}", file=sys.stderr)
         sys.exit(1)
 
+    _ROOT_SOURCES.add(os.path.normcase(os.path.abspath(input_path)))
     already_translated = set()
     clang_args = _clang_args_with_include(input_path)
     # Headers beside the input are local includes: they translate into the
@@ -5670,8 +6051,7 @@ def main():
 
     if len(sys.argv) >= 3:
         out_path = sys.argv[2]
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(result)
+        _write_unit(out_path, result, input_path)
         print(f"cit: wrote {out_path}", file=sys.stderr)
     else:
         sys.stdout.buffer.write(result.encode('utf-8'))
