@@ -7585,8 +7585,15 @@ class CodegenVisitor:
         merge_reachable = default_block is merge_block
 
         switch = builder.switch(switch_val, default_block)
+        # Case values that are equal at the switch width go to the first case, as in the native backend
+        seen_values = set()
         for case_const, block in case_blocks:
             if case_const is not None:
+                if isinstance(switch_val.type, ir.IntType) and isinstance(case_const.constant, int):
+                    masked = int(case_const.constant) & ((1 << switch_val.type.width) - 1)
+                    if masked in seen_values:
+                        continue
+                    seen_values.add(masked)
                 if isinstance(case_const.type, ir.IntType) and isinstance(switch_val.type, ir.IntType):
                     if case_const.type.width != switch_val.type.width or isinstance(case_const.constant, bool):
                         # llvmlite prints a Python bool as true/false, which is only valid for i1
