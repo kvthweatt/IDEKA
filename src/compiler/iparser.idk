@@ -622,6 +622,7 @@ namespace IDEKA
             bool diag_color;
             byte* err_msg;
             byte* eof_msg;          // text for EOF inside a statement list, null for the generic error
+            byte* fp_name;          // name written inside a function pointer type, '{}* cb(int) -> int', for the parameter that owns it
             int function_depth, loop_depth, in_comptime, in_trait, in_fn_stringify, async_errs;
             TypeSpec* cur_ret;      // return type of the function body being parsed, null outside one
             bool member_text;   // the text is the members emitted into an object, which is not complete on its own
@@ -697,6 +698,7 @@ namespace IDEKA
                 this.lmapn = 0;
                 this.diag_color = IDEKA::errors::DIAG_COLOR_ON;
                 this.err_msg = (byte*)0;
+                this.fp_name = (byte*)0;
                 this.function_depth = 0;
                 this.cur_ret = (TypeSpec*)0;
                 this.loop_depth = 0;
@@ -9186,7 +9188,34 @@ namespace IDEKA
             // Returns null with the error recorded on failure.
             type_spec() -> TypeSpec*
             {
-                TypeSpec* ts = this.type_spec_impl();
+                // A function pointer as a type: '{}*', 'def{}*' or '<convention>{}*', then an optional name and '(' types ')' '->' type
+                int fm = this.mark();
+                byte* fconv, fnm;
+                bool isfp;
+                TypeSpec* ts;
+                this.fp_name = (byte*)0;
+                if (this.expect(TokenType.DEF) | this.is_calling_conv(this.cur()))
+                {
+                    byte* cv;
+                    if (!this.expect(TokenType.DEF)) { cv = this.cc_text(this.cur()); };
+                    this.advance();
+                    if (this.expect(TokenType.FUNCTION_POINTER)) { isfp = true; fconv = cv; }
+                    else { this.reset(fm); };
+                }
+                elif (this.expect(TokenType.FUNCTION_POINTER)) { isfp = true; };
+                if (isfp)
+                {
+                    this.advance();
+                    if (this.expect(TokenType.IDENTIFIER))
+                    {
+                        fnm = this.cur_value();
+                        this.advance();
+                    };
+                    ts = this.function_pointer_type(fconv);
+                    this.fp_name = fnm;
+                    -> ts;
+                };
+                ts = this.type_spec_impl();
                 switch (this.failed) { case (true) { -> ts; } default {}; };
                 switch (this.expect(TokenType.BITSTAR))
                 {
@@ -18406,6 +18435,29 @@ namespace IDEKA
                                     case (true) { ->; }
                                     default
                                     {
+                                        // a function pointer parameter written '{}* name(types) -> type' carries its name inside the type
+                                        if (p.ts.base_type == DataType.FUNC_PTR & p.ts.pointer_depth == 0 & !(this.fp_name!?))
+                                        {
+                                            this.error(g"A function pointer parameter needs a name: '{}* name(types) -> type'\0");
+                                            ->;
+                                        };
+                                        if (this.fp_name!?)
+                                        {
+                                            p.text = this.fp_name;
+                                            this.fp_name = (byte*)0;
+                                            if (this.expect(TokenType.ASSIGN))
+                                            {
+                                                this.advance();
+                                                p.a = this.expression();
+                                            };
+                                            ->;
+                                        };
+                                        // a function pointer parameter has to carry its name: only a return type may leave it out
+                                        if (p.ts.base_type == DataType.FUNC_PTR & p.ts.pointer_depth == 0)
+                                        {
+                                            this.error(g"A function pointer parameter needs a name, '{}* name(types) -> type': without one it cannot be used inside the function\0");
+                                            ->;
+                                        };
                                         switch (this.expect(TokenType.IDENTIFIER))
                                         {
                                             case (true) {
@@ -18490,6 +18542,16 @@ namespace IDEKA
 
             // ----- function pointers -----
 
+            // A function pointer in a parameter list carries a name; only a return type goes without one
+            fp_param_named(TypeSpec* p) -> void
+            {
+                if (this.failed) { ->; };
+                if (p.base_type == DataType.FUNC_PTR & p.pointer_depth == 0 & !(this.fp_name!?))
+                {
+                    this.error(g"A function pointer parameter needs a name: '{}* name(types) -> type'\0");
+                };
+            };
+
             // '(' type_spec (',' type_spec)* ')' '->' type_spec
             function_pointer_type(byte* conv) -> TypeSpec*
             {
@@ -18515,11 +18577,13 @@ namespace IDEKA
                                 case (true) {
                                 p = this.type_spec();
                                 pv_push(tmp, (void*)p);
+                                this.fp_param_named(p);
                                 while (!this.failed & this.expect(TokenType.COMMA))
                                 {
                                     this.advance();
                                     p = this.type_spec();
                                     pv_push(tmp, (void*)p);
+                                    this.fp_param_named(p);
                                 };
                             }
                                 default {};

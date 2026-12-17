@@ -414,8 +414,7 @@ def mid() -> void* { -> heap_alloc(); };
 
 // Mem.Heap travels through mid() and arrives here.
 // !Mem.Heap says it cannot. Violation.
-def strict() -> void # effect {!Mem.Heap};
-def strict() -> void { mid(); };
+def strict() -> void { mid(); } # effect {!Mem.Heap};
 ```
 
 The violation is at the `mid()` call site. That is where the label enters
@@ -431,11 +430,10 @@ further. It makes a containment guarantee: the listed labels do not escape
 this function's interface to callers.
 
 ```IDEKA
-def log_event(byte* msg) -> void # attenuate {IO};
 def log_event(byte* msg) -> void
 {
     write_to_ring_buffer(msg);
-};
+} # attenuate {IO};
 ```
 
 `IO.Console` travels up through `write_to_ring_buffer` and reaches
@@ -497,26 +495,23 @@ annotated. These are seeded from the source itself.
 <a id="annotation-syntax"></a>
 ## Annotation Syntax
 
-**`# effect {}`** -- declares labels this function introduces. Goes on the
-prototype. Definitions inherit it.
+**`# effect {}`** -- declares labels this function introduces. Can be applied to a prototype, or the definition.
 
 ```IDEKA
-def hook_fn(void* target) -> void # effect {*Hook.Detour};
-def hook_fn(void* target) -> void { ... };
+def hook_fn(void* target) -> void # effect {*Hook.Detour}; // prototype
+def hook_fn(void* target) -> void { ... } # effect {*Hook.Detour}; //def
 ```
 
 **`# attenuate {}`** -- declares labels stopped at this function's boundary.
 
 ```IDEKA
-def buffered_write(byte* msg) -> void # attenuate {IO};
-def buffered_write(byte* msg) -> void { ... };
+def buffered_write(byte* msg) -> void { ... } # attenuate {IO};
 ```
 
 Both may appear on the same function in any order, after contracts:
 
 ```IDEKA
-def foo() -> void : Contract # effect {*Mem.Heap} # attenuate {IO};
-def foo() -> void { ... };
+def foo() -> void : Pre { ... } : Post # attenuate {IO};
 ```
 
 Tags work in multi-prototype lists:
@@ -539,8 +534,7 @@ having multiple labels present is never a conflict -- labels coexist silently.
 effect ExclusiveIO { IO.Console ^| IO.File };
 
 // Conflict: both IO.Console and IO.File present.
-def bad() -> void # effect {ExclusiveIO};
-def bad() -> void { write_console("x\0"); read_file("y\0"); };
+def bad() -> void { write_console("x\0"); read_file("y\0"); } # effect {ExclusiveIO};
 ```
 
 Without `^|` in `ExclusiveIO`, no conflict. The `^|` operator is what makes it
