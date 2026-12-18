@@ -6812,7 +6812,8 @@ Control effects describe how a function's control flow is built. `!Control` stat
 |--------|-------------|
 | `Control` | Any control flow construct |
 | `Control.Branch` | `if`, `elif`, `else`, `if` expressions, the ternary `?:`, the null coalesce `??`, and the short-circuiting logical `&`, `|`, `!&`, `!|` |
-| `Control.Branch.Indirection` | A call through a function pointer |
+| `Control.Branch.Direct` | A branch whose target is fixed, the counterpart of `Control.Branch.Indirect` |
+| `Control.Branch.Indirect` | A call through a function pointer |
 | `Control.Loop` | Any loop |
 | `Control.Loop.For` | `for (init; cond; update)` and `for (x in y)` |
 | `Control.Loop.While` | `while`, `do` and `do`-`while` |
@@ -6940,7 +6941,7 @@ annotation. The compiler seeds these into the call graph automatically.
 | `defer` statement | `Deferral` |
 | `assert` statement | `Assertion` |
 | `if`, `elif`, `else`, `if` expression, `?:`, `??`, logical `&` `|` `!&` `!|` | `Control.Branch` |
-| Call through a function pointer | `Control.Branch.Indirection` |
+| Call through a function pointer | `Control.Branch.Indirect` |
 | `for (;;)`, `for (x in y)` | `Control.Loop.For` |
 | `while`, `do`, `do`-`while` | `Control.Loop.While` |
 | `for switch (x in y)` | `Control.Loop.Switch` and `Control.JumpTable` |
