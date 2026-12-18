@@ -56,14 +56,16 @@ The language was previously called Flux. Some names in the compiler still carry 
 
 Installers are available for Windows and Linux, each on x86-64 and ARM64. There is no macOS installer yet.
 
-### Building from source
+### If you cannot run the installer
 
-IDEKA has been fully self-hosted since 11/09/2026, so the native compiler builds itself. The first build from a clone still has to be bootstrapped once, through Python and LLVM, because there is no native compiler yet to build it:
+If there is no installer for your platform, or you cannot run it, you can bootstrap the compiler from a clone of the repo. This is the only case that needs Python and LLVM, and only for the first build, because there is no native compiler yet to build it:
 
 - Run `python idkc.py idkc.idk`, or
 - run the setup script at `repo_root\scripts\setup.py`, which automates setup, configuration, and bootstrap.
 
-After that, neither Python nor LLVM is used again. The Python compiler is deprecated for active development and stays in the repo only to bootstrap from source.
+After that the native compiler builds itself and neither Python nor LLVM is used again. The Python compiler is deprecated for active development and stays in the repo only for this bootstrap.
+
+If you have installed IDEKA with the installer, you do not need any of this. Clone the repo and build it with the installed `idkc`.
 
 ---
 
@@ -851,7 +853,7 @@ The syntax and grammar are stable and will not change. The compiler works. Real 
 ## Requirements
 
 - **To use IDEKA:** nothing. The installer needs no Python and no LLVM.
-- **To build from source for the first time:** Python 3.12+ and LLVM 21+, only for the first bootstrap.
+- **If you cannot run the installer:** Python 3.12+ and LLVM 21+, only for the first bootstrap.
 
 ---
 
