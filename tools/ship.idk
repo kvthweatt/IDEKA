@@ -1,0 +1,613 @@
+// ship.idk - builds the compiler package of one processor and writes it as a single .idkpkg file
+//
+//   ship [--arch x86_64|arm64|all] [--src DIR] [--idkc PATH] [--out DIR] [--no-build]
+//
+//   --arch      processor to ship, default the one this runs on. all ships x86_64 and arm64.
+//   --src       the compiler source directory, default IDEKA_SRCDIR
+//   --idkc      the compiler that builds the package, default <src>/idkc
+//   --out       where the package goes, default <src>/dist
+//   --no-build  package what build/ holds without building it
+//
+// Next to the package ship writes <out>/<os>-<arch>/idkc_install[.exe]: tools/idkc_install.idk with the package and the trailer
+// the installer looks for appended, one file that installs everything.
+//
+// The package holds the layout the installer unpacks into the install directory:
+//   idkc idkvm praetor        binaries, built portable (baseline instruction set of the processor)
+//   stdlib/                   the standard library
+//   config/IDEKA_config.cfg   the config with stdlib_dir pointing at stdlib/ of the install directory
+//   LICENSE.md (or LICENSE)   the license, the installer shows it and asks to accept it
+//
+// After the packages ship writes the downloads page of the site, <src>/site/downloads/index.html and downloads.css, and the
+// online IDE, <src>/site/ide/default.php, from tools/site/default.php.tpl. The template keeps no secret: ship asks for the database
+// password and the bug report webhook with the input hidden and writes them into default.php only.
+// The page links <os>-<arch>/idkc_install[.exe] relative to itself, so the installers of --out belong beside it.
+//
+// Builds run on the operating system this runs on. Ship on Windows to get the Windows packages and on Linux to get the Linux ones.
+
+#import <standard.idk>;
+#import <filesystem.idk>;
+#import "idkpkg.idk";
+#import "idksite.idk";
+
+using standard::io::console;
+using standard::fs;
+using idkpkg;
+using idksite;
+
+#ifndef __WINDOWS__
+extern
+{
+    def !!
+        chmod(byte*, u32) -> int,
+        tcgetattr(int, void*) -> int,
+        tcsetattr(int, int, void*) -> int;
+};
+#else
+extern
+{
+    !!
+        GetConsoleMode(i64, u32*) -> i32,
+        SetConsoleMode(i64, u32) -> i32;
+};
+#endif;
+
+#ifdef __WINDOWS__
+#def SHIP_OS 1;
+#else
+#def SHIP_OS 0;
+#endif;
+
+def ship_eq(byte* a, byte* lit) -> bool
+{
+    int i;
+    while (lit[i]!?)
+    {
+        if (a[i] !== lit[i]) { -> false; };
+        i++;
+    };
+    -> a[i] == (byte)0;
+};
+
+def ship_cat(byte* out, int cap, byte* a, byte* b) -> bool
+{
+    int i, j;
+    while (a[i]!?) { if (i + 1 >= cap) { -> false; }; out[i] = a[i]; i++; };
+    while (b[j]!?) { if (i + 1 >= cap) { -> false; }; out[i] = b[j]; i++; j++; };
+    out[i] = (byte)0;
+    -> true;
+};
+
+// out = dir + "/" + name
+def ship_join(byte* out, int cap, byte* dir, byte* name) -> bool
+{
+    byte[4] sl;
+    byte[1024] t;
+    sl[0] = (byte)'/';
+    sl[1] = (byte)0;
+    if (!ship_cat(@t[0], 1024, dir, @sl[0])) { -> false; };
+    -> ship_cat(out, cap, @t[0], name);
+};
+
+// Adds the file at fsname to the package as pkgname
+def ship_add_file(PkgBuf* pb, byte* fsname, byte* pkgname, bool exec) -> bool
+{
+    i64 n;
+    byte* body = fs_read_all(fsname, @n);
+    bool ok;
+    if (body == (byte*)0)
+    {
+        print("ship: cannot read \0");
+        println(fsname);
+        -> false;
+    };
+    ok = pkg_add(pb, pkgname, body, (u64)n, exec);
+    ffree(body);
+    -> ok;
+};
+
+// Adds every file under fsdir as prefix/<relative path>
+def ship_add_tree(PkgBuf* pb, byte* fsdir, byte* prefix) -> bool
+{
+    byte[512] name;
+    byte[1024] fp;
+    byte[1024] pn;
+    bool is_dir;
+    DirIter it(fsdir);
+    if (!it.valid())
+    {
+        print("ship: cannot open \0");
+        println(fsdir);
+        -> false;
+    };
+    while (it.next(@name[0], 512, @is_dir))
+    {
+        if (!ship_join(@fp[0], 1024, fsdir, @name[0])) { -> false; };
+        if (!ship_join(@pn[0], 1024, prefix, @name[0])) { -> false; };
+        if (is_dir)
+        {
+            if (!ship_add_tree(pb, @fp[0], @pn[0])) { -> false; };
+        }
+        else
+        {
+            if (!ship_add_file(pb, @fp[0], @pn[0], false)) { -> false; };
+        };
+    };
+    -> true;
+};
+
+// The config of the package: the source config with its stdlib_dir line replaced
+def ship_add_config(PkgBuf* pb, byte* src) -> bool
+{
+    byte[1024] path;
+    byte* t, raw;
+    i64 n;
+    u64 on;
+    bool ok;
+    if (!ship_join(@path[0], 1024, src, "config/IDEKA_config.cfg\0")) { -> false; };
+    t = fs_read_all(@path[0], @n);
+    if (t == (byte*)0)
+    {
+        print("ship: cannot read \0");
+        println(@path[0]);
+        -> false;
+    };
+    ok = pkg_cfg_set(t, (u64)n, "stdlib_dir\0", "stdlib_dir = $ENV[\"IDEKA_SRCDIR\"] + \"/stdlib\" ; the stdlib of the install directory\n\0", @raw, @on);
+    ~byte* out = (~byte*)raw;
+    defer ffree((byte*)~out);
+    ffree(t);
+    if (!ok) { -> false; };
+    ok = pkg_add(pb, "config/IDEKA_config.cfg\0", out, on, false);
+    -> ok;
+};
+
+// Runs the compiler on one source file for the processor
+def ship_build(byte* idkc, byte* file, byte* arch) -> bool
+{
+    byte*[8] args;
+    int rc;
+    args[0] = idkc;
+    args[1] = file;
+    args[2] = "--arch\0";
+    args[3] = arch;
+    args[4] = "--portable\0";
+    args[5] = (byte*)0;
+    print("ship: building \0");
+    print(file);
+    print(" for \0");
+    println(arch);
+    rc = proc_run((byte**)@args[0]);
+    if (rc!?)
+    {
+        print("ship: the build of \0");
+        print(file);
+        println(" failed\0");
+        -> false;
+    };
+    -> true;
+};
+
+// Fills path with the first of the candidates that is a file
+def ship_find(byte* path, int cap, byte* src, byte* a, byte* b, byte* c) -> bool
+{
+    byte[1024] t;
+    ship_join(@t[0], 1024, src, a);
+    if (fs_is_file(@t[0])) { -> ship_cat(path, cap, @t[0], "\0"); };
+    ship_join(@t[0], 1024, src, b);
+    if (fs_is_file(@t[0])) { -> ship_cat(path, cap, @t[0], "\0"); };
+    ship_join(@t[0], 1024, src, c);
+    if (fs_is_file(@t[0])) { -> ship_cat(path, cap, @t[0], "\0"); };
+    -> false;
+};
+
+// <out>/<os>-<arch>/idkc_install: the built installer, the package, the length of the package (8 bytes, little endian), "IDKINST1"
+def ship_installer(byte* src, byte* outdir, byte* arch, byte* pkgfile) -> bool
+{
+    byte[1024] inst;
+    byte[1024] dname;
+    byte[1024] ddir;
+    byte[1024] target;
+    byte* ib, pb, all;
+    i64 inn, pn;
+    int i;
+    bool ok;
+    #ifdef __WINDOWS__
+    ship_find(@inst[0], 1024, src, "build/idkc_install/idkc_install.exe\0", "build/idkc_install/Windows/Release/idkc_install.exe\0", "idkc_install.exe\0");
+    #else
+    ship_find(@inst[0], 1024, src, "build/idkc_install/idkc_install\0", "build/idkc_install/Linux/Release/idkc_install\0", "idkc_install\0");
+    #endif;
+    if (!fs_is_file(@inst[0]))
+    {
+        println("ship: the installer is not built, no installer written\0");
+        -> true;
+    };
+    #ifdef __WINDOWS__
+    ship_cat(@dname[0], 1024, "windows-\0", arch);
+    #else
+    ship_cat(@dname[0], 1024, "linux-\0", arch);
+    #endif;
+    ship_join(@ddir[0], 1024, outdir, @dname[0]);
+    fs_mkdir_all(@ddir[0]);
+    #ifdef __WINDOWS__
+    ship_join(@target[0], 1024, @ddir[0], "idkc_install.exe\0");
+    #else
+    ship_join(@target[0], 1024, @ddir[0], "idkc_install\0");
+    #endif;
+    ib = fs_read_all(@inst[0], @inn);
+    pb = fs_read_all(pkgfile, @pn);
+    if (ib == (byte*)0 | pb == (byte*)0) { println("ship: cannot read the installer or the package\0"); -> false; };
+    all = (byte*)fmalloc((u64)inn + (u64)pn + (u64)16);
+    if (all == (byte*)0) { -> false; };
+    for (i = 0; i < (int)inn; i++) { all[i] = ib[i]; };
+    for (i = 0; i < (int)pn; i++) { all[(int)inn + i] = pb[i]; };
+    for (i = 0; i < 8; i++) { all[(int)inn + (int)pn + i] = (byte)(((u64)pn >> (i * 8)) `& (u64)0xFF); };
+    all[(int)inn + (int)pn + 8]  = (byte)'I'; all[(int)inn + (int)pn + 9]  = (byte)'D';
+    all[(int)inn + (int)pn + 10] = (byte)'K'; all[(int)inn + (int)pn + 11] = (byte)'I';
+    all[(int)inn + (int)pn + 12] = (byte)'N'; all[(int)inn + (int)pn + 13] = (byte)'S';
+    all[(int)inn + (int)pn + 14] = (byte)'T'; all[(int)inn + (int)pn + 15] = (byte)'1';
+    ok = fs_write_all(@target[0], all, inn + pn + (i64)16);
+    ffree(all); ffree(ib); ffree(pb);
+    if (!ok) { println("ship: cannot write the installer\0"); -> false; };
+    #ifndef __WINDOWS__
+    chmod(@target[0], (u32)0x1ED);
+    #endif;
+    print("ship: \0");
+    println(@target[0]);
+    -> true;
+};
+
+def ship_one(byte* src, byte* idkc, byte* outdir, byte* arch, bool build) -> bool
+{
+    PkgBuf pb;
+    defer (void)pb;
+    byte* raw;
+    u64 len;
+    byte[1024] p;
+    byte[1024] stdl;
+    byte[1024] outf;
+    byte[256] fname;
+    bool ok = true;
+    int files;
+
+    if (build)
+    {
+        if (!ship_build(idkc, "idkc.idk\0", arch)) { -> false; };
+        if (!ship_build(idkc, "src/ide/praetor.idk\0", arch)) { -> false; };
+        if (!ship_build(idkc, "tools/idkc_install.idk\0", arch)) { -> false; };
+    };
+
+    if (!pkg_begin(@pb)) { -> false; };
+
+    #ifdef __WINDOWS__
+    if (ship_find(@p[0], 1024, src, "build/idkc/Windows/Release/idkc.exe\0", "build/idkc/idkc.exe\0", "idkc.exe\0")) { ok = ship_add_file(@pb, @p[0], "idkc.exe\0", true); } else { println("ship: idkc.exe not found in build/\0"); ok = false; };
+    if (ok) { if (ship_find(@p[0], 1024, src, "build/idkvm/Windows/Release/idkvm.exe\0", "build/idkvm/idkvm.exe\0", "idkvm.exe\0")) { ok = ship_add_file(@pb, @p[0], "idkvm.exe\0", true); } else { println("ship: idkvm.exe not found in build/\0"); ok = false; }; };
+    if (ok) { if (ship_find(@p[0], 1024, src, "build/praetor/praetor.exe\0", "build/praetor/Windows/Release/praetor.exe\0", "praetor.exe\0")) { ok = ship_add_file(@pb, @p[0], "praetor.exe\0", true); } else { println("ship: praetor.exe not found in build/\0"); ok = false; }; };
+    #else
+    if (ship_find(@p[0], 1024, src, "build/idkc/Linux/Release/idkc\0", "build/idkc/idkc\0", "idkc\0")) { ok = ship_add_file(@pb, @p[0], "idkc\0", true); } else { println("ship: idkc not found in build/\0"); ok = false; };
+    if (ok) { if (ship_find(@p[0], 1024, src, "build/idkvm/Linux/Release/idkvm\0", "build/idkvm/idkvm\0", "idkvm\0")) { ok = ship_add_file(@pb, @p[0], "idkvm\0", true); } else { println("ship: idkvm not found in build/\0"); ok = false; }; };
+    if (ok) { if (ship_find(@p[0], 1024, src, "build/praetor/praetor\0", "build/praetor/Linux/Release/praetor\0", "praetor\0")) { ok = ship_add_file(@pb, @p[0], "praetor\0", true); } else { println("ship: praetor not found in build/\0"); ok = false; }; };
+    #endif;
+    if (!ok) { -> false; };
+
+    ship_join(@stdl[0], 1024, src, "src/stdlib\0");
+    if (!ship_add_tree(@pb, @stdl[0], "stdlib\0")) { -> false; };
+    if (!ship_add_config(@pb, src)) { -> false; };
+    // the license file of the repository, LICENSE.md or LICENSE, is stored under its own name
+    ship_join(@p[0], 1024, src, "LICENSE.md\0");
+    if (fs_is_file(@p[0]))
+    {
+        if (!ship_add_file(@pb, @p[0], "LICENSE.md\0", false)) { -> false; };
+    }
+    else
+    {
+        ship_join(@p[0], 1024, src, "LICENSE\0");
+        if (!ship_add_file(@pb, @p[0], "LICENSE\0", false)) { -> false; };
+    };
+
+    files = (int)pb.count;
+    ok = pkg_end(@pb, @raw, @len);
+    ~byte* mem = (~byte*)raw;
+    defer ffree((byte*)~mem);
+    if (!ok) { -> false; };
+
+    #ifdef __WINDOWS__
+    ship_cat(@fname[0], 256, "ideka-windows-\0", arch);
+    #else
+    ship_cat(@fname[0], 256, "ideka-linux-\0", arch);
+    #endif;
+    ship_cat(@p[0], 1024, @fname[0], ".idkpkg\0");
+    fs_mkdir_all(outdir);
+    ship_join(@outf[0], 1024, outdir, @p[0]);
+    ok = fs_write_all(@outf[0], mem, (i64)len);
+    if (!ok)
+    {
+        print("ship: cannot write \0");
+        println(@outf[0]);
+        -> false;
+    };
+    print("ship: \0");
+    print(@outf[0]);
+    println(i" ({} files, {} bytes)" : {files; (int)len;});
+    -> ship_installer(src, outdir, arch, @outf[0]);
+};
+
+// True when text holds the string lit at position i
+def ship_at(byte* text, i64 n, i64 i, byte* lit) -> bool
+{
+    int k;
+    while (lit[k]!?)
+    {
+        if (i + (i64)k >= n) { -> false; };
+        if (text[i + (i64)k] !== lit[k]) { -> false; };
+        k++;
+    };
+    -> true;
+};
+
+// Reads the string constant of key out of version.idk (key = g"value") into out
+def ship_ver(byte* text, i64 n, byte* key, byte* out, int cap) -> bool
+{
+    i64 i;
+    int o;
+    while (i < n)
+    {
+        if (ship_at(text, n, i, key))
+        {
+            while (i < n & text[i] !== (byte)34) { i++; };
+            i++;
+            while (i < n & text[i] !== (byte)34)
+            {
+                if (o + 1 >= cap) { -> false; };
+                out[o] = text[i];
+                o++;
+                i++;
+            };
+            out[o] = (byte)0;
+            -> i < n & o > 0;
+        };
+        i++;
+    };
+    -> false;
+};
+
+// Writes the text of t to dir/name
+def ship_site_file(SiteText* t, byte* dir, byte* name) -> bool
+{
+    byte[1024] path;
+    ship_join(@path[0], 1024, dir, name);
+    if (!fs_write_all(@path[0], t.mem, (i64)t.len))
+    {
+        print("ship: cannot write \0");
+        println(@path[0]);
+        -> false;
+    };
+    print("ship: \0");
+    println(@path[0]);
+    -> true;
+};
+
+// <src>/site/downloads/index.html and downloads.css
+// Reads one line from the console into buf (cap bytes) with the echo of the terminal off, so a secret is not shown.
+// Returns the length of the line without its line end. The echo is back on when this returns.
+def ship_read_secret(byte* buf, int cap) -> int
+{
+    int n;
+    bool hid;
+#ifdef __WINDOWS__
+    i64 h = GetStdHandle((u32)0xFFFFFFF6);
+    u32 mode;
+    if (GetConsoleMode(h, @mode)!?)
+    {
+        hid = SetConsoleMode(h, mode `& `!((u32)0x4))!?;
+    };
+#else
+    byte[128] tio;
+    byte[128] saved;
+    int k;
+    if (tcgetattr(0, @tio[0]) == 0)
+    {
+        for (k = 0; k < 128; k++) { saved[k] = tio[k]; };
+        // c_lflag is the fourth 32 bit word of termios, ECHO is 0x8
+        tio[12] = tio[12] `& `!((byte)0x8);
+        hid = tcsetattr(0, 0, @tio[0]) == 0;
+    };
+#endif;
+    n = input(buf, cap - 1);
+    if (n < 0) { n = 0; };
+    buf[n] = (byte)0;
+    while (n > 0 & (buf[n - 1] == (byte)10 | buf[n - 1] == (byte)13))
+    {
+        n--;
+        buf[n] = (byte)0;
+    };
+#ifdef __WINDOWS__
+    if (hid) { SetConsoleMode(h, mode); };
+#else
+    if (hid) { tcsetattr(0, 0, @saved[0]); };
+#endif;
+    if (hid) { print(); };
+    -> n;
+};
+
+// Asks for a secret that the files of the repository do not keep. An empty answer leaves it empty.
+def ship_ask_secret(byte* what, byte* buf, int cap) -> int
+{
+    print("ship: \0");
+    print(what);
+    print(" (input is hidden, empty leaves it blank): \0");
+    int n = ship_read_secret(buf, cap);
+    if (n == 0)
+    {
+        print("ship: \0");
+        print(what);
+        println(" left blank, put it into the generated file by hand\0");
+    };
+    -> n;
+};
+
+// The online IDE, <src>/site/ide/default.php, from the template <src>/tools/site/default.php.tpl. The template holds markers
+// where the secrets and the keyword examples of the guide of Praetor go, the secrets themselves are asked for here because
+// site/ and tools/ are in the repository.
+def ship_ide(byte* src) -> bool
+{
+    byte[1024] tools, tsite, tpath, site, dir;
+    byte[256] pass, hook;
+    byte* tpl;
+    i64 tn;
+    SiteText t;
+    defer (void)t;
+    bool ok;
+    ship_join(@tools[0], 1024, src, "tools\0");
+    ship_join(@tsite[0], 1024, @tools[0], "site\0");
+    ship_join(@tpath[0], 1024, @tsite[0], "default.php.tpl\0");
+    tpl = fs_read_all(@tpath[0], @tn);
+    if (tpl == (byte*)0)
+    {
+        print("ship: cannot read \0");
+        println(@tpath[0]);
+        -> false;
+    };
+    ship_ask_secret("database password for the online IDE (DB_PASS)\0", @pass[0], 256);
+    ship_ask_secret("bug report webhook URL (BUG_WEBHOOK)\0", @hook[0], 256);
+
+    ship_join(@site[0], 1024, src, "site\0");
+    ship_join(@dir[0], 1024, @site[0], "ide\0");
+    fs_mkdir_all(@dir[0]);
+    if (!site_begin(@t)) { ffree(tpl); -> false; };
+    ok = site_expand(@t, tpl, tn, @pass[0], @hook[0]);
+    if (ok) { ok = ship_site_file(@t, @dir[0], "default.php\0"); };
+    site_free(@t);
+    ffree(tpl);
+    -> ok;
+};
+
+def ship_site(byte* src) -> bool
+{
+    byte[1024] vf;
+    byte[1024] site;
+    byte[1024] dir;
+    byte[64] ver, vname, vdate, vd;
+    byte* vt;
+    i64 vn;
+    byte* pver, pname, pdate;
+    SiteText t;
+    defer (void)t;
+    bool ok;
+    ship_join(@vf[0], 1024, src, "version.idk\0");
+    vt = fs_read_all(@vf[0], @vn);
+    if (vt!?)
+    {
+        if (ship_ver(vt, vn, "IDEKA_COMPILER_VERSION\0", @ver[0], 64)) { pver = @ver[0]; };
+        if (ship_ver(vt, vn, "IDEKA_VERSION_NAME\0", @vname[0], 64)) { pname = @vname[0]; };
+        if (ship_ver(vt, vn, "IDEKA_COMPILER_RELEASE_DATE\0", @vd[0], 64))
+        {
+            pdate = @vd[0];
+            // YYYYMMDD is shown as YYYY-MM-DD
+            if (vd[8] == (byte)0 & vd[0]!?)
+            {
+                int k;
+                for (k = 0; k < 4; k++) { vdate[k] = vd[k]; };
+                vdate[4] = (byte)'-';
+                vdate[5] = vd[4]; vdate[6] = vd[5];
+                vdate[7] = (byte)'-';
+                vdate[8] = vd[6]; vdate[9] = vd[7];
+                vdate[10] = (byte)0;
+                pdate = @vdate[0];
+            };
+        };
+    }
+    else
+    {
+        println("ship: cannot read version.idk, the page shows no version\0");
+    };
+
+    ship_join(@site[0], 1024, src, "site\0");
+    ship_join(@dir[0], 1024, @site[0], "downloads\0");
+    fs_mkdir_all(@dir[0]);
+
+    if (!site_begin(@t)) { -> false; };
+    ok = site_html(@t, pver, pname, pdate);
+    if (ok) { ok = ship_site_file(@t, @dir[0], "index.html\0"); };
+    site_free(@t);
+    if (!ok) { if (vt!?) { ffree(vt); }; -> false; };
+
+    if (!site_begin(@t)) { -> false; };
+    ok = site_css(@t);
+    if (ok) { ok = ship_site_file(@t, @dir[0], "downloads.css\0"); };
+    site_free(@t);
+    if (vt!?) { ffree(vt); };
+    if (!ok) { -> false; };
+    -> ship_ide(src);
+};
+
+def main(int argc, byte** argv) -> int
+{
+    ~byte* env_src = env_get("IDEKA_SRCDIR\0");
+    defer ffree((byte*)~env_src);
+    byte* src = env_src;
+    byte* idkc, outdir, arch;
+    byte[1024] idkc_buf;
+    byte[1024] out_buf;
+    byte[1024] src_buf;
+    byte[1024] cwd;
+    bool build = true;
+    bool custom_idkc, custom_out, both;
+    int i = 1;
+    arch = "x86_64\0";
+    #ifdef __ARCH_ARM64__
+    arch = "arm64\0";
+    #endif;
+    while (i < argc)
+    {
+        if (ship_eq(argv[i], "--arch\0") & i + 1 < argc) { arch = argv[i + 1]; i = i + 2; continue; };
+        if (ship_eq(argv[i], "--src\0") & i + 1 < argc) { src = argv[i + 1]; i = i + 2; continue; };
+        if (ship_eq(argv[i], "--idkc\0") & i + 1 < argc) { idkc = argv[i + 1]; custom_idkc = true; i = i + 2; continue; };
+        if (ship_eq(argv[i], "--out\0") & i + 1 < argc) { outdir = argv[i + 1]; custom_out = true; i = i + 2; continue; };
+        if (ship_eq(argv[i], "--no-build\0")) { build = false; i++; continue; };
+        print("ship: unknown or incomplete option \0");
+        println(argv[i]);
+        println("usage: ship [--arch x86_64|arm64|all] [--src DIR] [--idkc PATH] [--out DIR] [--no-build]\0");
+        -> 1;
+    };
+    if (src == (byte*)0)
+    {
+        fs_getcwd(@cwd[0], 1024);
+        src = @cwd[0];
+    };
+    ship_cat(@src_buf[0], 1024, src, "\0");
+    src = @src_buf[0];
+    if (!custom_idkc)
+    {
+        #ifdef __WINDOWS__
+        ship_join(@idkc_buf[0], 1024, src, "idkc.exe\0");
+        #else
+        ship_join(@idkc_buf[0], 1024, src, "idkc\0");
+        #endif;
+        idkc = @idkc_buf[0];
+    };
+    if (!custom_out)
+    {
+        ship_join(@out_buf[0], 1024, src, "dist\0");
+        outdir = @out_buf[0];
+    };
+    env_set("IDEKA_SRCDIR\0", src);
+    // the compiler is run from the source directory, as its sources are named relative to it
+    if (build) { if (!fs_chdir(src)) { println("ship: cannot enter the source directory\0"); -> 1; }; };
+
+    if (ship_eq(arch, "all\0"))
+    {
+        both = ship_one(src, idkc, outdir, "x86_64\0", build);
+        if (!both) { -> 1; };
+        if (!ship_one(src, idkc, outdir, "arm64\0", build)) { -> 1; };
+        if (!ship_site(src)) { -> 1; };
+        -> 0;
+    };
+    if (!ship_eq(arch, "x86_64\0") & !ship_eq(arch, "arm64\0"))
+    {
+        print("ship: unknown arch \0");
+        println(arch);
+        -> 1;
+    };
+    if (!ship_one(src, idkc, outdir, arch, build)) { -> 1; };
+    if (!ship_site(src)) { -> 1; };
+    -> 0;
+};

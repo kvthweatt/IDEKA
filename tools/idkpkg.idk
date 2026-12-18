@@ -1,0 +1,228 @@
+// idkpkg.idk - the package format shared by tools/ship.idk (writes it) and tools/idkc_install.idk (reads it)
+//
+// A package is one gzip stream holding
+//   "IDKPKG01"  u32 count  then count entries of
+//   u16 name length, name (forward slashes), u8 exec flag, u64 size, size bytes of data
+// All numbers are little endian.
+
+#ifndef IDKPKG
+#def IDKPKG 1;
+
+#import <standard.idk>;
+#import <filesystem.idk>;
+#import <gzip/gzip.idk>;
+
+using standard::io::console;
+using standard::fs;
+
+namespace idkpkg
+{
+    struct PkgBuf
+    {
+        ~byte* mem;
+        u64 len,
+            cap;
+        u32 count;
+    };
+
+    struct PkgEntry
+    {
+        byte[1024] name;
+        byte* body;
+        u64 size;
+        bool exec;
+    };
+
+    struct PkgReader
+    {
+        ~byte* mem;         // the unpacked archive, owned
+        u64 len,
+            pos;
+        u32 left;
+    };
+
+    // Starts an empty archive
+    def pkg_begin(PkgBuf* b) -> bool
+    {
+        b.cap = (u64)65536;
+        b.mem = (byte*)fmalloc(b.cap);
+        b.len = (u64)0;
+        b.count = (u32)0;
+        if (b.mem == (byte*)0) { -> false; };
+        b.mem[0] = (byte)'I'; b.mem[1] = (byte)'D'; b.mem[2] = (byte)'K'; b.mem[3] = (byte)'P';
+        b.mem[4] = (byte)'K'; b.mem[5] = (byte)'G'; b.mem[6] = (byte)'0'; b.mem[7] = (byte)'1';
+        b.len = (u64)12;
+        -> true;
+    };
+
+    def pkg_put(PkgBuf* b, byte* p, u64 n) -> bool
+    {
+        byte* nm;
+        u64 cap = b.cap;
+        u64 i;
+        if (b.len + n > cap)
+        {
+            while (b.len + n > cap) { cap = cap * (u64)2; };
+            nm = (byte*)fmalloc(cap);
+            if (nm == (byte*)0) { -> false; };
+            while (i < b.len) { nm[i] = b.mem[i]; i++; };
+            ffree(b.mem);
+            b.mem = nm;
+            b.cap = cap;
+        };
+        i = (u64)0;
+        while (i < n) { b.mem[b.len + i] = p[i]; i++; };
+        b.len = b.len + n;
+        -> true;
+    };
+
+    def pkg_put_num(PkgBuf* b, u64 v, int bytes) -> bool
+    {
+        byte[8] t;
+        int i;
+        while (i < bytes)
+        {
+            t[i] = (byte)((v >> (i * 8)) `& (u64)0xFF);
+            i++;
+        };
+        -> pkg_put(b, @t[0], (u64)bytes);
+    };
+
+    // Adds one file. name uses forward slashes.
+    def pkg_add(PkgBuf* b, byte* name, byte* body, u64 size, bool exec) -> bool
+    {
+        u64 nl;
+        while (name[nl]!?) { nl++; };
+        if (nl > (u64)1000) { -> false; };
+        if (!pkg_put_num(b, nl, 2)) { -> false; };
+        if (!pkg_put(b, name, nl)) { -> false; };
+        if (exec) { if (!pkg_put_num(b, (u64)1, 1)) { -> false; }; }
+        else { if (!pkg_put_num(b, (u64)0, 1)) { -> false; }; };
+        if (!pkg_put_num(b, size, 8)) { -> false; };
+        if (!pkg_put(b, body, size)) { -> false; };
+        b.count++;
+        -> true;
+    };
+
+    // Finishes the archive and compresses it. *out is a heap buffer, the caller frees it.
+    def pkg_end(PkgBuf* b, byte** out, u64* out_len) -> bool
+    {
+        gzip::GzipError e, ok;
+        size_t n;
+        int i;
+        while (i < 4)
+        {
+            b.mem[8 + i] = (byte)((b.count >> (i * 8)) `& (u32)0xFF);
+            i++;
+        };
+        e = gzip::gzip_compress(b.mem, (size_t)b.len, out, @n);
+        *out_len = (u64)n;
+        ffree(b.mem);
+        b.mem = (byte*)0;
+        -> e == ok;
+    };
+
+    // Unpacks a package for reading. The reader owns the unpacked bytes, pkg_close frees them.
+    def pkg_open(byte* gz, u64 gz_len, PkgReader* r) -> bool
+    {
+        gzip::GzipError e, ok;
+        size_t n;
+        int i;
+        byte* raw;
+        e = gzip::gzip_decompress(gz, (size_t)gz_len, @raw, @n);
+        r.mem = (~byte*)raw;
+        if (e !== ok) { -> false; };
+        r.len = (u64)n;
+        if (n < (size_t)12) { -> false; };
+        if (r.mem[0] !== (byte)'I' | r.mem[1] !== (byte)'D' | r.mem[2] !== (byte)'K' | r.mem[3] !== (byte)'P' |
+            r.mem[4] !== (byte)'K' | r.mem[5] !== (byte)'G' | r.mem[6] !== (byte)'0' | r.mem[7] !== (byte)'1') { -> false; };
+        r.left = (u32)0;
+        while (i < 4)
+        {
+            r.left = r.left `| ((u32)r.mem[8 + i] << (i * 8));
+            i++;
+        };
+        r.pos = (u64)12;
+        -> true;
+    };
+
+    def pkg_read_num(PkgReader* r, int bytes) -> u64
+    {
+        u64 v;
+        int i;
+        while (i < bytes)
+        {
+            v = v `| ((u64)r.mem[r.pos + (u64)i] << (i * 8));
+            i++;
+        };
+        r.pos = r.pos + (u64)bytes;
+        -> v;
+    };
+
+    // The next entry. body points into the reader. False at the end or when the archive is cut short.
+    def pkg_next(PkgReader* r, PkgEntry* e) -> bool
+    {
+        u64 nl, i;
+        if (r.left == (u32)0) { -> false; };
+        if (r.pos + (u64)2 > r.len) { -> false; };
+        nl = pkg_read_num(r, 2);
+        if (nl > (u64)1000 | r.pos + nl + (u64)9 > r.len) { -> false; };
+        while (i < nl) { e.name[i] = r.mem[r.pos + i]; i++; };
+        e.name[nl] = (byte)0;
+        r.pos = r.pos + nl;
+        e.exec = pkg_read_num(r, 1) !== (u64)0;
+        e.size = pkg_read_num(r, 8);
+        if (r.pos + e.size > r.len) { -> false; };
+        e.body = r.mem + r.pos;
+        r.pos = r.pos + e.size;
+        r.left--;
+        -> true;
+    };
+
+    // Text of a config file with every line of the key removed and line (which ends in a newline) added at the end.
+    // *out is a heap string and *out_len its length, the caller frees it.
+    def pkg_cfg_set(byte* text, u64 n, byte* key, byte* line, byte** out, u64* out_len) -> bool
+    {
+        u64 i, ls, k, w, ll;
+        int q, kl;
+        bool same;
+        while (line[ll]!?) { ll++; };
+        while (key[kl]!?) { kl++; };
+        *out = (byte*)fmalloc(n + ll + (u64)2);
+        if (*out == (byte*)0) { -> false; };
+        while (i < n)
+        {
+            ls = i;
+            while (i < n & text[i] !== (byte)10) { i++; };
+            k = ls;
+            while (k < i & (text[k] == (byte)' ' | text[k] == (byte)9)) { k++; };
+            same = true;
+            for (q = 0; q < kl; q++)
+            {
+                if (k + (u64)q >= i) { same = false; break; };
+                if (text[k + (u64)q] !== key[q]) { same = false; break; };
+            };
+            if (!same)
+            {
+                k = ls;
+                while (k < i) { (*out)[w] = text[k]; w++; k++; };
+                if (i < n) { (*out)[w] = (byte)10; w++; };
+            };
+            i++;
+        };
+        if (w > (u64)0 & (*out)[w - (u64)1] !== (byte)10) { (*out)[w] = (byte)10; w++; };
+        k = 0;
+        while (k < ll) { (*out)[w] = line[k]; w++; k++; };
+        *out_len = w;
+        -> true;
+    };
+
+    def pkg_close(PkgReader* r) -> void
+    {
+        if (r.mem!?) { ffree(r.mem); };
+        r.mem = (byte*)0;
+        ->;
+    };
+};
+
+#endif;

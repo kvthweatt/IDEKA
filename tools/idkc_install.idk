@@ -1,0 +1,1070 @@
+// idkc_install.idk - the IDEKA installer
+//
+// ship appends the package (tools/idkpkg.idk) and a trailer to the built installer, which makes the installer one file that
+// carries everything it installs: the compiler, the VM, the IDE, the standard library and the config.
+//
+// The trailer is the 8 byte length of the package, little endian, then "IDKINST1".
+//
+// The installer is a wizard: welcome, the license (which must be accepted), the install directory, a review page, the
+// installation itself and a final page. It unpacks the package into the directory with stdlib_dir of the config set to the
+// stdlib folder there, and sets IDEKA_SRCDIR for the user to the install directory:
+//   Windows  user environment variable (setx)
+//   Linux    a block in the shell rc file (~/.zshrc for zsh, ~/.bashrc otherwise)
+// The layout follows the size of the window, nothing on a page is placed from a fixed window size.
+
+#import <standard.idk, idkgui.idk, filesystem.idk, threading.idk>;
+#import "idkpkg.idk";
+#import "../src/ide/iide_font_aa.idk";
+
+using standard::system::idkgui,
+      standard::io::console,
+      standard::fs,
+      standard::threading;
+using idkpkg;
+
+#ifdef __WINDOWS__
+extern
+{
+    def !!
+        GetModuleFileNameA(void*, byte*, u32) -> u32;
+};
+#else
+extern
+{
+    def !!
+        readlink(byte*, byte*, u64) -> i64,
+        chmod(byte*, u32) -> int;
+};
+#endif;
+
+// ================================================================
+// THEME (the website)
+// ================================================================
+
+#def C_BG      0x00050608;
+#def C_DARK    0x00080A0F;
+#def C_PANEL   0x000B0E16;
+#def C_BORDER  0x000F1520;
+#def C_BORDER2 0x001A2235;
+#def C_BLUE    0x0000AAFF;
+#def C_BLUEDIM 0x000066BB;
+#def C_TEXT    0x00C8D4E8;
+#def C_DIM     0x005A6880;
+#def C_MUTE    0x002A3445;
+#def C_GREEN   0x0052C97E;
+#def C_RED     0x00E05A5A;
+
+// the size asked for the window, the client area it gets can be smaller (Windows counts the frame in it)
+#def WIN_W 780;
+#def WIN_H 600;
+
+#def P_WELCOME 0;
+#def P_LICENSE 1;
+#def P_DIR     2;
+#def P_READY   3;
+#def P_WORK    4;
+#def P_DONE    5;
+#def P_FAIL    6;
+
+GuiWindow* G_W;
+
+int  page;
+int  SW, SH;             // the client size of the window this frame
+byte[1100] dir;          // the install directory being typed
+int  dir_len, dir_cur;
+byte[512] fail_msg;
+byte[1100] done_msg;
+byte[1100] done_msg2;
+int  frame;
+
+// the package
+byte* self_mem;
+byte* payload;
+u64   payload_len;
+PkgReader rd;
+bool  rd_open;
+int   total, done_n;
+u64   bytes_done;
+byte[16][160] log_lines;
+int   log_n;
+u64   pkg_bytes;         // what the package unpacks to
+int   pkg_files;
+
+// the license
+byte* lic;
+int   lic_len;
+int   lic_cols, lic_lines, lic_scroll;
+int[4096] lic_start;
+int[4096] lic_ln;
+bool  accepted;
+bool  sb_drag;
+
+// ================================================================
+// TEXT AND SHAPES
+// ================================================================
+
+def blend_px(int x, int y, u32 col, int a) -> void
+{
+    GuiWindow* W = G_W;
+    u32 bg;
+    int r, g, b;
+    if (x < 0 | y < 0 | x >= W.width | y >= W.height) { ->; };
+    if (a >= 250) { W.pixels[y * W.width + x] = col; ->; };
+    bg = W.pixels[y * W.width + x];
+    r = ((int)((col >> 16) `& 255) * a + (int)((bg >> 16) `& 255) * (255 - a)) / 255;
+    g = ((int)((col >> 8) `& 255) * a + (int)((bg >> 8) `& 255) * (255 - a)) / 255;
+    b = ((int)(col `& 255) * a + (int)(bg `& 255) * (255 - a)) / 255;
+    W.pixels[y * W.width + x] = (u32)((r << 16) `| (g << 8) `| b);
+};
+
+// One glyph from the hinted atlas of width w (6 7 8 9 10 12 14), the cell is w x 2w
+def glyph(int x, int y, int c, u32 col, int w) -> void
+{
+    int k, kk, dx, dy, base;
+    if (c < 32 | c > 126) { ->; };
+    kk = -1;
+    for (k = 0; k < IDE_AA_N; k++) { if (IDE_AA_W[k] == w) { kk = k; }; };
+    if (kk < 0) { ->; };
+    base = IDE_AA_OFF[kk] + (c - 32) * w * 2 * w;
+    for (dy = 0; dy < 2 * w; dy++)
+    {
+        for (dx = 0; dx < w; dx++)
+        {
+            k = (int)IDE_AA[base + dy * w + dx];
+            if (k > 0) { blend_px(x + dx, y + dy, col, k); };
+        };
+    };
+};
+
+// Text with extra pixels between the letters
+def text(int x, int y, byte* s, u32 col, int w, int gap) -> void
+{
+    int i;
+    while (s[i]!?)
+    {
+        glyph(x + i * (w + gap), y, (int)s[i], col, w);
+        i++;
+    };
+};
+
+def text_w(byte* s, int w, int gap) -> int
+{
+    int i;
+    while (s[i]!?) { i++; };
+    -> i * (w + gap);
+};
+
+def fillr(int x, int y, int w, int h, u32 c) -> void
+{
+    GuiWindow* W = G_W;
+    W.fill_rect(x, y, x + w, y + h, c);
+};
+
+def frame_rect(int x, int y, int w, int h, u32 c) -> void
+{
+    fillr(x, y, w, 1, c);
+    fillr(x, y + h - 1, w, 1, c);
+    fillr(x, y, 1, h, c);
+    fillr(x + w - 1, y, 1, h, c);
+};
+
+def inside(int x, int y, int w, int h) -> bool
+{
+    GuiWindow* W = G_W;
+    -> W.mouse_x >= x & W.mouse_x < x + w & W.mouse_y >= y & W.mouse_y < y + h;
+};
+
+// The logo of the site: an outline triangle, a dim triangle inside it and a dot in the middle
+def logo(int x, int y, int s) -> void
+{
+    GuiWindow* W = G_W;
+    int cx = x + s / 2;
+    W.line(cx, y, x, y + s, C_BLUE);
+    W.line(x, y + s, x + s, y + s, C_BLUE);
+    W.line(x + s, y + s, cx, y, C_BLUE);
+    W.line(cx, y + s / 4 + 2, x + s / 4, y + s - 4, C_BLUEDIM);
+    W.line(x + s / 4, y + s - 4, x + s - s / 4, y + s - 4, C_BLUEDIM);
+    W.line(x + s - s / 4, y + s - 4, cx, y + s / 4 + 2, C_BLUEDIM);
+    W.fill_circle(cx, y + s * 2 / 3, 2, C_BLUE);
+};
+
+// A button of the site: letter spaced capitals, a thin border, the primary one filled blue. True when clicked.
+// A button that is not enabled is drawn muted and does not react. Clicks in the first moments are ignored.
+def button(int x, int y, int w, int h, byte* cap, bool primary, bool en) -> bool
+{
+    GuiWindow* W = G_W;
+    bool hot = inside(x, y, w, h) & en;
+    int tw = text_w(cap, 8, 2) - 2;
+    if (!en)
+    {
+        fillr(x, y, w, h, C_DARK);
+        frame_rect(x, y, w, h, C_BORDER);
+        text(x + (w - tw) / 2, y + (h - 16) / 2, cap, C_MUTE, 8, 2);
+        -> false;
+    };
+    if (primary)
+    {
+        fillr(x, y, w, h, hot ? 0x0033BBFF : C_BLUE);
+        text(x + (w - tw) / 2, y + (h - 16) / 2, cap, C_BG, 8, 2);
+    }
+    else
+    {
+        fillr(x, y, w, h, hot ? C_BORDER : C_DARK);
+        frame_rect(x, y, w, h, hot ? C_BLUEDIM : C_BORDER2);
+        text(x + (w - tw) / 2, y + (h - 16) / 2, cap, hot ? C_TEXT : C_DIM, 8, 2);
+    };
+    -> hot & W.button_pressed(1) & frame > 20;
+};
+
+def panel(int x, int y, int w, int h) -> void
+{
+    fillr(x, y, w, h, C_PANEL);
+    frame_rect(x, y, w, h, C_BORDER2);
+};
+
+def small(int x, int y, byte* s) -> void
+{
+    text(x, y, s, C_DIM, 7, 2);
+};
+
+// ================================================================
+// KEYS
+// ================================================================
+
+def shifted_digit(int k) -> int
+{
+    switch (k)
+    {
+        case (48) { -> ')'; }
+        case (49) { -> '!'; }
+        case (50) { -> '@'; }
+        case (51) { -> '#'; }
+        case (52) { -> '$'; }
+        case (53) { -> '%'; }
+        case (54) { -> '^'; }
+        case (55) { -> '&'; }
+        case (56) { -> '*'; }
+        default {};
+    };
+    -> '(';
+};
+
+// The character a polled key types, 0 when it types nothing (US layout)
+def char_for(int k, bool shift) -> int
+{
+    if (k >= 65 & k <= 90) { -> shift ? k : k + 32; };
+    if (k >= 48 & k <= 57) { -> shift ? shifted_digit(k) : k; };
+    if (k == 32) { -> 32; };
+    #ifdef __WINDOWS__
+    if (k == 186) { -> shift ? (int)':' : (int)';'; };
+    if (k == 189) { -> shift ? (int)'_' : (int)'-'; };
+    if (k == 190) { -> shift ? (int)'>' : (int)'.'; };
+    if (k == 191) { -> shift ? (int)'?' : (int)'/'; };
+    if (k == 220) { -> shift ? (int)'|' : (int)'\\'; };
+    if (k == 187) { -> shift ? (int)'+' : (int)'='; };
+    if (k == 188) { -> shift ? (int)'<' : (int)','; };
+    if (k == 219) { -> shift ? (int)'{' : (int)'['; };
+    if (k == 221) { -> shift ? (int)'}' : (int)']'; };
+    if (k == 222) { -> shift ? (int)'"' : (int)'\''; };
+    #else
+    if (k == 59) { -> shift ? ':' : ';'; };
+    if (k == 61) { -> shift ? '+' : '='; };
+    if (k == 44) { -> shift ? '<' : ','; };
+    if (k == 45) { -> shift ? '_' : '-'; };
+    if (k == 46) { -> shift ? '>' : '.'; };
+    if (k == 47) { -> shift ? '?' : '/'; };
+    if (k == 92) { -> shift ? '|' : '\\'; };
+    if (k == 91) { -> shift ? '{' : '['; };
+    if (k == 93) { -> shift ? '}' : ']'; };
+    if (k == 39) { -> shift ? '"' : '\''; };
+    #endif;
+    -> 0;
+};
+
+def dir_insert(int c) -> void
+{
+    int i;
+    if (dir_len >= 1090) { ->; };
+    i = dir_len;
+    while (i > dir_cur) { dir[i] = dir[i - 1]; i--; };
+    dir[dir_cur] = (byte)c;
+    dir_cur++;
+    dir_len++;
+    dir[dir_len] = (byte)0;
+};
+
+def dir_delete(int at) -> void
+{
+    int i;
+    if (at < 0 | at >= dir_len) { ->; };
+    i = at;
+    while (i < dir_len) { dir[i] = dir[i + 1]; i++; };
+    dir_len--;
+};
+
+// Typing into the directory field. Held keys repeat after a delay.
+int[256] hold_t;
+
+def key_fire(int k) -> bool
+{
+    GuiWindow* W = G_W;
+    if (W.key_pressed(k)) { hold_t[k] = frame + 24; -> true; };
+    if (W.key_held(k))
+    {
+        if (frame >= hold_t[k]) { hold_t[k] = frame + 2; -> true; };
+    };
+    -> false;
+};
+
+def dir_input() -> void
+{
+    GuiWindow* W = G_W;
+    int k, ch;
+    bool shift = W.key_held(16);
+    if (key_fire(8))  { if (dir_cur > 0) { dir_delete(dir_cur - 1); dir_cur--; }; };
+    if (key_fire(46)) { dir_delete(dir_cur); };
+    if (key_fire(37)) { if (dir_cur > 0) { dir_cur--; }; };
+    if (key_fire(39)) { if (dir_cur < dir_len) { dir_cur++; }; };
+    if (key_fire(36)) { dir_cur = 0; };
+    if (key_fire(35)) { dir_cur = dir_len; };
+    for (k = 0; k < 256; k++)
+    {
+        if (k == 8 | k == 9 | k == 13 | k == 46) { continue; };
+        if (key_fire(k))
+        {
+            ch = char_for(k, shift);
+            if (ch!?) { dir_insert(ch); };
+        };
+    };
+};
+
+// ================================================================
+// THE PACKAGE
+// ================================================================
+
+// The path of this program
+def self_path(byte* out, int cap) -> bool
+{
+    #ifdef __WINDOWS__
+    -> GetModuleFileNameA((void*)0, out, (u32)cap) > (u32)0;
+    #else
+    i64 n = readlink("/proc/self/exe\0", out, (u64)(cap - 1));
+    if (n <= (i64)0) { -> false; };
+    out[n] = (byte)0;
+    -> true;
+    #endif;
+};
+
+// Finds the package behind the program through the trailer. False when there is none.
+def find_payload() -> bool
+{
+    byte[2048] p;
+    i64 n;
+    u64 plen;
+    int i;
+    if (!self_path(@p[0], 2048)) { -> false; };
+    self_mem = fs_read_all(@p[0], @n);
+    if (self_mem == (byte*)0) { -> false; };
+    if (n < (i64)16) { -> false; };
+    if (self_mem[n - 8] !== (byte)'I' | self_mem[n - 7] !== (byte)'D' | self_mem[n - 6] !== (byte)'K' | self_mem[n - 5] !== (byte)'I' |
+        self_mem[n - 4] !== (byte)'N' | self_mem[n - 3] !== (byte)'S' | self_mem[n - 2] !== (byte)'T' | self_mem[n - 1] !== (byte)'1') { -> false; };
+    for (i = 0; i < 8; i++) { plen = plen `| ((u64)self_mem[n - 16 + i] << (i * 8)); };
+    if (plen == (u64)0 | plen > (u64)n - (u64)16) { -> false; };
+    payload = self_mem + ((u64)n - (u64)16 - plen);
+    payload_len = plen;
+    -> true;
+};
+
+def set_fail(byte* m) -> void
+{
+    int i;
+    while (m[i]!? & i < 500) { fail_msg[i] = m[i]; i++; };
+    fail_msg[i] = (byte)0;
+    page = P_FAIL;
+};
+
+def cat(byte* out, int cap, byte* a, byte* b) -> void
+{
+    int i, j;
+    while (a[i]!? & i + 1 < cap) { out[i] = a[i]; i++; };
+    while (b[j]!? & i + 1 < cap) { out[i] = b[j]; i++; j++; };
+    out[i] = (byte)0;
+};
+
+def default_dir() -> void
+{
+    byte* h;
+    #ifdef __WINDOWS__
+    h = env_get("LOCALAPPDATA\0");
+    if (h!?) { cat(@dir[0], 1090, h, "\\Programs\\IDEKA\0"); }
+    else { cat(@dir[0], 1090, "C:\\IDEKA\0", "\0"); };
+    #else
+    h = env_get("HOME\0");
+    if (h!?) { cat(@dir[0], 1090, h, "/ideka\0"); }
+    else { cat(@dir[0], 1090, "/opt/ideka\0", "\0"); };
+    #endif;
+    if (h!?) { ffree(h); };
+    dir_len = 0;
+    while (dir[dir_len]!?) { dir_len++; };
+    dir_cur = dir_len;
+};
+
+def log_add(byte* s) -> void
+{
+    int i, k;
+    if (log_n >= 12)
+    {
+        for (k = 1; k < 12; k++)
+        {
+            for (i = 0; i < 160; i++) { log_lines[k - 1][i] = log_lines[k][i]; };
+        };
+        log_n = 11;
+    };
+    i = 0;
+    while (s[i]!? & i < 158) { log_lines[log_n][i] = s[i]; i++; };
+    log_lines[log_n][i] = (byte)0;
+    log_n++;
+};
+
+// Writes one file of the package into the install directory
+def extract(PkgEntry* e) -> bool
+{
+    byte[2400] path;
+    byte[2400] parent;
+    byte* body = e.body;
+    u64 size = e.size;
+    byte* cfg;
+    ~byte* owned_cfg = (~byte*)0;
+    defer ffree((byte*)~owned_cfg);
+    u64 cfg_len;
+    byte[1200] line;
+    bool ok, cfg_ok;
+    cat(@path[0], 2400, @dir[0], "/\0");
+    cat(@path[0], 2400, @path[0], @e.name[0]);
+    path_dirname(@path[0], @parent[0], 2400);
+    fs_mkdir_all(@parent[0]);
+
+    cfg = (byte*)0;
+    if (e.name[0] == (byte)'c' & e.name[1] == (byte)'o' & e.name[2] == (byte)'n' & e.name[3] == (byte)'f' & e.name[4] == (byte)'i' & e.name[5] == (byte)'g')
+    {
+        // the config of the install: stdlib_dir is the stdlib folder of the install directory
+        cat(@line[0], 1200, "stdlib_dir = \0", @dir[0]);
+        cat(@line[0], 1200, @line[0], "/stdlib ; the stdlib of the install directory\n\0");
+        cfg_ok = pkg_cfg_set(body, size, "stdlib_dir\0", @line[0], @cfg, @cfg_len);
+        owned_cfg = (~byte*)cfg;
+        if (!cfg_ok) { -> false; };
+        body = cfg;
+        size = cfg_len;
+    };
+    ok = fs_write_all(@path[0], body, (i64)size);
+    #ifndef __WINDOWS__
+    if (ok & e.exec) { chmod(@path[0], (u32)0x1ED); };
+    #endif;
+    -> ok;
+};
+
+// ================================================================
+// THE ENVIRONMENT VARIABLE
+// ================================================================
+
+#ifdef __WINDOWS__
+def set_env_var() -> bool
+{
+    byte*[4] args;
+    args[0] = "setx\0";
+    args[1] = "IDEKA_SRCDIR\0";
+    args[2] = @dir[0];
+    args[3] = (byte*)0;
+    -> proc_run((byte**)@args[0]) == 0;
+};
+#else
+// The rc file gets a block between two marker lines. An older block of the installer is replaced.
+def set_env_var() -> bool
+{
+    byte[1100] rc;
+    byte[2400] block;
+    byte* home = env_get("HOME\0");
+    ~byte* sh = env_get("SHELL\0");
+    defer ffree((byte*)~sh);
+    byte* old;
+    byte* out;
+    i64 n;
+    u64 i, a, b, w, bl;
+    bool zsh;
+    int k;
+    if (home == (byte*)0) { -> false; };
+    k = 0;
+    if (sh!?) { while (sh[k]!?) { k++; }; };
+    zsh = k >= 3 & sh[k - 3] == (byte)'z' & sh[k - 2] == (byte)'s' & sh[k - 1] == (byte)'h';
+    cat(@rc[0], 1100, home, zsh ? "/.zshrc\0" : "/.bashrc\0");
+    ffree(home);
+    cat(@block[0], 2400, "# >>> IDEKA >>>\nexport IDEKA_SRCDIR=\"\0", @dir[0]);
+    cat(@block[0], 2400, @block[0], "\"\n# <<< IDEKA <<<\n\0");
+    while (block[bl]!?) { bl++; };
+
+    old = fs_read_all(@rc[0], @n);
+    out = (byte*)fmalloc((u64)n + bl + (u64)2);
+    if (out == (byte*)0) { -> false; };
+    // copy the file without a block of ours
+    while (i < (u64)n & old!?)
+    {
+        a = i;
+        while (i < (u64)n & old[i] !== (byte)10) { i++; };
+        // old[a, i) is a line
+        if (i - a >= (u64)15 & old[a] == (byte)'#' & old[a + 2] == (byte)'>' & old[a + 3] == (byte)'>' & old[a + 4] == (byte)'>' & old[a + 6] == (byte)'I' & old[a + 7] == (byte)'D')
+        {
+            // skip up to and including the end marker line
+            b = i + (u64)1;
+            while (b < (u64)n)
+            {
+                a = b;
+                while (b < (u64)n & old[b] !== (byte)10) { b++; };
+                if (b - a >= (u64)15 & old[a] == (byte)'#' & old[a + 2] == (byte)'<' & old[a + 3] == (byte)'<' & old[a + 4] == (byte)'<') { b++; break; };
+                b++;
+            };
+            i = b;
+        }
+        else
+        {
+            a = a;
+            k = 0;
+            while (a + (u64)k < i) { out[w] = old[a + (u64)k]; w++; k++; };
+            if (i < (u64)n) { out[w] = (byte)10; w++; };
+            i++;
+        };
+    };
+    if (old!?) { ffree(old); };
+    if (w > (u64)0 & out[w - (u64)1] !== (byte)10) { out[w] = (byte)10; w++; };
+    k = 0;
+    while ((u64)k < bl) { out[w] = block[k]; w++; k++; };
+    k = fs_write_all(@rc[0], out, (i64)w) ? 1 : 0;
+    ffree(out);
+    if (k == 1)
+    {
+        cat(@done_msg2[0], 1100, "IDEKA_SRCDIR was added to \0", @rc[0]);
+    };
+    -> k == 1;
+};
+#endif;
+
+
+// ================================================================
+// THE PACKAGE CONTENTS (what the pages show)
+// ================================================================
+
+def name_is(PkgEntry* e, byte* lit) -> bool
+{
+    int i;
+    while (lit[i]!?)
+    {
+        if (e.name[i] !== lit[i]) { -> false; };
+        i++;
+    };
+    -> e.name[i] == (byte)0;
+};
+
+// Counts the files and bytes of the package and keeps the text of its license file (LICENSE or LICENSE.md)
+def scan_package() -> void
+{
+    PkgReader r;
+    PkgEntry e;
+    u64 i;
+    bool opened;
+    if (payload == (byte*)0) { ->; };
+    opened = pkg_open(payload, payload_len, @r);
+    if (!opened) { ffree((byte*)~r.mem); ->; };
+    while (pkg_next(@r, @e))
+    {
+        pkg_files++;
+        pkg_bytes = pkg_bytes + e.size;
+        if (name_is(@e, "LICENSE\0") | name_is(@e, "LICENSE.md\0"))
+        {
+            lic = (byte*)fmalloc(e.size + (u64)1);
+            if (lic!?)
+            {
+                for (i = (u64)0; i < e.size; i++) { lic[i] = e.body[i]; };
+                lic[e.size] = (byte)0;
+                lic_len = (int)e.size;
+            };
+        };
+    };
+    ffree((byte*)~r.mem);
+};
+
+// Breaks the license into lines of at most cols letters, at spaces where there is one
+def lic_wrap(int cols) -> void
+{
+    int i, st, last, c;
+    lic_lines = 0;
+    while (i < lic_len & lic_lines < 4000)
+    {
+        st = i;
+        last = -1;
+        c = 0;
+        while (i < lic_len & lic[i] !== (byte)10 & c < cols)
+        {
+            if (lic[i] == (byte)' ') { last = i; };
+            i++;
+            c++;
+        };
+        if (i < lic_len & lic[i] !== (byte)10 & last > st) { i = last; };
+        lic_start[lic_lines] = st;
+        lic_ln[lic_lines] = i - st;
+        lic_lines++;
+        if (i < lic_len) { if (lic[i] == (byte)10 | lic[i] == (byte)' ') { i++; }; };
+    };
+};
+
+// v as decimal digits into out, returns the length
+def num_str(int v, byte* out) -> int
+{
+    byte[16] t;
+    int n, i;
+    if (v == 0) { out[0] = (byte)'0'; out[1] = (byte)0; -> 1; };
+    while (v > 0) { t[n] = (byte)('0' + v % 10); v = v / 10; n++; };
+    for (i = 0; i < n; i++) { out[i] = t[n - 1 - i]; };
+    out[n] = (byte)0;
+    -> n;
+};
+
+// "9.8 MB" for the unpacked size of the package
+def size_text(byte* out) -> void
+{
+    u64 tenths = (pkg_bytes * (u64)10) / (u64)1048576;
+    int whole = (int)(tenths / (u64)10),
+        frac = (int)(tenths % (u64)10),
+        n = num_str(whole, out);
+    out[n] = (byte)'.';
+    out[n + 1] = (byte)('0' + frac);
+    out[n + 2] = (byte)' ';
+    out[n + 3] = (byte)'M';
+    out[n + 4] = (byte)'B';
+    out[n + 5] = (byte)0;
+};
+
+// ================================================================
+// PAGE PARTS
+// ================================================================
+
+// Text wrapped at maxw pixels, w wide letters, lh pixels between the lines. Returns the y below the last line.
+def para(int x, int y, int maxw, byte* s, u32 col, int w, int lh) -> int
+{
+    byte[256] lb;
+    int cols = maxw / w;
+    int i, st, last, c, k;
+    if (cols > 250) { cols = 250; };
+    while (s[i]!?)
+    {
+        st = i;
+        last = -1;
+        c = 0;
+        while (s[i]!? & c < cols)
+        {
+            if (s[i] == (byte)' ') { last = i; };
+            i++;
+            c++;
+        };
+        if (s[i]!? & last > st) { i = last; };
+        k = 0;
+        while (st + k < i) { lb[k] = s[st + k]; k++; };
+        lb[k] = (byte)0;
+        text(x, y, @lb[0], col, w, 0);
+        y = y + lh;
+        if (s[i] == (byte)' ') { i++; };
+    };
+    -> y;
+};
+
+def title(int y, byte* s, u32 col) -> void
+{
+    text(40, y, s, col, 14, 2);
+};
+
+// The top of every page: the mark, the name and the steps of the wizard
+def header(int step) -> void
+{
+    int i, x, tw;
+    fillr(0, 0, SW, 72, C_DARK);
+    fillr(0, 72, SW, 1, C_BORDER2);
+    logo(28, 18, 36);
+    text(80, 20, "IDEKA\0", C_TEXT, 14, 6);
+    text(80, 52, "NATIVE COMPILER INSTALLER\0", C_DIM, 6, 3);
+    x = SW - 40 - 4 * 24 - 232;
+    byte* cap;
+    for (i = 0; i < 4; i++)
+    {
+        cap = "WELCOME\0";
+        if (i == 1) { cap = "LICENSE\0"; };
+        if (i == 2) { cap = "LOCATION\0"; };
+        if (i == 3) { cap = "INSTALL\0"; };
+        tw = text_w(cap, 6, 2);
+        text(x, 30, cap, i == step ? C_BLUE : (i < step ? C_TEXT : C_MUTE), 6, 2);
+        fillr(x, 46, tw - 2, 1, i == step ? C_BLUE : (i < step ? C_BORDER2 : C_BORDER));
+        x = x + tw + 24;
+    };
+};
+
+// CANCEL on the left, BACK and the next button on the right.
+// Returns 1 for cancel, 2 for back, 3 for next and 0 when nothing was clicked.
+def nav(bool has_back, byte* next_cap, bool next_en) -> int
+{
+    int y = SH - 70;
+    int r;
+    if (button(40, y, 120, 40, "CANCEL\0", false, true)) { r = 1; };
+    if (has_back) { if (button(SW - 40 - 140 - 12 - 120, y, 120, 40, "BACK\0", false, true)) { r = 2; }; };
+    if (button(SW - 40 - 140, y, 140, 40, next_cap, true, next_en)) { r = 3; };
+    -> r;
+};
+
+def checkbox(int x, int y, byte* cap, bool on) -> bool
+{
+    GuiWindow* W = G_W;
+    int tw = text_w(cap, 8, 0);
+    bool hot = inside(x, y - 4, 32 + tw, 28);
+    fillr(x, y, 20, 20, on ? C_BLUE : C_PANEL);
+    frame_rect(x, y, 20, 20, hot ? C_BLUE : C_BORDER2);
+    if (on)
+    {
+        W.line(x + 4, y + 10, x + 8, y + 14, C_BG);
+        W.line(x + 4, y + 11, x + 8, y + 15, C_BG);
+        W.line(x + 8, y + 14, x + 16, y + 5, C_BG);
+        W.line(x + 8, y + 15, x + 16, y + 6, C_BG);
+    };
+    text(x + 32, y + 2, cap, hot ? C_TEXT : C_DIM, 8, 0);
+    -> hot & W.button_pressed(1) & frame > 20;
+};
+
+// Which problem the typed directory has, 0 when it is usable
+def dir_check() -> int
+{
+    int i;
+    if (dir_len == 0) { -> 1; };
+    for (i = 0; i < dir_len; i++)
+    {
+        if (dir[i] == (byte)';' | dir[i] == (byte)34) { -> 2; };
+    };
+    #ifdef __WINDOWS__
+    if (((dir_len >= 3 & dir[1] == (byte)':') !& (dir[2] == (byte)92 | dir[2] == (byte)'/')) & ((dir_len >= 3 & dir[0] == (byte)92) !& (dir[1] == (byte)92))) { -> 3; };
+    #else
+    if (dir[0] !== (byte)'/') { -> 3; };
+    #endif;
+    -> 0;
+};
+
+def dir_trim() -> void
+{
+    while (dir_len > 1 & (dir[dir_len - 1] == (byte)'/' | dir[dir_len - 1] == (byte)92)) { dir_len--; dir[dir_len] = (byte)0; };
+    if (dir_cur > dir_len) { dir_cur = dir_len; };
+};
+
+def start_install() -> void
+{
+    if (payload == (byte*)0) { set_fail("This installer carries no package. Build it with ship.\0"); ->; };
+    if (!pkg_open(payload, payload_len, @rd)) { set_fail("The package inside this installer is damaged.\0"); ->; };
+    rd_open = true;
+    total = (int)rd.left;
+    done_n = 0;
+    bytes_done = (u64)0;
+    log_n = 0;
+    if (!fs_mkdir_all(@dir[0])) { set_fail("The install directory could not be created. Check that the path is valid and that you may write there.\0"); ->; };
+    page = P_WORK;
+};
+
+// ================================================================
+// PAGES
+// ================================================================
+
+def page_welcome() -> void
+{
+    GuiWindow* W = G_W;
+    int bx = 40, cw = SW - 80, y, r;
+    title(100, "Welcome to IDEKA Setup\0", C_TEXT);
+    y = para(bx, 142, cw, "This wizard installs the IDEKA compiler on your computer. IDEKA is a compiled systems programming language for x86-64 and ARM64, and its compiler is written in IDEKA itself, so nothing else is needed to use it. There is no Python and no LLVM to install.\0", C_DIM, 8, 22);
+    y = y + 14;
+    small(bx, y, "WHAT IS INSTALLED\0");
+    panel(bx, y + 24, cw, 150);
+    text(bx + 16, y + 24 + 16,  "Compiler\0",         C_BLUE, 8, 0);
+    text(bx + 176, y + 24 + 16, "idkc, builds IDEKA programs into native binaries\0", C_DIM, 8, 0);
+    text(bx + 16, y + 24 + 42,  "Virtual machine\0",  C_BLUE, 8, 0);
+    text(bx + 176, y + 24 + 42, "idkvm, runs code at compile time\0", C_DIM, 8, 0);
+    text(bx + 16, y + 24 + 68,  "Praetor IDE\0",      C_BLUE, 8, 0);
+    text(bx + 176, y + 24 + 68, "the IDEKA editor and development environment\0", C_DIM, 8, 0);
+    text(bx + 16, y + 24 + 94,  "Standard library\0", C_BLUE, 8, 0);
+    text(bx + 176, y + 24 + 94, "the stdlib folder that programs import from\0", C_DIM, 8, 0);
+    text(bx + 16, y + 24 + 120, "Configuration\0",    C_BLUE, 8, 0);
+    text(bx + 176, y + 24 + 120, "the compiler config, already pointing at the library\0", C_DIM, 8, 0);
+    para(bx, y + 24 + 150 + 20, cw, "Click Next to continue, or Cancel to leave without installing anything.\0", C_DIM, 8, 22);
+    r = nav(false, "NEXT\0", true);
+    if (r == 1) { W.running = false; };
+    if (r == 3) { page = P_LICENSE; };
+};
+
+def page_license() -> void
+{
+    GuiWindow* W = G_W;
+    int bx = 40,
+        cw = SW - 80,
+        py = 176,
+        ph = SH - 124 - py - 8,
+        pad = 14,
+        sbw = 10,
+        lh = 16;
+    int cols, vis, i, k, idx, maxs, th, thumb, tx, ty, r;
+    byte[200] lb;
+    title(100, "License Agreement\0", C_TEXT);
+    para(bx, 142, cw, "Please read the license below. You must accept its terms to continue.\0", C_DIM, 8, 22);
+
+    cols = (cw - 2 * pad - sbw - 8) / 7;
+    if (cols > 190) { cols = 190; };
+    if (cols < 20) { cols = 20; };
+    vis = (ph - 20) / lh;
+    if (vis < 1) { vis = 1; };
+    if (cols !== lic_cols) { lic_cols = cols; lic_wrap(cols); };
+    maxs = lic_lines - vis;
+    if (maxs < 0) { maxs = 0; };
+
+    lic_scroll = lic_scroll - W.wheel * 3;
+    if (key_fire(38)) { lic_scroll = lic_scroll - 1; };
+    if (key_fire(40)) { lic_scroll = lic_scroll + 1; };
+    if (key_fire(33)) { lic_scroll = lic_scroll - vis; };
+    if (key_fire(34)) { lic_scroll = lic_scroll + vis; };
+    if (W.key_pressed(36)) { lic_scroll = 0; };
+    if (W.key_pressed(35)) { lic_scroll = maxs; };
+
+    panel(bx, py, cw, ph);
+    th = ph - 8;
+    thumb = th;
+    if (lic_lines > vis) { thumb = th * vis / lic_lines; };
+    if (thumb < 24) { thumb = 24; };
+    if (thumb > th) { thumb = th; };
+    tx = bx + cw - sbw - 4;
+    ty = py + 4;
+    if (W.button_pressed(1) & inside(tx - 4, ty, sbw + 8, th)) { sb_drag = true; };
+    if ((W.mouse_buttons `& (u32)1) == (u32)0) { sb_drag = false; };
+    if (sb_drag & maxs > 0 & th > thumb) { lic_scroll = (W.mouse_y - ty - thumb / 2) * maxs / (th - thumb); };
+    if (lic_scroll > maxs) { lic_scroll = maxs; };
+    if (lic_scroll < 0) { lic_scroll = 0; };
+
+    if (lic_len == 0)
+    {
+        if (payload == (byte*)0) { text(bx + pad, py + 12, "No package is attached to this installer. Build the installer with ship.\0", C_DIM, 7, 0); }
+        else { text(bx + pad, py + 12, "The package of this installer has no license file.\0", C_DIM, 7, 0); };
+    };
+    for (i = 0; i < vis; i++)
+    {
+        idx = lic_scroll + i;
+        if (idx >= lic_lines) { break; };
+        k = 0;
+        while (k < lic_ln[idx] & k < 199)
+        {
+            lb[k] = lic[lic_start[idx] + k];
+            if (lb[k] == (byte)13) { lb[k] = (byte)' '; };
+            k++;
+        };
+        lb[k] = (byte)0;
+        text(bx + pad, py + 10 + i * lh, @lb[0], C_TEXT, 7, 0);
+    };
+    fillr(tx, ty, sbw, th, C_DARK);
+    if (maxs > 0) { fillr(tx, ty + (th - thumb) * lic_scroll / maxs, sbw, thumb, sb_drag ? C_BLUE : C_BLUEDIM); }
+    else { fillr(tx, ty, sbw, th, C_BORDER2); };
+
+    if (checkbox(bx, SH - 116, "I accept the terms of the license agreement\0", accepted)) { accepted = !accepted; };
+    r = nav(true, "NEXT\0", accepted);
+    if (r == 1) { W.running = false; };
+    if (r == 2) { page = P_WELCOME; };
+    if (r == 3) { page = P_DIR; };
+};
+
+def page_dir() -> void
+{
+    GuiWindow* W = G_W;
+    int bx = 40, cw = SW - 80, y, r, chk;
+    byte[32] sz;
+    byte[64] need;
+    title(100, "Choose Install Location\0", C_TEXT);
+    y = para(bx, 142, cw, "IDEKA will be installed into the directory below. Click the field and type another path to install somewhere else. The directory is created if it does not exist, and files in it with the same names are replaced.\0", C_DIM, 8, 22);
+
+    small(bx, y + 14, "INSTALL DIRECTORY\0");
+    y = y + 38;
+    panel(bx, y, cw, 44);
+    if (inside(bx, y, cw, 44) & W.button_pressed(1)) { dir_cur = dir_len; };
+    text(bx + 14, y + 13, @dir[0], C_TEXT, 9, 0);
+    if ((frame / 30) % 2 == 0) { fillr(bx + 14 + dir_cur * 9, y + 10, 2, 24, C_BLUE); };
+    frame_rect(bx, y, cw, 44, C_BLUEDIM);
+
+    y = y + 60;
+    if (button(bx, y, 160, 34, "USE DEFAULT\0", false, true)) { default_dir(); };
+    size_text(@sz[0]);
+    cat(@need[0], 64, "Space required: \0", @sz[0]);
+    text(SW - 40 - text_w(@need[0], 8, 0), y + 9, @need[0], C_DIM, 8, 0);
+
+    chk = dir_check();
+    if (chk == 1) { text(bx, y + 56, "Enter the directory to install into.\0", C_RED, 8, 0); };
+    if (chk == 2) { text(bx, y + 56, "The directory cannot contain a semicolon or a quote.\0", C_RED, 8, 0); };
+    if (chk == 3) { text(bx, y + 56, "Enter the full path of the directory, starting from the root of a drive.\0", C_RED, 8, 0); };
+
+    dir_input();
+    r = nav(true, "NEXT\0", chk == 0);
+    if (r == 1) { W.running = false; };
+    if (r == 2) { page = P_LICENSE; };
+    if (r == 3) { dir_trim(); page = P_READY; };
+};
+
+def page_ready() -> void
+{
+    GuiWindow* W = G_W;
+    int bx = 40, cw = SW - 80, y, r;
+    byte[32] sz;
+    byte[64] files;
+    int n;
+    title(100, "Ready to Install\0", C_TEXT);
+    y = para(bx, 142, cw, "Setup has everything it needs. Review the settings below and click Install to begin, or click Back to change them.\0", C_DIM, 8, 22);
+    y = y + 14;
+    panel(bx, y, cw, 170);
+    small(bx + 16, y + 14, "INSTALL DIRECTORY\0");
+    text(bx + 16, y + 34, @dir[0], C_TEXT, 8, 0);
+    small(bx + 16, y + 70, "FILES\0");
+    size_text(@sz[0]);
+    n = num_str(pkg_files, @files[0]);
+    cat(@files[0], 64, @files[0], " files, \0");
+    cat(@files[0], 64, @files[0], @sz[0]);
+    text(bx + 16, y + 90, @files[0], C_TEXT, 8, 0);
+    small(bx + 16, y + 126, "ENVIRONMENT\0");
+    text(bx + 16, y + 146, "IDEKA_SRCDIR is set to the install directory\0", C_TEXT, 8, 0);
+    #ifdef __WINDOWS__
+    para(bx, y + 170 + 20, cw, "The variable is stored in your user environment. Open a new terminal after Setup to use it.\0", C_DIM, 8, 22);
+    #else
+    para(bx, y + 170 + 20, cw, "The variable is added to your shell startup file, ~/.zshrc for zsh and ~/.bashrc otherwise. Open a new shell after Setup to use it.\0", C_DIM, 8, 22);
+    #endif;
+    r = nav(true, "INSTALL\0", true);
+    if (r == 1) { W.running = false; };
+    if (r == 2) { page = P_DIR; };
+    if (r == 3) { start_install(); };
+};
+
+def page_work() -> void
+{
+    int bx = 40, cw = SW - 80, i, pct, n, y;
+    PkgEntry e;
+    byte[200] line;
+    title(100, "Installing IDEKA\0", C_TEXT);
+    para(bx, 142, cw, "Please wait while Setup copies the files.\0", C_DIM, 8, 22);
+
+    // a few files a frame keep the window alive
+    n = 0;
+    while (n < 6 & page == P_WORK)
+    {
+        if (pkg_next(@rd, @e))
+        {
+            if (!extract(@e)) { cat(@line[0], 200, "Cannot write \0", @e.name[0]); set_fail(@line[0]); ->; };
+            cat(@line[0], 200, "  \0", @e.name[0]);
+            log_add(@line[0]);
+            done_n++;
+            bytes_done = bytes_done + e.size;
+        }
+        else
+        {
+            if (done_n < total) { set_fail("The package is cut short.\0"); ->; };
+            pkg_close(@rd);
+            rd_open = false;
+            cat(@done_msg[0], 1100, "Installed to \0", @dir[0]);
+            done_msg2[0] = (byte)0;
+            if (!set_env_var())
+            {
+                cat(@done_msg2[0], 1100, "IDEKA_SRCDIR could not be set. Set it to the install directory yourself.\0", "\0");
+            }
+            else
+            {
+                #ifdef __WINDOWS__
+                cat(@done_msg2[0], 1100, "IDEKA_SRCDIR is set for your account. Open a new terminal to use it.\0", "\0");
+                #endif;
+            };
+            page = P_DONE;
+        };
+        n++;
+    };
+
+    pct = 0;
+    if (total > 0) { pct = done_n * 100 / total; };
+    y = 190;
+    small(bx, y, "PROGRESS\0");
+    fillr(bx, y + 24, cw, 14, C_PANEL);
+    fillr(bx, y + 24, cw * pct / 100, 14, C_BLUE);
+    frame_rect(bx, y + 24, cw, 14, C_BORDER2);
+    panel(bx, y + 56, cw, 12 * 16 + 20);
+    for (i = 0; i < log_n; i++) { text(bx + 12, y + 56 + 10 + i * 16, @log_lines[i][0], i == log_n - 1 ? C_BLUE : C_DIM, 8, 0); };
+};
+
+def page_done() -> void
+{
+    GuiWindow* W = G_W;
+    int bx = 40, cw = SW - 80, y;
+    title(100, "Setup Complete\0", C_GREEN);
+    para(bx, 142, cw, "IDEKA was installed on your computer.\0", C_DIM, 8, 22);
+    panel(bx, 186, cw, 190);
+    y = para(bx + 16, 186 + 16, cw - 32, @done_msg[0], C_TEXT, 8, 22);
+    y = para(bx + 16, y + 6, cw - 32, @done_msg2[0], C_DIM, 8, 22);
+    y = para(bx + 16, y + 14, cw - 32, "Run idkc or Praetor from the install directory. To run them from any directory, add the install directory to your PATH.\0", C_DIM, 8, 22);
+    if (button(SW - 40 - 140, SH - 70, 140, 40, "FINISH\0", true, true)) { W.running = false; };
+};
+
+def page_fail() -> void
+{
+    GuiWindow* W = G_W;
+    int bx = 40, cw = SW - 80, y;
+    title(100, "Setup Could Not Finish\0", C_RED);
+    para(bx, 142, cw, "Nothing more was changed after the problem below.\0", C_DIM, 8, 22);
+    panel(bx, 186, cw, 110);
+    y = para(bx + 16, 186 + 16, cw - 32, @fail_msg[0], C_TEXT, 8, 22);
+    para(bx + 16, y + 14, cw - 32, "Click Back to change the settings, or Close to leave Setup.\0", C_DIM, 8, 22);
+    if (button(SW - 40 - 140, SH - 70, 140, 40, "CLOSE\0", true, true)) { W.running = false; };
+    if (button(SW - 40 - 140 - 12 - 120, SH - 70, 120, 40, "BACK\0", false, true)) { page = P_DIR; };
+};
+
+def main(int argc, byte** argv) -> int
+{
+    int step;
+    ~GuiWindow* owner = (~GuiWindow*)fmalloc(sizeof(GuiWindow) / 8);
+    defer ffree((byte*)~owner);
+    GuiWindow* win = owner;
+    win.__init("IDEKA Setup\0", WIN_W, WIN_H);
+    if (!win.running)
+    {
+        println("could not open a window\0");
+        -> 1;
+    };
+    G_W = win;
+    default_dir();
+    page = P_WELCOME;
+    if (!find_payload()) { payload = (byte*)0; };
+    scan_package();
+
+    while (win.running)
+    {
+        win.running = win.process_messages();
+        SW = win.width;
+        SH = win.height;
+        win.clear(C_BG);
+        step = 3;
+        if (page == P_WELCOME) { step = 0; };
+        if (page == P_LICENSE) { step = 1; };
+        if (page == P_DIR)     { step = 2; };
+        header(step);
+        if (page == P_WELCOME)      { page_welcome(); }
+        elif (page == P_LICENSE)    { page_license(); }
+        elif (page == P_DIR)        { page_dir(); }
+        elif (page == P_READY)      { page_ready(); }
+        elif (page == P_WORK)       { page_work(); }
+        elif (page == P_DONE)       { page_done(); }
+        else                        { page_fail(); };
+        fillr(0, SH - 22, SW, 1, C_BORDER);
+        text(40, SH - 18, "IDEKA\0", C_MUTE, 6, 2);
+        win.present();
+        frame++;
+        sleep_ms(16);
+    };
+    if (rd_open) { pkg_close(@rd); };
+    if (lic!?) { ffree(lic); };
+    win.__exit();
+    -> 0;
+};

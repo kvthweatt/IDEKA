@@ -2277,6 +2277,37 @@ namespace IDEKA
         };
 
         // Marks the function with an effect, creating its entry when it has none
+        // For the effect graph of an editor: function name -> the effects a keyword of its body introduces
+        OMap* EF_KW;
+
+        def ef_kw_note(byte* fname, byte* eff) -> void
+        {
+            OMap* s;
+            if (EF_KW == (OMap*)0) { EF_KW = om_new(); };
+            s = (OMap*)om_get(EF_KW, fname);
+            if (s == (OMap*)0)
+            {
+                s = ss_new();
+                om_put(EF_KW, fname, (void*)s);
+            };
+            ss_add(s, eff);
+            return;
+        };
+
+        def ef_kw_free() -> void
+        {
+            int i;
+            if (EF_KW == (OMap*)0) { return; };
+            while (i < EF_KW.vs.len)
+            {
+                om_free((OMap*)EF_KW.vs.items[i]);
+                i++;
+            };
+            om_free(EF_KW);
+            EF_KW = (OMap*)0;
+            return;
+        };
+
         def ef_add_direct(EReg* r, byte* fname, byte* eff) -> void
         {
             OMap* es = (OMap*)om_get(r.fe, fname);
@@ -2299,7 +2330,11 @@ namespace IDEKA
                 t = (ETag*)r.tags.items[i];
                 i++;
                 if (t.phase!?) { continue; };
-                if (ef_has_kind(f.a, t.kind)) { ef_add_direct(r, f.text, t.eff); };
+                if (ef_has_kind(f.a, t.kind))
+                {
+                    ef_add_direct(r, f.text, t.eff);
+                    if (EF_GRAPH!?) { ef_kw_note(f.text, t.eff); };
+                };
             };
             return;
         };
@@ -3255,6 +3290,7 @@ namespace IDEKA
             byte* name;
             PtrVec* own,       // byte*
                     gain,      // byte*
+                    kwgain,    // byte*, the gains a keyword introduces
                     calls;     // byte*
         };
 
@@ -3302,10 +3338,77 @@ namespace IDEKA
             };
         };
 
+        // For every function the keyword effects it has or picks up from what it calls: the propagation of the pass, started
+        // from the keyword effects alone
+        def ef_kw_reach(EPass* p) -> OMap*
+        {
+            EReg* r = p.reg;
+            OMap* res = om_new();
+            OMap* t, ce, cx, ls, cset, att, direct;
+            byte* nm, callee;
+            int i, j, k, old;
+            bool changed = true;
+            while (i < p.calls.ks.len)
+            {
+                nm = ss_key(p.calls, i);
+                i++;
+                t = ss_new();
+                direct = (OMap*)0;
+                if (EF_KW!?) { direct = (OMap*)om_get(EF_KW, nm); };
+                if (direct!?)
+                {
+                    k = 0;
+                    while (k < ss_len(direct))
+                    {
+                        ss_add(t, ss_key(direct, k));
+                        er_add_parents(r, t, ss_key(direct, k));
+                        k++;
+                    };
+                };
+                om_put(res, nm, (void*)t);
+            };
+            while (changed)
+            {
+                changed = false;
+                i = 0;
+                while (i < p.calls.ks.len)
+                {
+                    nm = ss_key(p.calls, i);
+                    i++;
+                    t = (OMap*)om_get(res, nm);
+                    old = ss_len(t);
+                    cset = (OMap*)om_get(p.calls, nm);
+                    if (cset == (OMap*)0) { continue; };
+                    att = ep_att(p, nm);
+                    j = 0;
+                    while (j < cset.ks.len)
+                    {
+                        callee = ss_key(cset, j);
+                        j++;
+                        ce = (OMap*)om_get(res, callee);
+                        if (ce!?) { ep_merge_visible(r, t, ce, att); };
+                        // inline and deprecated are keywords of the callee, async is one of a launch
+                        cx = ep_cfx_of(p, callee);
+                        if (cx!?) { ep_merge_visible(r, t, cx, att); };
+                        if (ss_has((OMap*)om_get(p.lcalls, nm), callee))
+                        {
+                            ls = ep_launch_set(r);
+                            ep_merge_visible(r, t, ls, att);
+                            om_free(ls);
+                        };
+                    };
+                    om_free(att);
+                    if (ss_len(t) !== old) { changed = true; };
+                };
+            };
+            return res;
+        };
+
         // Records the graph of the pass: every function that has a body
         def ef_graph_capture(EPass* p) -> void
         {
-            OMap* own, tr, cs;
+            OMap* own, tr, cs, kws,
+                  reach = ef_kw_reach(p);
             EfFn* f;
             byte* k;
             int i, j;
@@ -3320,6 +3423,8 @@ namespace IDEKA
                 f.name = ts_dup(k);
                 f.own = pv_new();
                 f.gain = pv_new();
+                f.kwgain = pv_new();
+                kws = (OMap*)om_get(reach, k);
                 f.calls = pv_new();
                 j = 0;
                 while (j < ss_len(own))
@@ -3339,6 +3444,7 @@ namespace IDEKA
                         if (ef_graph_shown(tr, own, j))
                         {
                             pv_push(f.gain, (void*)ts_dup(ss_key(tr, j)));
+                            if (ss_has(kws, ss_key(tr, j))) { pv_push(f.kwgain, (void*)ts_dup(ss_key(tr, j))); };
                             ef_graph_note(p, ss_key(tr, j));
                         };
                         j++;
@@ -3356,6 +3462,14 @@ namespace IDEKA
                 om_free(own);
                 pv_push(EF_GRAPH, (void*)f);
             };
+            i = 0;
+            while (i < reach.vs.len)
+            {
+                om_free((OMap*)reach.vs.items[i]);
+                i++;
+            };
+            om_free(reach);
+            ef_kw_free();
         };
 
         def ef_graph_free_strs(PtrVec* v) -> void
@@ -3384,6 +3498,7 @@ namespace IDEKA
                     ffree(f.name);
                     ef_graph_free_strs(f.own);
                     ef_graph_free_strs(f.gain);
+                    ef_graph_free_strs(f.kwgain);
                     ef_graph_free_strs(f.calls);
                     ffree((byte*)f);
                 };
@@ -3887,6 +4002,7 @@ namespace IDEKA
                     while (kj < kw.ks.len)
                     {
                         ef_add_direct(r, it.text, ss_key(kw, kj));
+                        if (EF_GRAPH!?) { ef_kw_note(it.text, ss_key(kw, kj)); };
                         kj++;
                     };
                     om_free(kw);
