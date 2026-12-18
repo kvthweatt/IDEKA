@@ -1,4 +1,4 @@
-<h1 align="center">IDEKA v2.4.4 "Masterful Marauder"</h1>
+<h1 align="center">IDEKA v3.0.1 "Gracious Guillotine"</h1>
 
 <p align="center">
     <img width="512" height="512" alt="IDEKA Logo" src="https://github.com/user-attachments/assets/58da57a7-1924-48a2-ba29-c2040d9343eb" />
@@ -18,6 +18,7 @@ IDEKA ("I Don't Even Know Anymore") is a compiled, statically typed systems prog
 
 **At a glance**
 
+- **No Python and no LLVM.** v3.0.1 ships native installers for Windows and Linux on x86-64 and ARM64. One download installs the compiler, the VM, the Praetor IDE, the standard library, and a ready-made config. Nothing else is needed to write and build IDEKA programs. See [Install](#install).
 - Source files use the `.idk` extension and the compiler is `idkc`. The compiler is written in IDEKA and is self-hosted, with its own backend, assembler, and linkers (ELF, PE, Mach-O), targeting x86-64 and ARM64.
 - Memory is stack-first. Everything lives on the stack unless you ask for `heap`, there is no garbage collector, and there is no runtime.
 - Memory safety is opt-in. The borrow checker runs when you pass `--borrowcheck` (errors), `--borrowcheck-warn` (warnings), or `--pedantic`. Ownership is opt-in per variable with the tie operator `~`.
@@ -41,10 +42,28 @@ It is not a C derivative, and it is not a safe language in the Rust sense. It is
 
 The language was previously called Flux. Some names in the compiler still carry it and will follow the new names in upcoming patches.
 
-As of 11/09/2026, **IDEKA is fully self-hosted** and no longer requires Python or LLVM post-bootstrap. It is recommended you bootstrap your compiler by running `python idkc.py idkc.idk` for faster compile times.  
-Alternatively you can now run a specialized setup script located at `repo_root\scripts\setup.py` which automates the process of setup, configuration, and bootstrap.
+---
 
-The native compiler code will remain syntax compliant with v1.6.1 of the Python compiler until v3 which will allow anyone who doesn't already have a copy of Ideka to bootstrap. Native binaries will be released when v3 arrives allowing programmers to install and get going without needing to bootstrap, officially retiring all Python code in the repo.
+## Install
+
+**IDEKA v3.0.1 needs no Python and no LLVM.** Download the installer for your platform from [fluxspl.org/downloads](https://fluxspl.org/downloads), run it, and follow the guided setup: welcome, license, install location, install. It installs:
+
+- `idkc`, the compiler
+- `idkvm`, the VM that runs compile-time code
+- Praetor, the IDEKA IDE
+- the standard library
+- the compiler config, already pointing at the installed standard library
+
+Installers are available for Windows and Linux, each on x86-64 and ARM64. There is no macOS installer yet.
+
+### Building from source
+
+IDEKA has been fully self-hosted since 11/09/2026, so the native compiler builds itself. The first build from a clone still has to be bootstrapped once, through Python and LLVM, because there is no native compiler yet to build it:
+
+- Run `python idkc.py idkc.idk`, or
+- run the setup script at `repo_root\scripts\setup.py`, which automates setup, configuration, and bootstrap.
+
+After that, neither Python nor LLVM is used again. The Python compiler is deprecated for active development and stays in the repo only to bootstrap from source.
 
 ---
 
@@ -811,7 +830,7 @@ fp();
 The syntax and grammar are stable and will not change. The compiler works. Real programs run. The standard library is the current focus of development.
 
 **What exists:**
-- Self-hosted native compiler (bootstrapped through Python and LLVM)
+- Self-hosted native compiler, with native installers for Windows and Linux (x86-64 and ARM64) that need no Python and no LLVM
 - Compiler source in IDEKA
 - Language Server Protocol (LSP)
 - Package Manager (FPM)
@@ -831,8 +850,8 @@ The syntax and grammar are stable and will not change. The compiler works. Real 
 
 ## Requirements
 
-- Python 3.12+ (can be removed once you bootstrap IDEKA)
-- LLVM 21+ (only for the first bootstrap)
+- **To use IDEKA:** nothing. The installer needs no Python and no LLVM.
+- **To build from source for the first time:** Python 3.12+ and LLVM 21+, only for the first bootstrap.
 
 ---
 
