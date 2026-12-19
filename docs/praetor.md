@@ -53,7 +53,7 @@ From top to bottom:
 - **Bottom pane.** Console Log, Compiler Output and REPL tabs. Opened and closed with the arrow at the bottom edge.
 - **Status bar.** Caret position, the file path, and the problem count from the language server.
 
-[SCREENSHOT: whole window with the editor, the bottom pane open and the menu bar]
+<img width="1919" height="1149" alt="image" src="https://github.com/user-attachments/assets/013d04f1-630b-421e-8a47-77fe53b3a568" />
 
 The font is an unsmoothed bitmap font by default. Dialogs (Help, Preferences, the type geometry viewer) are overlays inside the IDE, not separate windows.
 
@@ -77,6 +77,8 @@ Alt plus the first letter opens a menu (Alt+F, Alt+E, Alt+B, Alt+G, Alt+H). With
 
 Open Recent lists recently opened files. Paths that no longer exist are dropped. Recent files are updated whenever a file is opened, saved as, or saved for the first time.
 
+<img width="1919" height="207" alt="image" src="https://github.com/user-attachments/assets/7ad32e0d-05ae-4ff8-b51a-fff9860c3bf6" />
+
 ### Edit
 
 | Item | Key |
@@ -92,6 +94,8 @@ Open Recent lists recently opened files. Paths that no longer exist are dropped.
 | Go to Line... | Ctrl+G |
 | Preferences | |
 
+<img width="1919" height="269" alt="image" src="https://github.com/user-attachments/assets/18b5293f-72d7-45b6-9090-0e825eec4492" />
+
 ### Build
 
 | Item | Key |
@@ -103,15 +107,19 @@ Open Recent lists recently opened files. Paths that no longer exist are dropped.
 | Open REPL | |
 | Options | submenu: `--borrowcheck`, `--borrowcheck-warn`, `--effects`, `--effects-warn` |
 
+<img width="1918" height="182" alt="image" src="https://github.com/user-attachments/assets/1467fde1-e43b-47e4-8a02-fc62ba328afe" />
+
 ### Graphs
 
 | Item | Key |
 |---|---|
 | Execution Graph | Ctrl+Tab+3 |
+| Effect Graph | Ctrl+Tab+4 |
 | Build Graph | Ctrl+Tab+2 |
 | Leave Graph Mode | Ctrl+Esc |
 
-The effect graph has no menu item. It is entered with Ctrl+Tab+4.
+<img width="1917" height="136" alt="image" src="https://github.com/user-attachments/assets/c4a486de-126a-411a-9a83-631a0c523317" />
+<img width="1893" height="840" alt="image" src="https://github.com/user-attachments/assets/13417b59-3f7b-441c-b7d3-9d6c432d3f56" />
 
 ### Help
 
@@ -120,14 +128,15 @@ The effect graph has no menu item. It is entered with Ctrl+Tab+4.
 | Index | Ctrl+H |
 | About | |
 
-[SCREENSHOT: each of the five menus open, one image per menu]
+<img width="1919" height="93" alt="image" src="https://github.com/user-attachments/assets/35eb163a-a51f-4965-a85d-664f630be49b" />
+<img width="513" height="254" alt="image" src="https://github.com/user-attachments/assets/7a8bf99e-c66d-4e7f-aed5-1d47f1af48f8" />
 
 ---
 
 ## The editor
 
 - Syntax highlighting, line numbers and a current-line highlight.
-- Undo and redo. Cut, copy and paste use a clipboard internal to the IDE.
+- Undo and redo with Ctrl+Z / Ctrl+Shift+Z
 - Ctrl+PageUp and Ctrl+PageDown go to the previous and next tab.
 - Ctrl+Backspace deletes a word. Ctrl+D deletes the character under the caret.
 - The mouse wheel scrolls the editor and the bottom pane.
@@ -136,7 +145,7 @@ The effect graph has no menu item. It is entered with Ctrl+Tab+4.
 
 Keys are polled and translated with a US layout. On Linux, idkgui reports Delete, Insert and Right as the codes of `.`, `-` and `'`; those three keys type punctuation, so use Ctrl+D to delete.
 
-[SCREENSHOT: editor with highlighted Ideka code, tabs and the gutter]
+<img width="1919" height="1150" alt="image" src="https://github.com/user-attachments/assets/dabf6a14-bb0d-4ddc-9626-98c1cc45ce87" />
 
 ---
 
@@ -150,7 +159,7 @@ Keys are polled and translated with a US layout. On Linux, idkgui reports Delete
 
 **Go to Line (Ctrl+G)** asks for a line number.
 
-[SCREENSHOT: Find & Replace window with Advanced Options open]
+<img width="457" height="324" alt="image" src="https://github.com/user-attachments/assets/2caaad23-9da3-44a9-ae02-2d020e4bdd9f" />
 
 ---
 
@@ -177,10 +186,9 @@ The language server runs inside the IDE. Diagnostics run a moment after the last
 - Semantic colors are applied over the syntax highlighting.
 - Hovering a template constraint shows a small type geometry view. See [Type geometry viewer](#type-geometry-viewer).
 
-[SCREENSHOT: completion popup]
-[SCREENSHOT: hover tooltip and a signature tooltip]
-[SCREENSHOT: squiggles under problems and the status bar count]
-[SCREENSHOT: outline popup]
+<img width="1919" height="886" alt="image" src="https://github.com/user-attachments/assets/3a0d1d92-fe32-4191-8461-aeb6b5ffbede" />
+<img width="238" height="169" alt="image" src="https://github.com/user-attachments/assets/45a28792-5852-4e2e-8104-1d191a5d64d5" />
+<img width="1919" height="754" alt="image" src="https://github.com/user-attachments/assets/737b12d2-c4dd-4bae-828a-081a1a32dd5a" />
 
 ---
 
@@ -190,7 +198,7 @@ The language server runs inside the IDE. Diagnostics run a moment after the last
 
 `def` is the first snippet. Its stops are the name, the parameters, the return type, an optional contract, the body, the returned value and a tag. From inside a function body, Ctrl+Tab moves to the end of the function.
 
-[SCREENSHOT: a `def` snippet with its underscore stops]
+<img width="583" height="158" alt="image" src="https://github.com/user-attachments/assets/40a281a8-8c7e-4d3a-9996-0c309133ff9c" />
 
 ---
 
@@ -209,7 +217,7 @@ The language server runs inside the IDE. Diagnostics run a moment after the last
 
 Each pane has its own tabs. A tab can be dragged to another pane.
 
-[SCREENSHOT: the four quarters layout with different files in each pane]
+<img width="1919" height="1145" alt="image" src="https://github.com/user-attachments/assets/833cb907-8eb7-4ce5-b549-6ca59c3e4c7f" />
 
 ---
 
@@ -225,7 +233,7 @@ The controls at the right end of the menu bar manage workspaces. A workspace rem
 | `>>` | Next workspace |
 | `++` | Add a workspace |
 
-[SCREENSHOT: workspace controls at the right of the menu bar]
+<img width="343" height="86" alt="image" src="https://github.com/user-attachments/assets/ec7d663e-70fd-4b34-9638-19bb2dc42be8" />
 
 ---
 
@@ -242,7 +250,7 @@ The Options submenu of the Build menu toggles the compiler flags `--borrowcheck`
 
 Compiler output goes to the Compiler Output tab. The output of the running program goes to the Console Log tab.
 
-[SCREENSHOT: Build menu with the Options submenu open]
+<img width="1919" height="247" alt="image" src="https://github.com/user-attachments/assets/b6a066e0-34ed-49e5-8eb6-83eebd257196" />
 
 ---
 
@@ -256,7 +264,9 @@ Compiler output goes to the Compiler Output tab. The output of the running progr
 
 The Console Log command line understands `cd`, `clear` (or `cls`) and `exit`, which quits the IDE. Anything else is passed to the shell. Previous commands are kept in a history.
 
-[SCREENSHOT: the three tabs of the bottom pane]
+<img width="1919" height="237" alt="image" src="https://github.com/user-attachments/assets/8de8fd83-bd5a-4565-8521-dc222bd0abb1" />
+<img width="1919" height="238" alt="image" src="https://github.com/user-attachments/assets/b068a051-7beb-4904-a3f5-c8b586979f18" />
+<img width="1919" height="235" alt="image" src="https://github.com/user-attachments/assets/ee41ac5b-05d8-4155-bf6c-11d3354aab7d" />
 
 ---
 
@@ -294,7 +304,7 @@ While a graph is being built, a throbber and a message are shown.
 
 The grid spacing doubles or halves as the zoom changes. The heading, zoom level and the view position are drawn over the canvas.
 
-[SCREENSHOT: an empty-ish graph showing the heading, grid, axis and zoom status]
+<img width="1919" height="1085" alt="image" src="https://github.com/user-attachments/assets/c14770a4-d05c-4687-906f-21b37a8dffb2" />
 
 ### The execution graph
 
@@ -319,9 +329,9 @@ Inputs are on the left edge of a node and outputs on the right.
 
 **Double click** a node to go back to the text with the caret on that function's declaration. A function of another file is opened first.
 
-[SCREENSHOT: execution graph with green and orange lines]
-[SCREENSHOT: a node with a call row that has return and error pins]
-[SCREENSHOT: namespace boxes around standard library functions]
+<img width="625" height="525" alt="image" src="https://github.com/user-attachments/assets/79c18f2f-807d-4fab-a06d-0bd9e9d260c8" />
+<img width="1894" height="1059" alt="image" src="https://github.com/user-attachments/assets/f734f975-3513-4a7d-990e-d6b06b860422" />
+<img width="1895" height="1058" alt="image" src="https://github.com/user-attachments/assets/c70879e3-8003-48b2-84bf-8742a2c39252" />
 
 ### The effect graph
 
@@ -344,8 +354,8 @@ Lines go in on the left of the row they belong to. A family has a pin on its own
 
 All the effect family nodes are inside one **Effects** box.
 
-[SCREENSHOT: the Effects box with Control, Loop, State and Unsafe]
-[SCREENSHOT: a function node with has and gains rows, one gain in cyan]
+<img width="1309" height="1058" alt="image" src="https://github.com/user-attachments/assets/fc84872a-c80b-4913-9844-ad8980ce80f9" />
+<img width="1894" height="1055" alt="image" src="https://github.com/user-attachments/assets/b93d9fdc-b68c-4a39-8b83-44b88e2f9cb8" />
 
 **Selecting inside a family.** Click any row in a family node to select that effect. The outline follows the row. Clicking a family box selects the family and everything below it.
 
@@ -364,8 +374,8 @@ All the effect family nodes are inside one **Effects** box.
 
 **Line filter.** While the panel is open, only the lines that start or end at a listed node are drawn. As the text gets more specific, lines disappear. Closing the panel brings them all back.
 
-[SCREENSHOT: search panel with several matches and many lines]
-[SCREENSHOT: the same search with a more specific text and few lines]
+<img width="1392" height="1059" alt="image" src="https://github.com/user-attachments/assets/cb870433-a02d-462f-913e-ca5d3881aaed" />
+<img width="1389" height="1059" alt="image" src="https://github.com/user-attachments/assets/c6086de3-82c0-4769-83d5-5552d5b30745" />
 
 ### Isolating lines with Ctrl+Alt+H
 
@@ -379,8 +389,9 @@ In the effect graph this is how to find where an effect comes from:
 
 In the execution graph, isolating a function shows what it calls and what calls it.
 
-[SCREENSHOT: effect graph with a function selected and Ctrl+Alt+H on]
-[SCREENSHOT: effect graph with `Atomic` selected and Ctrl+Alt+H on, showing every function that has it]
+<img width="1892" height="1058" alt="Searching graphs" src="https://github.com/user-attachments/assets/e57aeecb-909b-44d8-a70d-6f261ee21430" />
+<img width="1564" height="1059" alt="Every function with `Sync.Atomic`" src="https://github.com/user-attachments/assets/de190884-279c-4812-a6d1-f65ac523f4e9" />
+<img width="988" height="649" alt="image" src="https://github.com/user-attachments/assets/08b6496d-9edf-4ee9-adcc-b1602b16a05f" />
 
 ### Build graph
 
@@ -395,8 +406,8 @@ A template constraint is a relation between types written with the operators `~=
 - Hovering a constraint in the editor shows a small graph of the types on a sphere, one node for each type and one edge for each relation. Inferred relations are drawn differently from written ones.
 - The **Full view** button opens the viewer window. It holds the expression, which can be edited, a legend of the operators, and the relations of the selected type. The sphere turns on its own until it is dragged, and zooms with the wheel.
 
-[SCREENSHOT: hover tooltip with the type graph]
-[SCREENSHOT: full type geometry window]
+<img width="1909" height="802" alt="image" src="https://github.com/user-attachments/assets/910afdda-2017-40ca-a34a-24b8bb1745a0" />
+<img width="1919" height="1149" alt="image" src="https://github.com/user-attachments/assets/0c598fd8-e663-4432-85ec-e3f38327c734" />
 
 ---
 
@@ -404,7 +415,8 @@ A template constraint is a relation between types written with the operators `~=
 
 **Ctrl+H** or Help > Index opens the language guide in an overlay. Entries are alphabetical by keyword. Each has a description and its own example. About is in the same menu.
 
-[SCREENSHOT: Help index with an entry open]
+<img width="974" height="673" alt="image" src="https://github.com/user-attachments/assets/57857b02-f0f9-4ca8-97bf-3581dbb60a09" />
+<img width="975" height="675" alt="image" src="https://github.com/user-attachments/assets/33ad483a-054d-4279-8d0e-b3bb96bfc973" />
 
 ---
 
@@ -422,9 +434,11 @@ Edit > Preferences opens the window. Its Appearance tab edits the colors in grou
 
 Choosing a color previews it at once. A Reset all button restores the defaults.
 
+<img width="758" height="515" alt="image" src="https://github.com/user-attachments/assets/1a7fce5f-6658-4f0a-8978-ff990976a584" />
+
 The Effect color is the magenta of every effect graph line and the `has` text. Keyword effect is the cyan of the `gains` text.
 
-[SCREENSHOT: Preferences window with the Graph group open]
+<img width="1369" height="992" alt="image" src="https://github.com/user-attachments/assets/15bb9009-f3d4-47bf-a95a-c3923c53664a" />
 
 ---
 
