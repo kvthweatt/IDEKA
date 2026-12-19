@@ -9,7 +9,7 @@
 
 #import <math.idk>;
 
-#def GRAPH_ZMIN 0.05;
+#def GRAPH_ZMIN 0.005;
 #def GRAPH_ZMAX 16.0;
 
 // The slot of the view of the pane in use and its graph mode
@@ -173,6 +173,17 @@ bool grect;                    // a rectangle is being dragged
 int grx0, gry0, grx1, gry1;    // its corners, in pixels
 int gm_px, gm_py;              // how far a dragged group has moved so far, in graph units
 bool GM_ANY;                   // more than the single selection is selected, set for each frame that is drawn
+int[12] GBS_K;                 // the selected namespace or object box of each graph slot, 0 for none: its boxes and nodes are in the group
+int gb_drag, gb_dx, gb_dy;     // the box that is being dragged (0 for none) and how far its ghost has moved, in graph units
+int ge_n = -1, ge_i = -1;      // the line under the pointer: the node it leaves and its row, -1 for none. Zoomed in far enough it is drawn thick.
+int ge_lx, ge_ly;              // where the pointer was when that was last worked out, and the view then
+double ge_lcx, ge_lcy, ge_lz;
+bool gx_on;                    // the go to list of a line is open
+int gx_x, gx_y, gx_a, gx_i, gx_b;   // where it is, the node the line leaves, its row and the node it goes to
+int gt_n = -1, gt_x, gt_y;     // a click on a selected node: letting go without moving takes it out of the selection
+bool gb_was;                   // the box that is dragged was already selected when it was pressed
+#def GE_ZOOM 0.65;
+#def GX_ROWH 24;
 
 // The flags of the graph in use, one for each node
 def gms_fit() -> byte*
@@ -198,7 +209,7 @@ def gms_at(int n) -> int
 };
 
 // True for the single selection and for every node of the group
-def gn_isel(int n) -> bool -> n >= 0 & (n == gn_sel | gms_at(n) !== 0);
+def gn_isel(int n) -> bool -> n >= 0 & (n == gn_sel | gms_at(n)!?);
 
 def gms_any() -> bool
 {
@@ -217,6 +228,7 @@ def gms_clear() -> void
     int s = gn_cur, i;
     if (s < 0) { ->; };
     while (i < GMS_C[s]) { GMS_P[s][i] = (byte)0; i++; };
+    GBS_K[s] = 0;
 };
 
 def gn_dup(byte* s) -> byte*
@@ -278,6 +290,10 @@ def gn_use(int p) -> void
     gn_load(t);
     gn_cur = p;
     gn_drag = -1;
+    gb_drag = 0;
+    gx_on = false;
+    ge_n = -1;
+    ge_i = -1;
     grect = false;
 };
 
@@ -335,6 +351,10 @@ def gn_clear() -> void
     gn_rn = 0;
     gb_n = 0;
     gn_drag = -1;
+    gb_drag = 0;
+    gx_on = false;
+    ge_n = -1;
+    ge_i = -1;
     gn_sel = 0 - 1;
     gr_sel = -1;
     gms_clear();
@@ -1031,7 +1051,7 @@ def gr_linked(int kind) -> bool -> kind == GR_CALL | kind == GR_CALLC | kind == 
 // The ban of node n that its corner pin is the color of: a ban for good when there is one and no other, 0 when the node has none
 def gn_ban_kind(int n) -> int
 {
-    int r, k = 0;
+    int r, k;
     for (r = 0; r < GN_NR[n]; r++)
     {
         if (GR_KIND[GN_R0[n] + r] == GR_BAN) { -> GR_BAN; };
@@ -1127,6 +1147,13 @@ def draw_gn_edges(int* T) -> void
             if ((sy < T[1] & ey < T[1] & ry < T[1]) | (sy >= T[3] & ey >= T[3] & ry >= T[3])) { continue; };
             rx = ex;
             gcurve(T, sx, sy, ex, ey, 1, gr_col(GR_KIND[i]));
+            if (n == ge_n & i == ge_i)
+            {
+                gcurve(T, sx - 1, sy, ex - 1, ey, 1, gr_col(GR_KIND[i]));
+                gcurve(T, sx + 1, sy, ex + 1, ey, 1, gr_col(GR_KIND[i]));
+                gcurve(T, sx, sy - 1, ex, ey - 1, 1, gr_col(GR_KIND[i]));
+                gcurve(T, sx, sy + 1, ex, ey + 1, 1, gr_col(GR_KIND[i]));
+            };
             if ((GR_PINS[i] `& GP_RET) !== 0)
             {
                 gcurve(T, rx, ry, sx, vy(GN_Y[n] + GR_Y[i] + 12), 0 - 1, GC_RET);
@@ -1138,6 +1165,97 @@ def draw_gn_edges(int* T) -> void
         };
     };
 };
+
+// True when box b is box k or is inside it, box 0 is the top level
+def gb_under(int b, int k) -> bool
+{
+    while (b > 0)
+    {
+        if (b == k) { -> true; };
+        b = GB_P[b];
+    };
+    -> false;
+};
+
+// The box of the selected group, 0 for none
+def gb_selected() -> int
+{
+    if (gn_cur < 0) { -> 0; };
+    -> GBS_K[gn_cur];
+};
+
+// The box whose title bar is under the screen point, the innermost first; 0 when none
+def gb_header_at(int mx, int my) -> int
+{
+    int k;
+    for (k = gb_n - 1; k > 0; k--)
+    {
+        if (in_rect(mx, my, gsx(GB_X[k]), gsy(GB_Y[k]), gsz(GB_W[k]), gsz(GB_TH))) { -> k; };
+    };
+    -> 0;
+};
+
+// Selects box k: every box inside it and every node under it joins the group
+def gb_select(int k) -> void
+{
+    byte* m;
+    int n;
+    gms_clear();
+    gn_sel = -1;
+    gr_sel = -1;
+    m = gms_fit();
+    for (n = 0; n < gn_n; n++) { if (gb_under(GN_NB[n], k)) { m[n] = (byte)1; }; };
+    GBS_K[gn_cur] = k;
+};
+
+// Letting go of a dragged box: the box, the boxes inside it and the nodes under it move by the ghost's offset, all at once
+def gb_apply(int k, int dx, int dy) -> void
+{
+    int b, n;
+    for (b = 1; b < gb_n; b++)
+    {
+        if (gb_under(b, k)) { GB_X[b] = GB_X[b] + dx; GB_Y[b] = GB_Y[b] + dy; };
+    };
+    for (n = 0; n < gn_n; n++)
+    {
+        if (gb_under(GN_NB[n], k)) { GN_X[n] = GN_X[n] + dx; GN_Y[n] = GN_Y[n] + dy; };
+    };
+};
+
+// A fill that lets what is under it show: a is 0 to 255
+def gblend(int* T, int x, int y, int w, int h, u32 c, int a) -> void
+{
+    GuiWindow* W = G_W;
+    u32* px = W.pixels;
+    int x2 = x + w, y2 = y + h, i, j;
+    if (x < T[0]) { x = T[0]; };
+    if (y < T[1]) { y = T[1]; };
+    if (x2 > T[2]) { x2 = T[2]; };
+    if (y2 > T[3]) { y2 = T[3]; };
+    for (j = y; j < y2; j++)
+    {
+        for (i = x; i < x2; i++) { blend_px(px, j * W.width + i, c, a); };
+    };
+};
+
+// What is being dragged: the box alone, a see-through copy where it will land. Nothing inside it is drawn.
+def draw_gb_ghost(int* T) -> void
+{
+    int k = gb_drag, x, y, w, h, hd = vz(GB_TH);
+    if (k <= 0 | k >= gb_n) { ->; };
+    x = vx(GB_X[k] + gb_dx);
+    y = vy(GB_Y[k] + gb_dy);
+    w = vz(GB_W[k]);
+    h = vz(GB_H[k]);
+    if (x >= T[2] | y >= T[3] | x + w <= T[0] | y + h <= T[1]) { ->; };
+    gblend(T, x, y, w, h, COL_ACCENT, 50);
+    gblend(T, x, y, w, hd, COL_ACCENT, 70);
+    gfill(T, x, y, w, 2, COL_ACCENT);
+    gfill(T, x, y + h - 2, w, 2, COL_ACCENT);
+    gfill(T, x, y, 2, h, COL_ACCENT);
+    gfill(T, x + w - 2, y, 2, h, COL_ACCENT);
+};
+
 
 // The namespace boxes, outermost first so the ones inside are drawn over them
 def draw_gn_boxes(int* T) -> void
@@ -1159,6 +1277,14 @@ def draw_gn_boxes(int* T) -> void
         gfill(T, x, y + h - 1, w, 1, GC_BOXE);
         gfill(T, x, y, 1, h, GC_BOXE);
         gfill(T, x + w - 1, y, 1, h, GC_BOXE);
+        // the box of the group and the boxes inside it have the accent edge
+        if (gb_selected() > 0 & gb_under(k, gb_selected()))
+        {
+            gfill(T, x, y, w, 2, COL_ACCENT);
+            gfill(T, x, y + h - 2, w, 2, COL_ACCENT);
+            gfill(T, x, y, 2, h, COL_ACCENT);
+            gfill(T, x + w - 2, y, 2, h, COL_ACCENT);
+        };
         if (GV_TEXT) { gtext(T, x + vz(10), y + (hd - ch) / 2, GB_TITLE[k], GC_BOXT, cw, ch); };
     };
 };
@@ -1201,8 +1327,8 @@ def draw_gn_nodes(int* T) -> void
         gfill(T, x, y, w, hd, GC_HEAD);
         // too small to hold anything: a filled box and its header only
         if (w < 6 | h < 6) { continue; };
-        ec = ((n == gn_sel & gr_sel < 0) | gms_at(n) !== 0) ? COL_ACCENT : GC_EDGE;
-        bt = ((n == gn_sel & gr_sel < 0) | gms_at(n) !== 0) ? 2 : 1;
+        ec = ((n == gn_sel & gr_sel < 0) | gms_at(n)!?) ? COL_ACCENT : GC_EDGE;
+        bt = ((n == gn_sel & gr_sel < 0) | gms_at(n)!?) ? 2 : 1;
         gfill(T, x, y, w, bt, ec);
         gfill(T, x, y + h - bt, w, bt, ec);
         gfill(T, x, y, bt, h, ec);
@@ -1210,9 +1336,9 @@ def draw_gn_nodes(int* T) -> void
         if (text) { gtext(T, x + vz(10), y + (hd - ch) / 2, GN_TITLE[n], COL_FG, cw, ch); };
         if (fx)
         {
-            if (GN_HP[n] !== 0) { gpin(T, x, y + hd / 2, gr_mask_col(GN_HP[n])); };
+            if (GN_HP[n]!?) { gpin(T, x, y + hd / 2, gr_mask_col(GN_HP[n])); };
             // a function that bans effects: the corner where the lines of its bans leave, the mirror of the entry pin
-            if (gn_ban_kind(n) !== 0) { gpin(T, x + w, y + hd / 2, gr_col(gn_ban_kind(n))); };
+            if (gn_ban_kind(n)!?) { gpin(T, x + w, y + hd / 2, gr_col(gn_ban_kind(n))); };
         }
         else { node.pins(T, x, y, h, hd); };
         for (r = 0; r < GN_NR[n]; r++)
@@ -1250,8 +1376,8 @@ def draw_gn_nodes(int* T) -> void
                 py = ty + vz(gr_h(GR_KIND[i]) / 2);
                 bl = x + vz(GR_IND[i] * 16);
                 // the line goes on from the edge of the node to the pin
-                if (GR_LP[i] !== 0 & bl > x) { gseg(T, x, py, bl, py, gr_mask_col(GR_LP[i])); };
-                if (GR_KIND[i] == GR_FXE | GR_LP[i] !== 0) { gpin(T, bl, py, gr_mask_col(GR_LP[i])); };
+                if (GR_LP[i]!? & bl > x) { gseg(T, x, py, bl, py, gr_mask_col(GR_LP[i])); };
+                if (GR_KIND[i] == GR_FXE | GR_LP[i]!?) { gpin(T, bl, py, gr_mask_col(GR_LP[i])); };
             };
             if (text)
             {
@@ -2198,6 +2324,169 @@ def draw_gbtn() -> void
     fillr(x + s - a, y + s - a, a, t, c);         fillr(x + s - a, y + s - a, t, a, c);
 };
 
+// ----- going along a line: the line under the pointer, and the list of where it can go -----
+
+// True when the line of row i of node n, to node t, is drawn: what the hide and find filters leave
+def ge_show(int n, int i, int t) -> bool
+{
+    if (t < 0 | !gr_linked(GR_KIND[i])) { -> false; };
+    if (gn_hide & (gn_sel >= 0 | GM_ANY))
+    {
+        if (gr_sel >= 0 & gmode == 3 & !GM_ANY)
+        {
+            if (t !== gn_sel | GR_TROW[i] < gr_sel | GR_TROW[i] > gr_last(gn_sel, gr_sel)) { -> false; };
+        }
+        elif (!gn_isel(n) & !gn_isel(t)) { -> false; };
+    };
+    if (gfind & gf_v == gi() & n < gf_sn & t < gf_sn)
+    {
+        if (gf_show[n] == 0 & gf_show[t] == 0) { -> false; };
+    };
+    -> true;
+};
+
+// The squared distance from the point to the straight piece a to b
+def ge_seg(double px, double py, double ax, double ay, double bx, double by) -> double
+{
+    double dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy, t, qx, qy;
+    if (l > 0.0)
+    {
+        t = ((px - ax) * dx + (py - ay) * dy) / l;
+        if (t < 0.0) { t = 0.0; };
+        if (t > 1.0) { t = 1.0; };
+    };
+    qx = ax + t * dx - px;
+    qy = ay + t * dy - py;
+    -> qx * qx + qy * qy;
+};
+
+// The line the pointer is on, if it is near one: the closest, within 7 pixels. Sets ge_n and ge_i, true when there is one.
+def ge_find(int mx, int my) -> bool
+{
+    int n, r, i, t, sx, sy, ex, ey, dx, dy, lo, hi, k, m, bn = -1, bi = -1;
+    double best = 49.0, d, off, c1, c2, tt, u, ax, ay, bx, by;
+    gv_set();
+    for (n = 0; n < gn_n; n++)
+    {
+        for (r = 0; r < GN_NR[n]; r++)
+        {
+            i = GN_R0[n] + r;
+            t = GR_TGT[i];
+            if (!ge_show(n, i, t)) { continue; };
+            sx = vx(GN_X[n] + GN_W[n]);
+            ex = vx(GN_X[t]);
+            dx = ex > sx ? ex - sx : sx - ex;
+            lo = (ex < sx ? ex : sx) - dx / 2 - 40 - 8;
+            hi = (ex > sx ? ex : sx) + dx / 2 + 40 + 8;
+            if (mx < lo | mx > hi) { continue; };
+            sy = vy(GN_Y[n] + GR_Y[i] + (GR_PINS[i]!? ? 4 : 12));
+            if (gr_isban(GR_KIND[i])) { sy = vy(GN_Y[n] + GN_HEAD / 2); };
+            ey = vy(GN_Y[t] + GN_HEAD / 2);
+            if (gmode == 3)
+            {
+                if (GR_TROW[i] >= 0) { ey = vy(GN_Y[t] + GR_Y[GR_TROW[i]] + gr_h(GR_KIND[GR_TROW[i]]) / 2); };
+            };
+            if (my < (sy < ey ? sy : ey) - 8 | my > (sy > ey ? sy : ey) + 8) { continue; };
+            dy = ey > sy ? ey - sy : sy - ey;
+            off = (double)(dx / 2 + 40);
+            c1 = (double)sx + off;
+            c2 = (double)ex - off;
+            m = 6 + (dx + dy) / 20;
+            if (m > 96) { m = 96; };
+            ax = (double)sx;
+            ay = (double)sy;
+            for (k = 1; k <= m; k++)
+            {
+                tt = (double)k / (double)m;
+                u = 1.0 - tt;
+                bx = u * u * u * (double)sx + 3.0 * u * u * tt * c1 + 3.0 * u * tt * tt * c2 + tt * tt * tt * (double)ex;
+                by = u * u * u * (double)sy + 3.0 * u * u * tt * (double)sy + 3.0 * u * tt * tt * (double)ey + tt * tt * tt * (double)ey;
+                d = ge_seg((double)mx, (double)my, ax, ay, bx, by);
+                if (d < best) { best = d; bn = n; bi = i; };
+                ax = bx;
+                ay = by;
+            };
+        };
+    };
+    ge_n = bn;
+    ge_i = bi;
+    -> bn >= 0;
+};
+
+// The rectangle of the go to list: x, y, width
+def gx_w() -> int
+{
+    int a = strlen(GN_TITLE[gx_a]), b = strlen(GN_TITLE[gx_b]);
+    -> (14 + (a > b ? a : b)) * CW + 24;
+};
+
+def gx_px() -> int -> gx_x + gx_w() > pn_x + pn_w ? pn_x + pn_w - gx_w() : gx_x;
+
+def gx_py() -> int -> gx_y + 2 * GX_ROWH + 8 > pn_y + pn_h ? pn_y + pn_h - 2 * GX_ROWH - 8 : gx_y;
+
+// The entry of the list under the point, -1 for none
+def gx_item_at(int mx, int my) -> int
+{
+    int k;
+    for (k = 0; k < 2; k++)
+    {
+        if (in_rect(mx, my, gx_px(), gx_py() + 4 + k * GX_ROWH, gx_w(), GX_ROWH)) { -> k; };
+    };
+    -> -1;
+};
+
+// Goes to the node the entry k stands for: it is selected and the view glides to it, keeping the zoom
+def gx_go(int k) -> void
+{
+    int id = k == 0 ? gx_a : gx_b;
+    double left;
+    if (id < 0 | id >= gn_n) { ->; };
+    gms_clear();
+    gn_sel = id;
+    gr_sel = -1;
+    if (k == 1 & gmode == 3 & GR_TROW[gx_i] >= 0) { gr_sel = GR_TROW[gx_i]; };
+    if (gfind & gf_pane == cur_pane) { left = (double)gf_w(); };
+    gl_v = gi();
+    gl_t = now_ms();
+    gl_x0 = GCX[gl_v];
+    gl_y0 = GCY[gl_v];
+    gl_z0 = GZ[gl_v];
+    gl_x1 = (double)GN_X[id] + (double)GN_W[id] / 2.0 - left / (2.0 * GZ[gl_v]);
+    gl_y1 = (double)GN_Y[id] + (double)GN_H[id] / 2.0;
+    gl_z1 = GZ[gl_v];
+    gl_on = true;
+    dirty = true;
+};
+
+// The button of a click on a selected node is up: without the pointer having moved the node leaves the selection
+def gt_toggle(int mx, int my) -> void
+{
+    if (gmode >= 2 & gt_n < gn_n & mx - gt_x > -4 & mx - gt_x < 4 & my - gt_y > -4 & my - gt_y < 4)
+    {
+        if (gt_n == gn_sel) { gn_sel = -1; gr_sel = -1; };
+        if (gt_n < GMS_C[gn_cur]) { gms_fit()[gt_n] = (byte)0; };
+        dirty = true;
+    };
+    gt_n = -1;
+};
+
+def gx_draw() -> void
+{
+    Buf b;
+    int x = gx_px(), y = gx_py(), w = gx_w(), k, hot = gx_item_at(G_W.mouse_x, G_W.mouse_y);
+    fillr(x, y, w, 2 * GX_ROWH + 8, COL_MENU);
+    frame_rect(x, y, w, 2 * GX_ROWH + 8, COL_BORDER);
+    for (k = 0; k < 2; k++)
+    {
+        if (k == hot) { fillr(x + 1, y + 4 + k * GX_ROWH, w - 2, GX_ROWH, COL_SEL); };
+        b.__init();
+        b.put_str(k == 0 ? "Go to parent  \0" : "Go to child  \0");
+        b.put_str(GN_TITLE[k == 0 ? gx_a : gx_b]);
+        draw_text(x + 12, y + 4 + k * GX_ROWH + 5, b.mem, COL_FG);
+        b.__exit();
+    };
+};
+
 // The nodes the rectangle touches are marked 2 while it is dragged, a node it no longer touches loses the mark
 def gr_rect_update() -> void
 {
@@ -2282,6 +2571,45 @@ def graph_mouse() -> void
         dirty = true;
         ->;
     };
+    // the go to list of a line: a click on an entry goes there, any other click closes it
+    if (gx_on & (W.button_pressed(1) | W.button_pressed(2)))
+    {
+        n = gx_item_at(mx, my);
+        gx_on = false;
+        dirty = true;
+        if (n >= 0) { gx_go(n); };
+        ->;
+    };
+    // a click on what is selected, let go without moving, deselects it
+    if (gt_n >= 0 & W.button_released(1)) { gt_toggle(mx, my); };
+    // the line under the pointer is thick, and a right click on it opens the list. Only zoomed in: further out the lines are too close.
+    if (gmode >= 2 & inside & !gx_on & !gdrag & !grect & gn_drag < 0 & gb_drag == 0 & z >= GE_ZOOM & GN_MSG == (byte*)0 & gn_node_at(mx, my) < 0 & ((gfind & gf_pane == cur_pane) !& (mx < pn_x + gf_w())))
+    {
+        if (mx !== ge_lx | my !== ge_ly | GCX[gi()] !== ge_lcx | GCY[gi()] !== ge_lcy | z !== ge_lz | W.button_pressed(2))
+        {
+            ge_lx = mx;
+            ge_ly = my;
+            ge_lcx = GCX[gi()];
+            ge_lcy = GCY[gi()];
+            ge_lz = z;
+            tx = ge_n;
+            ty = ge_i;
+            ge_find(mx, my);
+            if (tx !== ge_n | ty !== ge_i) { dirty = true; };
+        };
+        if (ge_n >= 0 & W.button_pressed(2))
+        {
+            gx_on = true;
+            gx_x = mx;
+            gx_y = my;
+            gx_a = ge_n;
+            gx_i = ge_i;
+            gx_b = GR_TGT[ge_i];
+            dirty = true;
+            ->;
+        };
+    }
+    elif (ge_n >= 0) { ge_n = -1; ge_i = -1; dirty = true; };
     if (grect)
     {
         if (W.button_held(1))
@@ -2310,12 +2638,38 @@ def graph_mouse() -> void
     if (W.button_pressed(1) & inside & gmode >= 2)
     {
         n = gn_node_at(mx, my);
+        // a click on what is selected already (the same row of an effect node) takes it out when the button comes up
+        gt_n = -1;
+        if (n >= 0 & gn_isel(n) & (gmode !== 3 | n !== gn_sel | gr_row_at(n, mx, my) == gr_sel))
+        {
+            gt_n = n;
+            gt_x = mx;
+            gt_y = my;
+        };
         // a node outside the group is selected alone, one inside it keeps the group
         if (n >= 0 & !gn_isel(n)) { gms_clear(); gn_sel = n; dirty = true; };
         if (n >= 0 & n == gn_sel & gmode == 3) { gr_sel = gr_row_at(n, mx, my); dirty = true; }
         elif (n >= 0) { gr_sel = -1; };
+        // a click that is over within the frame
+        if (gt_n >= 0 & !W.button_held(1)) { gt_toggle(mx, my); };
         // only CTRL+click on the empty background deselects, so the click that arms a touchpad drag keeps the selection
         if (n < 0 & W.key_held(17) & (gn_sel >= 0 | gms_any())) { gn_sel = -1; gr_sel = -1; gms_clear(); dirty = true; };
+        // the title bar of a box selects it with everything inside, and drags it as a ghost
+        if (n < 0)
+        {
+            gb_drag = gb_header_at(mx, my);
+            if (gb_drag > 0)
+            {
+                gb_was = gb_selected() == gb_drag;
+                gb_select(gb_drag);
+                gdx = mx;
+                gdy = my;
+                gb_dx = 0;
+                gb_dy = 0;
+                dirty = true;
+                ->;
+            };
+        };
     };
     if (W.button_pressed(1) & inside & gmode == 2)
     {
@@ -2349,6 +2703,23 @@ def graph_mouse() -> void
         gdy = my;
         gcx0 = GCX[gi()];
         gcy0 = GCY[gi()];
+    };
+    if (gb_drag > 0)
+    {
+        if (W.button_held(1))
+        {
+            gb_dx = (int)((double)(mx - gdx) / z);
+            gb_dy = (int)((double)(my - gdy) / z);
+        }
+        else
+        {
+            // pressed again without moving: the box is deselected
+            if (gb_was & mx - gdx > -4 & mx - gdx < 4 & my - gdy > -4 & my - gdy < 4) { gms_clear(); }
+            else { gb_apply(gb_drag, gb_dx, gb_dy); };
+            gb_drag = 0;
+        };
+        dirty = true;
+        ->;
     };
     if (gn_drag >= 0)
     {
@@ -2411,6 +2782,7 @@ def gt_tile(int k) -> void
     draw_gn_boxes(T);
     draw_gn_edges(T);
     draw_gn_nodes(T);
+    draw_gb_ghost(T);
 };
 
 def gt_worker(void* arg) -> void*
@@ -2553,6 +2925,7 @@ def draw_graph() -> void
             gv_set();
             gt_draw();
             if (grect) { gr_draw_rect(); };
+            if (gx_on) { gx_draw(); };
         };
     };
     // the world origin
@@ -2565,7 +2938,14 @@ def draw_graph() -> void
     if (pn_w >= 53 * CW + 40) { draw_text(pn_x + 20, pn_y + 56, g"Wheel zooms. Drag pans. Ctrl+Esc or Esc Esc leaves.\0", COL_DIM); };
     s.__init();
     s.put(g"zoom \0");
-    s.put_int((int)(z * 100.0));
+    if (z < 0.1)
+    {
+        // below 10% a tenth of a percent counts
+        s.put_int((int)(z * 1000.0) / 10);
+        s.put(g".\0");
+        s.put_int((int)(z * 1000.0) % 10);
+    }
+    else { s.put_int((int)(z * 100.0)); };
     s.put(g"%   x \0");
     s.put_int((int)ox);
     s.put(g"   y \0");
