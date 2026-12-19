@@ -45,7 +45,8 @@ namespace IDEKA
         struct EEntry
         {
             byte* name;
-            bool impl, req, excl, weak, atten, one, supp, cprop;
+            bool impl, req, excl, weak, atten, one, supp, cprop,
+                 ureq;      // `~` was written: req is also set by the compiler for the effects it seeds itself
         };
 
         def ee_new(byte* name, bool atten) -> EEntry*
@@ -54,6 +55,7 @@ namespace IDEKA
             e.name = name;
             e.impl = false;
             e.req = false;
+            e.ureq = false;
             e.excl = false;
             e.weak = false;
             e.atten = atten;
@@ -76,6 +78,7 @@ namespace IDEKA
             };
             ex.impl = ex.impl | e.impl;
             ex.req = ex.req | e.req;
+            ex.ureq = ex.ureq | e.ureq;
             ex.excl = ex.excl | e.excl;
             ex.weak = ex.weak | e.weak;
             if (!e.atten) { ex.atten = false; };
@@ -96,6 +99,7 @@ namespace IDEKA
                 n = ee_new(e.name, e.atten);
                 n.impl = e.impl;
                 n.req = e.req;
+                n.ureq = e.ureq;
                 n.excl = e.excl;
                 n.weak = e.weak;
                 n.one = e.one;
@@ -300,7 +304,8 @@ namespace IDEKA
                      perm,         // permanent effect names
                      implies;      // name -> PtrVec* of byte*
             OMap* builtins;        // all built in names
-            PtrVec* tags;          // ETag* keyword tags
+            PtrVec* tags,          // ETag* keyword tags
+                    undef;         // a name written in source that is not defined, three entries each: the name, its line, its column
             int depth;
             bool failed;
         };
@@ -426,6 +431,7 @@ namespace IDEKA
             r.implies = nm_new();
             r.builtins = ss_new();
             r.tags = pv_new();
+            r.undef = pv_new();
             r.depth = 0;
             r.failed = false;
             er_register_builtins(r);
@@ -483,6 +489,22 @@ namespace IDEKA
             if (cstr_eq(op, g"^suppress\0")) { return 9; };
             if (cstr_eq(op, g"<*\0")) { return 10; };
             return 0;
+        };
+
+        // A name written in source must be a built in effect or one the program declared with `effect Name { ... };`.
+        // The same name at the same place is noted once, however often the expression is evaluated.
+        def er_note_undefined(EReg* r, byte* name, int line, int col) -> void
+        {
+            int i;
+            while (i < r.undef.len)
+            {
+                if (((int*)r.undef.items[i + 1])[0] == line & ((int*)r.undef.items[i + 2])[0] == col & cstr_eq((byte*)r.undef.items[i], name)) { return; };
+                i = i + 3;
+            };
+            pv_push(r.undef, (void*)name);
+            pv_push(r.undef, (void*)bx_new(line));
+            pv_push(r.undef, (void*)bx_new(col));
+            return;
         };
 
         def er_eval(EReg* r, Node* n) -> OMap*
@@ -549,6 +571,7 @@ namespace IDEKA
                     ffree(ns);
                     return es;
                 };
+                if (!ss_has(r.builtins, name) & !om_has(r.user, name)) { er_note_undefined(r, name, n.line, n.col); };
                 res = er_resolve(r, name);
                 es_merge(es, res);
                 om_free(res);
@@ -572,7 +595,7 @@ namespace IDEKA
                     {
                         e = (EEntry*)inner.vs.items[i];
                         if (code == 1) { e.impl = true; };
-                        if (code == 2) { e.req = true; };
+                        if (code == 2) { e.req = true; e.ureq = true; };
                         if (code == 3) { e.excl = !e.excl; };
                         if (code == 4) { e.weak = true; };
                         if (code == 5) { e.atten = true; };
@@ -686,6 +709,7 @@ namespace IDEKA
 
         def ev_kind_name(int kind) -> byte*
         {
+            if (kind == 6) { return g"undefined effect\0"; };
             if (kind == 0 | kind == 5) { return g"exclusion\0"; };
             if (kind == 1) { return g"boundary\0"; };
             if (kind == 4) { return g"interface violation\0"; };
@@ -754,6 +778,16 @@ namespace IDEKA
         // str(v) of the Python violation class
         def ev_str_buf(Buf* o, bool color, EVio* v) -> void
         {
+            if (v.kind == 6)
+            {
+                o.put_str(g"Effect violation at \0");
+                if (v.line!?) { ef_loc(o, color, v.line, v.col); }
+                else { o.put_str(g"?\0"); };
+                o.put_str(g": effect \0");
+                ef_name(o, color, v.s1);
+                o.put_str(g" not defined\0");
+                return;
+            };
             if (v.kind == 5)
             {
                 o.put_str(g"Effect violation at \0");
@@ -822,6 +856,13 @@ namespace IDEKA
         // _violation_message(v)
         def ev_msg_buf(Buf* o, bool color, EVio* v) -> void
         {
+            if (v.kind == 6)
+            {
+                o.put_str(g"effect \0");
+                ef_name(o, color, v.s1);
+                o.put_str(g" not defined\0");
+                return;
+            };
             if (v.kind == 5)
             {
                 o.put_str(g"Function \0");
@@ -1047,7 +1088,7 @@ namespace IDEKA
                 if (strict)
                 {
                     o.put_str(g"  \0");
-                    if ((v.kind == 0 | v.kind == 4 | v.kind == 5) & v.line!?)
+                    if ((v.kind == 0 | v.kind == 4 | v.kind == 5 | v.kind == 6) & v.line!?)
                     {
                         ef_loc(@o, color, v.line, v.col);
                         o.put_str(g"  \0");
@@ -1103,7 +1144,16 @@ namespace IDEKA
                         ef_sgr(@o, color, g"0\0");
                         o.put(10);
                     };
-                    if ((v.kind == 0 | v.kind == 4 | v.kind == 5) & v.line!?) { if (v.kind == 0) { ef_src_line(@o, color, v.line, v.col, v.s2); } else { ef_src_line(@o, color, v.line, v.col, (byte*)0); }; };
+                    if (v.kind == 6)
+                    {
+                        ef_sgr(@o, color, g"92\0");
+                        o.put_str(g"  declare it before use: effect \0");
+                        o.put_str(v.s1);
+                        o.put_str(g" { ... };\0");
+                        ef_sgr(@o, color, g"0\0");
+                        o.put(10);
+                    };
+                    if ((v.kind == 0 | v.kind == 4 | v.kind == 5 | v.kind == 6) & v.line!?) { if (v.kind == 0) { ef_src_line(@o, color, v.line, v.col, v.s2); } else { ef_src_line(@o, color, v.line, v.col, (byte*)0); }; };
                 }
                 else
                 {
@@ -1127,7 +1177,7 @@ namespace IDEKA
 
         def ef_print_summary(PtrVec* vs, bool strict) -> void
         {
-            int n, cnt0, cnt1, cnt2, cnt3, cnt4, i;
+            int n, cnt0, cnt1, cnt2, cnt3, cnt4, cnt6, i;
             bool first = true,
                  color = IDEKA::errors::DIAG_COLOR_ON;
             EVio* v;
@@ -1150,6 +1200,7 @@ namespace IDEKA
                 if (v.kind == 2) { cnt2 = cnt2 + v.cnt; };
                 if (v.kind == 3) { cnt3 = cnt3 + v.cnt; };
                 if (v.kind == 4) { cnt4 = cnt4 + v.cnt; };
+                if (v.kind == 6) { cnt6 = cnt6 + v.cnt; };
                 i++;
             };
             ef_sgr(@o, color, g"1\0");
@@ -1183,6 +1234,12 @@ namespace IDEKA
                 {
                     if (!first) { o.put_str(g", \0"); };
                     ef_count(@o, color, g"interface violation: \0", cnt4);
+                    first = false;
+                };
+                if (cnt6 > 0)
+                {
+                    if (!first) { o.put_str(g", \0"); };
+                    ef_count(@o, color, g"undefined effect: \0", cnt6);
                 };
             }
             else { ef_count(@o, color, g"warning: \0", n); };
@@ -1668,7 +1725,7 @@ namespace IDEKA
             ef_tags_scan(k, out);
             if (k == NodeKind.BINARY_OP)
             {
-                if (n.op == Operator.AND | n.op == Operator.OR | n.op == Operator.NAND | n.op == Operator.NOR) { ss_add(out, g"Control.Branch\0"); };
+                if (n.op == Operator.AND | n.op == Operator.OR | n.op == Operator.NAND | n.op == Operator.NOR) { ss_add(out, g"Control.Branch.Direct\0"); };
             };
             if (k == NodeKind.FOR_IN_LOOP) { ss_add(out, g"Control.Loop.For\0"); };
             if (k == NodeKind.FUNCTION_CALL)
@@ -3291,7 +3348,23 @@ namespace IDEKA
             PtrVec* own,       // byte*
                     gain,      // byte*
                     kwgain,    // byte*, the gains a keyword introduces
-                    calls;     // byte*
+                    calls,     // byte*
+                    ownk,      // the operator of every effect in own, from ef_op_kind, a number kept as a pointer
+                    ban,       // byte*, the effects the function bans itself: its own `!` entries, not their children
+                    bank;      // how each is banned: 0 for `!`, 1 for `!@`, a number kept as a pointer
+        };
+
+        // The operator an effect was written with in an annotation: 0 none, 1 `*` implies, 2 `~` requires, 3 `?` weak, 4 `^` suppress.
+        // One of them is picked when several are written on the same effect. `@` cannot be told from none, an effect is
+        // attenuatable by default.
+        def ef_op_kind(EEntry* e) -> int
+        {
+            if (e == (EEntry*)0) { return 0; };
+            if (e.supp) { return 4; };
+            if (e.ureq) { return 2; };
+            if (e.impl) { return 1; };
+            if (e.weak) { return 3; };
+            return 0;
         };
 
         // One effect that a function has or gains, or an ancestor of one, with the effect it is below ("" for none)
@@ -3407,9 +3480,10 @@ namespace IDEKA
         // Records the graph of the pass: every function that has a body
         def ef_graph_capture(EPass* p) -> void
         {
-            OMap* own, tr, cs, kws,
+            OMap* own, tr, cs, kws, fes,
                   reach = ef_kw_reach(p);
             EfFn* f;
+            EEntry* en;
             byte* k;
             int i, j;
             while (i < p.calls.ks.len)
@@ -3426,15 +3500,36 @@ namespace IDEKA
                 f.kwgain = pv_new();
                 kws = (OMap*)om_get(reach, k);
                 f.calls = pv_new();
+                f.ownk = pv_new();
+                f.ban = pv_new();
+                f.bank = pv_new();
+                fes = (OMap*)om_get(p.reg.fe, k);
                 j = 0;
                 while (j < ss_len(own))
                 {
                     if (ef_graph_shown(own, (OMap*)0, j))
                     {
                         pv_push(f.own, (void*)ts_dup(ss_key(own, j)));
+                        en = (EEntry*)0;
+                        if (fes!?) { en = (EEntry*)om_get(fes, ss_key(own, j)); };
+                        pv_push(f.ownk, (void*)(i64)ef_op_kind(en));
                         ef_graph_note(p, ss_key(own, j));
                     };
                     j++;
+                };
+                // the bans: what the function excludes, with the effect nodes they point at
+                if (fes!?)
+                {
+                    j = 0;
+                    while (j < fes.ks.len)
+                    {
+                        en = (EEntry*)fes.vs.items[j];
+                        j++;
+                        if (!en.excl) { continue; };
+                        pv_push(f.ban, (void*)ts_dup(en.name));
+                        pv_push(f.bank, (void*)(i64)(en.atten ? 0 : 1));
+                        ef_graph_note(p, en.name);
+                    };
                 };
                 if (tr!?)
                 {
@@ -3500,6 +3595,9 @@ namespace IDEKA
                     ef_graph_free_strs(f.gain);
                     ef_graph_free_strs(f.kwgain);
                     ef_graph_free_strs(f.calls);
+                    ef_graph_free_strs(f.ban);
+                    pv_free(f.ownk);
+                    pv_free(f.bank);
                     ffree((byte*)f);
                 };
                 pv_free(fns);
@@ -4232,6 +4330,13 @@ namespace IDEKA
             };
 
             if (r.failed) { return -1; };
+            // names written in source that nothing defines
+            i = 0;
+            while (i < r.undef.len)
+            {
+                ep_report(@p, ev_new(6, (byte*)r.undef.items[i], (byte*)0, (byte*)0, ((int*)r.undef.items[i + 1])[0], ((int*)r.undef.items[i + 2])[0]));
+                i = i + 3;
+            };
             if (on!?)
             {
                 PtrVec* kept = pv_new();
