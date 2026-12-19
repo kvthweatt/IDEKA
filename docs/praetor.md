@@ -78,6 +78,7 @@ Alt plus the first letter opens a menu (Alt+F, Alt+E, Alt+B, Alt+G, Alt+H). With
 Open Recent lists recently opened files. Paths that no longer exist are dropped. Recent files are updated whenever a file is opened, saved as, or saved for the first time.
 
 <img width="1919" height="207" alt="image" src="https://github.com/user-attachments/assets/7ad32e0d-05ae-4ff8-b51a-fff9860c3bf6" />
+<img width="1919" height="282" alt="image" src="https://github.com/user-attachments/assets/75020863-4efa-44c3-9e57-e119707883a1" />
 
 ### Edit
 
