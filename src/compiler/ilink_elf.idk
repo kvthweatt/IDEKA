@@ -97,7 +97,8 @@ namespace IDEKA
             ~int* i_nver;
             ~int* i_got;
             ~int* i_plt;
-            ~int* i_copy;
+            ~int* i_copy,       // 1 copy relocated, 2 an alias of a copy relocated symbol (no relocation of its own)
+                  i_alias;
             ~i64* i_caddr;
             ~i64* i_gotaddr;
             ~i64* i_pltaddr;
@@ -393,6 +394,7 @@ namespace IDEKA
                     L.i_got[ni] = -1;
                     L.i_plt[ni] = -1;
                     L.i_copy[ni] = 0;
+                    L.i_alias[ni] = -1;
                     L.i_caddr[ni] = 0;
                     L.i_gotaddr[ni] = 0;
                     L.i_pltaddr[ni] = 0;
@@ -525,6 +527,55 @@ namespace IDEKA
             -> true;
         };
 
+        // A data symbol that is copied into .bss moves away from the library, so the library must find the copy under every
+        // name it knows the object by (environ, _environ and __environ are one object). Adds the other names of the same
+        // object as aliases of the copy: they get their own dynamic symbol and no relocation.
+        le_copy_aliases(ElfLink* L, int ni) -> void
+        {
+            int lib, j, sym, nm, info, bind, na, k;
+            i64 pv, ps;
+            byte* m;
+            bool found;
+            lib = L.i_lib[ni];
+            m = L.l_img[lib];
+            j = 1;
+            while (j < L.l_ndyn[lib] & !found)
+            {
+                sym = L.l_dynsym[lib] + j * 24;
+                nm = L.l_dynstr[lib] + (int)lk_r32(m, sym);
+                if (lk_r16(m, sym + 6)!? & lk_streq(m + nm, L.i_name[ni]))
+                {
+                    pv = lk_r64(m, sym + 8);
+                    ps = lk_r64(m, sym + 16);
+                    found = true;
+                };
+                j++;
+            };
+            if (!found) { ->; };
+            j = 1;
+            while (j < L.l_ndyn[lib])
+            {
+                sym = L.l_dynsym[lib] + j * 24;
+                nm = L.l_dynstr[lib] + (int)lk_r32(m, sym);
+                info = lk_r8(m, sym + 4);
+                bind = info >> 4;
+                if (lk_r16(m, sym + 6)!? & (info `& 15) == 1 & (bind == 1 | bind == 2) & lk_r64(m, sym + 8) == pv & lk_r64(m, sym + 16) == ps & !lk_streq(m + nm, L.i_name[ni]))
+                {
+                    na = le_find_import(L, m + nm);
+                    if (na >= 0)
+                    {
+                        if (L.i_copy[na] == 0 & L.i_got[na] < 0 & L.i_plt[na] < 0)
+                        {
+                            L.i_copy[na] = 2;
+                            L.i_alias[na] = ni;
+                        };
+                    };
+                };
+                j++;
+            };
+            ->;
+        };
+
         // Symbol the relocation names: its definition, or an import created on first use
         le_use_symbol(ElfLink* L, int g) -> bool
         {
@@ -609,6 +660,7 @@ namespace IDEKA
                                         {
                                             L.i_copy[ni] = 1;
                                             L.ncopy++;
+                                            le_copy_aliases(L, ni);
                                         };
                                     };
                                 }
@@ -813,13 +865,20 @@ namespace IDEKA
             i = 0;
             while (i < L.nimp)
             {
-                if (L.i_copy[i]!?)
+                if (L.i_copy[i] == 1)
                 {
                     a = 16;
                     if (L.i_size[i] < 16) { a = 8; };
                     L.i_caddr[i] = lk_align_up(gsize[3], a);
                     gsize[3] = (int)L.i_caddr[i] + (int)L.i_size[i];
                 };
+                i++;
+            };
+            // an alias sits where its copy does
+            i = 0;
+            while (i < L.nimp)
+            {
+                if (L.i_copy[i] == 2) { L.i_caddr[i] = L.i_caddr[L.i_alias[i]]; };
                 i++;
             };
             dynamic = 0;
@@ -1287,7 +1346,7 @@ namespace IDEKA
                 i = 0;
                 while (i < L.nimp)
                 {
-                    if (L.i_copy[i]!?)
+                    if (L.i_copy[i] == 1)
                     {
                         lk_w64(o.m, off, L.i_caddr[i]);
                         lk_w64(o.m, off + 8, ((i64)(i + 1) << 32) `| copyty);
@@ -1498,7 +1557,8 @@ namespace IDEKA
             L.y_got = (int*)fmalloc(4 * n);
             L.y_addr = (i64*)fmalloc(8 * n);
             // table sizes: every symbol could be an import, every relocation could need a slot
-            n = tot_sym + 2;
+            // room beyond that for the aliases of copy relocated data
+            n = tot_sym + 66;
             L.i_name = (byte**)fmalloc(8 * n);
             L.i_lib = (int*)fmalloc(4 * n);
             L.i_type = (int*)fmalloc(4 * n);
@@ -1508,6 +1568,7 @@ namespace IDEKA
             L.i_got = (int*)fmalloc(4 * n);
             L.i_plt = (int*)fmalloc(4 * n);
             L.i_copy = (int*)fmalloc(4 * n);
+            L.i_alias = (int*)fmalloc(4 * n);
             L.i_caddr = (i64*)fmalloc(8 * n);
             L.i_gotaddr = (i64*)fmalloc(8 * n);
             L.i_pltaddr = (i64*)fmalloc(8 * n);
@@ -1530,7 +1591,7 @@ namespace IDEKA
             L.l_verdef = (int*)fmalloc(4 * (nlibs + 1));
             L.l_nverdef = (int*)fmalloc(4 * (nlibs + 1));
             L.l_used = (int*)fmalloc(4 * (nlibs + 1));
-            lm_init(@L.imps, tot_sym + 2);
+            lm_init(@L.imps, tot_sym + 66);
             k = 0;
             while (k < nobjs & ok)
             {

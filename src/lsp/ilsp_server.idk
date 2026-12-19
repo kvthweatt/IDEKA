@@ -1,0 +1,1254 @@
+// Author: Karac V. Thweatt
+//
+// ilsp_server.idk - the IDEKA language server protocol layer
+//
+// Speaks JSON-RPC 2.0 with Content-Length framing on standard input and output and answers from the language server
+// library (ilsp.idk, ilsp_query.idk). It keeps the text of every open document and the last analysis of each.
+//
+// Requests: initialize, shutdown, textDocument/completion, hover, signatureHelp, definition, references,
+// documentSymbol, prepareRename, rename, codeAction, inlayHint, semanticTokens/full, workspace/symbol.
+// Notifications: initialized, exit, textDocument/didOpen, didChange (full or incremental), didSave, didClose.
+// Diagnostics are published after the text has been still for DEBOUNCE_MS.
+//
+// Columns on the wire are UTF-16 code units, the library counts bytes; every position is converted at this layer.
+// For a file other than the open ones (a definition in an import) the column is found by reading that file.
+//
+// Usage:
+//     ls_serve(argc, argv) -> int       runs until the client exits, returns the process exit code
+
+#ifndef IDEKA_STANDARD
+#import <standard.idk>;
+#endif;
+
+#import <json.idk>;
+#import <filesystem.idk>;
+#import "ilsp.idk";
+#import "ilsp_query.idk";
+#import "ilsp_io.idk";
+
+using standard::memory::allocators::stdarena;
+using json;
+using IDEKA::lsp;
+using IDEKA::preprocessor;
+
+#ifndef IDEKA_LSP_SERVER
+#def IDEKA_LSP_SERVER 1;
+
+namespace IDEKA
+{
+    namespace lsp
+    {
+        #def LS_DEBOUNCE_MS 250;
+
+        struct LsDoc
+        {
+            byte* uri,
+                  path,
+                  text;
+            LspResult* res;
+            bool dirty;
+        };
+
+        PtrVec* LS_DOCS;
+        bool LS_SHUTDOWN;
+        bool LS_EXIT;
+
+        // ---------------------------------------------------------------------------------------
+        // Text helpers
+        // ---------------------------------------------------------------------------------------
+
+        // The length in bytes of the UTF-8 sequence that starts with byte c
+        def ls_seq_len(int c) -> int
+        {
+            if (c < 0x80) { -> 1; };
+            if (c >= 0xF0) { -> 4; };
+            if (c >= 0xE0) { -> 3; };
+            if (c >= 0xC0) { -> 2; };
+            -> 1;
+        };
+
+        // The byte offset in the line l of n bytes that UTF-16 column u is at, clamped to the line
+        def ls_u16_to_byte(byte* l, int n, int u) -> int
+        {
+            int i, units, k;
+            while (i < n & units < u)
+            {
+                k = ls_seq_len((int)l[i]);
+                units = units + (k == 4 ? 2 : 1);
+                i = i + k;
+            };
+            if (i > n) { i = n; };
+            -> i;
+        };
+
+        // The UTF-16 column of byte offset b in the line l of n bytes
+        def ls_byte_to_u16(byte* l, int n, int b) -> int
+        {
+            int i, units, k;
+            while (i < b & i < n)
+            {
+                k = ls_seq_len((int)l[i]);
+                units = units + (k == 4 ? 2 : 1);
+                i = i + k;
+            };
+            -> units;
+        };
+
+        // The UTF-16 column of byte column bc on line ln of the text t
+        def ls_col_out(LspText* t, int ln, int bc) -> int
+        {
+            if (t == (LspText*)0 | ln < 0 | ln >= t.nl) { -> bc; };
+            -> ls_byte_to_u16(t.line_at(ln), t.line_len(ln), bc);
+        };
+
+        // The byte column of UTF-16 column ch on line ln of the text t
+        def ls_col_in(LspText* t, int ln, int ch) -> int
+        {
+            if (t == (LspText*)0 | ln < 0 | ln >= t.nl) { -> ch; };
+            -> ls_u16_to_byte(t.line_at(ln), t.line_len(ln), ch);
+        };
+
+        // The offset in text (len bytes) of line, UTF-16 column ch. A position past the end of its line is the end of the line,
+        // a line past the end is the end of the text.
+        def ls_offset(byte* text, int len, int line, int ch) -> int
+        {
+            int s, e, ln;
+            while (ln < line)
+            {
+                while (s < len & text[s] !== 10) { s++; };
+                if (s >= len) { -> len; };
+                s++;
+                ln++;
+            };
+            e = s;
+            while (e < len & text[e] !== 10) { e++; };
+            if (e > s & text[e - 1] == 13) { e--; };
+            -> s + ls_u16_to_byte(text + s, e - s, ch);
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // URIs and paths
+        // ---------------------------------------------------------------------------------------
+
+        def ls_hexv(int c) -> int
+        {
+            if (c >= '0' & c <= '9') { -> c - '0'; };
+            if (c >= 'a' & c <= 'f') { -> c - 'a' + 10; };
+            if (c >= 'A' & c <= 'F') { -> c - 'A' + 10; };
+            -> 0 - 1;
+        };
+
+        // The file path of a file: URI, a heap string. A URI that is not a file URI is the path as it is.
+        def ls_uri_to_path(byte* uri) -> byte*
+        {
+            Buf b;
+            int i, n = strlen(uri), h1, h2;
+            byte* r;
+            b.__init();
+            if (n >= 7 & lsp_starts(uri, "file://\0")) { i = 7; };
+            // file:///c:/x on Windows: drop the slash before the drive letter
+            if (i + 2 < n & uri[i] == '/' & ((uri[i + 1] >= 'a' & uri[i + 1] <= 'z') | (uri[i + 1] >= 'A' & uri[i + 1] <= 'Z')) &
+                (uri[i + 2] == ':' | (uri[i + 2] == '%' & i + 4 < n & (uri[i + 3] == '3') & (uri[i + 4] == 'A' | uri[i + 4] == 'a'))))
+            {
+                i++;
+            };
+            while (i < n)
+            {
+                if (uri[i] == '%' & i + 2 < n + 0 & ls_hexv((int)uri[i + 1]) >= 0 & ls_hexv((int)uri[i + 2]) >= 0)
+                {
+                    h1 = ls_hexv((int)uri[i + 1]);
+                    h2 = ls_hexv((int)uri[i + 2]);
+                    b.put(h1 * 16 + h2);
+                    i = i + 3;
+                }
+                else { b.put((int)uri[i]); i++; };
+            };
+            r = lsp_dup(b.mem);
+            b.__exit();
+            -> r;
+        };
+
+        // A file: URI for a path, a heap string
+        def ls_path_to_uri(byte* path) -> byte*
+        {
+            Buf b;
+            int i, n = strlen(path), c;
+            byte* r;
+            byte[17] hx = "0123456789ABCDEF\0";
+            b.__init();
+            b.put_str("file://\0");
+            // a Windows drive path gets the slash the URI needs before the letter
+            if (n > 1 & path[1] == ':') { b.put('/'); };
+            while (i < n)
+            {
+                c = (int)path[i];
+                if (c == '\\') { b.put('/'); }
+                elif ((c >= 'a' & c <= 'z') | (c >= 'A' & c <= 'Z') | (c >= '0' & c <= '9') | c == '/' | c == '-' | c == '_' | c == '.' |
+                      c == '~' | c == ':')
+                {
+                    b.put(c);
+                }
+                else
+                {
+                    b.put('%');
+                    b.put((int)hx[c / 16]);
+                    b.put((int)hx[c % 16]);
+                };
+                i++;
+            };
+            r = lsp_dup(b.mem);
+            b.__exit();
+            -> r;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // JSON output
+        // ---------------------------------------------------------------------------------------
+
+        // A string literal with the escapes the format needs, UTF-8 passes through
+        def ls_jstr(Buf* b, byte* s) -> void
+        {
+            int i, c;
+            byte[17] hx = "0123456789abcdef\0";
+            b.put('"');
+            while (s[i]!?)
+            {
+                c = (int)s[i];
+                if (c == '"') { b.put_str("\\\"\0"); }
+                elif (c == '\\') { b.put_str("\\\\\0"); }
+                elif (c == 10) { b.put_str("\\n\0"); }
+                elif (c == 13) { b.put_str("\\r\0"); }
+                elif (c == 9) { b.put_str("\\t\0"); }
+                elif (c < 32)
+                {
+                    b.put_str("\\u00\0");
+                    b.put((int)hx[c / 16]);
+                    b.put((int)hx[c % 16]);
+                }
+                else { b.put(c); };
+                i++;
+            };
+            b.put('"');
+        };
+
+        // Sends the message in body: the header and then the text
+        def ls_send(Buf* body) -> void
+        {
+            Buf h;
+            h.__init();
+            h.put_str("Content-Length: \0");
+            h.put_int(body.len);
+            h.put_str("\r\n\r\n\0");
+            lio_write(h.mem, h.len);
+            lio_write(body.mem, body.len);
+            h.__exit();
+        };
+
+        // {"jsonrpc":"2.0","id":ID,"result":RESULT}. id is the JSON text of the id of the request.
+        def ls_reply(byte* id, byte* result) -> void
+        {
+            Buf b;
+            b.__init();
+            b.put_str("{\"jsonrpc\":\"2.0\",\"id\":\0");
+            b.put_str(id);
+            b.put_str(",\"result\":\0");
+            b.put_str(result);
+            b.put('}');
+            ls_send(@b);
+            b.__exit();
+        };
+
+        def ls_error(byte* id, int code, byte* msg) -> void
+        {
+            Buf b;
+            b.__init();
+            b.put_str("{\"jsonrpc\":\"2.0\",\"id\":\0");
+            b.put_str(id);
+            b.put_str(",\"error\":{\"code\":\0");
+            if (code < 0) { b.put('-'); b.put_int(0 - code); } else { b.put_int(code); };
+            b.put_str(",\"message\":\0");
+            ls_jstr(@b, msg);
+            b.put_str("}}\0");
+            ls_send(@b);
+            b.__exit();
+        };
+
+        def ls_notify(byte* method, byte* params) -> void
+        {
+            Buf b;
+            b.__init();
+            b.put_str("{\"jsonrpc\":\"2.0\",\"method\":\0");
+            ls_jstr(@b, method);
+            b.put_str(",\"params\":\0");
+            b.put_str(params);
+            b.put('}');
+            ls_send(@b);
+            b.__exit();
+        };
+
+        // {"line":L,"character":C}
+        def ls_put_pos(Buf* b, int line, int ch) -> void
+        {
+            b.put_str("{\"line\":\0");
+            b.put_int(line);
+            b.put_str(",\"character\":\0");
+            b.put_int(ch);
+            b.put('}');
+        };
+
+        // {"start":{..},"end":{..}}
+        def ls_put_range(Buf* b, int l1, int c1, int l2, int c2) -> void
+        {
+            b.put_str("{\"start\":\0");
+            ls_put_pos(b, l1, c1);
+            b.put_str(",\"end\":\0");
+            ls_put_pos(b, l2, c2);
+            b.put('}');
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // JSON input
+        // ---------------------------------------------------------------------------------------
+
+        // The member key of the object n, null when n is null, not an object or has no such member
+        def ls_get(JSONNode* n, byte* key) -> JSONNode*
+        {
+            if (n == (JSONNode*)0) { -> (JSONNode*)0; };
+            -> (JSONNode*)n.object_get(key);
+        };
+
+        // A heap copy of the string value of n, null when n is not a string
+        def ls_str(JSONNode* n) -> byte*
+        {
+            byte* p;
+            int len;
+            if (n == (JSONNode*)0) { -> (byte*)0; };
+            if (!n.as_string_view(@p, @len)) { -> (byte*)0; };
+            -> lsp_copy(p, len);
+        };
+
+        def ls_int(JSONNode* n, int dflt) -> int
+        {
+            if (n == (JSONNode*)0) { -> dflt; };
+            if (n.type !== JSON_INT & n.type !== JSON_FLOAT) { -> dflt; };
+            -> (int)n.as_int();
+        };
+
+        // The id of a request as JSON text, a heap string. "null" when there is none.
+        def ls_id_text(JSONNode* n) -> byte*
+        {
+            Buf b;
+            byte* s;
+            byte* r;
+            if (n == (JSONNode*)0) { -> lsp_dup("null\0"); };
+            b.__init();
+            if (n.type == JSON_STRING)
+            {
+                s = ls_str(n);
+                ls_jstr(@b, s);
+                ffree(s);
+            }
+            elif (n.type == JSON_INT) { if (n.as_int() < (i64)0) { b.put('-'); b.put_int((int)(0 - n.as_int())); } else { b.put_int((int)n.as_int()); }; }
+            else { b.put_str("null\0"); };
+            r = lsp_dup(b.mem);
+            b.__exit();
+            -> r;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Documents
+        // ---------------------------------------------------------------------------------------
+
+        def ls_find(byte* uri) -> LsDoc*
+        {
+            int i;
+            LsDoc* d;
+            while (i < LS_DOCS.len)
+            {
+                d = (LsDoc*)LS_DOCS.items[i];
+                if (cstr_eq(d.uri, uri)) { -> d; };
+                i++;
+            };
+            -> (LsDoc*)0;
+        };
+
+        // Makes the document open with the text, takes over text
+        def ls_open(byte* uri, byte* text) -> LsDoc*
+        {
+            LsDoc* d = ls_find(uri);
+            if (d == (LsDoc*)0)
+            {
+                // sizeof is in bits and the bool is one of them: round up to whole bytes
+                d = (LsDoc*)fmalloc((u64)((sizeof(LsDoc) + 7) / 8));
+                d.uri = lsp_dup(uri);
+                d.path = ls_uri_to_path(uri);
+                d.res = (LspResult*)0;
+                pv_push(LS_DOCS, (void*)d);
+            }
+            else { ffree(d.text); };
+            d.text = text;
+            d.dirty = true;
+            -> d;
+        };
+
+        def ls_drop(LsDoc* d) -> void
+        {
+            int i;
+            while (i < LS_DOCS.len)
+            {
+                if ((LsDoc*)LS_DOCS.items[i] == d)
+                {
+                    while (i + 1 < LS_DOCS.len) { LS_DOCS.items[i] = LS_DOCS.items[i + 1]; i++; };
+                    LS_DOCS.len--;
+                    break;
+                };
+                i++;
+            };
+            ffree(d.uri);
+            ffree(d.path);
+            ffree(d.text);
+            if (d.res!?) { lsp_free(d.res); };
+            ffree((byte*)d);
+        };
+
+        // The diagnostics of the document to the client
+        def ls_publish(LsDoc* d) -> void
+        {
+            Buf b;
+            int i, a, e, line, c1, c2;
+            LspDiag* dg;
+            LspText* t;
+            b.__init();
+            b.put_str("{\"uri\":\0");
+            ls_jstr(@b, d.uri);
+            b.put_str(",\"diagnostics\":[\0");
+            if (d.res!?)
+            {
+                t = d.res.doc;
+                while (i < d.res.diags.len)
+                {
+                    dg = (LspDiag*)d.res.diags.items[i];
+                    if (i > 0) { b.put(','); };
+                    line = dg.line;
+                    c1 = dg.col;
+                    c2 = c1 + 1;
+                    if (t.word_span(line, c1, @a, @e)) { c1 = a; c2 = e; };
+                    b.put_str("{\"range\":\0");
+                    ls_put_range(@b, line, ls_col_out(t, line, c1), line, ls_col_out(t, line, c2));
+                    b.put_str(",\"severity\":\0");
+                    b.put_int(dg.severity);
+                    b.put_str(",\"source\":\"ideka\",\"message\":\0");
+                    ls_jstr(@b, dg.msg);
+                    b.put('}');
+                    i++;
+                };
+            };
+            b.put_str("]}\0");
+            ls_notify("textDocument/publishDiagnostics\0", b.mem);
+            b.__exit();
+        };
+
+        // Analyzes the document when its text changed since the last analysis, and publishes what that found
+        def ls_fresh(LsDoc* d) -> void
+        {
+            LspResult* r;
+            if (!d.dirty) { -> void; };
+            d.dirty = false;
+            r = lsp_analyze(d.path, d.text);
+            if (d.res == (LspResult*)0) { d.res = r; } else { lsp_update(d.res, r); };
+            ls_publish(d);
+        };
+
+        def ls_any_dirty() -> bool
+        {
+            int i;
+            while (i < LS_DOCS.len)
+            {
+                if (((LsDoc*)LS_DOCS.items[i]).dirty) { -> true; };
+                i++;
+            };
+            -> false;
+        };
+
+        def ls_flush() -> void
+        {
+            int i;
+            while (i < LS_DOCS.len)
+            {
+                ls_fresh((LsDoc*)LS_DOCS.items[i]);
+                i++;
+            };
+        };
+
+        // The document a request is about, analyzed and up to date. Null when it is not open or has no analysis.
+        def ls_req_doc(JSONNode* params) -> LsDoc*
+        {
+            byte* uri = ls_str(ls_get(ls_get(params, "textDocument\0"), "uri\0"));
+            LsDoc* d;
+            if (uri == (byte*)0) { -> (LsDoc*)0; };
+            d = ls_find(uri);
+            ffree(uri);
+            if (d == (LsDoc*)0) { -> (LsDoc*)0; };
+            ls_fresh(d);
+            if (d.res == (LspResult*)0) { -> (LsDoc*)0; };
+            -> d;
+        };
+
+        // The position of a request in the document, line and byte column
+        def ls_req_pos(LsDoc* d, JSONNode* p, int* line, int* col) -> void
+        {
+            *line = ls_int(ls_get(p, "line\0"), 0);
+            *col = ls_col_in(d.res.doc, *line, ls_int(ls_get(p, "character\0"), 0));
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Locations of symbols
+        // ---------------------------------------------------------------------------------------
+
+        // The column of the name of s on its line of another file, found in the text of that file. -1 when the line is not found.
+        def ls_other_col(LspSym* s, int* ucol, int* uend) -> int
+        {
+            i64 sz;
+            byte* t = fs_read_all(s.file, @sz);
+            int n = (int)sz, ln, st, e, m = strlen(s.name), c = s.col;
+            if (t == (byte*)0) { *ucol = s.col; *uend = s.col + m; -> s.col; };
+            while (ln < s.line & st < n)
+            {
+                while (st < n & t[st] !== 10) { st++; };
+                st++;
+                ln++;
+            };
+            e = st;
+            while (e < n & t[e] !== 10) { e++; };
+            if (e > st & t[e - 1] == 13) { e--; };
+            if (ln == s.line & st <= n)
+            {
+                c = 0;
+                while (c + m <= e - st)
+                {
+                    if (strncmp(t + st + c, s.name, m) == 0 & (c == 0 | !lsp_ident(t[st + c - 1])) &
+                        (c + m >= e - st | !lsp_ident(t[st + c + m]))) { break; };
+                    c++;
+                };
+                if (c + m > e - st) { c = s.col; };
+                *ucol = ls_byte_to_u16(t + st, e - st, c);
+                *uend = ls_byte_to_u16(t + st, e - st, c + m);
+            }
+            else { *ucol = c; *uend = c + m; };
+            ffree(t);
+            -> c;
+        };
+
+        // {"uri":..,"range":..} of the declaration of s
+        def ls_put_location(Buf* b, LsDoc* d, LspSym* s) -> void
+        {
+            byte* uri;
+            int c1, c2, bc;
+            if (s.in_doc)
+            {
+                bc = lsp_name_col(d.res, s);
+                c1 = ls_col_out(d.res.doc, s.line, bc);
+                c2 = ls_col_out(d.res.doc, s.line, bc + strlen(s.name));
+                uri = lsp_dup(d.uri);
+            }
+            else
+            {
+                ls_other_col(s, @c1, @c2);
+                uri = ls_path_to_uri(s.file);
+            };
+            b.put_str("{\"uri\":\0");
+            ls_jstr(b, uri);
+            b.put_str(",\"range\":\0");
+            ls_put_range(b, s.line, c1, s.line, c2);
+            b.put('}');
+            ffree(uri);
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Requests
+        // ---------------------------------------------------------------------------------------
+
+        def ls_symbol_kind(int k) -> int
+        {
+            switch (k)
+            {
+                case (LSK_FUNCTION) { -> 12; }
+                case (LSK_METHOD) { -> 6; }
+                case (LSK_STRUCT) { -> 23; }
+                case (LSK_UNION) { -> 23; }
+                case (LSK_OBJECT) { -> 5; }
+                case (LSK_ENUM) { -> 10; }
+                case (LSK_NAMESPACE) { -> 3; }
+                case (LSK_VARIABLE) { -> 13; }
+                case (LSK_LOCAL) { -> 13; }
+                case (LSK_PARAM) { -> 13; }
+                case (LSK_TRAIT) { -> 11; }
+                case (LSK_INTERFACE) { -> 11; }
+                case (LSK_CONSTRAINT) { -> 11; }
+                case (LSK_FIELD) { -> 8; }
+                case (LSK_ENUM_MEMBER) { -> 22; }
+                default { -> 13; };
+            };
+        };
+
+        def ls_do_hover(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            int line, col;
+            byte* t;
+            Buf b;
+            if (d == (LsDoc*)0) { ls_reply(id, "null\0"); -> void; };
+            ls_req_pos(d, ls_get(params, "position\0"), @line, @col);
+            t = lsp_hover(d.res, line, col);
+            if (t == (byte*)0) { ls_reply(id, "null\0"); -> void; };
+            b.__init();
+            b.put_str("{\"contents\":{\"kind\":\"markdown\",\"value\":\0");
+            ls_jstr(@b, t);
+            b.put_str("}}\0");
+            ls_reply(id, b.mem);
+            b.__exit();
+            ffree(t);
+        };
+
+        def ls_do_completion(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            int line, col, i;
+            byte trig;
+            byte* tc;
+            PtrVec* v;
+            LspItem* it;
+            Buf b;
+            if (d == (LsDoc*)0) { ls_reply(id, "{\"isIncomplete\":false,\"items\":[]}\0"); -> void; };
+            ls_req_pos(d, ls_get(params, "position\0"), @line, @col);
+            tc = ls_str(ls_get(ls_get(params, "context\0"), "triggerCharacter\0"));
+            if (tc!?) { trig = tc[0]; ffree(tc); };
+            v = lsp_complete(d.res, line, col, trig);
+            b.__init();
+            b.put_str("{\"isIncomplete\":false,\"items\":[\0");
+            while (v!? & i < v.len)
+            {
+                it = (LspItem*)v.items[i];
+                if (i > 0) { b.put(','); };
+                b.put_str("{\"label\":\0");
+                ls_jstr(@b, it.lbl);
+                b.put_str(",\"kind\":\0");
+                b.put_int(it.kind);
+                if (it.detail[0]!?)
+                {
+                    b.put_str(",\"detail\":\0");
+                    ls_jstr(@b, it.detail);
+                };
+                if (it.doc[0]!?)
+                {
+                    b.put_str(",\"documentation\":{\"kind\":\"markdown\",\"value\":\0");
+                    ls_jstr(@b, it.doc);
+                    b.put('}');
+                };
+                if (it.insert[0]!?)
+                {
+                    b.put_str(",\"insertText\":\0");
+                    ls_jstr(@b, it.insert);
+                };
+                if (it.snippet) { b.put_str(",\"insertTextFormat\":2\0"); };
+                b.put('}');
+                i++;
+            };
+            b.put_str("]}\0");
+            ls_reply(id, b.mem);
+            b.__exit();
+            if (v!?) { lsp_items_free(v); };
+        };
+
+        // The labels of the parameters of a signature "name(int a, byte* b) -> int", as the JSON array text
+        def ls_put_params(Buf* b, byte* sig) -> void
+        {
+            int i, st, depth, n = strlen(sig), cnt;
+            byte* p;
+            while (i < n & sig[i] !== '(') { i++; };
+            i++;
+            st = i;
+            b.put('[');
+            while (i < n)
+            {
+                if (sig[i] == '(' | sig[i] == '<' | sig[i] == '[') { depth++; }
+                elif (sig[i] == '>' | sig[i] == ']') { depth--; }
+                elif (sig[i] == ')' & depth > 0) { depth--; };
+                if ((sig[i] == ',' & depth == 0) | (sig[i] == ')' & depth == 0))
+                {
+                    while (st < i & sig[st] == ' ') { st++; };
+                    if (i > st)
+                    {
+                        if (cnt > 0) { b.put(','); };
+                        p = lsp_copy(sig + st, i - st);
+                        b.put_str("{\"label\":\0");
+                        ls_jstr(b, p);
+                        b.put('}');
+                        ffree(p);
+                        cnt++;
+                    };
+                    st = i + 1;
+                    if (sig[i] == ')') { break; };
+                };
+                i++;
+            };
+            b.put(']');
+        };
+
+        def ls_do_signature(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            int line, col, act;
+            byte* s;
+            Buf b;
+            if (d == (LsDoc*)0) { ls_reply(id, "null\0"); -> void; };
+            ls_req_pos(d, ls_get(params, "position\0"), @line, @col);
+            s = lsp_signature_help(d.res, line, col, @act);
+            if (s == (byte*)0) { ls_reply(id, "null\0"); -> void; };
+            b.__init();
+            b.put_str("{\"signatures\":[{\"label\":\0");
+            ls_jstr(@b, s);
+            b.put_str(",\"parameters\":\0");
+            ls_put_params(@b, s);
+            b.put_str("}],\"activeSignature\":0,\"activeParameter\":\0");
+            b.put_int(act);
+            b.put('}');
+            ls_reply(id, b.mem);
+            b.__exit();
+            ffree(s);
+        };
+
+        def ls_do_definition(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            int line, col;
+            LspSym* s;
+            Buf b;
+            if (d == (LsDoc*)0) { ls_reply(id, "null\0"); -> void; };
+            ls_req_pos(d, ls_get(params, "position\0"), @line, @col);
+            s = lsp_definition(d.res, line, col);
+            if (s == (LspSym*)0) { ls_reply(id, "null\0"); -> void; };
+            b.__init();
+            ls_put_location(@b, d, s);
+            ls_reply(id, b.mem);
+            b.__exit();
+        };
+
+        def ls_do_references(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            int line, col, i;
+            PtrVec* v;
+            LspRange* g;
+            Buf b;
+            if (d == (LsDoc*)0) { ls_reply(id, "[]\0"); -> void; };
+            ls_req_pos(d, ls_get(params, "position\0"), @line, @col);
+            v = lsp_references(d.res, line, col);
+            b.__init();
+            b.put('[');
+            while (v!? & i < v.len)
+            {
+                g = (LspRange*)v.items[i];
+                if (i > 0) { b.put(','); };
+                b.put_str("{\"uri\":\0");
+                ls_jstr(@b, d.uri);
+                b.put_str(",\"range\":\0");
+                ls_put_range(@b, g.line, ls_col_out(d.res.doc, g.line, g.col), g.line, ls_col_out(d.res.doc, g.line, g.end));
+                b.put('}');
+                i++;
+            };
+            b.put(']');
+            ls_reply(id, b.mem);
+            b.__exit();
+            if (v!?) { lsp_ranges_free(v); };
+        };
+
+        def ls_do_document_symbols(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            int i, bc, c1, c2, el, ec;
+            PtrVec* v;
+            LspSym* s;
+            LspText* t;
+            Buf b;
+            if (d == (LsDoc*)0) { ls_reply(id, "[]\0"); -> void; };
+            t = d.res.doc;
+            v = lsp_document_symbols(d.res);
+            b.__init();
+            b.put('[');
+            while (i < v.len)
+            {
+                s = (LspSym*)v.items[i];
+                if (i > 0) { b.put(','); };
+                bc = lsp_name_col(d.res, s);
+                c1 = ls_col_out(t, s.line, bc);
+                c2 = ls_col_out(t, s.line, bc + strlen(s.name));
+                el = s.end_line;
+                if (el < s.line) { el = s.line; };
+                ec = ls_col_out(t, el, t.line_len(el));
+                b.put_str("{\"name\":\0");
+                ls_jstr(@b, s.name);
+                if (s.type[0]!?)
+                {
+                    b.put_str(",\"detail\":\0");
+                    ls_jstr(@b, s.type);
+                };
+                b.put_str(",\"kind\":\0");
+                b.put_int(ls_symbol_kind(s.kind));
+                b.put_str(",\"range\":\0");
+                ls_put_range(@b, s.line, 0, el, ec);
+                b.put_str(",\"selectionRange\":\0");
+                ls_put_range(@b, s.line, c1, s.line, c2);
+                b.put('}');
+                i++;
+            };
+            b.put(']');
+            ls_reply(id, b.mem);
+            b.__exit();
+            pv_free(v);
+        };
+
+        def ls_do_workspace_symbols(byte* id, JSONNode* params) -> void
+        {
+            byte* q = ls_str(ls_get(params, "query\0"));
+            int di, i, cnt;
+            LsDoc* d;
+            PtrVec* v;
+            LspSym* s;
+            Buf b;
+            if (q == (byte*)0) { q = lsp_dup("\0"); };
+            b.__init();
+            b.put('[');
+            while (di < LS_DOCS.len)
+            {
+                d = (LsDoc*)LS_DOCS.items[di];
+                di++;
+                ls_fresh(d);
+                if (d.res == (LspResult*)0) { continue; };
+                v = lsp_workspace_symbols(d.res, q);
+                i = 0;
+                while (i < v.len)
+                {
+                    s = (LspSym*)v.items[i];
+                    if (cnt > 0) { b.put(','); };
+                    cnt++;
+                    b.put_str("{\"name\":\0");
+                    ls_jstr(@b, s.name);
+                    b.put_str(",\"kind\":\0");
+                    b.put_int(ls_symbol_kind(s.kind));
+                    if (s.ns[0]!?)
+                    {
+                        b.put_str(",\"containerName\":\0");
+                        ls_jstr(@b, s.ns);
+                    };
+                    b.put_str(",\"location\":\0");
+                    ls_put_location(@b, d, s);
+                    b.put('}');
+                    i++;
+                };
+                pv_free(v);
+            };
+            b.put(']');
+            ls_reply(id, b.mem);
+            b.__exit();
+            ffree(q);
+        };
+
+        // The range of the word under the position, null result when there is none
+        def ls_do_prepare_rename(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            int line, col, a, e;
+            Buf b;
+            if (d == (LsDoc*)0) { ls_reply(id, "null\0"); -> void; };
+            ls_req_pos(d, ls_get(params, "position\0"), @line, @col);
+            if (!d.res.doc.word_span(line, col, @a, @e)) { ls_reply(id, "null\0"); -> void; };
+            b.__init();
+            ls_put_range(@b, line, ls_col_out(d.res.doc, line, a), line, ls_col_out(d.res.doc, line, e));
+            ls_reply(id, b.mem);
+            b.__exit();
+        };
+
+        // Renames the name under the position everywhere the reference search finds it in the document. A name declared in
+        // another file is not renamed from here.
+        def ls_do_rename(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            int line, col, i;
+            byte* nn = ls_str(ls_get(params, "newName\0"));
+            PtrVec* v;
+            LspRange* g;
+            LspSym* s;
+            Buf b;
+            if (d == (LsDoc*)0 | nn == (byte*)0) { ls_reply(id, "null\0"); if (nn!?) { ffree(nn); }; -> void; };
+            ls_req_pos(d, ls_get(params, "position\0"), @line, @col);
+            s = lsp_definition(d.res, line, col);
+            if (s!? & !s.in_doc)
+            {
+                ls_error(id, 0 - 32803, "That name is declared in another file, rename it there.\0");
+                ffree(nn);
+                -> void;
+            };
+            v = lsp_references(d.res, line, col);
+            if (v == (PtrVec*)0 | v.len == 0)
+            {
+                ls_reply(id, "null\0");
+                if (v!?) { lsp_ranges_free(v); };
+                ffree(nn);
+                -> void;
+            };
+            b.__init();
+            b.put_str("{\"changes\":{\0");
+            ls_jstr(@b, d.uri);
+            b.put_str(":[\0");
+            while (i < v.len)
+            {
+                g = (LspRange*)v.items[i];
+                if (i > 0) { b.put(','); };
+                b.put_str("{\"range\":\0");
+                ls_put_range(@b, g.line, ls_col_out(d.res.doc, g.line, g.col), g.line, ls_col_out(d.res.doc, g.line, g.end));
+                b.put_str(",\"newText\":\0");
+                ls_jstr(@b, nn);
+                b.put('}');
+                i++;
+            };
+            b.put_str("]}}\0");
+            ls_reply(id, b.mem);
+            b.__exit();
+            lsp_ranges_free(v);
+            ffree(nn);
+        };
+
+        def ls_do_code_action(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            int line, col, i, ul;
+            PtrVec* v;
+            byte* ns;
+            Buf b;
+            if (d == (LsDoc*)0) { ls_reply(id, "[]\0"); -> void; };
+            ls_req_pos(d, ls_get(ls_get(params, "range\0"), "start\0"), @line, @col);
+            v = lsp_using_candidates(d.res, line, col);
+            ul = lsp_using_line(d.res);
+            b.__init();
+            b.put('[');
+            while (v!? & i < v.len)
+            {
+                ns = (byte*)v.items[i];
+                if (i > 0) { b.put(','); };
+                b.put_str("{\"title\":\"Add 'using \0");
+                b.put_str(ns);
+                b.put_str(";'\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\0");
+                ls_jstr(@b, d.uri);
+                b.put_str(":[{\"range\":\0");
+                ls_put_range(@b, ul, 0, ul, 0);
+                b.put_str(",\"newText\":\"using \0");
+                b.put_str(ns);
+                b.put_str(";\\n\"}]}}}\0");
+                i++;
+            };
+            b.put(']');
+            ls_reply(id, b.mem);
+            b.__exit();
+            i = 0;
+            while (v!? & i < v.len) { ffree((byte*)v.items[i]); i++; };
+            if (v!?) { pv_free(v); };
+        };
+
+        def ls_do_inlay(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            int i, first, last;
+            PtrVec* v;
+            LspHint* h;
+            Buf b;
+            if (d == (LsDoc*)0) { ls_reply(id, "[]\0"); -> void; };
+            first = ls_int(ls_get(ls_get(ls_get(params, "range\0"), "start\0"), "line\0"), 0);
+            last = ls_int(ls_get(ls_get(ls_get(params, "range\0"), "end\0"), "line\0"), d.res.doc.nl);
+            v = lsp_inlay_hints(d.res, first, last);
+            b.__init();
+            b.put('[');
+            while (i < v.len)
+            {
+                h = (LspHint*)v.items[i];
+                if (i > 0) { b.put(','); };
+                b.put_str("{\"position\":\0");
+                ls_put_pos(@b, h.line, ls_col_out(d.res.doc, h.line, h.col));
+                b.put_str(",\"label\":\0");
+                ls_jstr(@b, h.lbl);
+                b.put_str(",\"kind\":1}\0");
+                i++;
+            };
+            b.put(']');
+            ls_reply(id, b.mem);
+            b.__exit();
+            lsp_hints_free(v);
+        };
+
+        // The tokens of the document. The library counts columns and lengths in bytes: each token is converted to UTF-16.
+        def ls_do_tokens(byte* id, JSONNode* params) -> void
+        {
+            LsDoc* d = ls_req_doc(params);
+            IntVec t;
+            int i, ln, col, prev_line, prev_col, len, c1, c2;
+            Buf b;
+            if (d == (LsDoc*)0) { ls_reply(id, "{\"data\":[]}\0"); -> void; };
+            t.__init();
+            lsp_semantic_tokens(d.res, @t);
+            b.__init();
+            b.put_str("{\"data\":[\0");
+            while (i + 4 < t.len)
+            {
+                ln = ln + t.arr[i];
+                if (t.arr[i] == 0) { col = col + t.arr[i + 1]; } else { col = t.arr[i + 1]; };
+                len = t.arr[i + 2];
+                c1 = ls_col_out(d.res.doc, ln, col);
+                c2 = ls_col_out(d.res.doc, ln, col + len);
+                if (i > 0) { b.put(','); };
+                b.put_int(ln - prev_line);
+                b.put(',');
+                if (ln == prev_line) { b.put_int(c1 - prev_col); } else { b.put_int(c1); };
+                b.put(',');
+                b.put_int(c2 - c1);
+                b.put(',');
+                b.put_int(t.arr[i + 3]);
+                b.put(',');
+                b.put_int(t.arr[i + 4]);
+                prev_line = ln;
+                prev_col = c1;
+                i = i + 5;
+            };
+            b.put_str("]}\0");
+            ls_reply(id, b.mem);
+            b.__exit();
+            t.__exit();
+        };
+
+        def ls_do_initialize(byte* id) -> void
+        {
+            Buf b;
+            b.__init();
+            b.put_str("{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":false}},\0");
+            b.put_str("\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"hoverProvider\":true,\0");
+            b.put_str("\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"definitionProvider\":true,\0");
+            b.put_str("\"referencesProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\0");
+            b.put_str("\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":true,\"inlayHintProvider\":true,\0");
+            b.put_str("\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"struct\",\0");
+            b.put_str("\"parameter\",\"variable\",\"property\",\"enumMember\",\"function\",\"method\",\"macro\",\"keyword\"],\0");
+            b.put_str("\"tokenModifiers\":[\"declaration\",\"definition\",\"readonly\",\"static\",\"defaultLibrary\"]},\"full\":true,\0");
+            b.put_str("\"range\":false}},\"serverInfo\":{\"name\":\"ilsp\",\"version\":\"1.0\"}}\0");
+            ls_reply(id, b.mem);
+            b.__exit();
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Notifications about documents
+        // ---------------------------------------------------------------------------------------
+
+        def ls_did_open(JSONNode* params) -> void
+        {
+            JSONNode* td = ls_get(params, "textDocument\0");
+            byte* uri = ls_str(ls_get(td, "uri\0"));
+            byte* text = ls_str(ls_get(td, "text\0"));
+            if (uri == (byte*)0) { if (text!?) { ffree(text); }; -> void; };
+            if (text == (byte*)0) { text = lsp_dup("\0"); };
+            ls_open(uri, text);
+            ffree(uri);
+        };
+
+        // Applies the changes in order. A change with no range is the whole new text.
+        def ls_did_change(JSONNode* params) -> void
+        {
+            byte* uri = ls_str(ls_get(ls_get(params, "textDocument\0"), "uri\0"));
+            JSONNode* ch = ls_get(params, "contentChanges\0");
+            JSONNode* c;
+            JSONNode* rg;
+            LsDoc* d;
+            size_t i, n;
+            int len, so, eo;
+            byte* ins;
+            byte* nt;
+            Buf b;
+            if (uri == (byte*)0) { -> void; };
+            d = ls_find(uri);
+            ffree(uri);
+            if (d == (LsDoc*)0 | ch == (JSONNode*)0) { -> void; };
+            n = ch.array_len();
+            while (i < n)
+            {
+                c = (JSONNode*)ch.array_get(i);
+                i++;
+                ins = ls_str(ls_get(c, "text\0"));
+                if (ins == (byte*)0) { continue; };
+                rg = ls_get(c, "range\0");
+                if (rg == (JSONNode*)0)
+                {
+                    ffree(d.text);
+                    d.text = ins;
+                }
+                else
+                {
+                    len = strlen(d.text);
+                    so = ls_offset(d.text, len, ls_int(ls_get(ls_get(rg, "start\0"), "line\0"), 0),
+                                   ls_int(ls_get(ls_get(rg, "start\0"), "character\0"), 0));
+                    eo = ls_offset(d.text, len, ls_int(ls_get(ls_get(rg, "end\0"), "line\0"), 0),
+                                   ls_int(ls_get(ls_get(rg, "end\0"), "character\0"), 0));
+                    if (eo < so) { eo = so; };
+                    b.__init();
+                    b.put_n(d.text, so);
+                    b.put_str(ins);
+                    b.put_n(d.text + eo, len - eo);
+                    nt = lsp_dup(b.mem);
+                    b.__exit();
+                    ffree(d.text);
+                    ffree(ins);
+                    d.text = nt;
+                };
+                d.dirty = true;
+            };
+        };
+
+        def ls_did_close(JSONNode* params) -> void
+        {
+            byte* uri = ls_str(ls_get(ls_get(params, "textDocument\0"), "uri\0"));
+            LsDoc* d;
+            Buf b;
+            if (uri == (byte*)0) { -> void; };
+            d = ls_find(uri);
+            if (d!?)
+            {
+                // the diagnostics of a closed document are cleared
+                b.__init();
+                b.put_str("{\"uri\":\0");
+                ls_jstr(@b, uri);
+                b.put_str(",\"diagnostics\":[]}\0");
+                ls_notify("textDocument/publishDiagnostics\0", b.mem);
+                b.__exit();
+                ls_drop(d);
+            };
+            ffree(uri);
+        };
+
+        def ls_did_save(JSONNode* params) -> void
+        {
+            byte* uri = ls_str(ls_get(ls_get(params, "textDocument\0"), "uri\0"));
+            LsDoc* d;
+            if (uri == (byte*)0) { -> void; };
+            d = ls_find(uri);
+            ffree(uri);
+            // what the file imports may have changed on disk
+            if (d!?) { d.dirty = true; };
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // The loop
+        // ---------------------------------------------------------------------------------------
+
+        def ls_dispatch(JSONNode* msg) -> void
+        {
+            byte* method = ls_str(ls_get(msg, "method\0"));
+            JSONNode* idn = ls_get(msg, "id\0");
+            JSONNode* params = ls_get(msg, "params\0");
+            byte* id;
+            bool req = idn!?;
+            if (method == (byte*)0) { -> void; };
+            id = ls_id_text(idn);
+            if (cstr_eq(method, "initialize\0")) { ls_do_initialize(id); }
+            elif (cstr_eq(method, "initialized\0")) { }
+            elif (cstr_eq(method, "shutdown\0")) { LS_SHUTDOWN = true; ls_reply(id, "null\0"); }
+            elif (cstr_eq(method, "exit\0")) { LS_EXIT = true; }
+            elif (cstr_eq(method, "textDocument/didOpen\0")) { ls_did_open(params); }
+            elif (cstr_eq(method, "textDocument/didChange\0")) { ls_did_change(params); }
+            elif (cstr_eq(method, "textDocument/didSave\0")) { ls_did_save(params); }
+            elif (cstr_eq(method, "textDocument/didClose\0")) { ls_did_close(params); }
+            elif (cstr_eq(method, "textDocument/hover\0")) { ls_do_hover(id, params); }
+            elif (cstr_eq(method, "textDocument/completion\0")) { ls_do_completion(id, params); }
+            elif (cstr_eq(method, "textDocument/signatureHelp\0")) { ls_do_signature(id, params); }
+            elif (cstr_eq(method, "textDocument/definition\0")) { ls_do_definition(id, params); }
+            elif (cstr_eq(method, "textDocument/references\0")) { ls_do_references(id, params); }
+            elif (cstr_eq(method, "textDocument/documentSymbol\0")) { ls_do_document_symbols(id, params); }
+            elif (cstr_eq(method, "workspace/symbol\0")) { ls_do_workspace_symbols(id, params); }
+            elif (cstr_eq(method, "textDocument/prepareRename\0")) { ls_do_prepare_rename(id, params); }
+            elif (cstr_eq(method, "textDocument/rename\0")) { ls_do_rename(id, params); }
+            elif (cstr_eq(method, "textDocument/codeAction\0")) { ls_do_code_action(id, params); }
+            elif (cstr_eq(method, "textDocument/inlayHint\0")) { ls_do_inlay(id, params); }
+            elif (cstr_eq(method, "textDocument/semanticTokens/full\0")) { ls_do_tokens(id, params); }
+            elif (req) { ls_error(id, 0 - 32601, "Method not found\0"); };
+            ffree(id);
+            ffree(method);
+        };
+
+        // True when s starts with the lower case p, ignoring the case of s
+        def ls_header_is(byte* s, byte* p) -> bool
+        {
+            int i, c;
+            while (p[i]!?)
+            {
+                c = (int)s[i];
+                if (c >= 'A' & c <= 'Z') { c = c + 32; };
+                if (c !== (int)p[i]) { -> false; };
+                i++;
+            };
+            -> true;
+        };
+
+        // Reads the next message and handles it. False at the end of input or on a broken frame.
+        def ls_step() -> bool
+        {
+            Buf line;
+            int clen = 0 - 1, k;
+            byte* body;
+            JSONNode* root;
+            Arena ar;
+            bool good;
+            line.__init();
+            while (true)
+            {
+                if (!lio_read_line(@line)) { line.__exit(); -> false; };
+                if (line.len == 0) { break; };
+                if (ls_header_is(line.mem, "content-length:\0"))
+                {
+                    k = 15;
+                    while (line.mem[k] == ' ') { k++; };
+                    clen = 0;
+                    while (line.mem[k] >= '0' & line.mem[k] <= '9') { clen = clen * 10 + (int)(line.mem[k] - '0'); k++; };
+                };
+            };
+            line.__exit();
+            if (clen < 0) { -> true; };
+            body = (byte*)fmalloc((u64)(clen + 1));
+            if (!lio_read_n(body, clen)) { ffree(body); -> false; };
+            body[clen] = (byte)0;
+            arena_init(@ar);
+            root = (JSONNode*)alloc(@ar, sizeof(JSONNode) / sizeof(byte));
+            JSONParser p(body, clen, @ar);
+            p.parse(root);
+            good = p.ok();
+            if (good) { ls_dispatch(root); };
+            arena_destroy(@ar);
+            ffree(body);
+            -> true;
+        };
+
+        def ls_serve(int argc, byte** argv) -> int
+        {
+            // the compiler config is found through IDEKA_SRCDIR, and its stdlib_dir is read from there
+            cfg_apply_stdlib();
+            lsp_effect_init();
+            lio_init();
+            LS_DOCS = pv_new();
+            while (!LS_EXIT)
+            {
+                // a document that changed is analyzed once the input has been quiet for the debounce time
+                if (ls_any_dirty())
+                {
+                    if (!lio_wait(LS_DEBOUNCE_MS)) { ls_flush(); continue; };
+                };
+                if (!ls_step()) { break; };
+            };
+            if (LS_SHUTDOWN) { -> 0; };
+            -> 1;
+        };
+    };
+};
+#endif;

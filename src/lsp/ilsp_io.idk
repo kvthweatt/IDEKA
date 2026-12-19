@@ -1,0 +1,184 @@
+// Author: Karac V. Thweatt
+//
+// ilsp_io.idk - byte level standard input and output of the standalone language server
+//
+// The protocol is framed by byte counts, so the server reads raw bytes: no line editing, no newline translation, and
+// the reader knows what it already holds so the server can tell whether another message is waiting.
+//
+//     lio_init();                       binary mode for both descriptors
+//     lio_read_line(Buf*)               one header line without its line end, false at end of input
+//     lio_read_n(byte*, int)            exactly n bytes, false at end of input
+//     lio_wait(int ms)                  true when a byte is ready (or already held), waiting at most ms
+//     lio_write(byte*, int)             all n bytes to standard output
+
+#ifndef IDEKA_STANDARD
+#import <standard.idk>;
+#endif;
+
+#ifndef IDEKA_LSP_IO
+#def IDEKA_LSP_IO 1;
+
+#ifdef __LINUX__
+extern
+{
+    !!
+        read(int, void*, u64)     -> i64,
+        write(int, void*, u64)    -> i64,
+        poll(void*, u64, int)     -> int;
+};
+#endif;
+
+#ifdef __WINDOWS__
+extern
+{
+    !!
+        _read(int, void*, u32)    -> int,
+        _write(int, void*, u32)   -> int,
+        _setmode(int, int)        -> int,
+        _get_osfhandle(int)       -> i64,
+        PeekNamedPipe(i64, void*, u32, void*, void*, void*) -> i32,
+        Sleep(u32)                -> void;
+};
+#endif;
+
+namespace IDEKA
+{
+    namespace lsp
+    {
+        #def LIO_CAP 65536;
+
+        byte* LIO_BUF = (byte*)0;
+        int LIO_LEN, LIO_POS;
+        bool LIO_EOF;
+
+        def lio_init() -> void
+        {
+            LIO_BUF = (byte*)fmalloc((u64)LIO_CAP);
+            LIO_LEN = 0;
+            LIO_POS = 0;
+            LIO_EOF = false;
+#ifdef __WINDOWS__
+            _setmode(0, 0x8000);
+            _setmode(1, 0x8000);
+#endif;
+        };
+
+        // True when the descriptor has a byte to read within ms milliseconds
+        def lio_ready(int ms) -> bool
+        {
+#ifdef __LINUX__
+            int[2] pfd;
+            // struct pollfd { int fd; short events; short revents; }: fd 0, POLLIN
+            pfd[0] = 0;
+            pfd[1] = 1;
+            -> poll(@pfd[0], (u64)1, ms) !== 0;
+#endif;
+#ifdef __WINDOWS__
+            u32 avail;
+            int waited;
+            i64 h = _get_osfhandle(0);
+            while (true)
+            {
+                avail = (u32)0;
+                // not a pipe (a file or a console): reads do not block the way a pipe does, treat it as ready
+                if (PeekNamedPipe(h, (void*)0, (u32)0, (void*)0, @avail, (void*)0) == 0) { -> true; };
+                if (avail > (u32)0) { -> true; };
+                if (waited >= ms) { -> false; };
+                Sleep((u32)5);
+                waited = waited + 5;
+            };
+            -> false;
+#endif;
+        };
+
+        // Reads what is available into the buffer, blocking when nothing is. False at end of input.
+        def lio_fill() -> bool
+        {
+            i64 n;
+            if (LIO_EOF) { -> false; };
+            LIO_POS = 0;
+            LIO_LEN = 0;
+#ifdef __LINUX__
+            n = read(0, (void*)LIO_BUF, (u64)LIO_CAP);
+#endif;
+#ifdef __WINDOWS__
+            n = (i64)_read(0, (void*)LIO_BUF, (u32)LIO_CAP);
+#endif;
+            if (n <= 0) { LIO_EOF = true; -> false; };
+            LIO_LEN = (int)n;
+            -> true;
+        };
+
+        def lio_wait(int ms) -> bool
+        {
+            if (LIO_POS < LIO_LEN) { -> true; };
+            if (LIO_EOF) { -> false; };
+            -> lio_ready(ms);
+        };
+
+        def lio_byte(int* out) -> bool
+        {
+            if (LIO_POS >= LIO_LEN)
+            {
+                if (!lio_fill()) { -> false; };
+            };
+            *out = (int)LIO_BUF[LIO_POS];
+            LIO_POS++;
+            -> true;
+        };
+
+        def lio_read_line(Buf* b) -> bool
+        {
+            int c;
+            bool any;
+            b.clear();
+            while (lio_byte(@c))
+            {
+                any = true;
+                if (c == 10)
+                {
+                    if (b.len > 0 & b.mem[b.len - 1] == 13) { b.len--; b.mem[b.len] = (byte)0; };
+                    -> true;
+                };
+                b.put((byte)c);
+            };
+            -> any;
+        };
+
+        def lio_read_n(byte* dst, int n) -> bool
+        {
+            int k, take;
+            while (k < n)
+            {
+                if (LIO_POS >= LIO_LEN)
+                {
+                    if (!lio_fill()) { -> false; };
+                };
+                take = LIO_LEN - LIO_POS;
+                if (take > n - k) { take = n - k; };
+                memcpy(dst + k, LIO_BUF + LIO_POS, take);
+                LIO_POS = LIO_POS + take;
+                k = k + take;
+            };
+            -> true;
+        };
+
+        def lio_write(byte* s, int n) -> void
+        {
+            int k;
+            i64 w;
+            while (k < n)
+            {
+#ifdef __LINUX__
+                w = write(1, (void*)(s + k), (u64)(n - k));
+#endif;
+#ifdef __WINDOWS__
+                w = (i64)_write(1, (void*)(s + k), (u32)(n - k));
+#endif;
+                if (w <= 0) { -> void; };
+                k = k + (int)w;
+            };
+        };
+    };
+};
+#endif;

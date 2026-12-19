@@ -72,7 +72,7 @@ namespace IDEKA
         def lsp_srcdir() -> byte*
         {
             if (LSP_SRCDIR!?) { -> LSP_SRCDIR; };
-            -> getenv(g"IDEKA_SRCDIR\0");
+            -> dotenv::get(g"IDEKA_SRCDIR\0");
         };
 
         // Symbol kinds
@@ -145,6 +145,8 @@ namespace IDEKA
             bool ok;          // false when the latest text did not parse; syms then holds the last good program (lsp_keep) or nothing
             PtrVec* efn,      // EfFn*, the effect graph of the program: only when LSP_FXGRAPH was set for the analysis
                     efx;      // EfFx*, the effects in it
+            byte* prog;       // the program of the file this analysis is of, empty when the file has no modules
+            PtrVec* progs;    // byte*, every program of the file (the root modules that can be built), null when it has no modules
         };
 
         // ---------------------------------------------------------------------------------------
@@ -291,6 +293,15 @@ namespace IDEKA
             ef_graph_free(r.efn, r.efx);
             r.efn = (PtrVec*)0;
             r.efx = (PtrVec*)0;
+            if (r.prog!?) { ffree(r.prog); };
+            r.prog = (byte*)0;
+            i = 0;
+            if (r.progs!?)
+            {
+                while (i < r.progs.len) { ffree((byte*)r.progs.items[i]); i++; };
+                pv_free(r.progs);
+            };
+            r.progs = (PtrVec*)0;
             r.doc = (LspText*)0;
             r.path = (byte*)0;
         };
@@ -319,6 +330,8 @@ namespace IDEKA
                 last.usings = now.usings;
                 last.efn = now.efn;
                 last.efx = now.efx;
+                last.prog = now.prog;
+                last.progs = now.progs;
                 last.doc = now.doc;
                 last.path = now.path;
                 last.ok = true;
@@ -593,12 +606,23 @@ namespace IDEKA
             -> c.ls[ln - 1];
         };
 
-        // The offset of a node position, line and column 1 based
+        // The offset of a node position, line and column 1 based as the lexer counts them
         def lsp_pos(LspCtx* c, int ln, int col) -> int
         {
             int a = lsp_ls(c, ln);
+            int cc = 1;
+            byte ch;
             if (a < 0) { -> 0; };
-            -> a + col - 1;
+            // the lexer counts a tab as 4 columns and a UTF-8 continuation byte as none
+            while (a < c.tl & cc < col)
+            {
+                ch = c.tp[a];
+                if (ch == 10) { break; };
+                if (ch == 9) { cc = cc + 4; }
+                elif ((ch `& 0xC0) !== 0x80) { cc++; };
+                a++;
+            };
+            -> a;
         };
 
         // Appends the program text of the span first, last to b, every run of white space as one space
@@ -1278,6 +1302,10 @@ namespace IDEKA
         // Set by the caller before an analysis that must record the effect graph, so the ones that do not need it do not pay for it
         bool LSP_FXGRAPH = false;
 
+        // The program of the file to analyze, as the compiler's --module option names it. Null takes the program the compiler
+        // takes with no option. Set by the caller around the analysis of each program of a file that has several.
+        byte* LSP_SELECT = (byte*)0;
+
         def lsp_analyze(byte* path, byte* text) -> LspResult*
         {
             LspResult* r = (LspResult*)fmalloc((u64)(sizeof(LspResult) / 8));
@@ -1291,6 +1319,8 @@ namespace IDEKA
             r.tmpl = pv_new();
             r.efn = (PtrVec*)0;
             r.efx = (PtrVec*)0;
+            r.prog = lsp_dup("\0");
+            r.progs = (PtrVec*)0;
             r.doc = (LspText*)fmalloc((u64)(sizeof(LspText) / 8));
             r.doc.__init(text);
             r.path = lsp_dup(path);
@@ -1339,7 +1369,7 @@ namespace IDEKA
             };
 
             // Modules: pull in the ones the program requires and flatten their bodies into it, as the compiler does, so the
-            // checks see ordinary declarations. The first program of the file is the one analyzed.
+            // checks see ordinary declarations. The program analyzed is LSP_SELECT, or the one the compiler takes with no option.
             ModUnit* munit;
             defer mu_free(munit);
             PtrVec* mranges = pv_new();
@@ -1351,11 +1381,21 @@ namespace IDEKA
             int mtextlen = pp.text_len();
             if (mu_has_modules(prog))
             {
-                munit = mu_load(prog, r.path, (byte*)0, "main\0", srcdir);
+                munit = mu_load(prog, r.path, LSP_SELECT, "main\0", srcdir);
                 if (munit.err!?)
                 {
                     lsp_add_diag(r, 0, 0, 1, munit.err);
                     -> r;
+                };
+                // the programs of the file and the one analyzed
+                ffree(r.prog);
+                r.prog = lsp_dup(munit.entry.name);
+                r.progs = pv_new();
+                int pk;
+                while (pk < munit.programs.len)
+                {
+                    pv_push(r.progs, (void*)lsp_dup((byte*)munit.programs.items[pk]));
+                    pk++;
                 };
                 mu_register(munit, r.path, ps.lx.src, ps.lx.length, ps.lmap, ps.lmapn, ps.lfiles);
                 #ifdef __WINDOWS__

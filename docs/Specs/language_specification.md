@@ -6356,7 +6356,7 @@ A tag is written `#[name] = value`. The value forms are:
 
 | Form | Used by |
 |---|---|
-| `name` | `entrypoint`, `name`, `target`: a single name |
+| `name` | `entrypoint`, `name`, `target`, `subsystem`: a single name |
 | `true` / `false` | `debug`, `borrow_check`, `effect_check`, `dce` |
 | `{A, B, ...}` | `requires`, `using`, `platform`: a list |
 | `{ #[subtag], ... }` | `test`: a block of test subtags |
@@ -6366,6 +6366,7 @@ A tag is written `#[name] = value`. The value forms are:
 | `entrypoint` | `this` | `this` or a module name |
 | `name` | module name | Output name |
 | `target` | `executable` | `executable`, `bootloader`, `compact`, `library`, `driver` (validated only, other targets are not yet routed) |
+| `subsystem` | the config's `subsystem` | `console`, `windows` or `gui` (the same as `windows`). Overrides the config for this module, so one program can be a GUI program without a console while the compiler stays a console program. Windows output only |
 | `debug` | `false` | bool |
 | `borrow_check` | `false` | bool |
 | `effect_check` | `false` | bool |

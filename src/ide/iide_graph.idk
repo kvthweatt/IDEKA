@@ -209,7 +209,7 @@ def gms_at(int n) -> int
 };
 
 // True for the single selection and for every node of the group
-def gn_isel(int n) -> bool -> n >= 0 & (n == gn_sel | gms_at(n)!?);
+def gn_isel(int n) -> bool -> n >= 0 & (n == gn_sel | gms_at(n) !== 0);
 
 def gms_any() -> bool
 {
@@ -1051,7 +1051,7 @@ def gr_linked(int kind) -> bool -> kind == GR_CALL | kind == GR_CALLC | kind == 
 // The ban of node n that its corner pin is the color of: a ban for good when there is one and no other, 0 when the node has none
 def gn_ban_kind(int n) -> int
 {
-    int r, k;
+    int r, k = 0;
     for (r = 0; r < GN_NR[n]; r++)
     {
         if (GR_KIND[GN_R0[n] + r] == GR_BAN) { -> GR_BAN; };
@@ -1327,8 +1327,8 @@ def draw_gn_nodes(int* T) -> void
         gfill(T, x, y, w, hd, GC_HEAD);
         // too small to hold anything: a filled box and its header only
         if (w < 6 | h < 6) { continue; };
-        ec = ((n == gn_sel & gr_sel < 0) | gms_at(n)!?) ? COL_ACCENT : GC_EDGE;
-        bt = ((n == gn_sel & gr_sel < 0) | gms_at(n)!?) ? 2 : 1;
+        ec = ((n == gn_sel & gr_sel < 0) | gms_at(n) !== 0) ? COL_ACCENT : GC_EDGE;
+        bt = ((n == gn_sel & gr_sel < 0) | gms_at(n) !== 0) ? 2 : 1;
         gfill(T, x, y, w, bt, ec);
         gfill(T, x, y + h - bt, w, bt, ec);
         gfill(T, x, y, bt, h, ec);
@@ -1336,9 +1336,9 @@ def draw_gn_nodes(int* T) -> void
         if (text) { gtext(T, x + vz(10), y + (hd - ch) / 2, GN_TITLE[n], COL_FG, cw, ch); };
         if (fx)
         {
-            if (GN_HP[n]!?) { gpin(T, x, y + hd / 2, gr_mask_col(GN_HP[n])); };
+            if (GN_HP[n] !== 0) { gpin(T, x, y + hd / 2, gr_mask_col(GN_HP[n])); };
             // a function that bans effects: the corner where the lines of its bans leave, the mirror of the entry pin
-            if (gn_ban_kind(n)!?) { gpin(T, x + w, y + hd / 2, gr_col(gn_ban_kind(n))); };
+            if (gn_ban_kind(n) !== 0) { gpin(T, x + w, y + hd / 2, gr_col(gn_ban_kind(n))); };
         }
         else { node.pins(T, x, y, h, hd); };
         for (r = 0; r < GN_NR[n]; r++)
@@ -1376,8 +1376,8 @@ def draw_gn_nodes(int* T) -> void
                 py = ty + vz(gr_h(GR_KIND[i]) / 2);
                 bl = x + vz(GR_IND[i] * 16);
                 // the line goes on from the edge of the node to the pin
-                if (GR_LP[i]!? & bl > x) { gseg(T, x, py, bl, py, gr_mask_col(GR_LP[i])); };
-                if (GR_KIND[i] == GR_FXE | GR_LP[i]!?) { gpin(T, bl, py, gr_mask_col(GR_LP[i])); };
+                if (GR_LP[i] !== 0 & bl > x) { gseg(T, x, py, bl, py, gr_mask_col(GR_LP[i])); };
+                if (GR_KIND[i] == GR_FXE | GR_LP[i] !== 0) { gpin(T, bl, py, gr_mask_col(GR_LP[i])); };
             };
             if (text)
             {
@@ -1486,12 +1486,23 @@ def gn_request(Doc* d) -> bool
     -> lh_submit(d, gmode == 3 ? 2 : 1);
 };
 
-// A node of the graph being built: pushes the function on the queue q, returns where it went
-def gn_enqueue(PtrVec* q, LspSym* t) -> int
+// A node of the graph being built: pushes the function on the queue q and the analysis it belongs to on qr, returns where it went.
+// A file with several programs is analyzed once for each, a function is resolved in the analysis it was found in.
+def gn_enqueue(PtrVec* q, PtrVec* qr, LspSym* t, LspResult* res) -> int
 {
     int k = q.len;
     pv_push(q, (void*)t);
+    pv_push(qr, (void*)res);
     -> k;
+};
+
+// True when a and b are the same declaration. Programs that share a module each have symbols of their own for what it declares,
+// a node stands for the declaration.
+def gn_same(LspSym* a, LspSym* b) -> bool
+{
+    if (a == b) { -> true; };
+    if (a.line !== b.line | a.col !== b.col) { -> false; };
+    -> cstr_eq(a.name, b.name) & cstr_eq(a.file, b.file);
 };
 
 // Where a function already is in the queue of nodes, -1 when it is not
@@ -1500,25 +1511,53 @@ def gn_find(PtrVec* q, LspSym* t) -> int
     int i;
     while (i < q.len)
     {
-        if (q.items[i] == (void*)t) { -> i; };
+        if (gn_same((LspSym*)q.items[i], t)) { -> i; };
         i++;
     };
     -> -1;
 };
 
-// The execution graph of the result r of an analysis. It starts at the entry point of the program, the function the compiler enters it by, and
-// has a node for every function that can be reached from there through the calls the program holds. A function is in the
+// The function a program starts at: the main of its own module, or the entry point of the configuration when the module has none
+def gn_prog_entry(LspResult* r, byte* en) -> LspSym*
+{
+    int i;
+    LspSym* s;
+    while (i < r.syms.len)
+    {
+        s = (LspSym*)r.syms.items[i];
+        i++;
+        if (s.kind !== LSK_FUNCTION | s.steps == (PtrVec*)0) { continue; };
+        if (cstr_eq(s.name, "main\0") & cstr_eq(s.mod, r.prog)) { -> s; };
+    };
+    -> lsp_entry(r, en);
+};
+
+// Frees the analyses a graph was made of and the lists that held them
+def gn_free_results(PtrVec* rs, PtrVec* qr) -> void
+{
+    int i;
+    while (i < rs.len) { lsp_free((LspResult*)rs.items[i]); i++; };
+    pv_free(rs);
+    pv_free(qr);
+};
+
+// The execution graph of the analyses rs, one for each program of the file (one when the file has no modules or one program). It starts at
+// the entry point of the program, the function the compiler enters it by, and a file with several programs starts at the main of each.
+// It has a node for every function that can be reached from there through the calls the program holds. A function is in the
 // graph once, a call goes to the node of the function it resolves to. Columns are the number of calls from the entry point.
 // The graph is made whole in a graph of its own and handed back, the result is freed. This runs on the analysis thread: it
 // reads nothing of the graph the IDE shows, the IDE thread takes the new one with gn_apply. The graph's msg says why there is
-// no graph when there is none.
-def gn_build(LspResult* r) -> GnSet*
+// no graph when there is none. The analyses and the list rs are freed.
+def gn_build(PtrVec* rs) -> GnSet*
 {
     GnSet* g = gn_set_new();
+    LspResult* r = (LspResult*)rs.items[0];
+    LspResult* res;
     LspSym* s, t;
     LspStep* st;
     LspDiag* dg;
     PtrVec* q = pv_new();
+    PtrVec* qr = pv_new();
     PtrVec* called;
     IntVec dv;
     byte* en;
@@ -1529,9 +1568,25 @@ def gn_build(LspResult* r) -> GnSet*
     en = lsp_entry_name();
     s = lsp_entry(r, en);
     dv.__init();
-    if (s!?)
+    if (rs.len > 1)
     {
-        gn_enqueue(q, s);
+        // several programs: the graph of each starts at the main of its own module
+        k = 0;
+        while (k < rs.len)
+        {
+            res = (LspResult*)rs.items[k];
+            k++;
+            t = gn_prog_entry(res, en);
+            if (t!? & gn_find(q, t) < 0)
+            {
+                gn_enqueue(q, qr, t, res);
+                dv.push(0);
+            };
+        };
+    }
+    elif (s!?)
+    {
+        gn_enqueue(q, qr, s, r);
         dv.push(0);
     }
     elif (r.ok)
@@ -1561,7 +1616,7 @@ def gn_build(LspResult* r) -> GnSet*
             j++;
             if (t.in_doc & (t.kind == LSK_FUNCTION | t.kind == LSK_METHOD) & gn_find(called, t) < 0)
             {
-                gn_enqueue(q, t);
+                gn_enqueue(q, qr, t, r);
                 dv.push(0);
             };
         };
@@ -1586,7 +1641,7 @@ def gn_build(LspResult* r) -> GnSet*
         b.__exit();
         dv.__exit();
         pv_free(q);
-        lsp_free(r);
+        gn_free_results(rs, qr);
         -> g;
     };
     for (;;)
@@ -1594,6 +1649,7 @@ def gn_build(LspResult* r) -> GnSet*
         while (i < q.len)
         {
             s = (LspSym*)q.items[i];
+            res = (LspResult*)qr.items[i];
             b.__init();
             gn_title(s, @b);
             // the box of its module is outside the boxes of its namespaces
@@ -1637,13 +1693,13 @@ def gn_build(LspResult* r) -> GnSet*
                     j++;
                     if (st.kind == LST_FLOW) { gn_row(g, id, st.text, GR_FLOW, st.depth, 0, -1); continue; };
                     tgt = -1;
-                    t = lsp_resolve(r, s, st);
+                    t = lsp_resolve(res, s, st);
                     if (t!?)
                     {
                         tgt = gn_find(q, t);
                         if (tgt < 0)
                         {
-                            tgt = gn_enqueue(q, t);
+                            tgt = gn_enqueue(q, qr, t, res);
                             dv.push(dv.arr[i] + 1);
                         }
                         elif (tgt > i & dv.arr[tgt] == 0) { dv.arr[tgt] = dv.arr[i] + 1; };
@@ -1670,12 +1726,12 @@ def gn_build(LspResult* r) -> GnSet*
             nj++;
         };
         if (nj >= r.syms.len) { break; };
-        gn_enqueue(q, t);
+        gn_enqueue(q, qr, t, r);
         dv.push(0);
     };
     dv.__exit();
     pv_free(q);
-    lsp_free(r);
+    gn_free_results(rs, qr);
     gn_layout(g);
     -> g;
 };
@@ -2348,7 +2404,7 @@ def ge_show(int n, int i, int t) -> bool
 // The squared distance from the point to the straight piece a to b
 def ge_seg(double px, double py, double ax, double ay, double bx, double by) -> double
 {
-    double dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy, t, qx, qy;
+    double dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy, t = 0.0, qx, qy;
     if (l > 0.0)
     {
         t = ((px - ax) * dx + (py - ay) * dy) / l;
@@ -2439,7 +2495,7 @@ def gx_item_at(int mx, int my) -> int
 def gx_go(int k) -> void
 {
     int id = k == 0 ? gx_a : gx_b;
-    double left;
+    double left = 0.0;
     if (id < 0 | id >= gn_n) { ->; };
     gms_clear();
     gn_sel = id;
@@ -2583,7 +2639,7 @@ def graph_mouse() -> void
     // a click on what is selected, let go without moving, deselects it
     if (gt_n >= 0 & W.button_released(1)) { gt_toggle(mx, my); };
     // the line under the pointer is thick, and a right click on it opens the list. Only zoomed in: further out the lines are too close.
-    if (gmode >= 2 & inside & !gx_on & !gdrag & !grect & gn_drag < 0 & gb_drag == 0 & z >= GE_ZOOM & GN_MSG == (byte*)0 & gn_node_at(mx, my) < 0 & ((gfind & gf_pane == cur_pane) !& (mx < pn_x + gf_w())))
+    if (gmode >= 2 & inside & !gx_on & !gdrag & !grect & gn_drag < 0 & gb_drag == 0 & z >= GE_ZOOM & GN_MSG == (byte*)0 & gn_node_at(mx, my) < 0 & !(gfind & gf_pane == cur_pane & mx < pn_x + gf_w()))
     {
         if (mx !== ge_lx | my !== ge_ly | GCX[gi()] !== ge_lcx | GCY[gi()] !== ge_lcy | z !== ge_lz | W.button_pressed(2))
         {
