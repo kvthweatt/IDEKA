@@ -1392,7 +1392,11 @@ class CodegenVisitor:
         return ir.Constant(ir.IntType(32), align2)
 
     def visit_SizeOf(self, node, builder, module):
-        bits = SizeOfTypeHandler.sizeof_bits_for_target(node.target, builder, module)
+        module._sizeof_memory = True
+        try:
+            bits = SizeOfTypeHandler.sizeof_bits_for_target(node.target, builder, module)
+        finally:
+            module._sizeof_memory = False
         if bits is not None:
             return ir.Constant(ir.IntType(32), bits)
         value = self.visit(node.target, builder, module)

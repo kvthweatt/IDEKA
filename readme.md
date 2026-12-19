@@ -871,4 +871,12 @@ The syntax and grammar are stable and will not change. The compiler works. Real 
 
 ---
 
+---
+
+## RepoBeats
+
+![Repobeats analytics](https://repobeats.com/kvthweatt/IDEKA?theme=dark&size=medium&period=90)
+
+---
+
 *Copyright (C) 2024 Karac Von Thweatt. All rights reserved.*

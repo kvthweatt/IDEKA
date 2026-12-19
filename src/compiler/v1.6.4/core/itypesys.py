@@ -6252,6 +6252,10 @@ class SizeOfTypeHandler:
             # A declared struct has exactly the size its layout computed (alignment padding included)
             _vt = getattr(module, '_struct_vtables', {}).get(getattr(llvm_type, 'name', None))
             if _vt is not None:
+                # sizeof is what the program allocates with, so it must cover the bytes the struct occupies in
+                # memory: a bool field is a byte there, though its layout bits count one
+                if getattr(module, '_sizeof_memory', False):
+                    return max(_vt.total_bits, SizeOfTypeHandler._memory_size_align(llvm_type)[0] * 8)
                 return _vt.total_bits
             elements = getattr(llvm_type, "elements", None)
             if elements is None:
@@ -6271,6 +6275,37 @@ class SizeOfTypeHandler:
             return module.data_layout.get_type_size(llvm_type) * 8
         except Exception:
             return None
+
+    @staticmethod
+    def _memory_size_align(t) -> Tuple[int, int]:
+        """(size, alignment) in bytes of a type as LLVM lays it out in memory: an iN takes whole bytes, fields
+        are aligned to their own size up to 8, a struct is padded to its alignment."""
+        if isinstance(t, ir.IntType):
+            size = max(1, (t.width + 7) // 8)
+            al = 1
+            while al < size and al < 8:
+                al *= 2
+            return size, al
+        if isinstance(t, ir.FloatType):
+            return 4, 4
+        if isinstance(t, ir.DoubleType):
+            return 8, 8
+        if isinstance(t, ir.ArrayType):
+            es, ea = SizeOfTypeHandler._memory_size_align(t.element)
+            return es * t.count, ea
+        if isinstance(t, (ir.LiteralStructType, ir.IdentifiedStructType)):
+            off = 0
+            amax = 1
+            for el in t.elements:
+                es, ea = SizeOfTypeHandler._memory_size_align(el)
+                if off % ea:
+                    off += ea - off % ea
+                off += es
+                amax = max(amax, ea)
+            if off % amax:
+                off += amax - off % amax
+            return off, amax
+        return 8, 8
 
     @staticmethod
     def sizeof_bits_for_target(target, builder, module) -> Optional[int]:
