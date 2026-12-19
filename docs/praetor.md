@@ -484,7 +484,5 @@ The Effect color is the magenta of every effect graph line and the `has` text. K
 
 ## Limits
 
-- idkgui has no text input events and no clipboard, so keys are polled with a US layout and the clipboard is internal to the IDE.
 - The build graph has no nodes yet.
-- The effect graph does not model `!` patterns (such as `!Loop`) yet.
 - The project browser panel is reserved and empty.
