@@ -1192,7 +1192,7 @@ A declaration may start with a storage class and may carry qualifiers. Everythin
 | `heap` | storage class | Allocated with `fmalloc(sizeof(T))`. The variable is a pointer to `T`, read it with `*x` and free it with `(void)x;`. See [Heap allocation](#heap-allocation) |
 | `global` | storage class | One variable for the whole program, wherever it is declared. See [`global`](#global) |
 | `local` | storage class | Confined to its scope. See [`local`](#local) |
-| `register` | storage class | A hint that the variable should live in a CPU register. It is a hint and is not enforced |
+| `register` | storage class | A directive to keep this variable in a register if possible. If register pressure is exceeded, the backend will error |
 | `singinit` | storage class | Initialized once, kept across calls. See [`singinit`](#singleinitialized-variables-with-singinit) |
 | `noinit` | initializer | Suppresses zero initialization |
 | `const` | qualifier | Cannot be assigned after its initializer |
