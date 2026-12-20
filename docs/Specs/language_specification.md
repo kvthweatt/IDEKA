@@ -1192,7 +1192,7 @@ A declaration may start with a storage class and may carry qualifiers. Everythin
 | `heap` | storage class | Allocated with `fmalloc(sizeof(T))`. The variable is a pointer to `T`, read it with `*x` and free it with `(void)x;`. See [Heap allocation](#heap-allocation) |
 | `global` | storage class | One variable for the whole program, wherever it is declared. See [`global`](#global) |
 | `local` | storage class | Confined to its scope. See [`local`](#local) |
-| `register` | storage class | A directive to keep this variable in a register if possible. If register pressure is exceeded, the backend will error |
+| `register` | storage class | A hint that the variable should live in a CPU register. It is a hint and is not enforced |
 | `singinit` | storage class | Initialized once, kept across calls. See [`singinit`](#singleinitialized-variables-with-singinit) |
 | `noinit` | initializer | Suppresses zero initialization |
 | `const` | qualifier | Cannot be assigned after its initializer |
@@ -2182,6 +2182,25 @@ def main() -> int
     return 0;
 };
 ```
+
+#### Error returns in `<~` functions
+
+A `<~` function may have a dual return type, `T ^| E`. A function with no parameters or with a single parameter has exactly one thing to take in, so its single parameter is the dual value itself, written as the dual type followed by the two names, success first:
+```
+def count(int ^| bool i, b) <~ int ^| bool
+{
+    if (b!?) { escape done(); };   // entered through an error return: leave
+    println(i);
+    if (i >= 3) { error -> true; };
+    return i + 1;
+};
+```
+- `i` is the success half and `b` the error half of the value the function was entered with. `b!?` tests the error half the way it does after `T ^| E ok, err = f();`.
+- `return v;` re-enters the function with `v` as the success half, and `error -> e;` re-enters it with `e` as the error half. An error return acts like `return`: the function is entered again, it does not hand the error to a caller.
+- The type before `^|` equals the return type before `^|`, and likewise after it. The parameter and the return type must be dual together.
+- The dual parameter form is only valid as the single parameter of a `<~` function.
+- A call passes a plain value as the success half, `count(0);`, or a dual value as it is, `count(f());`.
+- `escape` leaves the function with the result of its call, so for a dual return type the called function returns the same dual type.
 
 <a id="escaping-strict-recursion-with-escape"></a>
 ### **Escaping strict recursion with `escape`**

@@ -1,0 +1,771 @@
+// Author: Karac V. Thweatt
+//
+// ilink_pe32.idk - 32 bit Windows (PE32) executable linker for the IDEKA toolchain
+//
+// Library, no main. Links ELF32 relocatable objects (the iasm writer output in 32 bit mode) into a PE32 image
+// for i386 Windows. The program imports from DLLs: every symbol that no object defines becomes an import. The DLL
+// that exports it is found by reading the export tables of the system DLLs in the directories passed in. When
+// none of them can be read (a cross build on a machine with no Windows DLLs) a built in table of the kernel32 and
+// ntdll names the runtime uses decides, and any other undefined symbol is an error.
+//
+// Usage:
+//
+//     byte* err = lk_pe32_link(objs, nobjs, "FRTStartup\0", dirs, ndirs, 3, "out.exe\0");
+//     // err is null on success, else it names the problem
+//
+// Every import gets a 6 byte "jmp *[IAT slot]" thunk in the code section, and the symbol resolves to the thunk,
+// so a plain call or an address taken of an imported function both work. An imported variable is not supported.
+//
+// Output layout (image base 0x00400000, fixed, no base relocations):
+//
+//   .text    executable sections, then the import thunks
+//   .rdata   read only sections, then the import tables
+//   .data    writable sections, then the zero filled sections (memory only)
+//
+// Relocations: R_386_32 (S + A), R_386_PC32 and R_386_PLT32 (S + A - P), through ilink_elf32.
+
+#ifndef IDEKA_ILINK_ELF32
+#import "ilink_elf32.idk";
+#endif;
+
+#ifndef IDEKA_ILINK_PE32
+#def IDEKA_ILINK_PE32 1;
+
+#def P32_BASE 4194304;          // 0x00400000
+#def P32_SECALIGN 4096;
+#def P32_FILEALIGN 512;
+
+namespace IDEKA
+{
+    namespace ilink
+    {
+        // DLLs that are searched for exports, in this order
+        p32_dll_list() -> byte* -> g"kernel32.dll ntdll.dll user32.dll gdi32.dll msvcrt.dll advapi32.dll shell32.dll ws2_32.dll ole32.dll winmm.dll comdlg32.dll opengl32.dll dwmapi.dll bcrypt.dll\0";
+
+        // Names the runtime needs when no DLL can be read
+        p32_k32_names() -> byte* -> g"ExitProcess GetStdHandle WriteFile ReadFile CloseHandle CreateFileA CreateFileW GetLastError SetLastError VirtualAlloc VirtualFree VirtualProtect GetCommandLineA GetCommandLineW LocalFree HeapAlloc HeapFree GetProcessHeap GetModuleHandleA GetModuleHandleW GetProcAddress LoadLibraryA LoadLibraryW FreeLibrary QueryPerformanceCounter QueryPerformanceFrequency GetTickCount GetTickCount64 Sleep GetSystemInfo GetCurrentProcess GetCurrentThread GetCurrentThreadId GetCurrentProcessId TerminateProcess CreateThread ExitThread WaitForSingleObject InitializeCriticalSection EnterCriticalSection LeaveCriticalSection DeleteCriticalSection GetFileSize SetFilePointer FlushFileBuffers GetConsoleMode SetConsoleMode GetSystemTimeAsFileTime MultiByteToWideChar WideCharToMultiByte\0";
+
+        p32_ntdll_names() -> byte* -> g"RtlExitUserProcess NtTerminateProcess\0";
+
+        struct P32Dlls
+        {
+            int n;
+            byte** name, img;
+            int* size;
+        };
+
+        struct P32Imp
+        {
+            int n;
+            byte** name;
+            // dll is the index in the P32Dlls table, or -1 when a built in table decides (see fb)
+            // fb is 0 for none, 1 for the kernel32 table, 2 for the ntdll table
+            // order lists the imports sorted by DLL
+            int* dll, fb, order;
+        };
+
+        // True when name is one of the space separated words of list
+        p32_word_in(byte* list, byte* name) -> bool
+        {
+            int i, s, n, j;
+            bool same;
+            n = lk_strlen(name);
+            while (list[i]!?)
+            {
+                while (list[i] == 32) { i++; };
+                s = i;
+                while (list[i]!? & list[i] !== 32) { i++; };
+                if (i - s == n)
+                {
+                    same = true;
+                    j = 0;
+                    while (j < n)
+                    {
+                        if (list[s + j] !== name[j]) { same = false; };
+                        j++;
+                    };
+                    if (same) { -> true; };
+                };
+            };
+            -> false;
+        };
+
+        // Copy of the idx'th word of list, or null
+        p32_word_at(byte* list, int idx) -> byte*
+        {
+            int i, s, w, j, n;
+            byte* r;
+            while (list[i]!?)
+            {
+                while (list[i] == 32) { i++; };
+                s = i;
+                while (list[i]!? & list[i] !== 32) { i++; };
+                if (i > s)
+                {
+                    if (w == idx)
+                    {
+                        n = i - s;
+                        r = (byte*)fmalloc(n + 1);
+                        j = 0;
+                        while (j < n)
+                        {
+                            r[j] = list[s + j];
+                            j++;
+                        };
+                        r[n] = 0;
+                        -> r;
+                    };
+                    w++;
+                };
+            };
+            -> (byte*)0;
+        };
+
+        // File offset of an RVA in a PE image, or -1
+        p32_rva_off(byte* m, int n, int secs, int nsec, i64 rva) -> int
+        {
+            int i, sh, va, vs, rs, rp;
+            while (i < nsec)
+            {
+                sh = secs + i * 40;
+                if (sh + 40 > n) { -> -1; };
+                vs = (int)lk_r32(m, sh + 8);
+                va = (int)lk_r32(m, sh + 12);
+                rs = (int)lk_r32(m, sh + 16);
+                rp = (int)lk_r32(m, sh + 20);
+                if (vs < rs) { vs = rs; };
+                if (rva >= (i64)va & rva < (i64)va + vs)
+                {
+                    if (rp + (int)(rva - va) >= n) { -> -1; };
+                    -> rp + (int)(rva - va);
+                };
+                i++;
+            };
+            -> -1;
+        };
+
+        // True when the DLL image m exports name (PE32 or PE32+)
+        p32_dll_exports(byte* m, int n, byte* name) -> bool
+        {
+            int pe, nsec, osz, opt, dir, secs, ex, nn, names, i, nm, magic;
+            i64 exrva;
+            if (n < 64) { -> false; };
+            if (m[0] !== 77 | m[1] !== 90) { -> false; };
+            pe = (int)lk_r32(m, 60);
+            if (pe < 0 | pe + 24 > n) { -> false; };
+            if (m[pe] !== 80 | m[pe + 1] !== 69) { -> false; };
+            nsec = lk_r16(m, pe + 6);
+            osz = lk_r16(m, pe + 20);
+            opt = pe + 24;
+            magic = lk_r16(m, opt);
+            if (magic == 267) { dir = opt + 96; }
+            elif (magic == 523) { dir = opt + 112; }
+            else { -> false; };
+            if (dir + 8 > n) { -> false; };
+            secs = opt + osz;
+            exrva = lk_r32(m, dir);
+            if (exrva == (i64)0) { -> false; };
+            ex = p32_rva_off(m, n, secs, nsec, exrva);
+            if (ex < 0 | ex + 40 > n) { -> false; };
+            nn = (int)lk_r32(m, ex + 24);
+            names = p32_rva_off(m, n, secs, nsec, lk_r32(m, ex + 32));
+            if (names < 0) { -> false; };
+            while (i < nn)
+            {
+                if (names + i * 4 + 4 > n) { -> false; };
+                nm = p32_rva_off(m, n, secs, nsec, lk_r32(m, names + i * 4));
+                if (nm >= 0 & nm < n)
+                {
+                    if (lk_streq(m + nm, name)) { -> true; };
+                };
+                i++;
+            };
+            -> false;
+        };
+
+        p32_dlls_free(P32Dlls* D) -> void
+        {
+            int i;
+            if (D.name!?)
+            {
+                while (i < D.n)
+                {
+                    if (D.name[i]!?) { ffree(D.name[i]); };
+                    i++;
+                };
+                ffree((byte*)D.name);
+            };
+            if (D.img!?)
+            {
+                i = 0;
+                while (i < D.n)
+                {
+                    if (D.img[i]!?) { ffree(D.img[i]); };
+                    i++;
+                };
+                ffree((byte*)D.img);
+            };
+            if (D.size!?) { ffree((byte*)D.size); };
+            ->;
+        };
+
+        p32_imp_free(P32Imp* I) -> void
+        {
+            if (I.name!?) { ffree((byte*)I.name); };
+            if (I.dll!?) { ffree((byte*)I.dll); };
+            if (I.fb!?) { ffree((byte*)I.fb); };
+            if (I.order!?) { ffree((byte*)I.order); };
+            ->;
+        };
+
+        // Loads the DLLs of the candidate list that exist in the directories. Every entry of the table is a DLL that was read.
+        p32_load_dlls(P32Dlls* D, byte** dirs, int ndirs) -> void
+        {
+            byte* lst = p32_dll_list();
+            byte* nm, path, m;
+            int w, d, size, cap;
+            cap = 32;
+            D.n = 0;
+            D.name = (byte**)fmalloc(8 * cap);
+            D.img = (byte**)fmalloc(8 * cap);
+            D.size = (int*)fmalloc(4 * cap);
+            nm = p32_word_at(lst, w);
+            while (nm!? & D.n < cap)
+            {
+                d = 0;
+                m = (byte*)0;
+                while (d < ndirs & m == (byte*)0)
+                {
+                    path = lk_cat2(dirs[d], nm);
+                    m = lk_read_file(path, @size);
+                    ffree(path);
+                    d++;
+                };
+                if (m!?)
+                {
+                    D.name[D.n] = nm;
+                    D.img[D.n] = m;
+                    D.size[D.n] = size;
+                    D.n++;
+                }
+                else { ffree(nm); };
+                w++;
+                nm = p32_word_at(lst, w);
+            };
+            ->;
+        };
+
+        // Chooses the DLL for an import: -2 not found, >= 0 index in D, -1 a built in table (fb says which)
+        p32_pick(P32Dlls* D, byte* name, int* fb) -> int
+        {
+            int i;
+            *fb = 0;
+            while (i < D.n)
+            {
+                if (p32_dll_exports(D.img[i], D.size[i], name)) { -> i; };
+                i++;
+            };
+            if (p32_word_in(p32_k32_names(), name)) { *fb = 1; -> -1; };
+            if (p32_word_in(p32_ntdll_names(), name)) { *fb = 2; -> -1; };
+            -> -2;
+        };
+
+        p32_align(int v, int a) -> int -> (int)lk_align_up((i64)v, (i64)a);
+
+        lk_pe32_link(byte** objs, int nobjs, byte* entry, byte** dirs, int ndirs, int subsystem, byte* out) -> byte*
+        {
+            E32Link L;
+            LkMap defs, imap;
+            defer (void)defs;
+            defer (void)imap;
+            P32Dlls D;
+            P32Imp I;
+            int k, i, gy, gs, ei, bind, shndx, dfi, nsec, nsym, pos, cur, fb, di, j, dd, cnt, nuse, tot, hn,
+                text_rva, text_vs, text_raw, text_rs, rd_rva, rd_vs, rd_raw, rd_rs, dt_rva, dt_vs, dt_raw, dt_rs, dt_fe,
+                ib_off, ib_size, thunk_off, dir_size, nsecs, img_size, hdr, soff, e_rva;
+            byte* img, err, m, nm;
+            // per DLL (as used): import count and table offsets
+            int* u_dll, u_cnt, u_ilt, u_iat, u_nm, i_hn, i_iat;
+            if (!e32_open(@L, objs, nobjs))
+            {
+                err = L.err;
+                e32_free(@L);
+                -> err;
+            };
+            nsec = L.nsec;
+            nsym = L.nsym;
+            D.n = 0;
+            D.name = (byte**)0;
+            D.img = (byte**)0;
+            D.size = (int*)0;
+            I.n = 0;
+            I.name = (byte**)0;
+            I.dll = (int*)0;
+            I.fb = (int*)0;
+            I.order = (int*)0;
+            // the table of the global definitions
+            lm_init(@defs, nsym);
+            gy = 0;
+            while (gy < nsym)
+            {
+                bind = (L.y_info[gy] >> 4) `& 15;
+                shndx = L.y_shndx[gy];
+                if (bind!? & shndx!? & L.y_name[gy][0]!?)
+                {
+                    if (!lm_put(@defs, L.y_name[gy], gy))
+                    {
+                        if (bind == 1 & (L.y_info[lm_get(@defs, L.y_name[gy])] >> 4) == 1)
+                        {
+                            e32_fail(@L, "multiple definition of a global symbol\0");
+                        };
+                    };
+                };
+                gy++;
+            };
+            if (L.err!?)
+            {
+                err = L.err;
+                e32_free(@L);
+                -> err;
+            };
+            ei = lm_get(@defs, entry);
+            if (ei < 0)
+            {
+                e32_fail(@L, "entry point symbol is not defined\0");
+                err = L.err;
+                e32_free(@L);
+                -> err;
+            };
+            // the undefined symbols are the imports
+            lm_init(@imap, nsym);
+            I.name = (byte**)fmalloc(8 * nsym + 8);
+            I.dll = (int*)fmalloc(4 * nsym + 8);
+            I.fb = (int*)fmalloc(4 * nsym + 8);
+            I.order = (int*)fmalloc(4 * nsym + 8);
+            p32_load_dlls(@D, dirs, ndirs);
+            gy = 0;
+            while (gy < nsym)
+            {
+                if (L.y_shndx[gy] == 0 & L.y_name[gy][0]!?)
+                {
+                    if (lm_get(@defs, L.y_name[gy]) < 0 & lm_get(@imap, L.y_name[gy]) < 0)
+                    {
+                        if (((L.y_info[gy] >> 4) `& 15) !== 2)
+                        {
+                            di = p32_pick(@D, L.y_name[gy], @fb);
+                            if (di == -2)
+                            {
+                                err = lk_cat2(g"undefined reference to \0", L.y_name[gy]);
+                                p32_imp_free(@I);
+                                p32_dlls_free(@D);
+                                e32_free(@L);
+                                -> err;
+                            };
+                            I.name[I.n] = L.y_name[gy];
+                            I.dll[I.n] = di;
+                            I.fb[I.n] = fb;
+                            lm_put(@imap, L.y_name[gy], I.n);
+                            I.n++;
+                        };
+                    };
+                };
+                gy++;
+            };
+            // group the imports by DLL: the table DLLs first (in the order they were read), then kernel32 and ntdll from the built in tables
+            u_dll = (int*)fmalloc(4 * (D.n + 4) + 8);
+            u_cnt = (int*)fmalloc(4 * (D.n + 4) + 8);
+            u_ilt = (int*)fmalloc(4 * (D.n + 4) + 8);
+            u_iat = (int*)fmalloc(4 * (D.n + 4) + 8);
+            u_nm = (int*)fmalloc(4 * (D.n + 4) + 8);
+            i_hn = (int*)fmalloc(4 * I.n + 8);
+            i_iat = (int*)fmalloc(4 * I.n + 8);
+            nuse = 0;
+            // slots: 0..D.n-1 are the read DLLs, D.n is the kernel32 table, D.n + 1 the ntdll table
+            i = 0;
+            while (i < D.n + 2)
+            {
+                cnt = 0;
+                j = 0;
+                while (j < I.n)
+                {
+                    if (I.dll[j] >= 0) { dd = I.dll[j]; }
+                    elif (I.fb[j] == 1) { dd = D.n; }
+                    else { dd = D.n + 1; };
+                    if (dd == i)
+                    {
+                        I.order[tot] = j;
+                        tot++;
+                        cnt++;
+                    };
+                    j++;
+                };
+                if (cnt > 0)
+                {
+                    u_dll[nuse] = i;
+                    u_cnt[nuse] = cnt;
+                    nuse++;
+                };
+                i++;
+            };
+            // layout of the import tables: descriptors, then ILT and IAT per DLL, hint and name entries, DLL names
+            dir_size = (nuse + 1) * 20;
+            pos = dir_size;
+            i = 0;
+            while (i < nuse)
+            {
+                u_ilt[i] = pos;
+                pos = pos + (u_cnt[i] + 1) * 4;
+                u_iat[i] = pos;
+                pos = pos + (u_cnt[i] + 1) * 4;
+                i++;
+            };
+            i = 0;
+            j = 0;
+            while (i < nuse)
+            {
+                k = 0;
+                while (k < u_cnt[i])
+                {
+                    hn = I.order[j];
+                    i_iat[hn] = u_iat[i] + k * 4;
+                    i_hn[hn] = pos;
+                    pos = pos + p32_align(2 + lk_strlen(I.name[hn]) + 1, 2);
+                    j++;
+                    k++;
+                };
+                i++;
+            };
+            i = 0;
+            while (i < nuse)
+            {
+                u_nm[i] = pos;
+                if (u_dll[i] < D.n) { nm = D.name[u_dll[i]]; }
+                elif (u_dll[i] == D.n) { nm = g"kernel32.dll\0"; }
+                else { nm = g"ntdll.dll\0"; };
+                pos = pos + lk_strlen(nm) + 1;
+                i++;
+            };
+            ib_size = pos;
+            // addresses: .text
+            text_rva = P32_SECALIGN;
+            cur = 0;
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 0)
+                {
+                    cur = p32_align(cur, L.s_align[i]);
+                    L.s_foff[i] = cur;
+                    cur = cur + L.s_size[i];
+                };
+                i++;
+            };
+            cur = p32_align(cur, 16);
+            thunk_off = cur;
+            cur = cur + 8 * I.n;
+            if (cur == 0) { cur = 1; };
+            text_vs = cur;
+            text_raw = P32_FILEALIGN;
+            text_rs = p32_align(text_vs, P32_FILEALIGN);
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 0)
+                {
+                    L.s_addr[i] = P32_BASE + text_rva + L.s_foff[i];
+                    L.s_foff[i] = text_raw + L.s_foff[i];
+                };
+                i++;
+            };
+            // .rdata
+            rd_rva = p32_align(text_rva + text_vs, P32_SECALIGN);
+            cur = 0;
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 1)
+                {
+                    cur = p32_align(cur, L.s_align[i]);
+                    L.s_foff[i] = cur;
+                    cur = cur + L.s_size[i];
+                };
+                i++;
+            };
+            cur = p32_align(cur, 4);
+            ib_off = cur;
+            cur = cur + ib_size;
+            rd_vs = cur;
+            rd_raw = text_raw + text_rs;
+            rd_rs = p32_align(rd_vs, P32_FILEALIGN);
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 1)
+                {
+                    L.s_addr[i] = P32_BASE + rd_rva + L.s_foff[i];
+                    L.s_foff[i] = rd_raw + L.s_foff[i];
+                };
+                i++;
+            };
+            // .data: the file backed sections, then the zero filled ones and the common symbols
+            dt_rva = p32_align(rd_rva + rd_vs, P32_SECALIGN);
+            cur = 0;
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 2)
+                {
+                    cur = p32_align(cur, L.s_align[i]);
+                    L.s_foff[i] = cur;
+                    cur = cur + L.s_size[i];
+                };
+                i++;
+            };
+            dt_fe = cur;
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 3)
+                {
+                    cur = p32_align(cur, L.s_align[i]);
+                    L.s_addr[i] = P32_BASE + dt_rva + cur;
+                    cur = cur + L.s_size[i];
+                };
+                i++;
+            };
+            gy = 0;
+            while (gy < nsym)
+            {
+                if (L.y_shndx[gy] == 65522)
+                {
+                    cur = p32_align(cur, (int)L.y_val[gy]);
+                    L.y_addr[gy] = P32_BASE + dt_rva + cur;
+                    cur = cur + (int)L.y_size[gy];
+                };
+                gy++;
+            };
+            dt_vs = cur;
+            dt_raw = rd_raw + rd_rs;
+            dt_rs = p32_align(dt_fe, P32_FILEALIGN);
+            if (dt_rs == 0) { dt_raw = 0; };
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 2)
+                {
+                    L.s_addr[i] = P32_BASE + dt_rva + L.s_foff[i];
+                    L.s_foff[i] = dt_raw + L.s_foff[i];
+                };
+                i++;
+            };
+            // symbol addresses
+            gy = 0;
+            while (gy < nsym)
+            {
+                shndx = L.y_shndx[gy];
+                if (shndx!? & shndx !== 65522)
+                {
+                    if (shndx == 65521) { L.y_addr[gy] = L.y_val[gy]; }
+                    else
+                    {
+                        gs = L.o_sec0[L.y_obj[gy]] + shndx;
+                        L.y_addr[gy] = (i64)L.s_addr[gs] + L.y_val[gy];
+                    };
+                };
+                gy++;
+            };
+            gy = 0;
+            while (gy < nsym)
+            {
+                if (L.y_shndx[gy] == 0 & L.y_name[gy][0]!?)
+                {
+                    dfi = lm_get(@defs, L.y_name[gy]);
+                    if (dfi >= 0) { L.y_addr[gy] = L.y_addr[dfi]; }
+                    else
+                    {
+                        j = lm_get(@imap, L.y_name[gy]);
+                        if (j >= 0) { L.y_addr[gy] = (i64)(P32_BASE + text_rva + thunk_off + 8 * j); };
+                    };
+                };
+                gy++;
+            };
+            e_rva = (int)(L.y_addr[ei] - P32_BASE);
+            // the image
+            nsecs = 2;
+            if (dt_vs > 0) { nsecs = 3; };
+            hdr = P32_FILEALIGN;
+            tot = hdr + text_rs + rd_rs + dt_rs;
+            img = (byte*)fmalloc(tot + 16);
+            lk_zero(img, tot + 16);
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] >= 0 & L.s_grp[i] !== 3 & L.s_type[i] !== 8 & L.s_size[i] > 0)
+                {
+                    m = L.o_img[L.s_obj[i]];
+                    pos = 0;
+                    while (pos < L.s_size[i])
+                    {
+                        img[L.s_foff[i] + pos] = m[L.s_off[i] + pos];
+                        pos++;
+                    };
+                };
+                i++;
+            };
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_type[i] == 9)
+                {
+                    if (!e32_apply(@L, img, i))
+                    {
+                        err = L.err;
+                        ffree(img);
+                        ffree((byte*)u_dll); ffree((byte*)u_cnt); ffree((byte*)u_ilt); ffree((byte*)u_iat); ffree((byte*)u_nm);
+                        ffree((byte*)i_hn); ffree((byte*)i_iat);
+                        p32_imp_free(@I);
+                        p32_dlls_free(@D);
+                        e32_free(@L);
+                        -> err;
+                    };
+                };
+                i++;
+            };
+            // the thunks: jmp *[IAT slot], padded with int3
+            i = 0;
+            while (i < I.n)
+            {
+                soff = text_raw + thunk_off + 8 * i;
+                img[soff] = 255;
+                img[soff + 1] = 37;
+                lk_w32(img, soff + 2, P32_BASE + rd_rva + ib_off + i_iat[i]);
+                img[soff + 6] = 204;
+                img[soff + 7] = 204;
+                i++;
+            };
+            // the import tables
+            soff = rd_raw + ib_off;
+            i = 0;
+            while (i < nuse)
+            {
+                lk_w32(img, soff + i * 20, rd_rva + ib_off + u_ilt[i]);
+                lk_w32(img, soff + i * 20 + 12, rd_rva + ib_off + u_nm[i]);
+                lk_w32(img, soff + i * 20 + 16, rd_rva + ib_off + u_iat[i]);
+                if (u_dll[i] < D.n) { nm = D.name[u_dll[i]]; }
+                elif (u_dll[i] == D.n) { nm = g"kernel32.dll\0"; }
+                else { nm = g"ntdll.dll\0"; };
+                j = 0;
+                while (nm[j]!?)
+                {
+                    img[soff + u_nm[i] + j] = nm[j];
+                    j++;
+                };
+                i++;
+            };
+            j = 0;
+            i = 0;
+            while (i < nuse)
+            {
+                k = 0;
+                while (k < u_cnt[i])
+                {
+                    hn = I.order[j];
+                    lk_w32(img, soff + u_ilt[i] + k * 4, rd_rva + ib_off + i_hn[hn]);
+                    lk_w32(img, soff + u_iat[i] + k * 4, rd_rva + ib_off + i_hn[hn]);
+                    cnt = 0;
+                    while (I.name[hn][cnt]!?)
+                    {
+                        img[soff + i_hn[hn] + 2 + cnt] = I.name[hn][cnt];
+                        cnt++;
+                    };
+                    j++;
+                    k++;
+                };
+                i++;
+            };
+            // DOS header
+            img[0] = 77;
+            img[1] = 90;
+            lk_w32(img, 60, 64);
+            // PE signature and COFF header
+            img[64] = 80;
+            img[65] = 69;
+            lk_w16(img, 68, 332);
+            lk_w16(img, 70, nsecs);
+            lk_w16(img, 84, 224);
+            lk_w16(img, 86, 271);
+            // optional header
+            lk_w16(img, 88, 267);
+            img[90] = 1;
+            lk_w32(img, 92, text_rs);
+            lk_w32(img, 96, rd_rs + dt_rs);
+            lk_w32(img, 100, dt_vs - dt_fe);
+            lk_w32(img, 104, e_rva);
+            lk_w32(img, 108, text_rva);
+            lk_w32(img, 112, rd_rva);
+            lk_w32(img, 116, P32_BASE);
+            lk_w32(img, 120, P32_SECALIGN);
+            lk_w32(img, 124, P32_FILEALIGN);
+            lk_w16(img, 128, 4);
+            lk_w16(img, 136, 4);
+            if (dt_vs > 0) { img_size = p32_align(dt_rva + dt_vs, P32_SECALIGN); }
+            else { img_size = p32_align(rd_rva + rd_vs, P32_SECALIGN); };
+            lk_w32(img, 144, img_size);
+            lk_w32(img, 148, hdr);
+            lk_w16(img, 156, subsystem);
+            lk_w32(img, 160, 16777216);
+            lk_w32(img, 164, 65536);
+            lk_w32(img, 168, 1048576);
+            lk_w32(img, 172, 4096);
+            lk_w32(img, 180, 16);
+            // data directories: import (1) and IAT (12)
+            lk_w32(img, 88 + 96 + 8, rd_rva + ib_off);
+            lk_w32(img, 88 + 96 + 12, dir_size);
+            if (nuse > 0)
+            {
+                lk_w32(img, 88 + 96 + 96, rd_rva + ib_off + u_iat[0]);
+                lk_w32(img, 88 + 96 + 100, u_iat[nuse - 1] + (u_cnt[nuse - 1] + 1) * 4 - u_iat[0]);
+            };
+            // section headers
+            soff = 88 + 224;
+            img[soff] = 46; img[soff + 1] = 116; img[soff + 2] = 101; img[soff + 3] = 120; img[soff + 4] = 116;
+            lk_w32(img, soff + 8, text_vs);
+            lk_w32(img, soff + 12, text_rva);
+            lk_w32(img, soff + 16, text_rs);
+            lk_w32(img, soff + 20, text_raw);
+            lk_w32(img, soff + 36, 1610612768);
+            soff = soff + 40;
+            img[soff] = 46; img[soff + 1] = 114; img[soff + 2] = 100; img[soff + 3] = 97; img[soff + 4] = 116; img[soff + 5] = 97;
+            lk_w32(img, soff + 8, rd_vs);
+            lk_w32(img, soff + 12, rd_rva);
+            lk_w32(img, soff + 16, rd_rs);
+            lk_w32(img, soff + 20, rd_raw);
+            lk_w32(img, soff + 36, 1073741888);
+            if (dt_vs > 0)
+            {
+                soff = soff + 40;
+                img[soff] = 46; img[soff + 1] = 100; img[soff + 2] = 97; img[soff + 3] = 116; img[soff + 4] = 97;
+                lk_w32(img, soff + 8, dt_vs);
+                lk_w32(img, soff + 12, dt_rva);
+                lk_w32(img, soff + 16, dt_rs);
+                lk_w32(img, soff + 20, dt_raw);
+                lk_w32(img, soff + 36, 3221225536);
+            };
+            ffree((byte*)u_dll); ffree((byte*)u_cnt); ffree((byte*)u_ilt); ffree((byte*)u_iat); ffree((byte*)u_nm);
+            ffree((byte*)i_hn); ffree((byte*)i_iat);
+            p32_imp_free(@I);
+            p32_dlls_free(@D);
+            e32_free(@L);
+            if (!lk_write_file(out, img, tot))
+            {
+                ffree(img);
+                -> g"cannot write the output file\0";
+            };
+            lk_make_exec(out);
+            ffree(img);
+            -> (byte*)0;
+        };
+    };
+};
+
+#endif;

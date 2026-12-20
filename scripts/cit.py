@@ -312,6 +312,7 @@ _RESERVED_RENAME = {
     "constraint":   "constraint_",
     "contract":     "contract_",
     "data":         "dat",
+    "def":          "def_",
     "defer":        "defer_",
     "deprecate":    "deprecate_",
     "double":       "double_",
@@ -375,6 +376,55 @@ _MACRO_DISCARD_SILENT = {
     # __has_feature stub -- always expands to 0 in non-Clang builds; meaningless in IDEKA.
     "__has_feature",
 }
+
+# Constants of anonymous enums become program-wide #def text substitutions, so one that shares its name
+# with a field, variable, parameter or function of the program would rewrite that declaration too.
+# translate_directory fills this with name -> name_ for every such name before translating. Only the
+# constant is renamed (here and where it is used): the declaration it collided with keeps its name.
+_COLLISION_RENAME = {}
+
+# File-scope variables of the program that share a name with a function (C keeps the two
+# apart through scoping, Ideka has one namespace): the variable is written `name_`
+_VAR_FN_RENAME = set()
+
+# Variadic functions the program defines. They use IDEKA's packed variadic ABI (`def`, read with
+# `...[i]`), not C's, so every declaration of one is `def` too. Filled by translate_directory.
+_PROGRAM_VARIADICS = set()
+
+# struct tag -> the name its record is written under, for records that live in headers
+_RECORD_NAMES = {}
+
+# Helper written once into each file that starts a va_list: builds the System V va_list whose
+# overflow area holds every argument in order (the register save area counts as used up).
+_VA_HELPER = [
+    "#ifndef CIT_VA_HELPER;",
+    "#def CIT_VA_HELPER 1;",
+    "#def CIT_VA_MAX 64;",
+    "cdecl cit_va_open(__va_list_tag* ap, long* slots) -> void",
+    "{",
+    "    ap.gp_offset = 48;",
+    "    ap.fp_offset = 304;",
+    "    ap.overflow_arg_area = (void*)slots;",
+    "    ap.reg_save_area = (void*)slots;",
+    "};",
+    "#endif;",
+    "",
+]
+
+
+# alloca has no Ideka form (no runtime-sized stack memory), so the buffer comes from a
+# standard::memory::allocators::stdstack::StackAllocator that is released at function exit
+_ALLOCA_HELPER = [
+    "#import <allocators.idk>;",
+    "using standard::memory::allocators::stdstack;",
+    "",
+]
+
+
+def _econst(name):
+    """The name an anonymous-enum constant is written under."""
+    return _COLLISION_RENAME.get(_rename(name), _rename(name))
+
 
 def _rename(name):
     """Rename C identifiers that are reserved keywords in IDEKA."""
@@ -476,7 +526,7 @@ def _is_plain_string(text):
     return len(text) >= 2 and text[0] == '"' and _skip_quoted(text, 0) == len(text)
 
 
-_DIRECTIVES = ("ifndef", "ifdef", "if", "elif", "else", "endif", "define", "undef", "include")
+_DIRECTIVES = ("ifndef", "ifdef", "if", "elif", "else", "endif", "define", "undef", "include", "include_next")
 
 
 def _directive(line):
@@ -674,12 +724,14 @@ def _num_suffixes(text):
                         k += 1
                     j = k
         num = text[i:j]
+        if num.startswith('.'):
+            num = "0" + num         # `.5` has no integer part: Ideka reads `0.5`
         k = j
         while k < n and k - j < 3 and text[k] in 'uUlLfF':
             k += 1
         suf = text[j:k]
         if not suf or (k < n and (_wc(text[k]) or text[k] == '.')):
-            out.append(text[i:k] if not suf else text[i:j])
+            out.append(num + text[j:k] if not suf else num)
             i = k if not suf else j
             if suf:
                 out.append(text[j:k])
@@ -796,19 +848,55 @@ def _is_root_source(path):
     return os.path.normcase(os.path.abspath(path)) in _ROOT_SOURCES
 
 
+_PROGRAM_ROOTS = []
+
+
+def _is_program_file(path, base_dir=None):
+    """True when path names a file of the program being translated (one under a directory
+    given to cit), as opposed to a system header. path may be relative to base_dir or to a
+    program root."""
+    if not _PROGRAM_ROOTS:
+        return False
+    cands = []
+    if os.path.isabs(path):
+        cands.append(path)
+    else:
+        if base_dir:
+            cands.append(os.path.join(base_dir, path))
+        for r in _PROGRAM_ROOTS:
+            cands.append(os.path.join(r, path))
+    for c in cands:
+        a = os.path.normcase(os.path.abspath(c))
+        if not os.path.isfile(a):
+            continue
+        for r in _PROGRAM_ROOTS:
+            nr = os.path.normcase(r)
+            if not nr.endswith(os.sep):
+                nr += os.sep
+            if a.startswith(nr):
+                return True
+    return False
+
+
 def _idk_name(path, base_dir=None):
-    """The .idk file name for a C source or header. A source translated on its own (one
-    given to cit) and the header of its name are one module in IDEKA: both name
-    <stem>.idk (see _write_unit). A source that only an #include reaches is no such
-    module, since the include is not the header's, so it becomes <stem>_c.idk when a
-    header of its name exists. path may be relative to base_dir."""
+    """The .idk file name for a C source or header. In the program being translated a source
+    file.c becomes file.idk and a header file.h becomes file_h.idk, so the two never share
+    a file and no import of a header reaches the bodies of a source. Elsewhere (system
+    headers), a source translated on its own and the header of its name are one module in
+    IDEKA: both name <stem>.idk (see _write_unit). A source that only an #include reaches
+    is no such module, since the include is not the header's, so it becomes <stem>_c.idk
+    when a header of its name exists. path may be relative to base_dir."""
     stem, ext = os.path.splitext(path)
     if ext.lower() == ".c":
+        if _is_program_file(path, base_dir):
+            return stem + ".idk"
         full = os.path.join(base_dir, stem + ".h") if base_dir else stem + ".h"
         if os.path.isfile(full) and not _is_root_source(os.path.join(base_dir, path) if base_dir else path):
             return stem + "_c.idk"
         return stem + ".idk"
     if ext.lower() == ".h":
+        if _is_program_file(path, base_dir):
+            return stem + "_h.idk"
         return stem + ".idk"
     return path
 
@@ -938,6 +1026,34 @@ def _api_unop(cursor):
     return su(k), k in (1, 2)       # CXUnaryOperator_PostInc, PostDec
 
 
+def _clang_search_dirs():
+    """System include directories of the C compiler, as `clang -E -v` lists them."""
+    global _CLANG_DIRS
+    if _CLANG_DIRS is None:
+        import subprocess
+        _CLANG_DIRS = []
+        for exe in ("clang", "clang-18", "cc", "gcc"):
+            try:
+                out = subprocess.run([exe, "-E", "-x", "c", "-v", os.devnull], capture_output=True,
+                                     text=True, timeout=30).stderr
+            except Exception:
+                continue
+            on = False
+            for line in out.splitlines():
+                if line.startswith("#include <...>"):
+                    on = True
+                elif line.startswith("End of search list"):
+                    break
+                elif on and line.startswith(" "):
+                    _CLANG_DIRS.append(line.strip())
+            if _CLANG_DIRS:
+                break
+    return _CLANG_DIRS
+
+
+_CLANG_DIRS = None
+
+
 def _best_relative(abs_path, roots):
     """Return the relative path of abs_path under the longest matching root,
     or None if no root matches.
@@ -957,6 +1073,41 @@ def _best_relative(abs_path, roots):
     return best_rel
 
 
+def _root_index(abs_path, roots):
+    """Index in roots of the longest root holding abs_path, and the path relative to it."""
+    best = None
+    best_len = -1
+    norm = os.path.normcase(abs_path)
+    for i, root in enumerate(roots):
+        nr = os.path.normcase(root)
+        if not nr.endswith(os.sep):
+            nr += os.sep
+        if norm.startswith(nr) and len(nr) > best_len:
+            best = (i, abs_path[len(nr):])
+            best_len = len(nr)
+    return best
+
+
+def _is_next_target(abs_path, roots):
+    """True when a header of the same relative path stands in an earlier include root, so
+    abs_path is only reached by #include_next from that one."""
+    hit = _root_index(abs_path, roots)
+    if hit is None:
+        return False
+    idx, rel = hit
+    return any(os.path.isfile(os.path.join(roots[j], rel)) for j in range(idx))
+
+
+def _next_name(idk_name):
+    """The output name of a header that is reached by #include_next."""
+    return idk_name[:-4] + "_next" + idk_name[-4:]
+
+
+_INT_KINDS = (TypeKind.CHAR_U, TypeKind.UCHAR, TypeKind.CHAR_S, TypeKind.SCHAR, TypeKind.SHORT,
+              TypeKind.USHORT, TypeKind.INT, TypeKind.UINT, TypeKind.LONG, TypeKind.ULONG,
+              TypeKind.LONGLONG, TypeKind.ULONGLONG)
+
+
 class CTranslator:
 
     def __init__(self, filepath, args=None, tu=None):
@@ -964,6 +1115,7 @@ class CTranslator:
         the unit of the file that included it, so it is seen with the macros and types
         that file had defined, which a header on its own would lack."""
         self.filepath = filepath
+        self._local_names = _FILE_LOCAL_MAP.get(os.path.normcase(os.path.abspath(filepath)), {})
         self.lines = []
         self._emitted_types = set()
         self._declared_types = set()  # records declared with no body so far
@@ -1140,6 +1292,10 @@ class CTranslator:
             ]
         if prefix:
             self.lines = prefix + self.lines
+        if getattr(self, '_need_va_helper', False):
+            self.lines[0:0] = list(_VA_HELPER)
+        if getattr(self, '_need_alloca', False):
+            self.lines[0:0] = list(_ALLOCA_HELPER)
         if getattr(self, '_need_va_tag', False):
             # x86-64 System V va_list element: clang builds it in, so it is written out here
             self.lines[0:0] = [
@@ -1586,6 +1742,31 @@ class CTranslator:
                         return
                     self._emit_pp_define(fr)
 
+                elif kw == 'include_next':
+                    if self._cplusplus_depth > 0:
+                        return
+                    roots = [os.path.abspath(r) for r in CFT_CONFIG.include_roots]
+                    own_hit = _root_index(os.path.abspath(self.filepath), roots)
+                    nxt = None
+                    if own_hit is not None and fr[:1] in ('<', '"'):
+                        endc = '>' if fr[0] == '<' else '"'
+                        k2 = fr.find(endc, 1)
+                        if k2 != -1:
+                            inc_name = fr[1:k2]
+                            for j in range(own_hit[0] + 1, len(roots)):
+                                if os.path.isfile(os.path.join(roots[j], inc_name)):
+                                    nxt = inc_name
+                                    break
+                    if nxt is None:
+                        self._emit(f'// #include_next {fr}  // untranslated: no next header')
+                    else:
+                        if CFT_CONFIG.cstdlib_root and not self._dir_emitted:
+                            self._dir_emitted = True
+                            root = os.path.abspath(CFT_CONFIG.cstdlib_root).replace('\\', '\\\\')
+                            self._emit(f'#dir "{root}";')
+                        here = os.path.dirname(os.path.abspath(self.filepath))
+                        self._emit(f'#import "{_next_name(_idk_name(nxt, here))}";')
+
                 elif kw == 'include':
                     if self._cplusplus_depth > 0:
                         return
@@ -1610,6 +1791,12 @@ class CTranslator:
                             if os.path.exists(cand):
                                 hit = cand
                                 break
+                        if hit is None and not any(
+                                os.path.exists(os.path.join(os.path.abspath(r), path))
+                                for r in _clang_search_dirs()):
+                            # no such header anywhere clang looks: an import of it could never resolve
+                            self._emit(f'// #include {fr}  // untranslated: header not found')
+                            return
                         if hit is not None:
                             if os.path.normcase(hit) == os.path.normcase(own):
                                 return
@@ -2103,6 +2290,39 @@ class CTranslator:
                 return f"_am_{loc[0]}_{loc[1]}"
         return None
 
+    def _builtin_macros(self):
+        """Object-like macros the compiler predefines (`__INT_MAX__`): name -> body text.
+        They are defined in no header, so a header macro that uses one is written with its value."""
+        m = getattr(self, '_builtin_macro_cache', None)
+        if m is None:
+            m = {}
+            for c in self.tu.cursor.get_children():
+                if (c.kind == CursorKind.MACRO_DEFINITION and c.location.file is None
+                        and c.spelling.startswith('__')):
+                    toks = [t.spelling for t in c.get_tokens()][1:]
+                    if len(toks) == 1 and toks[0][:1].isdigit():
+                        m[c.spelling] = _num_suffixes(toks[0])
+            self._builtin_macro_cache = m
+        return m
+
+    def _scalar_typedefs(self):
+        """Typedefs of the unit that stand for a plain number type and are not written out
+        as a declaration: the Ideka type each one is spelled as."""
+        m = getattr(self, '_scalar_typedef_cache', None)
+        if m is None:
+            m = {}
+            scalar = (TypeKind.CHAR_U, TypeKind.UCHAR, TypeKind.CHAR_S, TypeKind.SCHAR,
+                      TypeKind.SHORT, TypeKind.USHORT, TypeKind.INT, TypeKind.UINT,
+                      TypeKind.LONG, TypeKind.ULONG, TypeKind.LONGLONG, TypeKind.ULONGLONG,
+                      TypeKind.FLOAT, TypeKind.DOUBLE)
+            for c in self.tu.cursor.get_children():
+                if c.kind == CursorKind.TYPEDEF_DECL and c.spelling not in _TYPEDEF_MAP:
+                    canon = c.underlying_typedef_type.get_canonical()
+                    if canon.kind in scalar:
+                        m[c.spelling] = self._IDEKA_type(canon, "")
+            self._scalar_typedef_cache = m
+        return m
+
     def _enum_owners(self):
         """Enumerator name -> the name of the named enum that holds it."""
         owners = getattr(self, '_enum_owner_cache', None)
@@ -2295,6 +2515,10 @@ class CTranslator:
                 owner = self._enum_owners().get(word)
                 if owner and prev_sig != '.':
                     word = f"{owner}.{word}"
+                elif word in self._builtin_macros() and prev_sig != '.':
+                    word = self._builtin_macros()[word]     # a value the compiler predefines
+                elif word in self._scalar_typedefs() and prev_sig != '.':
+                    word = self._scalar_typedefs()[word]    # a typedef of a number type is not written out
                 out.append(word)
                 i = j
                 continue
@@ -2339,14 +2563,19 @@ class CTranslator:
         returns the synthesized name to use as the field type."""
         return self._emit_anon_decl(field.type.get_canonical().get_declaration())
 
-    def _emit_anon_decl(self, decl):
-        """Emit an unnamed struct or union under a name made from where it is declared,
-        so the same record gets the same name in every file that sees it."""
+    @staticmethod
+    def _anon_name(decl):
+        """The name an unnamed record is written under: where it is declared."""
         stem = "x"
         if decl.location.file:
             stem = "".join(c if _wc(c) else "_"
                            for c in os.path.splitext(os.path.basename(decl.location.file.name))[0])
-        synth_name = f"_anon_{stem}_{decl.location.line}_{decl.location.column}"
+        return f"_anon_{stem}_{decl.location.line}_{decl.location.column}"
+
+    def _emit_anon_decl(self, decl):
+        """Emit an unnamed struct or union under a name made from where it is declared,
+        so the same record gets the same name in every file that sees it."""
+        synth_name = self._anon_name(decl)
         # Patch the declaration into _pending_typedefs so _struct_name finds it
         self._pending_typedefs[decl.hash] = synth_name
         if decl.kind == CursorKind.UNION_DECL:
@@ -2594,13 +2823,19 @@ class CTranslator:
                     continue
                 # a constant of the program, so a #def: variables are no constant
                 # expression for an array size, an initializer or a case label
-                self._emit(f"#def {e.spelling} {val if val >= 0 else '(' + str(val) + ')'};{comment}")
+                self._emit(f"#def {_econst(e.spelling)} {val if val >= 0 else '(' + str(val) + ')'};{comment}")
             self._emit("")
             return
 
         if name in self._emitted_types:
             return
         self._emitted_types.add(name)
+
+        # the pre-C99 boolean: false and true are keywords in IDEKA, so the enum is a byte (a bool field breaks cstruct layout)
+        if [(e.spelling, e.enum_value) for e in enumerators] == [("false", 0), ("true", 1)]:
+            self._emit(f"byte as {name};")
+            self._emit("")
+            return
 
         sequential = all(e.enum_value == i for i, e in enumerate(enumerators))
 
@@ -2672,10 +2907,11 @@ class CTranslator:
         if canon.kind in (TypeKind.FUNCTIONPROTO, TypeKind.FUNCTIONNOPROTO):
             ret_str = self._IDEKA_type(canon.get_result(), "")
             params = []
-            for arg_type in canon.argument_types():
-                params.append(self._IDEKA_type(arg_type, ""))
-            if canon.kind == TypeKind.FUNCTIONPROTO and canon.is_function_variadic():
-                params.append("...")
+            if canon.kind == TypeKind.FUNCTIONPROTO:
+                for arg_type in canon.argument_types():
+                    params.append(self._IDEKA_type(arg_type, ""))
+                if canon.is_function_variadic():
+                    params.append("...")
             self._emit(f"cdecl{{}}* {typedef_name}({', '.join(params)}) -> {ret_str};")
             self._emit("")
             return
@@ -2687,6 +2923,11 @@ class CTranslator:
             if pointee.kind in (TypeKind.RECORD, TypeKind.ELABORATED):
                 decl = pointee.get_declaration()
                 pointee_name = decl.spelling if decl and decl.spelling else pointee.spelling
+                # `typedef struct { ... } *P;`: the record has no name, so it gets the one made from
+                # where it is declared, and P points at that
+                if (decl is not None and decl.kind in (CursorKind.STRUCT_DECL, CursorKind.UNION_DECL)
+                        and self._is_anon_decl(decl) and not self._pending_typedefs.get(decl.hash)):
+                    pointee_name = self._emit_anon_decl(decl)
                 if pointee_name and pointee_name != typedef_name:
                     self._emit(f"{pointee_name}* as {typedef_name};")
                     self._emit("")
@@ -2699,9 +2940,8 @@ class CTranslator:
                 params = []
                 arg_types = pointee.argument_types() if pointee.kind == TypeKind.FUNCTIONPROTO else []
                 for i, arg_type in enumerate(arg_types):
-                    ptype = self._param_type(arg_type, "")
-                    pname = parm_names[i] if i < len(parm_names) else ""
-                    params.append(_with_name(ptype, pname))
+                    # a function pointer declaration lists parameter types only
+                    params.append(self._param_type(arg_type, ""))
                 if pointee.kind == TypeKind.FUNCTIONPROTO and pointee.is_function_variadic():
                     params.append("...")
                 self._emit(f"cdecl{{}}* {typedef_name}({', '.join(params)}) -> {ret_str};")
@@ -2739,6 +2979,11 @@ class CTranslator:
             for node in body.walk_preorder():
                 if node.kind == CursorKind.ENUM_DECL and node.is_definition():
                     self._emit_enum(node)
+            # a function declared inside a body is visible to the rest of the file in IDEKA only
+            # from where it is declared, so its prototype goes ahead of the function that names it
+            for node in body.walk_preorder():
+                if node.kind == CursorKind.FUNCTION_DECL and not node.is_definition() and node.spelling:
+                    self._emit_function(node)
                 # the same for an unnamed struct or union written in a local declaration
                 # (`struct { int a, b; } *p;`): it becomes a named record ahead of the function
                 elif (node.kind in (CursorKind.STRUCT_DECL, CursorKind.UNION_DECL)
@@ -2770,7 +3015,7 @@ class CTranslator:
         noreturn_comment = " // noreturn" if noreturn else ""
 
         # the program entry point is an Ideka `def main`; everything else keeps C's convention
-        conv = "def" if name == "main" else "cdecl"
+        conv = "def" if (name == "main" or name in _PROGRAM_VARIADICS) else "cdecl"
         if body is None:
             self._emit(f"{conv} {name}({param_str}) -> {ret_str};{noreturn_comment}")
             self._emitted_prototypes.add(name)
@@ -2846,6 +3091,8 @@ class CTranslator:
         name = cursor.spelling
         if not name:
             return
+        if name in _VAR_FN_RENAME:
+            name = name + "_"
         # `static struct { ... } tbl[] = {...};` writes the record inside the declaration:
         # it becomes a named record ahead of the variable
         base_t = cursor.type.get_canonical()
@@ -2879,7 +3126,7 @@ class CTranslator:
             CursorKind.PACKED_ATTR, CursorKind.PURE_ATTR,
             CursorKind.CONST_ATTR, CursorKind.NODUPLICATE_ATTR,
             CursorKind.VISIBILITY_ATTR, CursorKind.DLLIMPORT_ATTR,
-            CursorKind.DLLEXPORT_ATTR,
+            CursorKind.DLLEXPORT_ATTR, CursorKind.UNEXPOSED_ATTR,
         }
         init = None
         for child in cursor.get_children():
@@ -2887,7 +3134,7 @@ class CTranslator:
                 continue
             if child.kind in (CursorKind.STRUCT_DECL, CursorKind.UNION_DECL, CursorKind.ENUM_DECL):
                 continue                   # the record written inside the declaration
-            if child.kind in _ATTR_KINDS:
+            if child.kind in _ATTR_KINDS or child.kind.is_attribute():
                 continue
             if child.kind == CursorKind.PARM_DECL:
                 continue                   # a parameter of a function pointer's type
@@ -2934,6 +3181,12 @@ class CTranslator:
                 val = self._emit_expr(init)
             finally:
                 self._global_init = False
+            # C converts a floating value to an integer variable on its own; IDEKA is told to
+            inner = self._strip_wrappers(init)
+            if (cursor.type.get_canonical().kind in _INT_KINDS
+                    and inner.type.get_canonical().kind in (TypeKind.FLOAT, TypeKind.DOUBLE,
+                                                            TypeKind.LONGDOUBLE)):
+                val = f"({ftype})({val})"
             self._emit(f"{_with_name(ftype, name)} = {val};")
         elif cursor.storage_class == cx.StorageClass.EXTERN:
             # C's `extern T x;` declares a variable defined in another file
@@ -3531,8 +3784,238 @@ class CTranslator:
         macros = self._noreturn_macro_names()
         return any(w in self._NORETURN_WORDS or w in macros for w in words)
 
+    @staticmethod
+    def _asm_decode(lit):
+        """The text of one C string literal token, escapes resolved."""
+        body = lit
+        if len(body) >= 2 and body[0] == '"' and body[-1] == '"':
+            body = body[1:-1]
+        out = []
+        i = 0
+        simple = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', '"': '"', "'": "'", 'a': '\a',
+                  'b': '\b', 'f': '\f', 'v': '\v', '?': '?'}
+        while i < len(body):
+            c = body[i]
+            if c != '\\' or i + 1 >= len(body):
+                out.append(c)
+                i += 1
+                continue
+            d = body[i + 1]
+            if d in simple:
+                out.append(simple[d])
+                i += 2
+            elif d == 'x':
+                j = i + 2
+                while j < len(body) and body[j] in '0123456789abcdefABCDEF':
+                    j += 1
+                out.append(chr(int(body[i + 2:j], 16) & 255) if j > i + 2 else 'x')
+                i = j
+            elif d in '01234567':
+                j = i + 1
+                while j < len(body) and j < i + 4 and body[j] in '01234567':
+                    j += 1
+                out.append(chr(int(body[i + 1:j], 8) & 255))
+                i = j
+            else:
+                out.append(d)
+                i += 2
+        return ''.join(out)
+
+    def _emit_asm_stmt(self, cursor):
+        """A GNU inline asm statement as an IDEKA `asm { } : outputs : inputs : clobbers;`.
+        The template is AT&T text: `%N` becomes `$N`, a literal `$` becomes `$$`, `%%` becomes `%`,
+        and a `{att|intel}` dialect alternative takes the AT&T one."""
+        pad = "    " * self._indent
+        toks = [t.spelling for t in cursor.get_tokens()]
+        while toks and toks[-1] == ';':
+            toks.pop()
+        i = 0
+        volatile = False
+        quals = ('volatile', '__volatile__', '__volatile', 'inline', '__inline__', '__inline', 'goto')
+        if i < len(toks) and toks[i] in ('asm', '__asm__', '__asm'):
+            i += 1
+        while i < len(toks) and toks[i] in quals:
+            if toks[i] in ('volatile', '__volatile__', '__volatile'):
+                volatile = True
+            elif toks[i] == 'goto':
+                self._emit(f'{pad}#warn "asm goto labels are not translated, manual review advised";')
+            i += 1
+        if i >= len(toks) or toks[i] != '(' or toks[-1] != ')':
+            self._emit(f'{pad}#warn "GNU asm statement not recognized, manual review advised";')
+            return
+        inner = toks[i + 1:-1]
+        # the template: the leading run of string literals
+        k = 0
+        tmpl = []
+        while k < len(inner) and inner[k][:1] == '"':
+            tmpl.append(self._asm_decode(inner[k]))
+            k += 1
+        text = ''.join(tmpl)
+        # sections split at top level colons
+        sections = [[]]
+        depth = 0
+        for t in inner[k:]:
+            if t in ('(', '['):
+                depth += 1
+            elif t in (')', ']'):
+                depth -= 1
+            if depth == 0 and t == ':':
+                sections.append([])
+            elif depth == 0 and t == '::':
+                sections.append([])
+                sections.append([])
+            else:
+                sections[-1].append(t)
+        # sections[0] is whatever stood between the template and the first colon (nothing)
+        outs_t = sections[1] if len(sections) > 1 else []
+        ins_t = sections[2] if len(sections) > 2 else []
+        clob_t = sections[3] if len(sections) > 3 else []
+        if len(sections) > 4:
+            self._emit(f'{pad}#warn "asm goto labels are not translated, manual review advised";')
+
+        def split_commas(ts):
+            parts = [[]]
+            d = 0
+            for t in ts:
+                if t in ('(', '['):
+                    d += 1
+                elif t in (')', ']'):
+                    d -= 1
+                if d == 0 and t == ',':
+                    parts.append([])
+                else:
+                    parts[-1].append(t)
+            return [pt for pt in parts if pt]
+
+        names = {}
+        operands = []      # (constraint, is_output)
+        for is_out, ts in ((True, outs_t), (False, ins_t)):
+            for op in split_commas(ts):
+                j = 0
+                if op[0] == '[' and len(op) > 3:
+                    names[op[1]] = len(operands)
+                    j = 3
+                cons = self._asm_decode(op[j]) if j < len(op) else ''
+                operands.append((cons, is_out))
+        # the operand expressions are the statement's children, outputs first
+        kids = list(cursor.get_children())
+        exprs = []
+        hoisted_all = []
+        for kid in kids:
+            val, hoisted = self._cond_with_hoist(kid)
+            hoisted_all.extend(hoisted)
+            exprs.append(val)
+        warns = []
+        # stage one: the dialect alternatives and the escaped braces
+        flat = []
+        n = 0
+        while n < len(text):
+            c = text[n]
+            if c == '{':
+                e = text.find('}', n)
+                if e == -1:
+                    flat.append(c)
+                    n += 1
+                else:
+                    flat.append(text[n + 1:e].split('|')[0])
+                    n = e + 1
+            elif c == '%' and n + 1 < len(text) and text[n + 1] in '{|}':
+                flat.append('\x00' + text[n + 1])
+                n += 2
+            else:
+                flat.append(c)
+                n += 1
+        text = ''.join(flat)
+        # stage two: operand references and the literal dollar
+        res = []
+        n = 0
+        while n < len(text):
+            c = text[n]
+            if c == '\x00':
+                res.append(text[n + 1])
+                n += 2
+            elif c == '$':
+                res.append('$$')
+                n += 1
+            elif c == '%' and n + 1 < len(text):
+                d = text[n + 1]
+                m = n + 1
+                if d == '%':
+                    res.append('%')
+                    n += 2
+                    continue
+                if d.isalpha() and n + 2 < len(text) and (text[n + 2].isdigit() or text[n + 2] == '['):
+                    warns.append(f'operand modifier %{d} dropped')
+                    m = n + 2
+                    d = text[m]
+                if d.isdigit():
+                    e = m
+                    while e < len(text) and text[e].isdigit():
+                        e += 1
+                    res.append('$' + text[m:e])
+                    n = e
+                elif d == '[':
+                    e = text.find(']', m)
+                    nm = text[m + 1:e] if e != -1 else ''
+                    if nm in names:
+                        res.append('$' + str(names[nm]))
+                        n = e + 1
+                    else:
+                        warns.append(f'unknown operand name {nm}')
+                        res.append(c)
+                        n += 1
+                else:
+                    warns.append(f'%{d} is not translated')
+                    res.append(c)
+                    n += 1
+            else:
+                res.append(c)
+                n += 1
+        text = ''.join(res)
+        lines = []
+        for ln in text.replace('\r', '').split('\n'):
+            ln = ln.strip(' \t')
+            if ln:
+                lines.append(ln)
+        for w in warns:
+            self._emit(f'{pad}#warn "asm: {w}, manual review advised";')
+        for h in hoisted_all:
+            self._emit(f"{pad}{h}")
+        outs = []
+        ins = []
+        for idx, (cons, is_out) in enumerate(operands):
+            ex = exprs[idx] if idx < len(exprs) else '0'
+            item = '"' + cons.replace('"', '') + '"(' + ex + ')'
+            (outs if is_out else ins).append(item)
+        clobs = []
+        for op in split_commas(clob_t):
+            clobs.append('"' + self._asm_decode(op[0]).replace('"', '') + '"')
+        if not operands and not clobs and not volatile:
+            volatile = True      # basic asm is implicitly volatile
+        head = ('volatile ' if volatile else '') + 'asm'
+        def sec(xs):
+            return (' ' + ', '.join(xs)) if xs else ''
+        tail = ' :' + sec(outs) + ' :' + sec(ins) + ' :' + (sec(clobs) if clobs else ' ') + ';'
+        if len(lines) <= 1:
+            self._emit(f'{pad}{head} {{ {lines[0] if lines else ""} }}{tail}'.replace('{  }', '{ }'))
+        else:
+            self._emit(f'{pad}{head} {{')
+            for ln in lines:
+                self._emit(f'{pad}    {ln}')
+            self._emit(f'{pad}}}{tail}')
+
     def _emit_stmt(self, cursor):
-        self._emit_stmt_inner(cursor)
+        # an alloca in the statement needs its allocator declared before the statement
+        outer_pre = getattr(self, '_alloca_pre', None)
+        self._alloca_pre = []
+        at = len(self.lines)
+        try:
+            self._emit_stmt_inner(cursor)
+            if self._alloca_pre:
+                pad = "    " * self._indent
+                self.lines[at:at] = [f"{pad}{l}" for l in self._alloca_pre]
+        finally:
+            self._alloca_pre = outer_pre
         # control never leaves a call to a noreturn function; say so, since IDEKA
         # requires a function to end in a return or an unreachable marker
         if self._call_is_noreturn(cursor):
@@ -3557,11 +4040,24 @@ class CTranslator:
             self._emit(f'{pad}#warn "(void){operand}; would be discarded by C, manual review advised";')
 
         elif kind == CursorKind.CALL_EXPR and cursor.spelling in _VA_BUILTINS:
-            # IDEKA variadics are `...` indexing, with no va_list to start, end or copy,
-            # so the call is left for a manual translation.
-            args = ", ".join(self._src_slice(a) or a.spelling for a in cursor.get_arguments())
-            call = f"{cursor.spelling}({args})".replace('"', "'")
-            self._emit(f'{pad}#warn "{call}; C varargs, manual translation needed";')
+            # IDEKA variadics are `...` indexing: va_start collects the arguments into a slot array and
+            # opens the va_list over it, va_end has nothing to release, va_copy copies the list record
+            args = [self._src_slice(a) or a.spelling for a in cursor.get_arguments()]
+            if cursor.spelling == "__builtin_va_start" and args:
+                self._need_va_tag = True
+                self._need_va_helper = True
+                for l in ("long[CIT_VA_MAX] va_slots;",
+                          "int va_i = 0;",
+                          "while (va_i < sizeof(...) & va_i < CIT_VA_MAX)",
+                          "{",
+                          "    va_slots[va_i] = ...[va_i];",
+                          "    va_i++;",
+                          "};",
+                          f"cit_va_open({args[0]}, va_slots);"):
+                    self._emit(f"{pad}{l}")
+            elif cursor.spelling == "__builtin_va_copy" and len(args) == 2:
+                self._emit(f"{pad}{args[0]}[0] = {args[1]}[0];")
+            # __builtin_va_end: nothing to do
 
         elif kind == CursorKind.RETURN_STMT:
             children = list(cursor.get_children())
@@ -3630,6 +4126,9 @@ class CTranslator:
 
         elif kind == CursorKind.NULL_STMT:
             pass
+
+        elif kind == CursorKind.ASM_STMT:
+            self._emit_asm_stmt(cursor)
 
         elif self._comma_node(cursor) is not None:
             # IDEKA has no comma operator: `a = b, c = d;` becomes two statements
@@ -3782,6 +4281,10 @@ class CTranslator:
 
     def _emit_local_var(self, cursor):
         pad = "    " * self._indent
+        if cursor.storage_class == cx.StorageClass.EXTERN:
+            # `extern int x;` inside a function names a global declared elsewhere
+            self._emit(f"{pad}// extern {cursor.spelling}: a global, declared at file scope")
+            return
         ftype = self._IDEKA_type(cursor.type, cursor.spelling)
         children = list(cursor.get_children())
         init = None
@@ -4596,6 +5099,16 @@ class CTranslator:
                 if before == '(' and after in (')', '*') and w in (
                         'uint', 'ulong', 'double', 'float', 'long', 'bool', 'byte'):
                     out.append(w)
+                elif w in ('false', 'true'):
+                    out.append(w)      # the Ideka literal: an enum member of that name was qualified already
+                elif w in self._local_names and ''.join(out).rstrip()[-1:] != '.' \
+                        and ''.join(out).rstrip()[-2:] != '->':
+                    # text copied from the source is not seen by clang's -D: a name this file keeps to
+                    # itself (see _find_file_local_collisions) is written here under its file's name
+                    out.append(self._local_names[w])
+                elif w in _VAR_FN_RENAME and s[e:].lstrip()[:1] != '(' \
+                        and ''.join(out).rstrip()[-1:] != '.' and ''.join(out).rstrip()[-2:] != '->':
+                    out.append(w + "_")     # the program's variable that shares its name with a function
                 else:
                     out.append(_rename(w))
                 i = e
@@ -5067,7 +5580,10 @@ class CTranslator:
         if kind not in (CursorKind.UNEXPOSED_EXPR, CursorKind.UNEXPOSED_STMT):
             inv = self._macro_invocation_text(cursor)
             if inv and not (self._global_init and inv in _stdlib_declared_names()):
-                return inv
+                # a string macro in a constant initializer is the literal it stands for: a constant
+                # cannot name the `byte*` global the macro is written as
+                if not (self._global_init and kind == CursorKind.STRING_LITERAL and inv.isidentifier()):
+                    return inv
 
         if kind == CursorKind.INTEGER_LITERAL:
             tokens = list(cursor.get_tokens())
@@ -5113,13 +5629,41 @@ class CTranslator:
                 owner = ref.semantic_parent
                 ename = (owner.spelling or self._pending_typedefs.get(owner.hash)
                          ) if owner is not None else None
+                if cursor.spelling in ("false", "true") and self._is_bool_enum(owner):
+                    return cursor.spelling      # the pre-C99 boolean is a byte, see _emit_enum
                 if ename and '(unnamed' not in ename and '(anonymous' not in ename:
                     return f"{ename}.{_rename(cursor.spelling)}"
+                return _econst(cursor.spelling)
+            if (ref is not None and ref.kind == CursorKind.VAR_DECL and cursor.spelling in _VAR_FN_RENAME
+                    and ref.semantic_parent is not None
+                    and ref.semantic_parent.kind == CursorKind.TRANSLATION_UNIT):
+                return cursor.spelling + "_"
             return _rename(cursor.spelling)
 
         if kind == CursorKind.MEMBER_REF_EXPR:
             children = list(cursor.get_children())
             base = self._emit_expr(children[0]) if children else "?"
+            # `(a[i])->f`: parentheses around a plain postfix chain say nothing, and `(a[i])` would read
+            # as a cast to an array type (`(T[n])x`), so the member is taken from `a[i]` itself
+            if children and base.startswith("(") and base.endswith(")"):
+                pc = children[0]
+                while pc.kind == CursorKind.UNEXPOSED_EXPR:
+                    pk = list(pc.get_children())
+                    if len(pk) != 1:
+                        break
+                    pc = pk[0]
+                if pc.kind == CursorKind.PAREN_EXPR:
+                    ik = list(pc.get_children())
+                    if len(ik) == 1:
+                        inner_c = self._strip_wrappers(ik[0])
+                        if inner_c.kind in (CursorKind.ARRAY_SUBSCRIPT_EXPR, CursorKind.MEMBER_REF_EXPR,
+                                            CursorKind.DECL_REF_EXPR):
+                            base = base[1:-1]
+            # `buttonlist->f` on an array: the array decays to a pointer to its first element
+            if children:
+                bt = self._strip_wrappers(children[0]).type.get_canonical()
+                if bt.kind in (TypeKind.CONSTANTARRAY, TypeKind.INCOMPLETEARRAY):
+                    base = f"{base}[0]"
             # C11 anonymous members: `v.c` reaches `c` through the unnamed union that
             # holds it. Each unnamed record is a member named where it is declared.
             ref = cursor.referenced
@@ -5143,6 +5687,17 @@ class CTranslator:
                 raw = self._src_slice(cursor)
                 if raw and raw.isidentifier():
                     return raw
+            if cursor.spelling in ("__builtin_alloca", "alloca") \
+                    and getattr(self, '_alloca_pre', None) is not None:
+                self._need_alloca = True
+                self._alloca_n = getattr(self, '_alloca_n', 0) + 1
+                n = self._alloca_n
+                akids = list(cursor.get_arguments())
+                size = self._emit_expr(akids[0]) if akids else "0"
+                self._alloca_pre.append(f"size_t _alsz{n} = (size_t)({size});")
+                self._alloca_pre.append(f"StackAllocator _al{n}(_alsz{n});")
+                self._alloca_pre.append(f"defer _al{n}.__exit();")
+                return f"(void*)_al{n}.allocate(_alsz{n})"
             children = list(cursor.get_children())
             if not children:
                 return f"{cursor.spelling}()"
@@ -5252,8 +5807,8 @@ class CTranslator:
             if self._in_macro_expansion(rhs_cursor):
                 return self._emit_expr(rhs_cursor)     # its source text is the invocation
             if c.kind == CursorKind.DECL_REF_EXPR and c.referenced is not None \
-                    and c.referenced.kind == CursorKind.ENUM_CONSTANT_DECL:
-                return self._emit_expr(rhs_cursor)     # a named enum's member is qualified
+                    and c.referenced.kind in (CursorKind.ENUM_CONSTANT_DECL, CursorKind.FUNCTION_DECL):
+                return self._emit_expr(rhs_cursor)     # a named enum's member is qualified, a function is its address
             raw_rhs = self._src_slice(rhs_cursor)
             # Raw C text only for a bare name or literal. Anything bigger holds C
             # operators (&, ->, casts, sizeof in bytes) that only the AST path translates.
@@ -5377,6 +5932,18 @@ class CTranslator:
             # a string macro is a `byte*` global in IDEKA; a char array member takes the
             # literal itself
             ctype = cursor.type.get_canonical()
+            # C converts a floating initializer to an integer member on its own; IDEKA is told to
+            elem_types = []
+            if ctype.kind == TypeKind.RECORD:
+                elem_types = [f.type.get_canonical() for f in ctype.get_fields()]
+            elif ctype.kind in (TypeKind.CONSTANTARRAY, TypeKind.INCOMPLETEARRAY):
+                elem_types = [ctype.get_array_element_type().get_canonical()] * len(children)
+            for k, ch in enumerate(children):
+                if k < len(elem_types) and elem_types[k].kind in _INT_KINDS:
+                    inner = self._strip_wrappers(ch)
+                    if inner.type.get_canonical().kind in (TypeKind.FLOAT, TypeKind.DOUBLE,
+                                                           TypeKind.LONGDOUBLE):
+                        parts[k] = f"({self._IDEKA_type(elem_types[k], '')})({parts[k]})"
             if ctype.kind == TypeKind.RECORD:
                 fields = list(ctype.get_fields())
                 for k, ch in enumerate(children):
@@ -5408,6 +5975,17 @@ class CTranslator:
             # A global is initialized by constants. A macro the stdlib already declares is
             # written as that declaration, a variable, so such an initializer takes the
             # macro's own expansion.
+            if self._global_init and raw and raw.isidentifier():
+                # a string macro in a global initializer is the literal it stands for, since a
+                # constant cannot name the `byte*` global the macro is written as
+                sc = cursor
+                while sc.kind in (CursorKind.UNEXPOSED_EXPR, CursorKind.PAREN_EXPR):
+                    sk = list(sc.get_children())
+                    if len(sk) != 1:
+                        break
+                    sc = sk[0]
+                if sc.kind == CursorKind.STRING_LITERAL:
+                    return self._expand_string_macro(raw) or self._string_literal_text(sc)
             keep_name = not (self._global_init and raw in _stdlib_declared_names())
             if (raw and raw.isidentifier() and raw not in self._macro_expand_set()
                     and keep_name and not self._is_enum_member_ref(cursor)):
@@ -5543,11 +6121,16 @@ class CTranslator:
             name = self._struct_name(decl)
             if name == "__va_list_tag":
                 self._need_va_tag = True       # clang's own record: it has no source to translate
+            if not name and self._is_anon_decl(decl):
+                name = self._anon_name(decl)     # reached only through a typedef'd pointer
             return name or "void*"
 
         if kind == TypeKind.ENUM:
             decl = ctype.get_declaration()
-            return decl.spelling or "uint"
+            # an unnamed enum is only a set of #def constants: its values are plain ints
+            if not decl.spelling or "unnamed" in decl.spelling or "anonymous" in decl.spelling:
+                return "int"
+            return decl.spelling
 
         if kind in (TypeKind.ELABORATED, TypeKind.TYPEDEF):
             spelling = ctype.spelling
@@ -5694,11 +6277,23 @@ class CTranslator:
             self._ordinary_cache = names
         return names
 
+    @staticmethod
+    def _is_bool_enum(decl):
+        """An enum of exactly false and true (see _emit_enum)."""
+        kids = [(e.spelling, e.enum_value) for e in decl.get_children()
+                if e.kind == CursorKind.ENUM_CONSTANT_DECL]
+        return kids == [("false", 0), ("true", 1)]
+
     def _struct_name(self, cursor):
         if cursor.spelling and not self._is_anon_decl(cursor):
-            if cursor.spelling in self._ordinary_names():
-                return "struct_" + cursor.spelling
-            return cursor.spelling
+            # a record of a header is written once, under one name: the first unit that
+            # met it decides, since the other units only import that file
+            key = cursor.spelling
+            if key in _RECORD_NAMES:
+                return _RECORD_NAMES[key]
+            name = "struct_" + key if key in self._ordinary_names() else key
+            _RECORD_NAMES[key] = name
+            return name
         return self._pending_typedefs.get(cursor.hash)
 
     def _collect_typedef_names(self, root):
@@ -5786,6 +6381,8 @@ class CTranslator:
 
             # Build the output path: out_base / relative / path.idk
             out_name = _idk_name(os.path.basename(inc_abs), os.path.dirname(inc_abs))
+            if out_base == CFT_CONFIG.cstdlib_root and _is_next_target(inc_abs, configured_roots):
+                out_name = _next_name(out_name)
             out_path = os.path.join(out_base, os.path.dirname(rel_path), out_name)
             out_dir = os.path.dirname(out_path)
             os.makedirs(out_dir, exist_ok=True)
@@ -5830,6 +6427,8 @@ class CTranslator:
         if rel_path is None:
             return
         out_name = _idk_name(os.path.basename(inc_abs), os.path.dirname(inc_abs))
+        if out_base == CFT_CONFIG.cstdlib_root and _is_next_target(inc_abs, configured_roots):
+            out_name = _next_name(out_name)
         CTranslator._out_paths[inc_abs] = os.path.join(out_base, os.path.dirname(rel_path), out_name)
 
     @staticmethod
@@ -5903,13 +6502,15 @@ def translate_pair(c_path, h_path, out_path, clang_args=None,
     else:
         primary = h_path
 
-    result = translate_file(primary, clang_args=clang_args,
+    result = translate_file(primary, clang_args=list(clang_args or []) + _FILE_LOCAL_ARGS.get(
+                                os.path.normcase(os.path.abspath(primary)), []),
                             already_translated=already_translated,
                             local_root=local_root, local_out=local_out)
     # A header nothing included still needs its own file
     if (c_path and h_path and os.path.isfile(h_path) and already_translated is not None
             and os.path.abspath(h_path) not in already_translated):
-        h_out = os.path.join(os.path.dirname(out_path), _idk_name(os.path.basename(h_path)))
+        h_out = os.path.join(os.path.dirname(out_path),
+                             _idk_name(os.path.basename(h_path), os.path.dirname(os.path.abspath(h_path))))
         _write_unit(h_out, translate_file(h_path, clang_args=clang_args,
                                           already_translated=already_translated,
                                           local_root=local_root, local_out=local_out),
@@ -5919,6 +6520,119 @@ def translate_pair(c_path, h_path, out_path, clang_args=None,
 
     _write_unit(out_path, result, primary)
     print(f"cit: wrote {out_path}", file=sys.stderr)
+
+
+def _find_enum_collisions(dir_path, clang_args):
+    """Fill _COLLISION_RENAME: names of anonymous-enum constants that the program also declares as a
+    field, variable, parameter or function (see _COLLISION_RENAME)."""
+    index = cx.Index.create()
+    consts = set()
+    others = set()
+    root = os.path.normcase(os.path.abspath(dir_path)) + os.sep
+
+    def walk(c):
+        for ch in c.get_children():
+            loc = ch.location.file
+            if loc is None or not os.path.normcase(os.path.abspath(loc.name)).startswith(root):
+                continue
+            k = ch.kind
+            if k == CursorKind.ENUM_DECL:
+                if not ch.spelling or "unnamed" in ch.spelling or "anonymous" in ch.spelling:
+                    for e in ch.get_children():
+                        if e.kind == CursorKind.ENUM_CONSTANT_DECL:
+                            consts.add(e.spelling)
+            elif k in (CursorKind.FIELD_DECL, CursorKind.VAR_DECL, CursorKind.PARM_DECL,
+                       CursorKind.FUNCTION_DECL):
+                if ch.spelling:
+                    others.add(ch.spelling)
+                if (k == CursorKind.FUNCTION_DECL and ch.is_definition()
+                        and ch.type.kind == TypeKind.FUNCTIONPROTO and ch.type.is_function_variadic()):
+                    _PROGRAM_VARIADICS.add(ch.spelling)
+            walk(ch)
+
+    fn_names = set()
+    var_names = set()
+    for fname in sorted(os.listdir(dir_path)):
+        if fname.lower().endswith(".c"):
+            tu = index.parse(os.path.join(dir_path, fname), args=clang_args or [])
+            walk(tu.cursor)
+            for ch in tu.cursor.get_children():
+                if ch.kind == CursorKind.FUNCTION_DECL:
+                    fn_names.add(ch.spelling)
+                elif ch.kind == CursorKind.VAR_DECL and ch.location.file is not None \
+                        and os.path.normcase(os.path.abspath(ch.location.file.name)).startswith(root):
+                    var_names.add(ch.spelling)
+    for name in sorted(var_names & fn_names):
+        _VAR_FN_RENAME.add(name)
+        print(f"cit: variable {name} is also a function, the variable is written {name}_",
+              file=sys.stderr)
+    for name in sorted(consts & others):
+        _COLLISION_RENAME[name] = name + "_"
+        print(f"cit: enum constant {name} is also declared as a variable or field, renamed {name}_",
+              file=sys.stderr)
+
+
+_FILE_LOCAL_ARGS = {}
+_FILE_LOCAL_MAP = {}
+
+
+def _find_file_local_collisions(dir_path, clang_args):
+    """A name a .c file keeps to itself (a static function or variable, a typedef, a named record)
+    may be used by another .c file for something else, since C gives each file its own scope.
+    The program is one unit in IDEKA, so such a name is given a suffix in every file that defines
+    it, as clang defines it for that file alone (-Dname=name_stem). _FILE_LOCAL_ARGS maps the
+    path of each .c file to its -D arguments. A name that a header declares as well is left
+    alone: a rename would reach the header's use of it too."""
+    index = cx.Index.create()
+    root = os.path.normcase(os.path.abspath(dir_path)) + os.sep
+    local_in = {}          # name -> stems of the .c files that define it for themselves
+    shared = set()         # names declared where more than one file sees them
+    ext_c = set()          # names of functions and variables a .c file defines for the whole program
+    kinds = (CursorKind.TYPEDEF_DECL, CursorKind.STRUCT_DECL, CursorKind.UNION_DECL,
+             CursorKind.ENUM_DECL, CursorKind.FUNCTION_DECL, CursorKind.VAR_DECL)
+
+    def note_shared(c):
+        for ch in c.get_children():
+            if ch.spelling:
+                shared.add(ch.spelling)
+            if ch.kind in (CursorKind.STRUCT_DECL, CursorKind.UNION_DECL, CursorKind.ENUM_DECL,
+                           CursorKind.FIELD_DECL, CursorKind.FUNCTION_DECL):
+                note_shared(ch)
+
+    for fname in sorted(os.listdir(dir_path)):
+        if not fname.lower().endswith(".c"):
+            continue
+        cpath = os.path.normcase(os.path.abspath(os.path.join(dir_path, fname)))
+        stem = os.path.splitext(fname)[0]
+        tu = index.parse(os.path.join(dir_path, fname), args=clang_args or [])
+        for ch in tu.cursor.get_children():
+            loc = ch.location.file
+            if loc is None or not ch.spelling or ch.kind not in kinds:
+                continue
+            here = os.path.normcase(os.path.abspath(loc.name))
+            if here == cpath:
+                if ch.kind in (CursorKind.FUNCTION_DECL, CursorKind.VAR_DECL):
+                    if ch.storage_class != cx.StorageClass.STATIC:
+                        ext_c.add(ch.spelling)      # a global another file may keep a static of the same name next to
+                        continue
+                elif CTranslator._is_anon_decl(ch):
+                    continue
+                local_in.setdefault(ch.spelling, set()).add(stem)
+            else:
+                shared.add(ch.spelling)
+                note_shared(ch)
+    for name, stems in sorted(local_in.items()):
+        if (len(stems) < 2 and name not in ext_c) or name in shared or not name.isidentifier():
+            continue
+        for stem in sorted(stems):
+            _FILE_LOCAL_ARGS.setdefault(
+                os.path.normcase(os.path.abspath(os.path.join(dir_path, stem + ".c"))), []
+            ).append(f"-D{name}={name}_{stem}")
+            _FILE_LOCAL_MAP.setdefault(
+                os.path.normcase(os.path.abspath(os.path.join(dir_path, stem + ".c"))), {}
+            )[name] = f"{name}_{stem}"
+            print(f"cit: {name} is local to more than one source, written {name}_{stem} in {stem}.c",
+                  file=sys.stderr)
 
 
 def translate_directory(dir_path, out_dir=None, clang_args=None):
@@ -5943,6 +6657,11 @@ def translate_directory(dir_path, out_dir=None, clang_args=None):
         print(f"cit: no .c or .h files found in {dir_path}", file=sys.stderr)
         return
 
+    _PROGRAM_ROOTS.append(os.path.abspath(dir_path))
+    _find_enum_collisions(dir_path, clang_args)
+    _find_file_local_collisions(dir_path, clang_args)
+    _load_record_names()
+
     # Share one already_translated set so headers included by multiple source
     # files are only emitted once.
     already_translated = set()
@@ -5965,6 +6684,52 @@ def translate_directory(dir_path, out_dir=None, clang_args=None):
             traceback.print_exc(file=sys.stderr)
 
     CTranslator.flush_part2(clang_args=clang_args)
+    _write_program_unit(dir_path, out_dir if out_dir else dir_path, stems)
+    _save_record_names()
+
+
+def _write_program_unit(dir_path, out_root, stems):
+    """program.idk: the one file that holds a whole program. It imports every header, then every
+    source, so each source is compiled after all declarations of the program and no import
+    order between the sources can leave a call unresolved."""
+    heads = []
+    bodies = []
+    for stem, files in sorted(stems.items()):
+        if files.get("h"):
+            heads.append(_idk_name(os.path.basename(files["h"]), dir_path))
+        if files.get("c"):
+            bodies.append(_idk_name(os.path.basename(files["c"]), dir_path))
+    lines = ["// the whole program: every header first, then every source"]
+    for name in heads + bodies:
+        lines.append(f'#import "{name}";')
+    path = os.path.join(out_root, "program.idk")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"cit: wrote {path}", file=sys.stderr)
+
+
+def _record_names_path():
+    root = CFT_CONFIG.cstdlib_root
+    return os.path.join(root, "cit_record_names.json") if root else None
+
+
+def _load_record_names():
+    """The names records of already mirrored headers were written under: a header is only
+    written once, so a later run has to agree with the file that is already there."""
+    path = _record_names_path()
+    if path and os.path.isfile(path):
+        import json
+        with open(path, "r", encoding="utf-8") as f:
+            _RECORD_NAMES.update(json.load(f))
+
+
+def _save_record_names():
+    path = _record_names_path()
+    if path:
+        import json
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(_RECORD_NAMES, f, indent=1, sort_keys=True)
 
 
 def _clang_args_with_include(input_path):

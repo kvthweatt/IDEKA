@@ -675,6 +675,7 @@ namespace IDEKA
             PtrVec* tmp_ts;         // TypeSpecs made while inferring, freed on exit
             Checker* chk; // template constraint checker (created on first use)
             NameMap* macros;        // names of the macros defined so far (the value is only a marker)
+            NodeVec* asm_nodes;     // expressions of the input operands of the inline asm being parsed
 
             __init(Lexer* lexer) -> this
             {
@@ -17083,11 +17084,12 @@ namespace IDEKA
             // ===== INLINE ASSEMBLY =====
 
             // Operand list: "constraint"(tokens) joined by ','. Ends before ':' or ';'.
-            asm_operands() -> byte*
+            asm_operands(bool inputs) -> byte*
             {
                 this.sb.len = 0;
                 this.sb.mem[0] = 0;
-                int count, depth, start;
+                int count, depth, start, om;
+                Node* on;
                 while (!this.expect2(TokenType.COLON, TokenType.SEMICOLON))
                 {
                     switch (this.expect(TokenType.EOF))
@@ -17115,6 +17117,22 @@ namespace IDEKA
                                 {
                                     case (true) {
                                     this.advance();
+                                    // an input operand is any expression, parsed here and kept in order; the text below is only its spelling
+                                    switch (inputs)
+                                    {
+                                        case (true) {
+                                        om = this.mark();
+                                        on = this.expression();
+                                        switch (this.failed)
+                                        {
+                                            case (true) { -> (byte*)0; }
+                                            default {};
+                                        };
+                                        nv_push(this.asm_nodes, on);
+                                        this.reset(om);
+                                    }
+                                        default {};
+                                    };
                                     this.sb.put('(');
                                     depth = 1;
                                     while (depth > 0 & !this.expect(TokenType.EOF))
@@ -17263,7 +17281,7 @@ namespace IDEKA
                                                     {
                                                         case (true) {
                                                         this.advance();
-                                                        outs = this.asm_operands();
+                                                        outs = this.asm_operands(false);
                                                     }
                                                         default {};
                                                     };
@@ -17271,7 +17289,10 @@ namespace IDEKA
                                                     {
                                                         case (true) {
                                                         this.advance();
-                                                        ins = this.asm_operands();
+                                                        this.asm_nodes = nv_new();
+                                                        ins = this.asm_operands(true);
+                                                        a.l0 = this.asm_nodes;
+                                                        this.asm_nodes = (NodeVec*)0;
                                                     }
                                                         default {};
                                                     };
@@ -18458,6 +18479,23 @@ namespace IDEKA
                                             this.error(g"A function pointer parameter needs a name, '{}* name(types) -> type': without one it cannot be used inside the function\0");
                                             ->;
                                         };
+                                        // 'T ^| E ok, err': the single dual parameter of a '<~' function
+                                        if (this.expect(TokenType.XOR_OP))
+                                        {
+                                            this.advance();
+                                            p.ts2 = this.type_spec();
+                                            if (this.failed) { ->; };
+                                            if (this.expect(TokenType.IDENTIFIER))
+                                            {
+                                                p.text = this.cur_value();
+                                                this.advance();
+                                                if (this.consume_msg(TokenType.COMMA, g"Expected ',' between the success and error names of a dual parameter\0"))
+                                                {
+                                                    p.text2 = this.ident_msg(g"Expected the error name of a dual parameter\0");
+                                                };
+                                            };
+                                            ->;
+                                        };
                                         switch (this.expect(TokenType.IDENTIFIER))
                                         {
                                             case (true) {
@@ -19195,6 +19233,7 @@ namespace IDEKA
                             {
                                 p = f.l0.items[i];
                                 this.define_var(p.text, p.ts);
+                                if (p.ts2!? & p.text2!?) { this.define_var(p.text2, p.ts2); };
                                 i++;
                             };
                         }
@@ -19639,6 +19678,25 @@ namespace IDEKA
 
                                                                         this.strip_variadic(f);
 
+                                                                        // a dual parameter 'T ^| E ok, err' belongs to a '<~' function
+                                                                        switch ((f.flags `& NF_RECURSIVE) == 0 & this.param_count(f) > 0)
+                                                                        {
+                                                                            case (true) {
+                                                                            int dpi;
+                                                                            while (dpi < this.param_count(f))
+                                                                            {
+                                                                                if (f.l0.items[dpi].ts2!?)
+                                                                                {
+                                                                                    this.error(this.cat2(this.cat2(g"Function '\0", this.fn_label(f)), g"': a dual parameter 'T ^| E ok, err' is only allowed as the single parameter of a '<~' function\0"));
+                                                                                    node_free(pre);
+                                                                                    -> this.done(f);
+                                                                                };
+                                                                                dpi++;
+                                                                            };
+                                                                        }
+                                                                            default {};
+                                                                        };
+
                                                                         switch ((f.flags `& NF_RECURSIVE) !== 0)
                                                                         {
                                                                             case (true) {
@@ -19646,7 +19704,13 @@ namespace IDEKA
                                                                             bool single_form;
                                                                             switch (this.param_count(f) == 1)
                                                                             {
-                                                                                case (true) { single_form = typespec_equal(f.l0.items[0].ts, f.ts); }
+                                                                                case (true) {
+                                                                                    single_form = typespec_equal(f.l0.items[0].ts, f.ts);
+                                                                                    // the success and error halves of a dual parameter are those of the dual return type
+                                                                                    if (single_form & f.l0.items[0].ts2!? & !(f.ts2!?)) { single_form = false; };
+                                                                                    if (single_form & !(f.l0.items[0].ts2!?) & f.ts2!?) { single_form = false; };
+                                                                                    if (single_form & f.l0.items[0].ts2!? & f.ts2!?) { single_form = typespec_equal(f.l0.items[0].ts2, f.ts2); };
+                                                                                }
                                                                                 default {};
                                                                             };
                                                                             switch (!void_form & !single_form)
@@ -21237,7 +21301,7 @@ namespace IDEKA
                                 };
                             }
                                 default {
-                                    switch (c == TokenType.ENUM | this.type_at(1) == TokenType.ENUM)
+                                    switch (c == TokenType.ENUM | this.type_at(1) == TokenType.ENUM | (c == TokenType.MINUS & this.type_at(1) == TokenType.ENUM))
                                     {
                                         case (true) {
                                 x = this.enum_def();
@@ -21523,6 +21587,14 @@ namespace IDEKA
                             {
                                 s.a = d;
 
+                                // '-enum' counts down: the first item is 0, the next -1, and so on
+                                bool nen = false;
+                                if (this.expect(TokenType.MINUS) & this.type_at(1) == TokenType.ENUM)
+                                {
+                                    nen = true;
+                                    this.advance();
+                                };
+
                                 switch (!this.expect(TokenType.ENUM))
                                 {
                                     case (true) { d.ts = this.type_spec(); }
@@ -21596,7 +21668,7 @@ namespace IDEKA
                                                                             default
                                                                             {
                                                                                 i64 current;
-                                                                                bool ok;
+                                                                                bool ok, vneg;
                                                                                 Node* item;
                                                                                 while (!this.failed & !this.expect(TokenType.RIGHT_BRACE))
                                                                                 {
@@ -21625,6 +21697,8 @@ namespace IDEKA
                                                                                                             {
                                                                                                                 case (true) {
                                                                                                                 this.advance();
+                                                                                                                vneg = this.expect(TokenType.MINUS);
+                                                                                                                if (vneg) { this.advance(); };
                                                                                                                 switch (!this.expect(TokenType.SINT_LITERAL))
                                                                                                                 {
                                                                                                                     case (true) {
@@ -21635,6 +21709,7 @@ namespace IDEKA
                                                                                                                     {
                                                                                                                         ok = true;
                                                                                                                         current = this.parse_int(this.cur_value(), @ok);
+                                                                                                                        if (vneg) { current = 0 - current; };
                                                                                                                         this.advance();
                                                                                                                     };
                                                                                                                 };
@@ -21642,7 +21717,7 @@ namespace IDEKA
                                                                                                                 default {};
                                                                                                             };
                                                                                                             item.ival = current;
-                                                                                                            current++;
+                                                                                                            if (nen) { current--; } else { current++; };
                                                                                                             switch (this.expect(TokenType.COMMA))
                                                                                                             {
                                                                                                                 case (true) { this.advance(); }
@@ -27303,7 +27378,7 @@ namespace IDEKA
                                 {
                                     case (true) { -> this.function_def(); }
                                     default {
-                                        switch (c == TokenType.ENUM)
+                                        switch (c == TokenType.ENUM | (c == TokenType.MINUS & this.type_at(1) == TokenType.ENUM))
                                         {
                                             case (true) { -> this.enum_def(); }
                                             default {

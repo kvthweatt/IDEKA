@@ -1,0 +1,496 @@
+// Author: Karac V. Thweatt
+//
+// ilink_elf32.idk - static ELF32 i386 executable linker for the IDEKA toolchain
+//
+// Library, no main. Links ELF32 relocatable objects (the iasm writer output in 32 bit mode) into a static
+// non-PIE Linux executable. There are no shared libraries, no PLT and no dynamic section: the program talks
+// to the kernel with int 0x80.
+//
+// Usage:
+//
+//     byte* err = lk_elf32_link(objs, nobjs, "_start\0", "out\0");
+//     // err is null on success, else it names the problem
+//
+// Output layout (identity mapped from 0x08048000):
+//
+//   RX segment: headers, the executable sections, the read only sections
+//   RW segment: the writable sections, then the zero filled sections (memory only)
+//
+// Relocations: R_386_32 (S + A), R_386_PC32 and R_386_PLT32 (S + A - P). The addend is read from the bytes
+// being relocated, as REL objects keep it.
+
+#ifndef IDEKA_ILINK
+#import "ilink.idk";
+#endif;
+
+#ifndef IDEKA_ILINK_ELF32
+#def IDEKA_ILINK_ELF32 1;
+
+#def E32_BASE 134512640;       // 0x08048000
+#def E32_PAGE 4096;
+
+namespace IDEKA
+{
+    namespace ilink
+    {
+        struct E32Link
+        {
+            byte* err;
+            int nobj, nsec, nsym;
+            byte** o_img;
+            int* o_size, o_sec0, o_nsec, o_sym0, o_nsym;
+            // per section (all objects)
+            byte** s_name;
+            int* s_obj, s_type, s_flags, s_off, s_size, s_align, s_info, s_grp, s_addr, s_foff;
+            // per symbol (all objects)
+            byte** y_name;
+            int* y_obj, y_info, y_shndx;
+            i64* y_val, y_size, y_addr;
+        };
+
+        e32_fail(E32Link* L, byte* msg) -> bool
+        {
+            if (L.err == (byte*)0) { L.err = msg; };
+            -> false;
+        };
+
+        // 0 executable, 1 read only, 2 writable, 3 zero filled, -1 not part of the image
+        e32_group(int flags, int type) -> int
+        {
+            if ((flags `& 2) == 0) { -> -1; };
+            if (type == 8) { -> 3; };
+            if ((flags `& 4) !== 0) { -> 0; };
+            if ((flags `& 1) !== 0) { -> 2; };
+            -> 1;
+        };
+
+        e32_free(E32Link* L) -> void
+        {
+            int k;
+            if (L.o_img!?)
+            {
+                while (k < L.nobj)
+                {
+                    if (L.o_img[k]!?) { ffree(L.o_img[k]); };
+                    k++;
+                };
+                ffree((byte*)L.o_img);
+            };
+            if (L.o_size!?) { ffree((byte*)L.o_size); };
+            if (L.o_sec0!?) { ffree((byte*)L.o_sec0); };
+            if (L.o_nsec!?) { ffree((byte*)L.o_nsec); };
+            if (L.o_sym0!?) { ffree((byte*)L.o_sym0); };
+            if (L.o_nsym!?) { ffree((byte*)L.o_nsym); };
+            if (L.s_name!?) { ffree((byte*)L.s_name); };
+            if (L.s_obj!?) { ffree((byte*)L.s_obj); };
+            if (L.s_type!?) { ffree((byte*)L.s_type); };
+            if (L.s_flags!?) { ffree((byte*)L.s_flags); };
+            if (L.s_off!?) { ffree((byte*)L.s_off); };
+            if (L.s_size!?) { ffree((byte*)L.s_size); };
+            if (L.s_align!?) { ffree((byte*)L.s_align); };
+            if (L.s_info!?) { ffree((byte*)L.s_info); };
+            if (L.s_grp!?) { ffree((byte*)L.s_grp); };
+            if (L.s_addr!?) { ffree((byte*)L.s_addr); };
+            if (L.s_foff!?) { ffree((byte*)L.s_foff); };
+            if (L.y_name!?) { ffree((byte*)L.y_name); };
+            if (L.y_obj!?) { ffree((byte*)L.y_obj); };
+            if (L.y_info!?) { ffree((byte*)L.y_info); };
+            if (L.y_shndx!?) { ffree((byte*)L.y_shndx); };
+            if (L.y_val!?) { ffree((byte*)L.y_val); };
+            if (L.y_size!?) { ffree((byte*)L.y_size); };
+            if (L.y_addr!?) { ffree((byte*)L.y_addr); };
+            ->;
+        };
+
+        // Checks the header of object k and counts its sections and symbols
+        e32_count_obj(E32Link* L, int k) -> bool
+        {
+            byte* m = L.o_img[k];
+            int n = L.o_size[k];
+            int shoff, shnum, i, ty;
+            if (n < 52) { -> e32_fail(L, "object file too small\0"); };
+            if (m[0] !== 127 | m[1] !== 69 | m[2] !== 76 | m[3] !== 70) { -> e32_fail(L, "input is not an ELF file\0"); };
+            if (m[4] !== 1 | m[5] !== 1) { -> e32_fail(L, "input is not a little endian ELF32 file\0"); };
+            if (lk_r16(m, 16) !== 1) { -> e32_fail(L, "input is not a relocatable object\0"); };
+            if (lk_r16(m, 18) !== 3) { -> e32_fail(L, "input is not an i386 object\0"); };
+            shoff = (int)lk_r32(m, 32);
+            shnum = lk_r16(m, 48);
+            if (shoff <= 0 | shoff + shnum * 40 > n) { -> e32_fail(L, "bad section header table\0"); };
+            L.o_nsec[k] = shnum;
+            L.o_nsym[k] = 0;
+            i = 0;
+            while (i < shnum)
+            {
+                ty = (int)lk_r32(m, shoff + i * 40 + 4);
+                if (ty == 2) { L.o_nsym[k] = (int)(lk_r32(m, shoff + i * 40 + 20) / 16); };
+                i++;
+            };
+            -> true;
+        };
+
+        // Reads the section headers and the symbol table of object k
+        e32_load_obj(E32Link* L, int k) -> bool
+        {
+            byte* m = L.o_img[k];
+            int shoff = (int)lk_r32(m, 32),
+                shnum = L.o_nsec[k],
+                shstr = lk_r16(m, 50);
+            int stroff, i, gs, link, ns, sh, ty, nmoff, gy, j, soff;
+            if (shstr >= shnum) { -> e32_fail(L, "bad section name table\0"); };
+            nmoff = (int)lk_r32(m, shoff + shstr * 40 + 16);
+            i = 0;
+            while (i < shnum)
+            {
+                sh = shoff + i * 40;
+                gs = L.o_sec0[k] + i;
+                L.s_obj[gs] = k;
+                L.s_name[gs] = m + nmoff + (int)lk_r32(m, sh);
+                ty = (int)lk_r32(m, sh + 4);
+                L.s_type[gs] = ty;
+                L.s_flags[gs] = (int)lk_r32(m, sh + 8);
+                L.s_off[gs] = (int)lk_r32(m, sh + 16);
+                L.s_size[gs] = (int)lk_r32(m, sh + 20);
+                L.s_align[gs] = (int)lk_r32(m, sh + 32);
+                if (L.s_align[gs] < 1) { L.s_align[gs] = 1; };
+                L.s_info[gs] = (int)lk_r32(m, sh + 28);
+                L.s_grp[gs] = e32_group(L.s_flags[gs], ty);
+                L.s_addr[gs] = 0;
+                L.s_foff[gs] = -1;
+                if (ty !== 8 & ty!? & L.s_off[gs] + L.s_size[gs] > L.o_size[k]) { -> e32_fail(L, "section outside the file\0"); };
+                if (ty == 2)
+                {
+                    link = (int)lk_r32(m, sh + 24);
+                    stroff = (int)lk_r32(m, shoff + link * 40 + 16);
+                    ns = L.s_size[gs] / 16;
+                    soff = L.s_off[gs];
+                    j = 0;
+                    while (j < ns)
+                    {
+                        gy = L.o_sym0[k] + j;
+                        L.y_obj[gy] = k;
+                        L.y_name[gy] = m + stroff + (int)lk_r32(m, soff + j * 16);
+                        L.y_val[gy] = lk_r32(m, soff + j * 16 + 4);
+                        L.y_size[gy] = lk_r32(m, soff + j * 16 + 8);
+                        L.y_info[gy] = lk_r8(m, soff + j * 16 + 12);
+                        L.y_shndx[gy] = lk_r16(m, soff + j * 16 + 14);
+                        L.y_addr[gy] = 0;
+                        j++;
+                    };
+                };
+                i++;
+            };
+            -> true;
+        };
+
+        // Applies the relocations of section gs (a REL section) to the output image
+        e32_apply(E32Link* L, byte* img, int gs) -> bool
+        {
+            int k = L.s_obj[gs];
+            byte* m = L.o_img[k];
+            int gt = L.o_sec0[k] + L.s_info[gs], n = L.s_size[gs] / 8, j, off, inf, si, ty, fo;
+            i64 S, A, P, v;
+            if (L.s_grp[gt] < 0) { -> true; };
+            if (L.s_grp[gt] == 3) { -> e32_fail(L, "relocation in a zero filled section\0"); };
+            while (j < n)
+            {
+                off = (int)lk_r32(m, L.s_off[gs] + j * 8);
+                inf = (int)lk_r32(m, L.s_off[gs] + j * 8 + 4);
+                si = (inf >> 8) `& 16777215;
+                ty = inf `& 255;
+                S = L.y_addr[L.o_sym0[k] + si];
+                fo = L.s_foff[gt] + off;
+                P = (i64)L.s_addr[gt] + off;
+                A = lk_r32(img, fo);
+                if (ty == 1) { v = S + A; }
+                elif (ty == 2 | ty == 4) { v = S + A - P; }
+                else { -> e32_fail(L, "unsupported relocation type\0"); };
+                lk_w32(img, fo, v);
+                j++;
+            };
+            -> true;
+        };
+
+        // Reads every object and builds the section and symbol tables. False with L.err set on failure, the caller frees.
+        e32_open(E32Link* L, byte** objs, int nobjs) -> bool
+        {
+            int k, size, nsec, nsym;
+            byte* m;
+            lk_zero((byte*)L, sizeof(E32Link) / 8);
+            L.nobj = nobjs;
+            L.err = (byte*)0;
+            L.o_img = (byte**)fmalloc(8 * nobjs + 8);
+            L.o_size = (int*)fmalloc(4 * nobjs + 8);
+            L.o_sec0 = (int*)fmalloc(4 * nobjs + 8);
+            L.o_nsec = (int*)fmalloc(4 * nobjs + 8);
+            L.o_sym0 = (int*)fmalloc(4 * nobjs + 8);
+            L.o_nsym = (int*)fmalloc(4 * nobjs + 8);
+            lk_zero((byte*)L.o_img, 8 * nobjs + 8);
+            k = 0;
+            while (k < nobjs)
+            {
+                m = lk_read_file(objs[k], @size);
+                if (m == (byte*)0)
+                {
+                    -> e32_fail(L, "cannot read an object file\0");
+                };
+                L.o_img[k] = m;
+                L.o_size[k] = size;
+                if (!e32_count_obj(L, k)) { -> false; };
+                L.o_sec0[k] = nsec;
+                L.o_sym0[k] = nsym;
+                nsec = nsec + L.o_nsec[k];
+                nsym = nsym + L.o_nsym[k];
+                k++;
+            };
+            L.nsec = nsec;
+            L.nsym = nsym;
+            L.s_name = (byte**)fmalloc(8 * nsec + 8);
+            L.s_obj = (int*)fmalloc(4 * nsec + 8);
+            L.s_type = (int*)fmalloc(4 * nsec + 8);
+            L.s_flags = (int*)fmalloc(4 * nsec + 8);
+            L.s_off = (int*)fmalloc(4 * nsec + 8);
+            L.s_size = (int*)fmalloc(4 * nsec + 8);
+            L.s_align = (int*)fmalloc(4 * nsec + 8);
+            L.s_info = (int*)fmalloc(4 * nsec + 8);
+            L.s_grp = (int*)fmalloc(4 * nsec + 8);
+            L.s_addr = (int*)fmalloc(4 * nsec + 8);
+            L.s_foff = (int*)fmalloc(4 * nsec + 8);
+            L.y_name = (byte**)fmalloc(8 * nsym + 8);
+            L.y_obj = (int*)fmalloc(4 * nsym + 8);
+            L.y_info = (int*)fmalloc(4 * nsym + 8);
+            L.y_shndx = (int*)fmalloc(4 * nsym + 8);
+            L.y_val = (i64*)fmalloc(8 * nsym + 8);
+            L.y_size = (i64*)fmalloc(8 * nsym + 8);
+            L.y_addr = (i64*)fmalloc(8 * nsym + 8);
+            k = 0;
+            while (k < nobjs)
+            {
+                if (!e32_load_obj(L, k)) { -> false; };
+                k++;
+            };
+            -> true;
+        };
+
+        lk_elf32_link(byte** objs, int nobjs, byte* entry, byte* out) -> byte*
+        {
+            E32Link L;
+            LkMap defs;
+            defer (void)defs;
+            int k, i, g, gy, gs, cur, seg1_end, dataoff, datafile_end, bss_end, phnum, total, ei, bind, shndx, nsec, nsym, dfi, pos;
+            byte* m, img, err;
+            i64 ev;
+            if (!e32_open(@L, objs, nobjs))
+            {
+                err = L.err;
+                e32_free(@L);
+                -> err;
+            };
+            nsec = L.nsec;
+            nsym = L.nsym;
+            // layout: headers, then the executable and read only sections
+            phnum = 3;
+            cur = 52 + 32 * phnum;
+            g = 0;
+            while (g < 2)
+            {
+                i = 0;
+                while (i < nsec)
+                {
+                    if (L.s_grp[i] == g)
+                    {
+                        cur = (int)lk_align_up(cur, L.s_align[i]);
+                        L.s_foff[i] = cur;
+                        L.s_addr[i] = E32_BASE + cur;
+                        cur = cur + L.s_size[i];
+                    };
+                    i++;
+                };
+                g++;
+            };
+            seg1_end = cur;
+            dataoff = (int)lk_align_up(cur, E32_PAGE);
+            cur = dataoff;
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 2)
+                {
+                    cur = (int)lk_align_up(cur, L.s_align[i]);
+                    L.s_foff[i] = cur;
+                    L.s_addr[i] = E32_BASE + cur;
+                    cur = cur + L.s_size[i];
+                };
+                i++;
+            };
+            datafile_end = cur;
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 3)
+                {
+                    cur = (int)lk_align_up(cur, L.s_align[i]);
+                    L.s_addr[i] = E32_BASE + cur;
+                    cur = cur + L.s_size[i];
+                };
+                i++;
+            };
+            // common symbols live in the zero filled part
+            gy = 0;
+            while (gy < nsym)
+            {
+                if (L.y_shndx[gy] == 65522)
+                {
+                    cur = (int)lk_align_up(cur, (i64)L.y_val[gy]);
+                    L.y_addr[gy] = E32_BASE + cur;
+                    cur = cur + (int)L.y_size[gy];
+                };
+                gy++;
+            };
+            bss_end = cur;
+            // addresses of the defined symbols, and the table of the global ones
+            lm_init(@defs, nsym);
+            gy = 0;
+            while (gy < nsym)
+            {
+                k = L.y_obj[gy];
+                shndx = L.y_shndx[gy];
+                bind = (L.y_info[gy] >> 4) `& 15;
+                if (shndx!? & shndx !== 65522)
+                {
+                    if (shndx == 65521) { L.y_addr[gy] = L.y_val[gy]; }
+                    else
+                    {
+                        gs = L.o_sec0[k] + shndx;
+                        L.y_addr[gy] = (i64)L.s_addr[gs] + L.y_val[gy];
+                    };
+                };
+                if (bind!? & shndx!? & L.y_name[gy][0]!?)
+                {
+                    if (!lm_put(@defs, L.y_name[gy], gy))
+                    {
+                        if (bind == 1 & (L.y_info[lm_get(@defs, L.y_name[gy])] >> 4) == 1)
+                        {
+                            e32_fail(@L, "multiple definition of a global symbol\0");
+                        };
+                    };
+                };
+                gy++;
+            };
+            if (L.err!?)
+            {
+                err = L.err;
+                e32_free(@L);
+                -> err;
+            };
+            // undefined symbols take the address of their definition
+            gy = 0;
+            while (gy < nsym)
+            {
+                if (L.y_shndx[gy] == 0 & L.y_name[gy][0]!?)
+                {
+                    dfi = lm_get(@defs, L.y_name[gy]);
+                    if (dfi >= 0) { L.y_addr[gy] = L.y_addr[dfi]; }
+                    elif (((L.y_info[gy] >> 4) `& 15) !== 2)
+                    {
+                        err = lk_cat2(g"undefined reference to \0", L.y_name[gy]);
+                        e32_free(@L);
+                        -> err;
+                    };
+                };
+                gy++;
+            };
+            ei = lm_get(@defs, entry);
+            if (ei < 0)
+            {
+                e32_fail(@L, "entry point symbol is not defined\0");
+                err = L.err;
+                e32_free(@L);
+                -> err;
+            };
+            ev = L.y_addr[ei];
+            // the image: headers, section bytes, relocations
+            total = datafile_end;
+            img = (byte*)fmalloc(total + 16);
+            lk_zero(img, total + 16);
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] >= 0 & L.s_grp[i] !== 3 & L.s_type[i] !== 8 & L.s_size[i] > 0)
+                {
+                    m = L.o_img[L.s_obj[i]];
+                    pos = 0;
+                    while (pos < L.s_size[i])
+                    {
+                        img[L.s_foff[i] + pos] = m[L.s_off[i] + pos];
+                        pos++;
+                    };
+                };
+                i++;
+            };
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_type[i] == 9)
+                {
+                    if (!e32_apply(@L, img, i))
+                    {
+                        err = L.err;
+                        ffree(img);
+                        e32_free(@L);
+                        -> err;
+                    };
+                };
+                i++;
+            };
+            // ELF header
+            img[0] = 127; img[1] = 69; img[2] = 76; img[3] = 70;
+            img[4] = 1; img[5] = 1; img[6] = 1;
+            lk_w16(img, 16, 2);
+            lk_w16(img, 18, 3);
+            lk_w32(img, 20, 1);
+            lk_w32(img, 24, ev);
+            lk_w32(img, 28, 52);
+            lk_w16(img, 40, 52);
+            lk_w16(img, 42, 32);
+            lk_w16(img, 44, phnum);
+            lk_w16(img, 46, 40);
+            // program headers: the code segment, the data segment, a non executable stack
+            lk_w32(img, 52, 1);
+            lk_w32(img, 56, 0);
+            lk_w32(img, 60, E32_BASE);
+            lk_w32(img, 64, E32_BASE);
+            lk_w32(img, 68, seg1_end);
+            lk_w32(img, 72, seg1_end);
+            lk_w32(img, 76, 5);
+            lk_w32(img, 80, E32_PAGE);
+            lk_w32(img, 84, 1);
+            lk_w32(img, 88, dataoff);
+            lk_w32(img, 92, E32_BASE + dataoff);
+            lk_w32(img, 96, E32_BASE + dataoff);
+            lk_w32(img, 100, datafile_end - dataoff);
+            lk_w32(img, 104, bss_end - dataoff);
+            lk_w32(img, 108, 6);
+            lk_w32(img, 112, E32_PAGE);
+            lk_w32(img, 116, 1685382481);
+            lk_w32(img, 120, 0);
+            lk_w32(img, 124, 0);
+            lk_w32(img, 128, 0);
+            lk_w32(img, 132, 0);
+            lk_w32(img, 136, 0);
+            lk_w32(img, 140, 6);
+            lk_w32(img, 144, 16);
+            if (!lk_write_file(out, img, total))
+            {
+                ffree(img);
+                e32_free(@L);
+                -> g"cannot write the output file\0";
+            };
+            lk_make_exec(out);
+            ffree(img);
+            e32_free(@L);
+            -> (byte*)0;
+        };
+    };
+};
+
+#endif;

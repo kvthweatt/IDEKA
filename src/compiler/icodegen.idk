@@ -49,6 +49,7 @@
 #def IDEKA_CODEGEN 1;
 #def VF_UNION_STRUCT 16;
 #def VF_STRING_VALUE 32;
+#def VF_STRUCT_ELEM 64;     // the address of an array element of struct type: a value, not a pointer
 
 using IDEKA::ast;
 using IDEKA::preprocessor;
@@ -236,7 +237,8 @@ namespace IDEKA
                 if (t.width <= 64) { -> 8; };
                 -> 16;
             };
-            if (k == LK.PTR | k == LK.DOUBLE | k == LK.FUNC) { -> 8; };
+            if (k == LK.PTR | k == LK.FUNC) { -> target_bin_bits / 8; };
+            if (k == LK.DOUBLE) { -> 8; };
             if (k == LK.FLOAT) { -> 4; };
             -> 0;
         };
@@ -259,6 +261,8 @@ namespace IDEKA
             sz = mem_leaf(t);
             if (sz < 1) { sz = 1; };
             if (sz > 16) { sz = 16; };
+            // 32 bit data model: the i386 ABI aligns 8 byte scalars to 4
+            if (target_bin_bits == 32 & sz > 4 & (t.kind == LK.INT | t.kind == LK.DOUBLE)) { sz = 4; };
             -> sz;
         };
 
@@ -274,7 +278,8 @@ namespace IDEKA
                 if (t.width <= 64) { -> 8; };
                 -> 16;
             };
-            if (k == LK.PTR | k == LK.DOUBLE | k == LK.FUNC) { -> 8; };
+            if (k == LK.PTR | k == LK.FUNC) { -> target_bin_bits / 8; };
+            if (k == LK.DOUBLE) { -> 8; };
             if (k == LK.FLOAT) { -> 4; };
             if (k == LK.ARRAY) { -> t.count * mem_size(t.elem); };
             if (k == LK.STRUCT | k == LK.ISTRUCT)
@@ -325,7 +330,7 @@ namespace IDEKA
                                         {
                                             switch (k == LK.PTR)
                                             {
-                                                case (true) { -> 64; }
+                                                case (true) { -> target_bin_bits; }
                                                 default
                                                 {
                                                     switch (k == LK.STRUCT | k == LK.ISTRUCT)
@@ -472,6 +477,9 @@ namespace IDEKA
             NameMap* defined;       // function names that have a body
             PtrVec* owned;
             byte* cur_ns, cur_obj;
+            // the global whose initializer is being written, which may point into itself
+            byte* gv_self_m;
+            IRType* gv_self_ty;
             NameMap* ifc_call;      // "caller|callee" to method set (CALL_ON protocols)
             NameMap* ifc_ret;       // "provider|consumer" to method set (RETURN_TO protocols)
             NameMap* ifc_pass;      // "provider|consumer" to method set (PASS_INTO protocols)
@@ -1036,9 +1044,58 @@ namespace IDEKA
             // _eval_const_expr on integers: literals (int and bool), identifiers of earlier
             // constants, unary - and ~, and the integer binary operators. False when the
             // base would answer None.
+            // The value of a floating constant expression (`-0.867 * (double)65536`), for a global that C
+            // initializes by converting it to an integer
+            ginit_feval(Node* e, byte* ns, double* out) -> bool
+            {
+                double l, r;
+                i64 iv;
+                switch (e.kind)
+                {
+                    case (NodeKind.LITERAL)
+                    {
+                        if (e.op == DataType.FLOAT | e.op == DataType.DOUBLE) { *out = e.fval; -> true; };
+                        if (this.ginit_eval(e, ns, @iv)) { *out = (double)iv; -> true; };
+                        -> false;
+                    }
+                    case (NodeKind.CAST_EXPRESSION)
+                    {
+                        if (e.ts == (TypeSpec*)0) { -> false; };
+                        if (ts_is_pointer(e.ts) | ts_is_array(e.ts)) { -> false; };
+                        if (e.ts.base_type !== DataType.FLOAT & e.ts.base_type !== DataType.DOUBLE) { -> false; };
+                        if (this.ginit_eval(e.a, ns, @iv)) { *out = (double)iv; -> true; };
+                        -> this.ginit_feval(e.a, ns, out);
+                    }
+                    case (NodeKind.UNARY_OP)
+                    {
+                        if (e.op !== Operator.SUB) { -> false; };
+                        if (!this.ginit_feval(e.a, ns, @l)) { -> false; };
+                        *out = 0.0 - l;
+                        -> true;
+                    }
+                    case (NodeKind.BINARY_OP)
+                    {
+                        if (!this.ginit_feval(e.a, ns, @l)) { -> false; };
+                        if (!this.ginit_feval(e.b, ns, @r)) { -> false; };
+                        if (e.op == Operator.ADD) { *out = l + r; -> true; };
+                        if (e.op == Operator.SUB) { *out = l - r; -> true; };
+                        if (e.op == Operator.MUL) { *out = l * r; -> true; };
+                        if (e.op == Operator.DIV)
+                        {
+                            if (r == 0.0) { -> false; };
+                            *out = l / r;
+                            -> true;
+                        };
+                        -> false;
+                    }
+                    default { -> false; };
+                };
+            };
+
             ginit_eval(Node* e, byte* ns, i64* out) -> bool
             {
                 i64 l, r;
+                double fv;
                 byte* ek, ef;
                 IRType* et;
                 void* ep;
@@ -1046,7 +1103,7 @@ namespace IDEKA
                 {
                     case (NodeKind.LITERAL)
                     {
-                        switch (e.op == DataType.SINT) { case (true) { *out = e.ival; -> true; } default {}; };
+                        switch (e.op == DataType.SINT | e.op == DataType.CHAR) { case (true) { *out = e.ival; -> true; } default {}; };
                         switch (e.op == DataType.BOOL)
                         {
                             case (true) {
@@ -1062,6 +1119,14 @@ namespace IDEKA
                     {
                         // a cast to a pointer or integer type keeps the constant's value: ((void*)0), (ulong)5
                         switch (e.ts == (TypeSpec*)0) { case (true) { -> false; } default {}; };
+                        // a floating constant converted to an integer type drops its fraction
+                        if (!ts_is_pointer(e.ts) & !ts_is_array(e.ts) & !e.ts.custom_typename!? &
+                            (e.ts.base_type == DataType.SINT | e.ts.base_type == DataType.UINT | e.ts.base_type == DataType.SLONG |
+                             e.ts.base_type == DataType.ULONG | e.ts.base_type == DataType.CHAR | e.ts.base_type == DataType.BYTE) &
+                            !this.ginit_eval(e.a, ns, @l))
+                        {
+                            if (this.ginit_feval(e.a, ns, @fv)) { *out = (i64)fv; -> true; };
+                        };
                         switch (!this.ginit_eval(e.a, ns, @l)) { case (true) { -> false; } default {}; };
                         switch (ts_is_pointer(e.ts)) { case (true) { *out = l; -> true; } default {}; };
                         switch (e.ts.custom_typename!? | ts_is_array(e.ts)) { case (true) { -> false; } default {}; };
@@ -1534,7 +1599,7 @@ namespace IDEKA
                                                     default {
                                                         switch (bt == DataType.SLONG | bt == DataType.ULONG)
                                                         {
-                                                            case (true) { base = this.t_i64; }
+                                                            case (true) { base = (target_bin_bits == 32) ? this.t_i32 : this.t_i64; }
                                                             default {
                                                                 switch (bt == DataType.BOOL)
                                                                 {
@@ -1933,8 +1998,13 @@ namespace IDEKA
                 {
                     if (ts_is_pointer(sp) | el.kind == LK.PTR)
                     {
-                        ew = 64;
-                        ea = 64;
+                        ew = target_bin_bits;
+                        ea = target_bin_bits;
+                    }
+                    else { if (c & sp.base_type == DataType.BOOL & !isarr)
+                    {
+                        ew = 8;
+                        ea = 8;
                     }
                     else { if (sp.bit_width > 0)
                     {
@@ -1943,15 +2013,16 @@ namespace IDEKA
                         else
                         {
                             if (sp.base_type == DataType.DATA) { ea = 1; }
-                            else { ea = ew; if (ea > 64) { ea = 64; }; };
+                            else { ea = ew; if (ea > target_bin_bits) { ea = target_bin_bits; }; };
                         };
                     }
                     else
                     {
                         ew = bits_of(el);
                         ea = ew;
-                        if (ea > 64) { ea = 64; };
-                    }; };
+                        // the i386 ABI aligns 8 byte scalars to 4, so the cap is the data model width
+                        if (ea > target_bin_bits) { ea = target_bin_bits; };
+                    }; }; };
                     bw = ew * cnt;
                     // array elements are addressable, so each takes a whole number of bytes
                     if (isarr) { bw = mem_size(el) * 8 * cnt; };
@@ -1967,7 +2038,7 @@ namespace IDEKA
                         if ((sp.bit_width > 0 & sp.alignment > 0) !& (sp.base_type == DataType.DATA))
                         {
                             nat = ew `& (0 - ew);
-                            if (nat > 64) { nat = 64; };
+                            if (nat > target_bin_bits) { nat = target_bin_bits; };
                             al = nat;
                         };
                         // a long double is aligned to 16 bytes in a C layout; a native struct keeps its own rule
@@ -2113,6 +2184,8 @@ namespace IDEKA
                         while (i < si.n)
                         {
                             ft = this.lower(si.specs[i], true, sd.line);
+                            // a C layout has no one bit member: a bool in a cstruct is a byte
+                            if (cl & ft.kind == LK.INT & ft.width == 1 & si.specs[i].base_type == DataType.BOOL & !ts_is_pointer(si.specs[i])) { ft = this.t_i8; };
                             si.ftys[i] = ft;
                             // A member naming a struct whose body is not set yet is a forward reference:
                             // the struct stays opaque and registration is retried once the rest exist
@@ -2706,6 +2779,53 @@ namespace IDEKA
                 ->;
             };
 
+            // IR type of a parameter. A dual parameter (T ^| E ok, err) of a '<~' function is the same
+            // { success, error, flag } struct as a dual return value.
+            param_ty(Node* p, int line) -> IRType*
+            {
+                IRType* t = this.lower_sig(p.ts, line);
+                IRType** rp;
+                if (p.ts2!?)
+                {
+                    rp = (IRType**)fmalloc((u64)4 * (u64)((sizeof(IRType*) + 7) / 8));
+                    this.keep((void*)rp);
+                    rp[0] = t;
+                    rp[1] = this.lower_sig(p.ts2, line);
+                    rp[2] = this.t_i1;
+                    t = this.mod.t_struct(rp, 3);
+                };
+                -> t;
+            };
+
+            // The success and error halves of a dual parameter become two local variables
+            bind_dual_param(IRValue* a, Node* p, byte* okname) -> void
+            {
+                IRValue* h, slot;
+                byte* en = p.text2;
+                if (en == (byte*)0) { en = g"_\0"; };
+                h = this.mod.extractvalue(a, 0, okname);
+                slot = this.mod.alloca(a.ty.items[0], okname);
+                slot.spec = p.ts;
+                this.mod.store(h, slot);
+                this.define_var(okname, slot, p.ts);
+                h = this.mod.extractvalue(a, 1, en);
+                slot = this.mod.alloca(a.ty.items[1], en);
+                slot.spec = p.ts2;
+                this.mod.store(h, slot);
+                this.define_var(en, slot, p.ts2);
+                ->;
+            };
+
+            // An argument for a dual parameter: a dual value passes as it is, a plain value is the success half
+            dual_arg(IRValue* v, IRType* expected, int idx, Node* site) -> IRValue*
+            {
+                IRValue* h;
+                if (v.ty.kind == LK.STRUCT & lt_eq(v.ty, expected)) { -> v; };
+                h = this.convert_arg(v, expected.items[0], idx, site);
+                if (this.bad) { -> (IRValue*)0; };
+                -> this.mod.insertvalue(this.mod.c_null(expected), h, 0, g"dual_arg\0");
+            };
+
             // Function type of a FUNCTION_DEF (dual return folds into a struct)
             func_type_of(Node* fd, int skip, IRType* first) -> IRType*
             {
@@ -2735,7 +2855,7 @@ namespace IDEKA
                 };
                 while (i < n)
                 {
-                    ps[i + skip] = this.lower_sig(node_child(fd, 0, i).ts, fd.line);
+                    ps[i + skip] = this.param_ty(node_child(fd, 0, i), fd.line);
                     i++;
                 };
                 switch (packed)
@@ -2883,10 +3003,11 @@ namespace IDEKA
                 IRFunc* f;
                 IRType* vt;
                 IRGlobal* g;
-                switch (fd.kind == NodeKind.VARIABLE_DECLARATION)
+                // a function pointer is a variable too
+                switch (fd.kind == NodeKind.VARIABLE_DECLARATION | fd.kind == NodeKind.FUNCTION_POINTER_DECLARATION)
                 {
                     case (true) {
-                    vt = this.lower(fd.ts, false, fd.line);
+                    vt = this.lower(fd.ts, true, fd.line);
                     switch (this.mod.find_global(fd.text) == (IRGlobal*)0)
                     {
                         case (true) {
@@ -4664,6 +4785,8 @@ namespace IDEKA
                                                                                                                                                                       case (true) { -> r; }
                                                                                                                                                                       default {};
                                                                                                                                                                   };
+                                                                                                                                                                  // an address the old path cannot build (a function, a name of another type) is left to the general path
+                                                                                                                                                                  if (!this.bad) { -> (byte*)0; };
                                                                                                                                                               }
                                                                                                                                                               default {};
                                                                                                                                                           };
@@ -4671,6 +4794,8 @@ namespace IDEKA
                                                                                                                                                           {
                                                                                                                                                               case (true) {
                                                                                                                                                               // The base has no constant for these and falls back to the default initializer
+                                                                                                                                                                  // a pointer is given its value by the general path, which reports what it cannot build
+                                                                                                                                                                  if (lt.kind == LK.PTR & ini.kind == NodeKind.CAST_EXPRESSION) { -> (byte*)0; };
                                                                                                                                                               -> this.mod.c_null(lt).text;
                                                                                                                                                           }
                                                                                                                                                               default {};
@@ -5107,10 +5232,18 @@ namespace IDEKA
                         switch (e.kind == NodeKind.IDENTIFIER)
                         {
                             case (true) {
-                            -> this.parse_int_text(this.global_ident_init(e.text), out);
+                            // a name that holds an integer, else a named constant (an enum value, a #def)
+                            switch (this.parse_int_text(this.global_ident_init(e.text), out)) { case (true) { -> true; } default {}; };
+                            -> this.ginit_eval(e, this.cur_ns, out);
                         }
                             default
                             {
+                                // a folded constant expression (-320, 1 + 2) is the value of its element
+                                switch (e.kind !== NodeKind.LITERAL & e.kind !== NodeKind.IDENTIFIER)
+                                {
+                                    case (true) { -> this.ginit_eval(e, this.cur_ns, out); }
+                                    default {};
+                                };
                                 switch (e.kind !== NodeKind.LITERAL)
                                 {
                                     case (true) { -> false; }
@@ -5730,6 +5863,304 @@ namespace IDEKA
                         };
                     };
                 };
+            };
+
+            // The general constant initializer of a global: any mix of arrays, structs, integers, floats and pointers
+            // (a string, a null, the address of a function or global, an array name), nested to any depth.
+            // The value is written as the IR constant text, or null when some part of it is not a constant.
+            global_general(Node* n, IRType* lt) -> byte*
+            {
+                Node* ini = n.a;
+                Buf ab, tb;
+                bool ok;
+                int skip;
+                byte* r;
+                if (ini == (Node*)0) { -> (byte*)0; };
+                ab.__init();
+                if (lt.kind == LK.PTR)
+                {
+                    ok = this.gv_ptr(ini, lt, @ab);
+                    if (ok)
+                    {
+                        // the global is declared with its type already, the value is what follows it
+                        tb.__init();
+                        lt_text(@tb, lt);
+                        skip = pp_cstrlen(tb.mem) + 1;
+                        tb.__exit();
+                        r = this.mod.own(ab.mem + skip);
+                        ab.__exit();
+                        -> r;
+                    };
+                }
+                else { ok = this.gv_body(ini, lt, @ab); };
+                if (!ok) { ab.__exit(); -> (byte*)0; };
+                r = this.mod.own(ab.mem);
+                ab.__exit();
+                -> r;
+            };
+
+            // "type value" for the constant v of type t
+            gv_typed(Node* v, IRType* t, Buf* ab) -> bool
+            {
+                if (t.kind == LK.PTR) { -> this.gv_ptr(v, t, ab); };
+                lt_text(ab, t);
+                ab.put(32);
+                -> this.gv_body(v, t, ab);
+            };
+
+            // the value alone of a constant of an integer, float, array or struct type t
+            gv_body(Node* v, IRType* t, Buf* ab) -> bool
+            {
+                i64 x;
+                Node* pe;
+                Buf pb;
+                int k, n, f, nf, np, nn;
+                SInfo* si;
+                Node** ex;
+                byte* r;
+                if (t.kind == LK.INT)
+                {
+                    if (!this.global_elem_value(v, t, @x))
+                    {
+                        // an address held in an integer, (int)"text" or (long)@var: the address cast to the width of t
+                        pe = v;
+                        while (pe.kind == NodeKind.CAST_EXPRESSION & pe.a!?) { pe = pe.a; };
+                        if (pe == v | (pe.kind !== NodeKind.STRING_LITERAL & pe.kind !== NodeKind.ADDRESS_OF)) { -> false; };
+                        pb.__init();
+                        defer pb.__exit();
+                        if (!this.gv_ptr(pe, this.t_i8p, @pb)) { -> false; };
+                        ab.put_str(g"ptrtoint (\0");
+                        ab.put_str(pb.mem);
+                        ab.put_str(g" to \0");
+                        lt_text(ab, t);
+                        ab.put(41);
+                        -> true;
+                    };
+                    put_i64(ab, x);
+                    -> true;
+                };
+                if (t.kind == LK.FLOAT | t.kind == LK.DOUBLE)
+                {
+                    if (v.kind !== NodeKind.LITERAL) { -> false; };
+                    if (v.op !== DataType.FLOAT & v.op !== DataType.DOUBLE) { -> false; };
+                    ab.put_str(this.mod.c_fp(t, v.fval).text);
+                    -> true;
+                };
+                if (t.kind == LK.ARRAY)
+                {
+                    if (v.kind == NodeKind.STRING_LITERAL)
+                    {
+                        r = this.global_string_init(v, t);
+                        if (r == (byte*)0) { -> false; };
+                        ab.put_str(r);
+                        -> true;
+                    };
+                    if (v.kind !== NodeKind.ARRAY_LITERAL) { -> false; };
+                    n = node_count(v, 0);
+                    if (n > t.count) { -> false; };
+                    ab.put(91);
+                    while (k < t.count)
+                    {
+                        if (k > 0) { ab.put_str(g", \0"); };
+                        if (k < n)
+                        {
+                            if (!this.gv_typed(node_child(v, 0, k), t.elem, ab)) { -> false; };
+                        }
+                        else
+                        {
+                            lt_text(ab, t.elem);
+                            ab.put(32);
+                            ab.put_str(this.mod.c_null(t.elem).text);
+                        };
+                        k++;
+                    };
+                    ab.put(93);
+                    -> true;
+                };
+                if (t.kind == LK.ISTRUCT)
+                {
+                    if (v.kind !== NodeKind.STRUCT_LITERAL) { -> false; };
+                    si = this.sinfo_of(t);
+                    if (si == (SInfo*)0) { -> false; };
+                    nf = si.n;
+                    np = node_count(v, 2);
+                    nn = node_count(v, 0);
+                    if (np > nf) { -> false; };
+                    ex = (Node**)this.zbuf(nf + 1);
+                    while (k < nn)
+                    {
+                        f = this.sidx(si, node_child(v, 0, k).text);
+                        if (f < 0) { -> false; };
+                        ex[f] = node_child(v, 1, k);
+                        k++;
+                    };
+                    k = 0;
+                    while (k < np)
+                    {
+                        ex[k] = node_child(v, 2, k);
+                        k++;
+                    };
+                    ab.put(123);
+                    k = 0;
+                    while (k < nf)
+                    {
+                        if (k > 0) { ab.put_str(g", \0"); };
+                        if (ex[k]!?)
+                        {
+                            if (!this.gv_typed(ex[k], si.ftys[k], ab)) { -> false; };
+                        }
+                        else
+                        {
+                            lt_text(ab, si.ftys[k]);
+                            ab.put(32);
+                            ab.put_str(this.mod.c_null(si.ftys[k]).text);
+                        };
+                        k++;
+                    };
+                    ab.put(125);
+                    -> true;
+                };
+                -> false;
+            };
+
+            // "type value" for a pointer constant of type t: null, a string, the address of a function or a global
+            // (or of an element of an array), or the name of an array (its first element). A pointer of another
+            // type is cast to t. A global may name itself: `S s[2] = [{@s[1]}, ...]`.
+            gv_ptr(Node* v, IRType* t, Buf* ab) -> bool
+            {
+                i64 x, idx;
+                Node* e = v;
+                Node* arr;
+                Buf vb, sb;
+                IDKC_SYMENTRY* se;
+                byte* sm;
+                IRGlobal* gv;
+                IRValue* sv;
+                IRType* ty;
+                IRType* gty;
+                IRType* aty;
+                bool adr, self, isnull;
+                while (e.kind == NodeKind.CAST_EXPRESSION & e.a!?) { e = e.a; };
+                // @void is the null pointer
+                isnull = e.kind == NodeKind.ADDRESS_OF & e.a!? & e.a.kind == NodeKind.LITERAL & e.a.op == DataType.VOID;
+                if (isnull | this.ginit_eval(e, this.cur_ns, @x))
+                {
+                    if (!isnull & x !== (i64)0) { -> false; };
+                    lt_text(ab, t);
+                    ab.put_str(g" null\0");
+                    -> true;
+                };
+                vb.__init();
+                defer vb.__exit();
+                sb.__init();
+                defer sb.__exit();
+                if (e.kind == NodeKind.STRING_LITERAL)
+                {
+                    ty = this.t_i8p;
+                    this.str_global_ref(e, @vb, true);
+                }
+                else
+                {
+                    if (e.kind == NodeKind.ADDRESS_OF & e.a!?) { adr = true; e = e.a; };
+                    arr = (Node*)0;
+                    if (e.kind == NodeKind.ARRAY_ACCESS & e.a!? & e.b!?)
+                    {
+                        // an element of a global array, at a constant index
+                        arr = e;
+                        e = e.a;
+                        if (!this.ginit_eval(arr.b, this.cur_ns, @idx)) { -> false; };
+                    };
+                    if (e.kind !== NodeKind.IDENTIFIER | e.text == (byte*)0) { -> false; };
+                    // the value of a global that is itself the null constant (NULL is STDLIB_GVP)
+                    if (!adr & arr == (Node*)0)
+                    {
+                        gv = this.global_ident_find(e.text);
+                        if (gv!? & gv.init!? & cstr_eq(gv.init, g"null\0"))
+                        {
+                            lt_text(ab, t);
+                            ab.put_str(g" null\0");
+                            -> true;
+                        };
+                    };
+                    // a function is found through its overload, a variable through its mangled name
+                    sv = this.function_ref(e.text);
+                    gty = (IRType*)0;
+                    if (sv!?) { gty = sv.ty; sb.put_str(sv.text); }
+                    else
+                    {
+                        se = st_lookup_any(this.st, e.text, this.cur_ns);
+                        sm = (byte*)0;
+                        if (se!?) { sm = sym_mangled(se); };
+                        // the global being initialized wins over an earlier extern declaration of it
+                        self = sm!? & this.gv_self_m!? & cstr_eq(sm, this.gv_self_m);
+                        gv = (IRGlobal*)0;
+                        if (!self & sm!?) { gv = this.mod.find_global(sm); };
+                        // an extern variable keeps its own name and has no mangled form
+                        if (!self & gv == (IRGlobal*)0) { gv = this.mod.find_global(e.text); };
+                        if (gv!?) { gty = gv.self.ty; sb.put_str(gv.self.text); }
+                        else
+                        {
+                            if (self)
+                            {
+                                gty = this.mod.t_ptr(this.gv_self_ty);
+                                sb.put(64);
+                                put_quoted(@sb, sm);
+                            };
+                        };
+                        if (sm!?) { ffree(sm); };
+                    };
+                    if (gty == (IRType*)0) { -> false; };
+                    ty = gty;
+                    if (arr!?)
+                    {
+                        // &a[i], or a[i] when the element is itself an array
+                        if (gty.kind !== LK.PTR) { -> false; };
+                        aty = gty.elem;
+                        if (aty.kind !== LK.ARRAY) { -> false; };
+                        if (idx < (i64)0 | idx >= (i64)aty.count) { -> false; };
+                        if (!adr & aty.elem.kind !== LK.ARRAY) { -> false; };
+                        if (adr) { ty = this.mod.t_ptr(aty.elem); }
+                        else { ty = this.mod.t_ptr(aty.elem.elem); };
+                        lt_text(@vb, ty);
+                        vb.put_str(g" getelementptr (\0");
+                        lt_text(@vb, aty);
+                        vb.put_str(g", \0");
+                        lt_text(@vb, gty);
+                        vb.put_str(f" {sb.mem}, i32 0, i32 {idx}\0");
+                        if (!adr) { vb.put_str(g", i32 0\0"); };
+                        vb.put(41);
+                    }
+                    else
+                    {
+                        if (!adr)
+                        {
+                            // the name of an array is the address of its first element
+                            if (gty.kind !== LK.PTR) { -> false; };
+                            if (gty.elem.kind !== LK.ARRAY) { -> false; };
+                            ty = this.mod.t_ptr(gty.elem.elem);
+                            lt_text(@vb, ty);
+                            vb.put_str(g" getelementptr (\0");
+                            lt_text(@vb, gty.elem);
+                            vb.put_str(g", \0");
+                            lt_text(@vb, gty);
+                            vb.put_str(f" {sb.mem}, i32 0, i32 0)\0");
+                        }
+                        else
+                        {
+                            lt_text(@vb, ty);
+                            vb.put(32);
+                            vb.put_str(sb.mem);
+                        };
+                    };
+                };
+                if (lt_eq(ty, t)) { ab.put_str(vb.mem); -> true; };
+                lt_text(ab, t);
+                ab.put_str(g" bitcast (\0");
+                ab.put_str(vb.mem);
+                ab.put_str(g" to \0");
+                lt_text(ab, t);
+                ab.put(41);
+                -> true;
             };
 
             // visit_Assignment at global scope: the constant initializer of the global is patched
@@ -6379,6 +6810,13 @@ namespace IDEKA
                                                             default
                                                             {
                                                                 it = this.global_init(n, lt);
+                                                                if (it == (byte*)0 & !this.bad)
+                                {
+                                    this.gv_self_m = m;
+                                    this.gv_self_ty = lt;
+                                    it = this.global_general(n, lt);
+                                    this.gv_self_m = (byte*)0;
+                                };
                                                                 // a value a comptime block left in the global is its initial value
                                                                 if (ns[0] == 0 & this.ct_back_find(n.text)!?)
                                                                 {
@@ -6391,7 +6829,7 @@ namespace IDEKA
                                                                 switch (it == (byte*)0)
                                                                 {
                                                                     case (true) {
-                                                                    this.note_unsup(g"global initializer\0");
+                                                                    this.note_unsup(join3(g"global initializer: \0", n.text, g"\0"));
                                                                     -> ffree(m);
                                                                 }
                                                                     default
@@ -6455,6 +6893,33 @@ namespace IDEKA
                     default {};
                 };
                 -> this.lspecs[dt];
+            };
+
+            // True when the declared type s is unsigned: the same rule as is_uns, read from the type spec of a cast target
+            ts_uns(TypeSpec* s) -> bool
+            {
+                if (s == (TypeSpec*)0) { -> false; };
+                if (s.base_type == DataType.BOOL | s.base_type == DataType.UINT | s.base_type == DataType.ULONG | s.base_type == DataType.BYTE) { -> true; };
+                if (s.base_type == DataType.DATA & (s.flags `& TS_SIGNED) == 0) { -> true; };
+                // a named type such as u32 or uint
+                if (s.custom_typename!?) { if (s.custom_typename[0] == 'u') { -> true; }; };
+                -> false;
+            };
+
+            // A float or double stored into an integer must have the integer's bit width: the value converts, and a
+            // different width is an error, an explicit cast says what is meant. Returns true when it reported one.
+            fl_int_bad(IRValue* v, IRType* target, Node* site) -> bool
+            {
+                int fw;
+                if (!(v.ty.kind == LK.FLOAT | v.ty.kind == LK.DOUBLE)) { -> false; };
+                if (target.kind !== LK.INT) { -> false; };
+                fw = 64;
+                if (v.ty.kind == LK.FLOAT) { fw = 32; };
+                if (target.width == fw) { -> false; };
+                if (site == (Node*)0) { -> false; };
+                this.fail_at(site, g"a float or double cannot be stored into an integer of a different bit width, use an explicit cast\0");
+                this.stop_body(site);
+                -> true;
             };
 
             // CoercionContext.is_unsigned
@@ -7758,6 +8223,22 @@ namespace IDEKA
                         i++;
                         continue;
                     }
+                        default {};
+                    };
+                    // `char[3][8] a = ["ab", "cd", "ef"];` each string fills its own element array
+                    switch (lt.elem.kind == LK.ARRAY & node_child(ini, 0, i).kind == NodeKind.STRING_LITERAL)
+                    {
+                        case (true) {
+                        this.mod.ia[0] = this.ci32(0);
+                        this.mod.ia[1] = this.ci32(i);
+                        this.sc.clear();
+                        this.sc.put_str(f"elem_{i}\0");
+                        ep = this.mod.gep(alloca, this.mod.ia, 2, false, this.sc.mem);
+                        this.init_local_string(ep, lt.elem, node_child(ini, 0, i));
+                        switch (this.bad) { case (true) { ->; } default {}; };
+                        i++;
+                        continue;
+                    }
                         default
                         {
                             switch (lt.elem.kind == LK.ISTRUCT & node_child(ini, 0, i).kind == NodeKind.STRUCT_LITERAL)
@@ -8830,7 +9311,7 @@ namespace IDEKA
             is_aggregate_ty(IRType* t) -> bool -> t.kind == LK.STRUCT | t.kind == LK.ISTRUCT;
 
             // CoercionContext.coerce_return_value
-            coerce_ret(IRValue* v, IRType* expected, Node* site) -> IRValue*
+            coerce_ret(IRValue* v, IRType* expected, Node* site, TypeSpec* tts) -> IRValue*
             {
                 IRType* src = v.ty;
                 IRValue* r;
@@ -8839,6 +9320,7 @@ namespace IDEKA
                     r = this.f80_convert(v, expected, site);
                     if (r!?) { -> r; };
                 };
+                if (this.fl_int_bad(v, expected, site)) { -> (IRValue*)0; };
                 switch (lt_eq(src, expected))
                 {
                     case (true) { -> v; }
@@ -8866,7 +9348,8 @@ namespace IDEKA
                                 switch ((src.kind == LK.FLOAT | src.kind == LK.DOUBLE) & expected.kind == LK.INT)
                                 {
                                     case (true) {
-                                    switch (v.spec!? & this.is_uns(v))
+                                    // the signedness is the target's: a float has none
+                                    switch (this.ts_uns(tts))
                                     {
                                         case (true) { r = this.mod.cast(g"fptoui\0", v, expected, (byte*)0); }
                                         default { r = this.mod.cast(g"fptosi\0", v, expected, (byte*)0); };
@@ -8963,7 +9446,7 @@ namespace IDEKA
             };
 
             // VariableTypeHandler.store_with_type_conversion
-            store_conv(IRValue* alloca, IRType* llvm_type, IRValue* iv, Node* ini, Node* site) -> void
+            store_conv(IRValue* alloca, IRType* llvm_type, IRValue* iv, Node* ini, Node* site, TypeSpec* tts) -> void
             {
                 IRValue* v = iv;
                 IRType* vt = v.ty;
@@ -8979,6 +9462,7 @@ namespace IDEKA
                         vt = v.ty;
                     };
                 };
+                if (this.fl_int_bad(v, llvm_type, site)) { ->; };
                 switch (ik == NodeKind.CAST_EXPRESSION & vt.kind == LK.PTR & llvm_type.kind == LK.ARRAY)
                 {
                     case (true) {
@@ -9096,7 +9580,12 @@ namespace IDEKA
                                                                                                     switch ((vt.kind == LK.FLOAT | vt.kind == LK.DOUBLE) & llvm_type.kind == LK.INT)
                                                                                                     {
                                                                                                         case (true) {
-                                                        v = this.mod.cast(g"fptosi\0", v, llvm_type, (byte*)0);
+                                                        // the signedness is the target's: a float has none
+                                                        switch (this.ts_uns(tts))
+                                                        {
+                                                            case (true) { v = this.mod.cast(g"fptoui\0", v, llvm_type, (byte*)0); }
+                                                            default { v = this.mod.cast(g"fptosi\0", v, llvm_type, (byte*)0); };
+                                                        };
                                                     }
                                                                                                         default {
                                                                                                             switch (vt.kind == LK.FLOAT & llvm_type.kind == LK.DOUBLE)
@@ -9155,7 +9644,7 @@ namespace IDEKA
             };
 
             // AssignmentTypeHandler.convert_value_for_assignment
-            convert_assign(IRValue* v, IRType* target) -> IRValue*
+            convert_assign(IRValue* v, IRType* target, Node* site, TypeSpec* tts) -> IRValue*
             {
                 IRType* vt = v.ty;
                 if (this.is_f80v(v) | target == this.t_f80)
@@ -9163,6 +9652,7 @@ namespace IDEKA
                     IRValue* f80r = this.f80_convert(v, target, (Node*)0);
                     if (f80r!?) { -> f80r; };
                 };
+                if (this.fl_int_bad(v, target, site)) { -> (IRValue*)0; };
                 if (this.bp_is_ty(vt) & this.bp_is_ty(target) & !lt_eq(vt, target)) { -> this.bp_cast(v, target, (Node*)0); };
                 switch (lt_eq(vt, target))
                 {
@@ -9292,6 +9782,12 @@ namespace IDEKA
                                         }
                                             default
                                             {
+                                                // the same width: the value converts, by the target's signedness
+                                                if ((vt.kind == LK.FLOAT | vt.kind == LK.DOUBLE) & target.kind == LK.INT)
+                                                {
+                                                    if (this.ts_uns(tts)) { -> this.mod.cast(g"fptoui\0", v, target, (byte*)0); };
+                                                    -> this.mod.cast(g"fptosi\0", v, target, (byte*)0);
+                                                };
                                                 -> v;
                                             };
                                         };
@@ -12523,6 +13019,14 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                         i = 0;
                                         while (i < total & i < ft.nitems)
                                         {
+                                            if (fd_e!? & i < ne_v)
+                                            {
+                                                if (node_child(fd_e, 0, i).ts2!?)
+                                                {
+                                                    args[i] = this.dual_arg(args[i], ft.items[i], i, n);
+                                                    if (this.bad | args[i] == (IRValue*)0) { -> (IRValue*)0; };
+                                                };
+                                            };
                                             args[i] = this.convert_arg(args[i], ft.items[i], i, n);
                                             switch (this.bad)
                                             {
@@ -13088,7 +13592,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                     default {};
                                 };
                                 v = this.maybe_swap(val, lv.ptr);
-                                v = this.convert_assign(v, lv.ptr.ty.elem);
+                                v = this.convert_assign(v, lv.ptr.ty.elem, target, lv.ts);
                                 switch (this.bad)
                                 {
                                     case (true) { -> (IRValue*)0; }
@@ -13165,7 +13669,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             asm_pairs(byte* s, int a, int b, byte** cs, byte** vs) -> int
             {
                 int p = a;
-                int n, qs, ql, vs0, ve;
+                int n, qs, ql, vs0, ve, dp;
                 while (p < b & n < 16)
                 {
                     while (p < b & s[p] !== '"') { p++; };
@@ -13191,7 +13695,22 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                         {
                                             vs0 = p + 1;
                                             ve = vs0;
-                                            while (ve < b & s[ve] !== ')') { ve++; };
+                                            dp = 1;
+                                            while (ve < b)
+                                            {
+                                                switch (s[ve])
+                                                {
+                                                    case ('(') { dp++; }
+                                                    case (')') { dp--; }
+                                                    default {};
+                                                };
+                                                switch (dp == 0)
+                                                {
+                                                    case (true) { break; }
+                                                    default {};
+                                                };
+                                                ve++;
+                                            };
                                             switch (ve >= b | ve == vs0)
                                             {
                                                 case (true) { break; }
@@ -13230,7 +13749,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 IRType** itys = (IRType**)this.zbuf(40),
                          otys = (IRType**)this.zbuf(16);
                 IRValue** ro_ptr = (IRValue**)this.zbuf(16);
-                int ncs, no, ni, nclob, nfin, nfc, nro, i, j, p0, p1, len, a, ls, le, ts, te, qs;
+                int ncs, no, ni, nclob, nfin, nfc, nro, i, j, p0, p1, len, a, ls, le, ts, te, qs, pd;
+                bool inq;
                 IRValue* v, res, callee;
                 IRType* rty, ft;
                 LVar* lv;
@@ -13295,7 +13815,21 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     case (true) {
                     while (cons[len]!?)
                     {
-                        switch (cons[len] == ':')
+                        // sections are split at a ':' outside quotes and parentheses, an operand expression may hold one
+                        switch (cons[len] == '"')
+                        {
+                            case (true) { inq = !inq; }
+                            default {};
+                        };
+                        switch (!inq)
+                        {
+                            case (true) {
+                            switch (cons[len] == '(') { case (true) { pd++; } default {}; };
+                            switch (cons[len] == ')') { case (true) { pd--; } default {}; };
+                        }
+                            default {};
+                        };
+                        switch (cons[len] == ':' & !inq & pd == 0)
                         {
                             case (true) {
                             switch (p0 < 0)
@@ -13392,7 +13926,23 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 ics[ni] = cs[i];
                                 ni++;
                             }
-                                default {};
+                                default {
+                                // not a variable: the operand is an expression, evaluated here (a literal, a sum, a call ...)
+                                switch (n.l0!? & i < n.l0.len & !cstr_eq(cs[i], g"m\0"))
+                                {
+                                    case (true) {
+                                    iops[ni] = this.visit(n.l0.items[i]);
+                                    switch (this.bad)
+                                    {
+                                        case (true) { -> (IRValue*)0; }
+                                        default {};
+                                    };
+                                    ics[ni] = cs[i];
+                                    ni++;
+                                }
+                                    default { this.fail(join3(g"inline asm operand is not a variable: \0", vs[i], g"\0"), n.line); };
+                                };
+                            };
                             };
                             i++;
                         };
@@ -16556,8 +17106,15 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             // fmalloc as the standard library mangles it, declared when absent
             heap_alloc_fn() -> IRFunc*
             {
+                // the size parameter is size_t, which follows the data model
                 byte* canon = g"standard__memory__allocators__stdheap__fmalloc__1__dataE1_ubits64__ret_dataE1_ubits64\0";
-                IRFunc* f = this.find_fn_ending(canon, g"fmalloc\0");
+                IRFunc* f;
+                switch (target_bin_bits == 32)
+                {
+                    case (true) { canon = g"standard__memory__allocators__stdheap__fmalloc__1__dataE1_ubits32__ret_dataE1_ubits64\0"; }
+                    default {};
+                };
+                f = this.find_fn_ending(canon, g"fmalloc\0");
                 IRType** ps;
                 switch (f == (IRFunc*)0)
                 {
@@ -16565,6 +17122,11 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     ps = (IRType**)fmalloc((u64)2 * (u64)((sizeof(IRType*) + 7) / 8));
                     this.keep((void*)ps);
                     ps[0] = this.t_i64;
+                    switch (target_bin_bits == 32)
+                    {
+                        case (true) { ps[0] = this.t_i32; }
+                        default {};
+                    };
                     f = this.mod.add_function(this.mod.t_func(this.t_i64, ps, 1, false), canon);
                 }
                     default {};
@@ -16753,6 +17315,11 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 this.mod.ia[0] = this.ci32(1);
                 szp = this.mod.gep(np, this.mod.ia, 1, false, g"sizeof_gep\0");
                 sz = this.mod.cast(g"ptrtoint\0", szp, this.t_i64, g"sizeof_val\0");
+                switch (target_bin_bits == 32)
+                {
+                    case (true) { sz = this.mod.cast(g"trunc\0", sz, this.t_i32, g"sizeof_val32\0"); }
+                    default {};
+                };
                 this.mod.ia[0] = sz;
                 this.sc.clear();
                 this.sc.put_str(f"{n.text}_raw\0");
@@ -18053,7 +18620,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     switch (iv!?)
                     {
                         case (true) {
-                        this.store_conv(alloca, lt, iv, ini, n);
+                        this.store_conv(alloca, lt, iv, ini, n, n.ts);
                     }
                         default {};
                     };
@@ -21575,7 +22142,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                             case (true) { v = this.mod.load(v, g"ret_load\0"); }
                             default {};
                         };
-                        v = this.coerce_ret(v, want, n);
+                        if (is_err) { v = this.coerce_ret(v, want, n, this.fnd.ts2); }
+                        else { v = this.coerce_ret(v, want, n, this.fnd.ts); };
                         switch (this.bad)
                         {
                             case (true) { ->; }
@@ -21590,6 +22158,13 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     case (true) { ->; }
                     default {};
                 };
+                // a '<~' function re-enters itself: a bare return with its own parameters, any other return
+                // (an error return too) with the dual value as its single argument
+                if (this.rec_fn & val == (Node*)0 & !is_err)
+                {
+                    this.mod.ret(this.rec_call(false, (IRValue*)0));
+                    ->;
+                };
                 agg = this.mod.c_null(this.fret);
                 switch (is_err)
                 {
@@ -21602,6 +22177,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         agg = this.mod.insertvalue(agg, v, 0, g"dr_succ\0");
                     };
                 };
+                if (this.rec_fn) { this.mod.ret(this.rec_call(true, agg)); ->; };
                 this.mod.ret(agg);
             };
 
@@ -21658,7 +22234,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     default {};
                 };
                 ev = this.mod.extractvalue(cv, idx, name);
-                ev = this.coerce_ret(ev, lt, n);
+                ev = this.coerce_ret(ev, lt, n, ts);
                 switch (this.bad)
                 {
                     case (true) { ->; }
@@ -21754,7 +22330,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                         }
                                                                             default {};
                                                                         };
-                                                                        rv = this.coerce_ret(rv, expected, n);
+                                                                        rv = this.coerce_ret(rv, expected, n, this.fnd.ts);
                                                                         switch (this.bad)
                                                                         {
                                                                             case (true) { ->; }
@@ -22783,7 +23359,16 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                             };
                                                                         }
                                                                         case (NodeKind.MEMBER_ACCESS) { arrp = this.member_ptr(an); }
-                                                                        default { arrp = this.visit(an); };
+                                                                        default
+   {
+       arrp = this.visit(an);
+       // an element of struct type is a value, not a pointer: it cannot be indexed again
+       if (arrp!? & (arrp.flags `& VF_STRUCT_ELEM) !== 0)
+       {
+           this.unsup(n, g"index of a struct value\0");
+           -> (IRValue*)0;
+       };
+   };
                                                                     };
                                                                     switch (this.bad)
                                                                     {
@@ -23515,14 +24100,24 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                                         switch (st.kind == LK.INT & (tt.kind == LK.FLOAT | tt.kind == LK.DOUBLE))
                                                                                         {
                                                                                             case (true) {
-                                                                                            -> this.mod.cast(g"sitofp\0", v, tt, (byte*)0);
+                                                                                            // an unsigned source (or a bool) converts as unsigned
+                                                                                            switch (this.is_uns(v) | v.ty.width == 1)
+                                                                                            {
+                                                                                                case (true) { -> this.mod.cast(g"uitofp\0", v, tt, (byte*)0); }
+                                                                                                default { -> this.mod.cast(g"sitofp\0", v, tt, (byte*)0); };
+                                                                                            };
                                                                                         }
                                                                                             default
                                                                                             {
                                                                                                 switch ((st.kind == LK.FLOAT | st.kind == LK.DOUBLE) & tt.kind == LK.INT)
                                                                                                 {
                                                                                                     case (true) {
-                                                                                                    -> this.mod.cast(g"fptosi\0", v, tt, (byte*)0);
+                                                                                                    // an unsigned target truncates as unsigned
+                                                                                                    switch (this.ts_uns(tsp))
+                                                                                                    {
+                                                                                                        case (true) { -> this.mod.cast(g"fptoui\0", v, tt, (byte*)0); }
+                                                                                                        default { -> this.mod.cast(g"fptosi\0", v, tt, (byte*)0); };
+                                                                                                    };
                                                                                                 }
                                                                                                     default
                                                                                                     {
@@ -23752,7 +24347,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     {
                         switch (t.kind == LK.FLOAT) { case (true) { -> 4; } default
                             {
-                                switch (t.kind == LK.DOUBLE | t.kind == LK.PTR) { case (true) { -> 8; } default
+                                switch (t.kind == LK.DOUBLE | t.kind == LK.PTR) { case (true) { -> (t.kind == LK.PTR) ? (target_bin_bits / 8) : 8; } default
                                     {
                                         switch (t.kind == LK.ARRAY) { case (true) { -> this.pref_align(t.elem); } default
                                             {
@@ -25141,7 +25736,16 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                     default {};
                                 };
                                 // convert to the member's type like any other member store (signed sign-extends)
-                                val = this.convert_assign(val, mt);
+                                // the member's declared type decides the signedness of a float converted into it
+                                TypeSpec* mts = (TypeSpec*)0;
+                                int ui = 0;
+                                int un = node_count(ud, 0);
+                                while (ui < un)
+                                {
+                                    if (cstr_eq(node_child(ud, 0, ui).text, t.text)) { mts = node_child(ud, 0, ui).ts; };
+                                    ui++;
+                                };
+                                val = this.convert_assign(val, mt, t, mts);
                                 switch (this.bad) { case (true) { -> (IRValue*)0; } default {}; };
                                 this.mod.store(val, cp);
                                 // A tagged union's tag follows the member written: member k selects element k of the tag enum
@@ -25293,6 +25897,14 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             };
 
             // ArrayTypeHandler.preserve_array_element_type_metadata
+            // Marks the address of an array element of struct type, so that indexing it again is seen
+            // to index a struct value
+            struct_elem_meta(IRValue* gp, IRValue* src) -> void
+            {
+                gp.flags = gp.flags `| VF_STRUCT_ELEM;
+                ->;
+            };
+
             elem_meta(IRValue* loaded, IRValue* src) -> IRValue*
             {
                 TypeSpec* es = src.espec;
@@ -26777,7 +27389,13 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                         }
                                             default
                                             {
-                                                switch (this.needs_ptr_load(arr))
+                                                // an element of struct type is a value, not a pointer: it cannot be indexed again
+    if ((arr.flags `& VF_STRUCT_ELEM) !== 0)
+    {
+        this.unsup(n, g"index of a struct value\0");
+        -> (IRValue*)0;
+    };
+    switch (this.needs_ptr_load(arr))
                                                 {
                                                     case (true) {
                  IRValue* pl = arr;
@@ -26787,7 +27405,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
              }
                                                     default {};
                                                 };
-                                                idx = this.visit(n.b);
+                                                
+    idx = this.visit(n.b);
                                                 switch (this.bad)
                                                 {
                                                     case (true) { -> (IRValue*)0; }
@@ -26810,7 +27429,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                     gp = this.mod.gep(arr, this.mod.ia, 2, true, g"array_gep\0");
                                                                     switch (gp.ty.elem.kind == LK.ARRAY | this.sty(gp.ty.elem))
                                                                     {
-                                                                        case (true) { -> gp; }
+                                                                        case (true) { if (gp.ty.elem.kind !== LK.ARRAY) { this.struct_elem_meta(gp, arr); }; -> gp; }
                                                                         default {};
                                                                     };
                                                                     ld = this.mod.load(gp, g"array_load\0");
@@ -27154,7 +27773,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                     case (true) { mp.spec = si.specs[idx]; val = this.maybe_swap(val, mp); }
                                                                     default {};
                                                                 };
-                                                                val = this.convert_assign(val, mt);
+                                                                val = this.convert_assign(val, mt, t, mp.spec);
                                                                 switch (this.bad)
                                                                 {
                                                                     case (true) { -> (IRValue*)0; }
@@ -27218,6 +27837,14 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                 this.mod.ia[1] = idx;
                                                 ep = this.mod.gep(mp, this.mod.ia, 2, true, (byte*)0);
                                                 et = mp.ty.elem.elem;
+                                                switch ((val.ty.kind == LK.FLOAT | val.ty.kind == LK.DOUBLE) & et.kind == LK.INT)
+                                                {
+                                                    case (true) {
+                                                    val = this.convert_assign(val, et, t, t.ety);
+                                                    switch (this.bad) { case (true) { -> (IRValue*)0; } default {}; };
+                                                }
+                                                    default {};
+                                                };
                                                 switch (!lt_eq(val.ty, et))
                                                 {
                                                     case (true) {
@@ -27362,7 +27989,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                     };
                                                                 };
                                                             };
-                                                            val = this.convert_assign(val, et);
+                                                            val = this.convert_assign(val, et, t, t.ety);
                                                             switch (this.bad)
                                                             {
                                                                 case (true) { -> (IRValue*)0; }
@@ -27419,7 +28046,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                     }
                                                                         default {};
                                                                     };
-                                                                    val = this.convert_assign(val, et);
+                                                                    val = this.convert_assign(val, et, t, t.ety);
                                                                     switch (this.bad)
                                                                     {
                                                                         case (true) { -> (IRValue*)0; }
@@ -27474,7 +28101,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 }
                                     default
                                     {
-                                        val = this.convert_assign(val, p.ty.elem);
+                                        val = this.convert_assign(val, p.ty.elem, t, t.ety);
                                         switch (this.bad)
                                         {
                                             case (true) { -> (IRValue*)0; }
@@ -27925,7 +28552,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         case (true) { this.mod.ret(this.mod.c_null(this.fret)); }
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         default {
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        r = this.coerce_ret(r, this.fret, n);
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        r = this.coerce_ret(r, this.fret, n, this.fnd.ts);
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         switch (this.bad) { case (true) { -> (IRValue*)0; } default {}; };
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         this.mod.ret(r);
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     };
@@ -28207,6 +28834,13 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                             };
                             };
                             a = f.args[i + off];
+                            if (p.ts2!?)
+                            {
+                                // a dual parameter: its two halves are the variables ok and err
+                                this.bind_dual_param(a, p, pname);
+                                i++;
+                                continue;
+                            };
                             this.sc.clear();
                             this.sc.put_str(f"{pname}.addr\0");
                             slot = this.mod.alloca(a.ty, this.sc.mem);
@@ -31546,6 +32180,9 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
                 this.retry_mode = false;
                 this.fwd_hit = false;
+                // A type that failed to register is half built: nothing after this may use it, so the
+                // error is reported now instead of being carried into the binary
+                if (this.nerrors > 0) { ->; };
                 this.build_interfaces(prog);
                 // Top level extern blocks are registered first, as the base pre-pass does
                 i = 0;

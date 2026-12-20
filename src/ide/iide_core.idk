@@ -123,6 +123,7 @@ struct IdeSnap
 };
 
 #def IDE_UNDO_MAX 200;
+#def IDE_MC_MAX 512;
 
 object Doc
 {
@@ -159,6 +160,16 @@ object Doc
     int* hl_ml;
     int hl_cap, hl_valid;
 
+    // Extra carets besides (cy, cx). They hold no selection. Every edit command runs at all of them.
+    int* mcy;
+    int* mcx;
+    int  nmc;
+    byte  mc_c;                 // character of the type command in progress
+    byte* mc_s;                 // text of the insert command in progress (not owned)
+    int   mc_n;
+    int   edit_seq;             // counts the undo snapshots taken
+    bool mc_busy;               // true while one command runs at several carets: it is a single undo step
+
     def __init() -> this
     {
         this.lcap    = 16;
@@ -186,6 +197,14 @@ object Doc
         this.hl_ml = (int*)fmalloc((size_t)(16 * 4));
         this.hl_ml[0] = 0;
         this.hl_valid = 0;
+        this.mcy = (int*)fmalloc((size_t)(IDE_MC_MAX * 4));
+        this.mcx = (int*)fmalloc((size_t)(IDE_MC_MAX * 4));
+        this.nmc = 0;
+        this.mc_busy = false;
+        this.edit_seq = 0;
+        this.mc_s = (byte*)0;
+        this.mc_c = (byte)0;
+        this.mc_n = 0;
         this.add_line_at(0);
         return this;
     };
@@ -202,6 +221,8 @@ object Doc
         ffree((u64)this.lens);
         ffree((u64)this.caps);
         ffree((u64)this.hl_ml);
+        ffree((u64)this.mcy);
+        ffree((u64)this.mcx);
         if (this.path!?) { ffree((u64)this.path); };
     };
 
@@ -358,6 +379,7 @@ object Doc
     def set_text(byte* s, int n) -> void
     {
         int i, y;
+        this.nmc = 0;
         while (this.nlines > 0) { this.remove_line_at(this.nlines - 1); };
         this.add_line_at(0);
         y = 0;
@@ -414,6 +436,7 @@ object Doc
     def begin_edit(int kind) -> void
     {
         int i;
+        if (this.mc_busy) { return; };
         if (kind == 1 & this.last_edit == 1) { return; };
         if (this.nundo >= IDE_UNDO_MAX)
         {
@@ -423,6 +446,7 @@ object Doc
             this.nundo--;
         };
         this.snap_now(@this.undo[this.nundo]);
+        this.edit_seq++;
         this.nundo++;
         this.drop_snaps(this.redo, this.nredo);
         this.nredo = 0;
@@ -436,6 +460,7 @@ object Doc
         this.cy = s.cy;
         this.cx = s.cx;
         this.has_sel = false;
+        this.nmc = 0;
         this.clamp();
         this.modified = true;
         this.last_edit = 0;
@@ -753,11 +778,247 @@ object Doc
     };
 
     // ------------------------------------------------------------
+    // several carets
+    // ------------------------------------------------------------
+
+    // Runs one edit command. op: 1 type_char(c), 2 newline, 3 backspace, 4 backspace_word, 5 delete_fwd, 6 insert_text(s, n)
+    def mc_one(int op) -> void
+    {
+        if (op == 1) { this.type_char(this.mc_c); }
+        else if (op == 2) { this.newline(); }
+        else if (op == 3) { this.backspace(); }
+        else if (op == 4) { this.backspace_word(); }
+        else if (op == 5) { this.delete_fwd(); }
+        else { this.insert_text(this.mc_s, this.mc_n); };
+    };
+
+    def mc_type(byte c) -> void
+    {
+        this.mc_c = c;
+        this.mc_run(1);
+    };
+
+    // Paste and other inserts: hands the text to mc_run(6, ...) and runs it
+    def mc_insert(byte* s, int n) -> void
+    {
+        this.mc_s = s;
+        this.mc_n = n;
+        this.mc_run(6);
+    };
+
+    // Keeps a caret inside the text
+    def mc_fit(int* y, int* x) -> void
+    {
+        if (*y >= this.nlines) { *y = this.nlines - 1; };
+        if (*y < 0) { *y = 0; };
+        if (*x > this.lens[*y]) { *x = this.lens[*y]; };
+        if (*x < 0) { *x = 0; };
+    };
+
+    // Edits caret i (positions sorted last first), shifts the carets already edited, then goes on to caret i + 1.
+    // Written as recursion, like drop_snaps, so each edit is a single straight-line call.
+    def mc_step(int i, int tot, int op, int* ys, int* xs, int seq0) -> void
+    {
+        int j, ey, ex;
+        if (i >= tot) { return; };
+        this.cy = ys[i];
+        this.cx = xs[i];
+        this.has_sel = false;
+        ey = this.cy;
+        ex = this.cx;
+        if (op == 5)
+        {
+            if (this.cx < this.lens[ey]) { ex = this.cx + 1; }
+            else if (ey < this.nlines - 1) { ey = ey + 1; ex = 0; };
+        };
+        this.mc_one(op);
+        // the first command that took an undo snapshot covers the rest of this run
+        if (!this.mc_busy & this.edit_seq !== seq0) { this.mc_busy = true; };
+        ys[i] = this.cy;
+        xs[i] = this.cx;
+        // carets 0..i-1 lie at or after the old position: shift them like the text that followed the edit
+        for (j = 0; j < i; j++)
+        {
+            if (ys[j] == ey) { xs[j] = this.cx + xs[j] - ex; ys[j] = this.cy; }
+            else { ys[j] = ys[j] + this.cy - ey; };
+        };
+        this.mc_step(i + 1, tot, op, ys, xs, seq0);
+    };
+
+    // Runs an edit command at every caret, last one in the text first, so the carets still to be
+    // edited are never moved by an edit. The carets already edited are shifted by what the edit did
+    // to the text that followed it. The whole command is one undo step.
+    def mc_run(int op) -> void
+    {
+        int[IDE_MC_MAX + 1] ys, xs, pf;
+        int tot, i, j, k, pi, ty, tx;
+        if (this.nmc == 0) { this.mc_one(op); return; };
+        this.has_sel = false;
+        tot = this.nmc + 1;
+        for (i = 0; i < this.nmc; i++) { ys[i] = this.mcy[i]; xs[i] = this.mcx[i]; };
+        ys[this.nmc] = this.cy;
+        xs[this.nmc] = this.cx;
+        for (i = 0; i < tot; i++) { this.mc_fit(@ys[i], @xs[i]); };
+        // sort descending by position; pf marks the primary caret and moves with its entry
+        for (i = 0; i < tot; i++) { pf[i] = 0; };
+        pf[this.nmc] = 1;
+        for (i = 1; i < tot; i++)
+        {
+            ty = ys[i];
+            tx = xs[i];
+            k = pf[i];
+            j = i - 1;
+            while (j >= 0 & (ys[j] < ty | (ys[j] == ty & xs[j] < tx)))
+            {
+                ys[j + 1] = ys[j];
+                xs[j + 1] = xs[j];
+                pf[j + 1] = pf[j];
+                j--;
+            };
+            ys[j + 1] = ty;
+            xs[j + 1] = tx;
+            pf[j + 1] = k;
+        };
+        pi = 0;
+        for (i = 0; i < tot; i++) { if (pf[i] == 1) { pi = i; }; };
+        this.mc_step(0, tot, op, ys, xs, this.edit_seq);
+        this.mc_busy = false;
+        // back to the stored form: the primary caret and the others, without duplicates
+        this.cy = ys[pi];
+        this.cx = xs[pi];
+        this.want_x = this.cx;
+        this.nmc = 0;
+        for (i = 0; i < tot; i++)
+        {
+            if (i == pi) { continue; };
+            if (ys[i] == this.cy & xs[i] == this.cx) { continue; };
+            k = 0;
+            for (j = 0; j < this.nmc; j++) { if (this.mcy[j] == ys[i] & this.mcx[j] == xs[i]) { k = 1; break; }; };
+            if (k == 1) { continue; };
+            this.mcy[this.nmc] = ys[i];
+            this.mcx[this.nmc] = xs[i];
+            this.nmc++;
+        };
+        this.last_edit = 2;
+        this.modified = true;
+    };
+
+    // Moves the primary caret by one movement command (no selection)
+    def mc_move_one(int kind) -> void
+    {
+        if (kind == 1) { this.move_left(false); }
+        else if (kind == 2) { this.move_right(false); }
+        else if (kind == 3) { this.move_vert(-1, false); }
+        else if (kind == 4) { this.move_vert(1, false); }
+        else if (kind == 5) { this.move_word_left(false); }
+        else { this.move_word_right(false); };
+    };
+
+    // Moves every caret together. kind: 1 left, 2 right, 3 up, 4 down, 5 word left, 6 word right.
+    def mc_move(int kind) -> void
+    {
+        int n = this.nmc, i, j, k, py, px, pw;
+        py = this.cy;
+        px = this.cx;
+        pw = this.want_x;
+        for (i = 0; i < n; i++)
+        {
+            this.cy = this.mcy[i];
+            this.cx = this.mcx[i];
+            this.want_x = this.cx;
+            this.mc_move_one(kind);
+            this.mcy[i] = this.cy;
+            this.mcx[i] = this.cx;
+        };
+        this.cy = py;
+        this.cx = px;
+        this.want_x = pw;
+        this.mc_move_one(kind);
+        this.nmc = 0;
+        for (i = 0; i < n; i++)
+        {
+            if (this.mcy[i] == this.cy & this.mcx[i] == this.cx) { continue; };
+            k = 0;
+            for (j = 0; j < this.nmc; j++) { if (this.mcy[j] == this.mcy[i] & this.mcx[j] == this.mcx[i]) { k = 1; break; }; };
+            if (k == 1) { continue; };
+            this.mcy[this.nmc] = this.mcy[i];
+            this.mcx[this.nmc] = this.mcx[i];
+            this.nmc++;
+        };
+    };
+
+    // True when (y, x) holds a caret, the primary one included. Sets idx to its place in the extra list (-1 for the primary).
+    def mc_find(int y, int x, int* idx) -> bool
+    {
+        int i;
+        if (y == this.cy & x == this.cx) { *idx = -1; return true; };
+        for (i = 0; i < this.nmc; i++) { if (this.mcy[i] == y & this.mcx[i] == x) { *idx = i; return true; }; };
+        return false;
+    };
+
+    // Makes (y, x) the primary caret and keeps the old one as an extra caret. A caret already there is taken off instead.
+    def mc_add(int y, int x) -> void
+    {
+        int idx;
+        this.has_sel = false;
+        this.last_edit = 0;
+        if (this.mc_find(y, x, @idx))
+        {
+            if (idx == -1)
+            {
+                if (this.nmc == 0) { return; };
+                this.nmc--;
+                this.cy = this.mcy[this.nmc];
+                this.cx = this.mcx[this.nmc];
+            }
+            else
+            {
+                this.mcy[idx] = this.mcy[this.nmc - 1];
+                this.mcx[idx] = this.mcx[this.nmc - 1];
+                this.nmc--;
+            };
+            this.want_x = this.cx;
+            return;
+        };
+        if (this.nmc >= IDE_MC_MAX) { return; };
+        this.mcy[this.nmc] = this.cy;
+        this.mcx[this.nmc] = this.cx;
+        this.nmc++;
+        this.cy = y;
+        this.cx = x;
+        this.want_x = this.cx;
+    };
+
+    // Ctrl+Alt+Up / Down: a new caret on the line above the top-most caret (d = -1) or below the bottom-most (d = 1)
+    def mc_add_vert(int d) -> void
+    {
+        int ey = this.cy, i, ny, nx;
+        for (i = 0; i < this.nmc; i++)
+        {
+            if (d < 0 & this.mcy[i] < ey) { ey = this.mcy[i]; };
+            if (d > 0 & this.mcy[i] > ey) { ey = this.mcy[i]; };
+        };
+        ny = ey + d;
+        if (ny < 0 | ny > this.nlines - 1) { return; };
+        nx = this.want_x;
+        if (nx > this.lens[ny]) { nx = this.lens[ny]; };
+        if (this.nmc >= IDE_MC_MAX) { return; };
+        this.has_sel = false;
+        this.last_edit = 0;
+        this.mcy[this.nmc] = this.cy;
+        this.mcx[this.nmc] = this.cx;
+        this.nmc++;
+        this.cy = ny;
+        this.cx = nx;
+    };
+
+    // ------------------------------------------------------------
     // movement. extend true keeps or starts a selection.
     // ------------------------------------------------------------
 
     def pre_move(bool extend) -> void
     {
+        this.nmc = 0;
         if (extend) { this.start_sel(); } else { this.has_sel = false; };
         this.last_edit = 0;
     };

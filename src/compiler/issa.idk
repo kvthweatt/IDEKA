@@ -142,7 +142,8 @@ struct SI
     IRBlock* t,
              f;
     bool vol, flag;
-    int pos;
+    // cc is the calling convention of a call: 0 cdecl, 1 stdcall (the callee pops its arguments)
+    int pos, cc;
 };
 
 
@@ -213,6 +214,7 @@ struct GF
 
     byte* mod_name, triple, layout;
     int nunsup, zmax;
+    int ptrsz; // bytes of a pointer: 8, or 4 for the i386 backend
     PtrVec* lext_recs; // lext records for the .lext object section: kind, symbol and slot as one text each
     Buf cdata; // read-only copies of aggregate constants
     byte* cur_item; // the global whose initializer is being written
@@ -289,6 +291,7 @@ struct GF
             s_mod_init(byte* name) -> void
             {
                 this.mod_name = ts_dup(name);
+                this.ptrsz = 8;
                 this.bf_ok = false;
                 this.cx_sym = (byte*)0;
                 this.cx_off = (i64)0;
@@ -1185,13 +1188,21 @@ struct GF
                 -> this.gep(p, this.ia, 1, inbounds, hint);
             };
 
+            // 1 for stdcall, 0 for everything else
+            cc_code(byte* cconv) -> int
+            {
+                if (cconv == (byte*)0) { -> 0; };
+                if (cstr_eq(cconv, g"x86_stdcallcc\0")) { -> 1; };
+                -> 0;
+            };
+
             call_ex(IRValue* callee, IRValue** args, int n, byte* hint, byte* cconv, bool tail) -> IRValue*
             {
                 bool dead = this.s_dead(),
                      mt = tail | this.must_tail;
                 IRValue* r = this.n_call(callee);
                 this.must_tail = false;
-                if (!dead) { this.s_r_call(callee, args, n, r, mt); };
+                if (!dead) { this.s_r_call(callee, args, n, r, mt, this.cc_code(cconv)); };
                 -> r;
             };
 
@@ -1316,7 +1327,8 @@ struct GF
                     if (t.width <= 64) { -> 8; };
                     -> 16;
                 };
-                if (k == LK.PTR | k == LK.DOUBLE | k == LK.FUNC) { -> 8; };
+                if (k == LK.PTR | k == LK.FUNC) { -> this.ptrsz; };
+                if (k == LK.DOUBLE) { -> 8; };
                 if (k == LK.FLOAT) { -> 4; };
                 if (k == LK.ARRAY) { -> t.count * this.a_size(t.elem); };
                 if (k == LK.STRUCT | k == LK.ISTRUCT)
@@ -1355,6 +1367,8 @@ struct GF
                 a = this.a_size(t);
                 if (a < 1) { a = 1; };
                 if (a > 16) { a = 16; };
+                // the i386 ABI aligns 8 byte scalars to 4 inside aggregates
+                if (this.ptrsz == 4 & a > 4 & (k == LK.INT | k == LK.DOUBLE)) { a = 4; };
                 -> a;
             };
 
@@ -1494,6 +1508,30 @@ struct GF
                     this.a_zero(o, sz);
                     ->;
                 };
+                if (k == LK.INT & this.a_pre(s + *p, g"ptrtoint\0"))
+                {
+                    // an address stored in an integer: the width of the integer is the width of the relocation
+                    if ((sz == 4 | sz == 8) & this.a_cx(s, p))
+                    {
+                        sym = this.cx_sym;
+                        so = this.cx_off;
+                        if (sz == 4) { o.put_str(g"\t.long \0"); } else { o.put_str(g"\t.quad \0"); };
+                        if (sym!?)
+                        {
+                            o.put_str(sym);
+                            if (so !== (i64)0) { o.put(43); put_i64(o, so); };
+                        }
+                        else { put_i64(o, so); };
+                        o.put(10);
+                    }
+                    else
+                    {
+                        this.a_zero(o, sz);
+                        this.nunsup++;
+                        this.a_note(this.cur_item, g"initializer: unsupported address in an integer\0");
+                    };
+                    ->;
+                };
                 if (k == LK.INT)
                 {
                     if (this.a_pre(s + *p, g"true\0")) { bits = (u64)1; *p = *p + 4; }
@@ -1533,7 +1571,7 @@ struct GF
                     {
                         sym = this.cx_sym;
                         so = this.cx_off;
-                        o.put_str(g"\t.quad \0");
+                        if (this.ptrsz == 4) { o.put_str(g"\t.long \0"); } else { o.put_str(g"\t.quad \0"); };
                         if (sym!?)
                         {
                             o.put_str(sym);
@@ -1544,7 +1582,8 @@ struct GF
                     }
                     else
                     {
-                        o.put_str(g"\t.quad 0 # unsupported pointer constant\n\0");
+                        if (this.ptrsz == 4) { o.put_str(g"\t.long 0 # unsupported pointer constant\n\0"); }
+                        else { o.put_str(g"\t.quad 0 # unsupported pointer constant\n\0"); };
                         this.nunsup++;
                         this.a_note(this.cur_item, g"initializer: unsupported pointer constant\0");
                     };
@@ -1971,6 +2010,7 @@ struct GF
                 x.op = op;
                 x.n = 0;
                 x.k = 0;
+                x.cc = 0;
                 x.sz = 0;
                 x.bi = 0;
                 x.ty = (IRType*)0;
@@ -2216,7 +2256,7 @@ struct GF
                 ->;
             };
 
-            s_r_call(IRValue* callee, IRValue** args, int n, IRValue* r, bool tail) -> void
+            s_r_call(IRValue* callee, IRValue** args, int n, IRValue* r, bool tail, int cc) -> void
             {
                 SI* x = this.s_new(SO_CALL);
                 x.a = callee;
@@ -2225,6 +2265,7 @@ struct GF
                 x.res = r;
                 x.ty = callee.ty.elem.elem;
                 x.flag = tail;
+                x.cc = cc;
                 if (x.ty.kind == LK.VOID) { x.res = (IRValue*)0; };
                 this.s_push(x);
                 ->;
@@ -10415,7 +10456,7 @@ struct GF
                 }
                 elif (id == PS_IVW)
                 {
-                    if (SSA_OPT_IVW == 1) { if (this.s_ivw()) { fired = true; ok = this.s_after(true, false); }; };
+                    if (SSA_OPT_IVW == 1 & this.ptrsz == 8) { if (this.s_ivw()) { fired = true; ok = this.s_after(true, false); }; };
                 }
                 elif (id == PS_SR)
                 {
@@ -10556,7 +10597,7 @@ struct GF
             // Skips one type in constant text, leaving p on the first character after it
             a_skiptype(byte* s, int* p) -> void
             {
-                int d, c;
+                int d, c, k;
                 while (s[*p]!?)
                 {
                     c = (int)s[*p];
@@ -10566,7 +10607,14 @@ struct GF
                         if (d == 0) { break; };
                         d--;
                     };
-                    if (d == 0 & (c == 32 | c == 44)) { break; };
+                    if (d == 0 & c == 32)
+                    {
+                        // a function type holds a space before its parameter list: `i32 (i32)*`
+                        k = *p + 1;
+                        while (s[k] == ' ') { k++; };
+                        if (s[k] !== '(') { break; };
+                    };
+                    if (d == 0 & c == 44) { break; };
                     *p = *p + 1;
                 };
                 ->;
