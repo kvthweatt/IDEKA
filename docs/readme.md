@@ -50,8 +50,7 @@ The [keyword reference](https://github.com/kvthweatt/IDEKA/blob/main/docs/keywor
 
 The [operator reference](https://github.com/kvthweatt/IDEKA/blob/main/docs/operator_reference.md) will help you learn the operators.
 
-Undersanding IDEKA's type system will require leaving the world of C and other languages which have strict type safety.  
-It's best to [start here](https://github.com/kvthweatt/IDEKA/blob/main/docs/learn_IDEKA_intro.md).
+The dedicated IDE, [Praetor](https://github.com/kvthweatt/IDEKA/blob/main/docs/praetor.md), has quite a few helpful features for developing IDEKA programs.
 
 IDEKA also has an [Effects System](effect_system.md) which is a unique compile-time system for tracking, propagating, and constraining behavioral properties across call chains. Effects are labels. The operators applied to them are what give those labels meaning. Together they form a compiler programming interface that lets you describe and enforce what code does -- to memory, to the outside world, to other processes -- without any runtime cost. Everything is verified before the binary exists and erased before codegen.
 

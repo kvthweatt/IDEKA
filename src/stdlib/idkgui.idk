@@ -16,6 +16,7 @@
 //   mouse_buttons               held buttons, GUI_BUTTON_* bits
 //   button_pressed(mask)        true on the frame a button went down
 //   button_released(mask)       true on the frame a button went up
+//   wheel                       wheel notches since the last process_messages(), positive scrolls up
 //   key_held(code)              true while a key is down
 //   key_pressed(code)           true on the frame a key went down
 // Key codes are the Win32 virtual key scheme: ASCII upper case for letters and
@@ -54,7 +55,8 @@ extern
 {
     def !!
         SetDIBitsToDevice(void*, int, int, u32, u32, int, int, u32, u32, void*, void*, u32) -> int,
-        GetForegroundWindow() -> void*;
+        GetForegroundWindow() -> void*,
+        SetWindowLongA(void*, int, i32) -> i32;
 };
 #endif;
 
@@ -300,6 +302,9 @@ namespace standard
                 u32  mouse_buttons,
                      mouse_hit,
                      mouse_released;
+                int  drag_ox,          // where inside the window a drag took hold, see drag_begin
+                     drag_oy;
+                int  wheel;            // wheel notches since the last process_messages, positive scrolls up
                 bool running,
                      resized,
                      key_down,
@@ -323,6 +328,9 @@ namespace standard
                     this.mouse_buttons  = (u32)0;
                     this.mouse_hit      = (u32)0;
                     this.mouse_released = (u32)0;
+                    this.wheel          = 0;
+                    this.drag_ox        = 0;
+                    this.drag_oy        = 0;
                     this.resized        = false;
                     this.key_down       = false;
                     this.gl_mode        = false;
@@ -419,6 +427,7 @@ namespace standard
                     this.mouse_buttons  = b.mouse_buttons;
                     this.mouse_hit      = b.mouse_hit;
                     this.mouse_released = b.mouse_released;
+                    this.wheel          = b.wheel;
                     this.last_key       = b.last_key;
                     this.key_down       = b.key_down;
                     this.resized        = b.resized;
@@ -457,6 +466,7 @@ namespace standard
                     this.resized        = false;
                     this.mouse_hit      = (u32)0;
                     this.mouse_released = (u32)0;
+                    this.wheel          = b.wheel;
                     memset((void*)this.key_hit, 0, (size_t)256);
 
                     // A destroyed window has no client rectangle
@@ -515,6 +525,57 @@ namespace standard
                     #endif;
                 };
 
+                // ============================================================
+                // CLIPBOARD
+                // The system clipboard, as UTF-8 text with \n at the end of a line on both platforms
+                // ============================================================
+
+                // Puts the text of n bytes on the system clipboard
+                def clipboard_set(byte* text, int n) -> bool
+                {
+                    #ifdef __LINUX__
+                    standard::system::x11::Window* b = @this.backend;
+                    return b.clipboard_set(text, n);
+                    #endif;
+                    #ifdef __WINDOWS__
+                    standard::system::windows::Window* b = @this.backend;
+                    return b.clipboard_set(text, n);
+                    #endif;
+                };
+
+                // The text on the system clipboard, in a heap block that ends with a zero byte which the caller frees, its length
+                // in outlen. null when there is no text.
+                def clipboard_get(int* outlen) -> byte*
+                {
+                    byte* t;
+                    int i, o = 0, n;
+                    #ifdef __LINUX__
+                    standard::system::x11::Window* b = @this.backend;
+                    #endif;
+                    #ifdef __WINDOWS__
+                    standard::system::windows::Window* b = @this.backend;
+                    #endif;
+                    t = b.clipboard_get(outlen);
+                    if (t == (byte*)0) { return t; };
+                    // \r\n and a lone \r become \n
+                    n = outlen[0];
+                    for (i = 0; i < n; i++)
+                    {
+                        if (t[i] == '\r')
+                        {
+                            if (i + 1 < n & t[i + 1] == '\n') { continue; };
+                            t[o] = (byte)10;
+                            o++;
+                            continue;
+                        };
+                        t[o] = t[i];
+                        o++;
+                    };
+                    t[o] = (byte)0;
+                    outlen[0] = o;
+                    return t;
+                };
+
                 def set_title(byte* title) -> void
                 {
                     #ifdef __LINUX__
@@ -524,6 +585,88 @@ namespace standard
                     #ifdef __WINDOWS__
                     standard::system::windows::Window* b = @this.backend;
                     b.set_title(title);
+                    #endif;
+                    return;
+                };
+
+                // ============================================================
+                // WINDOW FRAME
+                // The program draws its own title bar and window buttons: set_frameless removes the frame of the system, drag_begin
+                // and drag_update move the window, minimize iconifies it. A program closes it by setting running to false.
+                // ============================================================
+
+                // Removes the frame of the system. The client area then is the whole window, as large as the size given to
+                // __init. A window manager on Linux that ignores _MOTIF_WM_HINTS keeps its frame.
+                def set_frameless() -> void
+                {
+                    #ifdef __LINUX__
+                    standard::system::x11::Window* b = @this.backend;
+                    b.set_frameless();
+                    #endif;
+                    #ifdef __WINDOWS__
+                    standard::system::windows::Window* b = @this.backend;
+                    standard::system::windows::RECT rc;
+                    // WS_POPUP, WS_VISIBLE and WS_MINIMIZEBOX: no caption and no border, the taskbar can still iconify it
+                    SetWindowLongA((void*)b.handle, -16, (i32)((u32)0x90020000));
+                    // the size asked of __init (not the client size the frame left), which is now all client area. SWP_NOMOVE, SWP_NOZORDER and SWP_FRAMECHANGED.
+                    SetWindowPos(b.handle, (HWND)0, 0, 0, b.width, b.height, (UINT)0x26);
+                    if (GetClientRect(b.handle, @rc))
+                    {
+                        if (rc.right - rc.left > 0 & rc.bottom - rc.top > 0)
+                        {
+                            this.alloc_pixels(rc.right - rc.left, rc.bottom - rc.top);
+                            this.resized = true;
+                        };
+                    };
+                    #endif;
+                    return;
+                };
+
+                // Call when the mouse button goes down on the part of the window that drags it (a title bar)
+                def drag_begin() -> void
+                {
+                    #ifdef __LINUX__
+                    this.drag_ox = this.mouse_x;
+                    this.drag_oy = this.mouse_y;
+                    #endif;
+                    #ifdef __WINDOWS__
+                    standard::system::windows::Window* b = @this.backend;
+                    standard::system::windows::RECT rc;
+                    POINT pt;
+                    GetCursorPos(@pt);
+                    GetWindowRect(b.handle, @rc);
+                    this.drag_ox = pt.x - rc.left;
+                    this.drag_oy = pt.y - rc.top;
+                    #endif;
+                    return;
+                };
+
+                // Call every frame while the drag lasts: the window follows the mouse
+                def drag_update() -> void
+                {
+                    #ifdef __LINUX__
+                    standard::system::x11::Window* b = @this.backend;
+                    b.move_to(b.root_x - this.drag_ox, b.root_y - this.drag_oy);
+                    #endif;
+                    #ifdef __WINDOWS__
+                    standard::system::windows::Window* b = @this.backend;
+                    POINT pt;
+                    GetCursorPos(@pt);
+                    // SWP_NOSIZE, SWP_NOZORDER and SWP_NOACTIVATE
+                    SetWindowPos(b.handle, (HWND)0, pt.x - this.drag_ox, pt.y - this.drag_oy, 0, 0, (UINT)0x15);
+                    #endif;
+                    return;
+                };
+
+                def minimize() -> void
+                {
+                    #ifdef __LINUX__
+                    standard::system::x11::Window* b = @this.backend;
+                    b.minimize();
+                    #endif;
+                    #ifdef __WINDOWS__
+                    standard::system::windows::Window* b = @this.backend;
+                    ShowWindow(b.handle, 6);
                     #endif;
                     return;
                 };

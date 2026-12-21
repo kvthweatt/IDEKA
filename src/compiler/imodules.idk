@@ -37,6 +37,7 @@
 //     dce          true          false keeps every declaration of the module alive
 //     using        {}            namespaces made visible to the module's code
 //     platform     {}            platforms the module builds for (empty = any)
+//     bin_mode     compiler's   bit width of the data model of the binary: 8, 16, 32 or 64
 //
 // A module's own entries set its settings. '#[override for {M}] = { ... }' in another
 // module overrides M's settings as M is built into this target, unless M locked the tag
@@ -91,15 +92,20 @@ namespace IDEKA
         struct ModInfo
         {
             Node* node;
-            byte* name, file, target, oname;
-            PtrVec* deps;         // byte* module names named by '#[requires]'
-            PtrVec* locked;       // byte* tags locked with '!+'
-            PtrVec* using_ns;     // byte*
-            PtrVec* platform;     // byte*
-            PtrVec* requires;     // byte* module names named by '#[requires]'
-            bool borrow_check, dce, debug, entry;
-            bool expect_build_fail;   // '#[test] = { #[expect_build_fail] }'
-            bool imported;        // declared in a file named by a 'module Name from' import
+            byte* name, file, target, oname,
+                  subsystem;    // '#[subsystem]': console or windows, null leaves the config's subsystem
+            PtrVec* deps,         // byte* module names named by '#[requires]'
+                    locked,       // byte* tags locked with '!+'
+                    using_ns,     // byte*
+                    platform,     // byte*
+                    requires;     // byte* module names named by '#[requires]'
+            int bin_mode;        // '#[bin_mode]': 8, 16, 32 or 64 (0 when the module does not set it: the compiler's own width decides)
+            bool borrow_check,
+                 dce,
+                 debug,
+                 entry,
+                 expect_build_fail,   // '#[test] = { #[expect_build_fail] }'
+                 imported;        // declared in a file named by a 'module Name from' import
         };
 
         // The line map and text of one preprocessed file. Every file named by a 'module Name from'
@@ -114,14 +120,14 @@ namespace IDEKA
 
         struct ModUnit
         {
-            PtrVec* mods;         // ModInfo*
-            PtrVec* order;        // ModInfo*, dependencies first
-            PtrVec* programs;     // byte* names of the root modules that can be built as programs
-            NameMap* files;       // path to PtrVec* of module names
-            NameMap* imports;     // file to PtrVec* of the 'module Name from' import nodes it declares
+            PtrVec* mods,         // ModInfo*
+                    order,        // ModInfo*, dependencies first
+                    programs;     // byte* names of the root modules that can be built as programs
+            NameMap* files,       // path to PtrVec* of module names
+                     imports;     // file to PtrVec* of the 'module Name from' import nodes it declares
             ModInfo* entry;
-            byte* err;            // set when a pass failed
-            byte* lerr;           // message of the last failed mu_lookup
+            byte* err,            // set when a pass failed
+                  lerr;           // message of the last failed mu_lookup
             Node* parsed;         // the program the last successful mu_parse_file produced
             PtrVec* warnings;     // byte* non-fatal notes for the driver to print
             NameMap* unbuilt;     // function name to the module declaring it, for modules not in this build
@@ -366,6 +372,8 @@ namespace IDEKA
                 .file = file;
                 .target = g"executable\0";
                 .oname = m.text;
+                .subsystem = (byte*)0;
+                .bin_mode = 0;
                 .deps = pv_new();
                 .locked = pv_new();
                 .using_ns = pv_new();
@@ -717,7 +725,8 @@ namespace IDEKA
             -> cstr_eq(t, g"entrypoint\0") | cstr_eq(t, g"name\0") | cstr_eq(t, g"target\0")
                  | cstr_eq(t, g"debug\0") | cstr_eq(t, g"borrow_check\0")
                  | cstr_eq(t, g"dce\0") | cstr_eq(t, g"using\0") | cstr_eq(t, g"platform\0")
-                 | cstr_eq(t, g"requires\0") | cstr_eq(t, g"test\0");
+                 | cstr_eq(t, g"requires\0") | cstr_eq(t, g"test\0")
+                 | cstr_eq(t, g"subsystem\0") | cstr_eq(t, g"bin_mode\0");
         };
 
         mu_is_bool_tag(byte* t) -> bool
@@ -742,6 +751,22 @@ namespace IDEKA
                 i++;
             };
             -> v;
+        };
+
+        mu_lower_eq(byte* a, byte* b) -> bool
+        {
+            int i;
+            byte x, y;
+            while (a[i]!? & b[i]!?)
+            {
+                x = a[i];
+                y = b[i];
+                if (x >= 'A' & x <= 'Z') { x = (byte)(x + 32); };
+                if (y >= 'A' & y <= 'Z') { y = (byte)(y + 32); };
+                if (x !== y) { -> false; };
+                i++;
+            };
+            -> a[i] == 0 & b[i] == 0;
         };
 
         // Stores entry e as a setting of mi. Returns an error text or null.
@@ -794,25 +819,34 @@ namespace IDEKA
             {
                 -> join3_f(join3(g"module '\0", mi.name, g"': '#[\0"), tag, g"]' takes a single name\0", 1);
             };
+            if (cstr_eq(tag, g"bin_mode\0"))
+            {
+                if (cstr_eq(e.text2, g"8\0")) { mi.bin_mode = 8; }
+                elif (cstr_eq(e.text2, g"16\0")) { mi.bin_mode = 16; }
+                elif (cstr_eq(e.text2, g"32\0")) { mi.bin_mode = 32; }
+                elif (cstr_eq(e.text2, g"64\0")) { mi.bin_mode = 64; }
+                else
+                {
+                    -> join3_f(join3(g"module '\0", mi.name, g"': '#[bin_mode] = \0"), e.text2,
+                               g"' is not known (8, 16, 32 or 64)\0", 1);
+                };
+                -> (byte*)0;
+            };
+            if (cstr_eq(tag, g"subsystem\0"))
+            {
+                // gui is another name for windows
+                if (mu_lower_eq(e.text2, g"console\0")) { mi.subsystem = g"console\0"; }
+                elif (mu_lower_eq(e.text2, g"windows\0") | mu_lower_eq(e.text2, g"gui\0")) { mi.subsystem = g"windows\0"; }
+                else
+                {
+                    -> join3_f(join3(g"module '\0", mi.name, g"': '#[subsystem] = \0"), e.text2,
+                               g"' is not known (console, windows or gui)\0", 1);
+                };
+                -> (byte*)0;
+            };
             if (cstr_eq(tag, g"name\0")) { mi.oname = e.text2; }
             else { mi.target = e.text2; };
             -> (byte*)0;
-        };
-
-        mu_lower_eq(byte* a, byte* b) -> bool
-        {
-            int i;
-            byte x, y;
-            while (a[i]!? & b[i]!?)
-            {
-                x = a[i];
-                y = b[i];
-                if (x >= 'A' & x <= 'Z') { x = (byte)(x + 32); };
-                if (y >= 'A' & y <= 'Z') { y = (byte)(y + 32); };
-                if (x !== y) { -> false; };
-                i++;
-            };
-            -> a[i] == 0 & b[i] == 0;
         };
 
         // Fills in the settings of every module of the unit. Returns an error text or null.

@@ -120,6 +120,7 @@ namespace standard
             Vec3  angular_velocity;
             Vec3  torque_accum;
             Mat3  inv_inertia_local;  // Inverse inertia tensor in body space
+            Mat3  inv_inertia_world;  // Cached world space inverse inertia, refreshed by world_step
 
             // Material
             float restitution;        // Coefficient of restitution [0,1]
@@ -156,6 +157,11 @@ namespace standard
                        contact_count,
                        contact_cap;
             Vec3       gravity;
+
+            // Broadphase scratch, owned by world_init / world_destroy
+            float*     bounds;        // 6 floats per body: min xyz, max xyz
+            i32*       scratch;       // 4 * body_cap ints: order, pos, infinite list, candidates
+            i32        sorted_count;  // bodies already present in the persistent x order
         };
 
         // ============================================================================
@@ -262,6 +268,53 @@ namespace standard
         def inertia_world(Mat3 rot, Mat3 inv_local) -> Mat3
         {
             return mat3_mul(mat3_mul(rot, inv_local), mat3_transpose(rot));
+        };
+
+        // Same result as inertia_world(quat_to_mat3(q), inv_local), written straight
+        // into out with scalar math in the same operation order.
+        def inertia_world_into(Mat3* out, Quat q, Mat3* l) -> void
+        {
+            float xx = q.x * q.x,
+                  yy = q.y * q.y,
+                  zz = q.z * q.z,
+                  xy = q.x * q.y,
+                  xz = q.x * q.z,
+                  yz = q.y * q.z,
+                  wx = q.w * q.x,
+                  wy = q.w * q.y,
+                  wz = q.w * q.z;
+            float r00 = 1.0 - 2.0 * (yy + zz),
+                  r01 = 2.0 * (xy - wz),
+                  r02 = 2.0 * (xz + wy),
+                  r10 = 2.0 * (xy + wz),
+                  r11 = 1.0 - 2.0 * (xx + zz),
+                  r12 = 2.0 * (yz - wx),
+                  r20 = 2.0 * (xz - wy),
+                  r21 = 2.0 * (yz + wx),
+                  r22 = 1.0 - 2.0 * (xx + yy);
+
+            // t = R * local
+            float t00 = r00 * l.m00 + r01 * l.m10 + r02 * l.m20,
+                  t01 = r00 * l.m01 + r01 * l.m11 + r02 * l.m21,
+                  t02 = r00 * l.m02 + r01 * l.m12 + r02 * l.m22,
+                  t10 = r10 * l.m00 + r11 * l.m10 + r12 * l.m20,
+                  t11 = r10 * l.m01 + r11 * l.m11 + r12 * l.m21,
+                  t12 = r10 * l.m02 + r11 * l.m12 + r12 * l.m22,
+                  t20 = r20 * l.m00 + r21 * l.m10 + r22 * l.m20,
+                  t21 = r20 * l.m01 + r21 * l.m11 + r22 * l.m21,
+                  t22 = r20 * l.m02 + r21 * l.m12 + r22 * l.m22;
+
+            // out = t * R^T
+            out.m00 = t00 * r00 + t01 * r01 + t02 * r02;
+            out.m01 = t00 * r10 + t01 * r11 + t02 * r12;
+            out.m02 = t00 * r20 + t01 * r21 + t02 * r22;
+            out.m10 = t10 * r00 + t11 * r01 + t12 * r02;
+            out.m11 = t10 * r10 + t11 * r11 + t12 * r12;
+            out.m12 = t10 * r20 + t11 * r21 + t12 * r22;
+            out.m20 = t20 * r00 + t21 * r01 + t22 * r02;
+            out.m21 = t20 * r10 + t21 * r11 + t22 * r12;
+            out.m22 = t20 * r20 + t21 * r21 + t22 * r22;
+            return;
         };
 
         // ============================================================================
@@ -386,7 +439,7 @@ namespace standard
 
             b.sleeping     = false;
             b.sleep_timer  = 0;
-            b.inv_inertia_local    = mat3_identity();
+            b.inv_inertia_local    = mat3_zero();
             b.collider.kind        = PHYS_COLLIDER_PLANE;
             b.collider.plane.normal = normal;
             b.collider.plane.dist   = dist;
@@ -753,108 +806,190 @@ namespace standard
         // IMPULSE-BASED COLLISION RESPONSE
         // ============================================================================
 
-        def resolve_contact(RigidBody* a, RigidBody* b, Contact* c) -> void
+        // Core of the impulse solver. pia and pib are the world space inverse
+        // inertia tensors of a and b, which stay constant while a step is solved.
+        // Written with scalar math in the same operation order as the vector
+        // helpers it replaces, so results are unchanged. A body whose tensor is
+        // zero (static) skips its angular terms.
+        def resolve_contact_inertia(RigidBody* a, RigidBody* b, Contact* c, Mat3* pia, Mat3* pib) -> void
         {
-            float e, jt, mu, jt_abs, j_abs, sign_jt;
-            Vec3  friction_impulse;
-            // World-space inverse inertia tensors
-            Mat3 rot_a    = quat_to_mat3(a.orientation);
-            Mat3 rot_b    = quat_to_mat3(b.orientation);
-            Mat3 iia      = inertia_world(rot_a, a.inv_inertia_local);
-            Mat3 iib      = inertia_world(rot_b, b.inv_inertia_local);
+            float e, j, jt, mu, vn, inv_sum, inv_t, tang_len, rv_dot_n, jt_scale, sgn;
+            float nx = c.normal.x, ny = c.normal.y, nz = c.normal.z;
+            float rax = c.point.x - a.position.x,
+                  ray = c.point.y - a.position.y,
+                  raz = c.point.z - a.position.z;
+            float rbx = c.point.x - b.position.x,
+                  rby = c.point.y - b.position.y,
+                  rbz = c.point.z - b.position.z;
+            float cx, cy, cz, ux, uy, uz, vx, vy, vz, ix, iy, iz;
+            float tx, ty, tz, rx, ry, rz;
+            float ang_a, ang_b;
+            bool  a_rot = pia.m00 !== 0.0 | pia.m11 !== 0.0 | pia.m22 !== 0.0;
+            bool  b_rot = pib.m00 !== 0.0 | pib.m11 !== 0.0 | pib.m22 !== 0.0;
 
-            // Vectors from body centres to contact point
-            Vec3 ra = vec3_sub(c.point, a.position);
-            Vec3 rb = vec3_sub(c.point, b.position);
+            // Relative velocity at contact point: (va + wa x ra) - (vb + wb x rb)
+            rx = (a.velocity.x + (a.angular_velocity.y * raz - a.angular_velocity.z * ray))
+               - (b.velocity.x + (b.angular_velocity.y * rbz - b.angular_velocity.z * rby));
+            ry = (a.velocity.y + (a.angular_velocity.z * rax - a.angular_velocity.x * raz))
+               - (b.velocity.y + (b.angular_velocity.z * rbx - b.angular_velocity.x * rbz));
+            rz = (a.velocity.z + (a.angular_velocity.x * ray - a.angular_velocity.y * rax))
+               - (b.velocity.z + (b.angular_velocity.x * rby - b.angular_velocity.y * rbx));
 
-            // Relative velocity at contact point
-            Vec3 va_contact = vec3_add(a.velocity, vec3_cross(a.angular_velocity, ra));
-            Vec3 vb_contact = vec3_add(b.velocity, vec3_cross(b.angular_velocity, rb));
-            Vec3 rel_vel    = vec3_sub(va_contact, vb_contact);
-
-            float vel_along_normal = vec3_dot(rel_vel, c.normal);
+            vn = rx * nx + ry * ny + rz * nz;
 
             // Do not resolve if separating
-            if (vel_along_normal > 0.0) { return; };
+            if (vn > 0.0) { return; };
 
-            // Angular contribution to effective mass along normal
-            Vec3 ra_cross_n   = vec3_cross(ra, c.normal);
-            Vec3 rb_cross_n   = vec3_cross(rb, c.normal);
-            Vec3 iia_ra       = mat3_mul_vec3(iia, ra_cross_n);
-            Vec3 iib_rb       = mat3_mul_vec3(iib, rb_cross_n);
+            // Angular contribution to effective mass along normal: n . ((I (r x n)) x r)
+            ang_a = 0.0;
+            ang_b = 0.0;
+            if (a_rot)
+            {
+                cx = ray * nz - raz * ny;  cy = raz * nx - rax * nz;  cz = rax * ny - ray * nx;
+                ux = pia.m00 * cx + pia.m01 * cy + pia.m02 * cz;
+                uy = pia.m10 * cx + pia.m11 * cy + pia.m12 * cz;
+                uz = pia.m20 * cx + pia.m21 * cy + pia.m22 * cz;
+                ang_a = (uy * raz - uz * ray) * nx + (uz * rax - ux * raz) * ny + (ux * ray - uy * rax) * nz;
+            };
+            if (b_rot)
+            {
+                cx = rby * nz - rbz * ny;  cy = rbz * nx - rbx * nz;  cz = rbx * ny - rby * nx;
+                vx = pib.m00 * cx + pib.m01 * cy + pib.m02 * cz;
+                vy = pib.m10 * cx + pib.m11 * cy + pib.m12 * cz;
+                vz = pib.m20 * cx + pib.m21 * cy + pib.m22 * cz;
+                ang_b = (vy * rbz - vz * rby) * nx + (vz * rbx - vx * rbz) * ny + (vx * rby - vy * rbx) * nz;
+            };
 
-            float ang_a = vec3_dot(vec3_cross(iia_ra, ra), c.normal);
-            float ang_b = vec3_dot(vec3_cross(iib_rb, rb), c.normal);
-
-            float inv_mass_sum = a.inv_mass + b.inv_mass + ang_a + ang_b;
-
-            if (inv_mass_sum < PHYS_EPSILON) { return; };
+            inv_sum = a.inv_mass + b.inv_mass + ang_a + ang_b;
+            if (inv_sum < PHYS_EPSILON) { return; };
 
             // Only apply restitution on impacts fast enough to matter.
-            if (vel_along_normal < -0.5)
+            if (vn < -0.5)
             {
                 e = c.restitution;
             };
 
             // Impulse magnitude. Clamp >= 0: never pull bodies together.
-            float j = -(1.0 + e) * vel_along_normal / inv_mass_sum;
+            j = -(1.0 + e) * vn / inv_sum;
             if (j < 0.0) { j = 0.0; };
 
-            Vec3 impulse = vec3_mul(c.normal, j);
+            ix = nx * j;  iy = ny * j;  iz = nz * j;
 
-            // Apply linear impulse
-            a.velocity = vec3_add(a.velocity, vec3_mul(impulse, a.inv_mass));
-            b.velocity = vec3_sub(b.velocity, vec3_mul(impulse, b.inv_mass));
+            // Linear impulse
+            a.velocity.x = a.velocity.x + ix * a.inv_mass;
+            a.velocity.y = a.velocity.y + iy * a.inv_mass;
+            a.velocity.z = a.velocity.z + iz * a.inv_mass;
+            b.velocity.x = b.velocity.x - ix * b.inv_mass;
+            b.velocity.y = b.velocity.y - iy * b.inv_mass;
+            b.velocity.z = b.velocity.z - iz * b.inv_mass;
 
-            // Apply angular impulse
-            a.angular_velocity = vec3_add(a.angular_velocity, mat3_mul_vec3(iia, vec3_cross(ra, impulse)));
-            b.angular_velocity = vec3_sub(b.angular_velocity, mat3_mul_vec3(iib, vec3_cross(rb, impulse)));
+            // Angular impulse
+            if (a_rot)
+            {
+                cx = ray * iz - raz * iy;  cy = raz * ix - rax * iz;  cz = rax * iy - ray * ix;
+                a.angular_velocity.x = a.angular_velocity.x + (pia.m00 * cx + pia.m01 * cy + pia.m02 * cz);
+                a.angular_velocity.y = a.angular_velocity.y + (pia.m10 * cx + pia.m11 * cy + pia.m12 * cz);
+                a.angular_velocity.z = a.angular_velocity.z + (pia.m20 * cx + pia.m21 * cy + pia.m22 * cz);
+            };
+            if (b_rot)
+            {
+                cx = rby * iz - rbz * iy;  cy = rbz * ix - rbx * iz;  cz = rbx * iy - rby * ix;
+                b.angular_velocity.x = b.angular_velocity.x - (pib.m00 * cx + pib.m01 * cy + pib.m02 * cz);
+                b.angular_velocity.y = b.angular_velocity.y - (pib.m10 * cx + pib.m11 * cy + pib.m12 * cz);
+                b.angular_velocity.z = b.angular_velocity.z - (pib.m20 * cx + pib.m21 * cy + pib.m22 * cz);
+            };
 
             // ---- Friction impulse ----
+            // Relative velocity again, after the normal impulse
+            rx = (a.velocity.x + (a.angular_velocity.y * raz - a.angular_velocity.z * ray))
+               - (b.velocity.x + (b.angular_velocity.y * rbz - b.angular_velocity.z * rby));
+            ry = (a.velocity.y + (a.angular_velocity.z * rax - a.angular_velocity.x * raz))
+               - (b.velocity.y + (b.angular_velocity.z * rbx - b.angular_velocity.x * rbz));
+            rz = (a.velocity.z + (a.angular_velocity.x * ray - a.angular_velocity.y * rax))
+               - (b.velocity.z + (b.angular_velocity.x * rby - b.angular_velocity.y * rbx));
+
             // Tangent direction = relative velocity minus normal component
-            Vec3 rel_vel2    = vec3_sub(vec3_add(a.velocity, vec3_cross(a.angular_velocity, ra)),
-                                        vec3_add(b.velocity, vec3_cross(b.angular_velocity, rb)));
-            float rv_dot_n   = vec3_dot(rel_vel2, c.normal);
-            Vec3 tangent     = vec3_sub(rel_vel2, vec3_mul(c.normal, rv_dot_n));
-            float tang_len   = vec3_length(tangent);
+            rv_dot_n = rx * nx + ry * ny + rz * nz;
+            tx = rx - nx * rv_dot_n;
+            ty = ry - ny * rv_dot_n;
+            tz = rz - nz * rv_dot_n;
+            tang_len = sqrt(tx * tx + ty * ty + tz * tz);
 
             if (tang_len > PHYS_EPSILON)
             {
-                tangent = vec3_div(tangent, tang_len);
+                tx = tx / tang_len;
+                ty = ty / tang_len;
+                tz = tz / tang_len;
 
-                Vec3 ra_cross_t    = vec3_cross(ra, tangent);
-                Vec3 rb_cross_t    = vec3_cross(rb, tangent);
-                Vec3 iia_rat       = mat3_mul_vec3(iia, ra_cross_t);
-                Vec3 iib_rbt       = mat3_mul_vec3(iib, rb_cross_t);
-                float ang_a_t      = vec3_dot(vec3_cross(iia_rat, ra), tangent);
-                float ang_b_t      = vec3_dot(vec3_cross(iib_rbt, rb), tangent);
-                float inv_mass_t   = a.inv_mass + b.inv_mass + ang_a_t + ang_b_t;
-
-                if (inv_mass_t > PHYS_EPSILON)
+                ang_a = 0.0;
+                ang_b = 0.0;
+                if (a_rot)
                 {
-                    jt = -vec3_dot(rel_vel2, tangent) / inv_mass_t;
+                    cx = ray * tz - raz * ty;  cy = raz * tx - rax * tz;  cz = rax * ty - ray * tx;
+                    ux = pia.m00 * cx + pia.m01 * cy + pia.m02 * cz;
+                    uy = pia.m10 * cx + pia.m11 * cy + pia.m12 * cz;
+                    uz = pia.m20 * cx + pia.m21 * cy + pia.m22 * cz;
+                    ang_a = (uy * raz - uz * ray) * tx + (uz * rax - ux * raz) * ty + (ux * ray - uy * rax) * tz;
+                };
+                if (b_rot)
+                {
+                    cx = rby * tz - rbz * ty;  cy = rbz * tx - rbx * tz;  cz = rbx * ty - rby * tx;
+                    vx = pib.m00 * cx + pib.m01 * cy + pib.m02 * cz;
+                    vy = pib.m10 * cx + pib.m11 * cy + pib.m12 * cz;
+                    vz = pib.m20 * cx + pib.m21 * cy + pib.m22 * cz;
+                    ang_b = (vy * rbz - vz * rby) * tx + (vz * rbx - vx * rbz) * ty + (vx * rby - vy * rbx) * tz;
+                };
+                inv_t = a.inv_mass + b.inv_mass + ang_a + ang_b;
+
+                if (inv_t > PHYS_EPSILON)
+                {
+                    jt = -(rx * tx + ry * ty + rz * tz) / inv_t;
 
                     // Coulomb cone: clamp to mu * j
-                    mu      = c.friction;
-                    jt_abs  = abs(jt);
-                    j_abs   = abs(j);
-
-                    if (jt_abs < j_abs * mu)
+                    mu = c.friction;
+                    if (abs(jt) < abs(j) * mu)
                     {
-                        friction_impulse = vec3_mul(tangent, jt);
+                        jt_scale = jt;
                     }
                     else
                     {
-                        sign_jt = jt > 0.0 ? 1.0 : -1.0;
-                        friction_impulse = vec3_mul(tangent, sign_jt * j_abs * mu);
+                        sgn = jt > 0.0 ? 1.0 : -1.0;
+                        jt_scale = sgn * abs(j) * mu;
                     };
 
-                    a.velocity = vec3_add(a.velocity, vec3_mul(friction_impulse, a.inv_mass));
-                    b.velocity = vec3_sub(b.velocity, vec3_mul(friction_impulse, b.inv_mass));
-                    a.angular_velocity = vec3_add(a.angular_velocity, mat3_mul_vec3(iia, vec3_cross(ra, friction_impulse)));
-                    b.angular_velocity = vec3_sub(b.angular_velocity, mat3_mul_vec3(iib, vec3_cross(rb, friction_impulse)));
+                    ix = tx * jt_scale;  iy = ty * jt_scale;  iz = tz * jt_scale;
+
+                    a.velocity.x = a.velocity.x + ix * a.inv_mass;
+                    a.velocity.y = a.velocity.y + iy * a.inv_mass;
+                    a.velocity.z = a.velocity.z + iz * a.inv_mass;
+                    b.velocity.x = b.velocity.x - ix * b.inv_mass;
+                    b.velocity.y = b.velocity.y - iy * b.inv_mass;
+                    b.velocity.z = b.velocity.z - iz * b.inv_mass;
+                    if (a_rot)
+                    {
+                        cx = ray * iz - raz * iy;  cy = raz * ix - rax * iz;  cz = rax * iy - ray * ix;
+                        a.angular_velocity.x = a.angular_velocity.x + (pia.m00 * cx + pia.m01 * cy + pia.m02 * cz);
+                        a.angular_velocity.y = a.angular_velocity.y + (pia.m10 * cx + pia.m11 * cy + pia.m12 * cz);
+                        a.angular_velocity.z = a.angular_velocity.z + (pia.m20 * cx + pia.m21 * cy + pia.m22 * cz);
+                    };
+                    if (b_rot)
+                    {
+                        cx = rby * iz - rbz * iy;  cy = rbz * ix - rbx * iz;  cz = rbx * iy - rby * ix;
+                        b.angular_velocity.x = b.angular_velocity.x - (pib.m00 * cx + pib.m01 * cy + pib.m02 * cz);
+                        b.angular_velocity.y = b.angular_velocity.y - (pib.m10 * cx + pib.m11 * cy + pib.m12 * cz);
+                        b.angular_velocity.z = b.angular_velocity.z - (pib.m20 * cx + pib.m21 * cy + pib.m22 * cz);
+                    };
                 };
             };
+            return;
+        };
+
+        // Resolve one contact, computing the world space inertia tensors itself
+        def resolve_contact(RigidBody* a, RigidBody* b, Contact* c) -> void
+        {
+            Mat3 iia = inertia_world(quat_to_mat3(a.orientation), a.inv_inertia_local);
+            Mat3 iib = inertia_world(quat_to_mat3(b.orientation), b.inv_inertia_local);
+            resolve_contact_inertia(a, b, c, @iia, @iib);
         };
 
 
@@ -894,21 +1029,31 @@ namespace standard
             if (b.inv_mass < PHYS_EPSILON) { return; };
             if (b.sleeping) { return; };
 
-            // Gravity as acceleration (F = m*a => a = F/m = F * inv_m)
-            Vec3 accel = vec3_mul(gravity, 1.0);   // gravity is already acceleration
-            Vec3 force_accel = vec3_mul(b.force_accum, b.inv_mass);
-            accel = vec3_add(accel, force_accel);
+            // Gravity is already an acceleration; forces become one through inv_mass
+            // (F = m*a => a = F/m = F * inv_m). Semi-implicit Euler.
+            float fx = b.force_accum.x * b.inv_mass,
+                  fy = b.force_accum.y * b.inv_mass,
+                  fz = b.force_accum.z * b.inv_mass;
+            float ax = gravity.x + fx,
+                  ay = gravity.y + fy,
+                  az = gravity.z + fz;
+            float dvx = ax * dt,
+                  dvy = ay * dt,
+                  dvz = az * dt;
+            b.velocity.x = b.velocity.x + dvx;
+            b.velocity.y = b.velocity.y + dvy;
+            b.velocity.z = b.velocity.z + dvz;
+            b.position  = vec3_add(b.position, vec3_mul(b.velocity, dt));
 
-            // Semi-implicit Euler
-            b.velocity  = vec3_add(b.velocity,  vec3_mul(accel, dt));
-            b.position  = vec3_add(b.position,  vec3_mul(b.velocity, dt));
-
-            // Angular integration
-            Vec3 alpha = mat3_mul_vec3(
-                inertia_world(quat_to_mat3(b.orientation), b.inv_inertia_local),
-                b.torque_accum
-            );
-            b.angular_velocity = vec3_add(b.angular_velocity, vec3_mul(alpha, dt));
+            // Angular integration. The inertia tensor only matters when torque is applied.
+            if (b.torque_accum.x !== 0.0 | b.torque_accum.y !== 0.0 | b.torque_accum.z !== 0.0)
+            {
+                Vec3 alpha = mat3_mul_vec3(
+                    inertia_world(quat_to_mat3(b.orientation), b.inv_inertia_local),
+                    b.torque_accum
+                );
+                b.angular_velocity = vec3_add(b.angular_velocity, vec3_mul(alpha, dt));
+            };
             quat_integrate(@b.orientation, b.angular_velocity, dt);
 
             // Clear accumulators
@@ -927,6 +1072,9 @@ namespace standard
 
             w.bodies       = (RigidBody*)stdheap::fmalloc(body_bytes);
             w.contacts     = (Contact*)stdheap::fmalloc(contact_bytes);
+            w.bounds       = (float*)stdheap::fmalloc((size_t)(body_cap * 6 * 4));
+            w.scratch      = (i32*)stdheap::fmalloc((size_t)(body_cap * 4 * 4));
+            w.sorted_count = 0;
             w.body_count   = 0;
             w.body_cap     = body_cap;
             w.contact_count = 0;
@@ -940,8 +1088,13 @@ namespace standard
         {
             stdheap::ffree((u64)w.bodies);
             stdheap::ffree((u64)w.contacts);
+            stdheap::ffree((u64)w.bounds);
+            stdheap::ffree((u64)w.scratch);
             w.bodies       = (RigidBody*)0;
             w.contacts     = (Contact*)0;
+            w.bounds       = (float*)0;
+            w.scratch      = (i32*)0;
+            w.sorted_count = 0;
             w.body_count   = 0;
             w.contact_count = 0;
         };
@@ -1056,32 +1209,155 @@ namespace standard
             Vec3 min_a, max_a, min_b, max_b;
             float lin_sq, ang_sq;
 
-            // 1. Integrate forces and update transforms
+            // 1. Integrate forces and update transforms, then refresh the cached
+            // world space inverse inertia (orientation is constant while solving).
             for (i32 i = 0; i < w.body_count; i++)
             {
-                integrate_body(@w.bodies[i], w.gravity, dt);
+                ba = @w.bodies[i];
+                integrate_body(ba, w.gravity, dt);
+                if (!ba.sleeping)
+                {
+                    inertia_world_into(@ba.inv_inertia_world, ba.orientation, @ba.inv_inertia_local);
+                };
             };
 
-            // 2. Broadphase + narrowphase: build contact list
+            // 2. Broadphase + narrowphase: build contact list.
+            // Bounds are computed once per body. Finite bodies are swept along x
+            // over a persistent order that is kept sorted by insertion sort, so only
+            // x-overlapping bodies are tested. Planes are handled apart because they
+            // overlap everything. Candidates for each body are narrowphased in
+            // ascending index order, the same contact order as testing every pair.
+            i32* order = w.scratch;
+            i32* pos   = @w.scratch[w.body_cap];
+            i32* infl  = @w.scratch[w.body_cap * 2];
+            i32* cand  = @w.scratch[w.body_cap * 3];
+            i32  n     = w.body_count;
+            i32  inf_n, cn, q, jj, kk, tmp, key;
+            float width, kx;
+
             w.contact_count = 0;
-            for (i32 i; i < w.body_count; i++)
+
+            inf_n = 0;
+            width = 0.0;
+            for (i32 i = 0; i < n; i++)
+            {
+                ba    = @w.bodies[i];
+                min_a = body_aabb_min(ba);
+                max_a = body_aabb_max(ba);
+                w.bounds[i * 6]     = min_a.x;
+                w.bounds[i * 6 + 1] = min_a.y;
+                w.bounds[i * 6 + 2] = min_a.z;
+                w.bounds[i * 6 + 3] = max_a.x;
+                w.bounds[i * 6 + 4] = max_a.y;
+                w.bounds[i * 6 + 5] = max_a.z;
+                if (!ba.active) { continue; };
+                if (ba.collider.kind == PHYS_COLLIDER_PLANE)
+                {
+                    infl[inf_n] = i;
+                    inf_n++;
+                }
+                elif (max_a.x - min_a.x > width)
+                {
+                    width = max_a.x - min_a.x;
+                };
+            };
+
+            // Persistent x order: append new bodies, then insertion sort by min x
+            for (i32 i = w.sorted_count; i < n; i++) { order[i] = i; };
+            w.sorted_count = n;
+            for (i32 i = 1; i < n; i++)
+            {
+                jj  = order[i];
+                kx  = w.bounds[jj * 6];
+                kk  = i - 1;
+                while (kk >= 0)
+                {
+                    if (w.bounds[order[kk] * 6] <= kx) { break; };
+                    order[kk + 1] = order[kk];
+                    kk--;
+                };
+                order[kk + 1] = jj;
+            };
+            for (i32 i = 0; i < n; i++) { pos[order[i]] = i; };
+
+            for (i32 i = 0; i < n; i++)
             {
                 ba = @w.bodies[i];
                 if (!ba.active) { continue; };
-                min_a = body_aabb_min(ba);
-                max_a = body_aabb_max(ba);
+                min_a.x = w.bounds[i * 6];     min_a.y = w.bounds[i * 6 + 1]; min_a.z = w.bounds[i * 6 + 2];
+                max_a.x = w.bounds[i * 6 + 3]; max_a.y = w.bounds[i * 6 + 4]; max_a.z = w.bounds[i * 6 + 5];
 
-                for (i32 j = i + 1; j < w.body_count; j++)
+                // Collect candidate partners with a higher index
+                cn = 0;
+                if (ba.collider.kind == PHYS_COLLIDER_PLANE)
                 {
-                    bb = @w.bodies[j];
-                    if (!bb.active) { continue; };
+                    for (i32 j = i + 1; j < n; j++)
+                    {
+                        if (!w.bodies[j].active) { continue; };
+                        cand[cn] = j;
+                        cn++;
+                    };
+                }
+                else
+                {
+                    // Sweep right: min x at or below this body's max x
+                    for (q = pos[i] + 1; q < n; q++)
+                    {
+                        jj = order[q];
+                        if (w.bounds[jj * 6] > max_a.x) { break; };
+                        if (jj > i & w.bodies[jj].active & w.bodies[jj].collider.kind !== PHYS_COLLIDER_PLANE)
+                        {
+                            cand[cn] = jj;
+                            cn++;
+                        };
+                    };
+                    // Sweep left: stop once even the widest body cannot reach this one
+                    for (q = pos[i] - 1; q >= 0; q--)
+                    {
+                        jj = order[q];
+                        if (w.bounds[jj * 6] + width + 0.001 < min_a.x) { break; };
+                        if (jj > i & w.bodies[jj].active & w.bodies[jj].collider.kind !== PHYS_COLLIDER_PLANE)
+                        {
+                            cand[cn] = jj;
+                            cn++;
+                        };
+                    };
+                    for (q = 0; q < inf_n; q++)
+                    {
+                        if (infl[q] > i)
+                        {
+                            cand[cn] = infl[q];
+                            cn++;
+                        };
+                    };
+
+                    // Ascending index order
+                    for (kk = 1; kk < cn; kk++)
+                    {
+                        key = cand[kk];
+                        q   = kk - 1;
+                        while (q >= 0)
+                        {
+                            if (cand[q] <= key) { break; };
+                            tmp         = cand[q];
+                            cand[q + 1] = tmp;
+                            q--;
+                        };
+                        cand[q + 1] = key;
+                    };
+                };
+
+                for (kk = 0; kk < cn; kk++)
+                {
+                    jj = cand[kk];
+                    bb = @w.bodies[jj];
 
                     // Skip two static bodies
                     if (ba.inv_mass < PHYS_EPSILON & bb.inv_mass < PHYS_EPSILON) { continue; };
 
                     // Broadphase
-                    min_b = body_aabb_min(bb);
-                    max_b = body_aabb_max(bb);
+                    min_b.x = w.bounds[jj * 6];     min_b.y = w.bounds[jj * 6 + 1]; min_b.z = w.bounds[jj * 6 + 2];
+                    max_b.x = w.bounds[jj * 6 + 3]; max_b.y = w.bounds[jj * 6 + 4]; max_b.z = w.bounds[jj * 6 + 5];
                     if (!aabb_overlap(min_a, max_a, min_b, max_b)) { continue; };
 
                     // Narrowphase
@@ -1104,7 +1380,7 @@ namespace standard
                     // Skip if the dynamic body in this contact is sleeping
                     if (ra.sleeping & ra.inv_mass > PHYS_EPSILON) { continue; };
                     if (rb.sleeping & rb.inv_mass > PHYS_EPSILON) { continue; };
-                    resolve_contact(ra, rb, contact);
+                    resolve_contact_inertia(ra, rb, contact, @ra.inv_inertia_world, @rb.inv_inertia_world);
                 };
             };
 

@@ -26,6 +26,7 @@ Also, standard input/output is pulled in, and is minimal.
 ///
 
 const void* STDLIB_GVP = (void*)@void;
+const void* null = STDLIB_GVP;
 const data{64} U64MAXVAL = 0xFFFFFFFFFFFFFFFFu;
 const bool _fltused = true;
 
@@ -103,6 +104,47 @@ struct IDKC_SYMENTRY
           node;        // declaring Node*, borrowed, may be null
 };
 
+// compiler.idkvm.stack and compiler.idkvm.heap: the state of the compile-time VM, read by element.
+// Their print() writes all of it at once.
+struct IDKC_STACKENTRY
+{
+    int   index;    // position, 0 is the top of the stack; the slot number for a local
+    byte* type;     // the VM type of the value: "INT", "BYTES", "PTR", ...
+    long  value;    // the raw data of the value
+    byte* text;     // the value as printed
+};
+
+struct IDKC_FRAME
+{
+    byte* name;                // the function running in the frame
+    int   ip;                  // its instruction pointer
+    int   local_count;         // locals that hold a value
+    IDKC_STACKENTRY* locals;   // those locals
+};
+
+struct IDKC_STACK
+{
+    int   count;               // values on the operand stack
+    IDKC_STACKENTRY* entry;    // top first
+    int   frame_count;
+    IDKC_FRAME* frame;         // innermost first
+};
+
+struct IDKC_HEAPBLOCK
+{
+    int  index;
+    int  address;   // offset of the block in the VM heap
+    int  size;      // bytes
+    bool live;      // false once freed
+};
+
+struct IDKC_HEAP
+{
+    int  count;         // blocks the heap has handed out, live or freed
+    int  bytes_used;    // bytes in live blocks
+    int  bytes_total;   // size of the VM heap
+    IDKC_HEAPBLOCK* block;
+};
 struct IDKC_SYMTABLE
 {
     int entries;
@@ -167,6 +209,13 @@ global i64 WIN_STDOUT_HANDLE;
 using standard::runtime::exceptions;
 using standard::memory::allocators::stdheap;
 
+#ifdef __LINUX__
+#ifdef __ARCH_X86__
+// 32 bit Linux has no libc to link: the C functions the toolchain calls are defined here instead
+#import <libc32.idk>;
+#endif;
+#endif;
+
 // DO NOT MODIFY THIS LINE
 #import <..\utility\string_utilities.idk>;
 // DO NOT MODIFY THIS LINE
@@ -199,12 +248,20 @@ using standard::memory::allocators::stdheap;
 extern
 {
 #ifdef __WINDOWS__
+#ifdef __ARCH_X86__
+    // GetStdHandle is declared by io.idk
+    stdcall !!
+        GetCommandLineW() -> wchar*,
+        LocalFree(void* x) -> void*,
+        RtlExitUserProcess(u32 code) -> void;
+#else
     stdcall !!
             GetStdHandle(int nStdHandle) -> i64;
     def !!
         GetCommandLineW() -> wchar*,
         LocalFree(void* x) -> void*,
         RtlExitUserProcess(u32 code) -> void;
+#endif;
 #endif;
 
 #ifdef __MACOS__
@@ -230,6 +287,15 @@ def !!exit(int code) -> void
         syscall
     } : : "r"(code) : "edi", "rax", "rcx", "r11", "memory";
 #endif;
+#ifdef __ARCH_X86__
+    // exit_group(code): int 0x80, number 252, status in ebx. ebx is saved by the caller convention, but the call never returns.
+    volatile asm
+    {
+        movl $0, %ebx
+        movl $$252, %eax
+        int $$0x80
+    } : : "r"(code) : "ebx", "eax", "memory";
+#endif;
 #ifdef __ARCH_ARM64__
     i64 status = (i64)code;
     volatile asm
@@ -252,6 +318,14 @@ def !!abort() -> void
         syscall
     } : : : "rax", "rdi", "rcx", "r11", "memory";
 #endif;
+#ifdef __ARCH_X86__
+    volatile asm
+    {
+        movl $$134, %ebx
+        movl $$252, %eax
+        int $$0x80
+    } : : : "ebx", "eax", "memory";
+#endif;
 #ifdef __ARCH_ARM64__
     volatile asm
     {
@@ -268,6 +342,15 @@ def !!atexit(void* fn) -> int
     int r;
     r = 0;
     return r;
+};
+#endif;
+
+#ifdef __WINDOWS__
+def !!exit(int code) -> void
+{
+    standard::io::console::flush();
+    RtlExitUserProcess((u32)code);
+    noreturn;
 };
 #endif;
 
@@ -363,8 +446,6 @@ def !!_start() -> void
         syscall
         andq $$-16, %rsp
         callq FRTStartup
-        movl %eax, %edi
-        callq exit
         ud2
     } : : : "memory", "cc", "rax", "rcx", "rdx", "rsi", "rdi", "r11";
 #else
@@ -373,11 +454,19 @@ def !!_start() -> void
         movq %rsp, FRT_ENTRY_SP(%rip)
         andq $$-16, %rsp
         callq FRTStartup
-        movl %eax, %edi
-        callq exit
         ud2
     } : : : "memory", "cc";
 #endif;
+#endif;
+#ifdef __ARCH_X86__
+    // Naked: esp here is exactly what the kernel handed us, argc is at (%esp), the argv pointers follow it.
+    volatile asm
+    {
+        movl %esp, FRT_ENTRY_SP
+        andl $$-16, %esp
+        call FRTStartup
+        ud2
+    } : : : "memory", "cc";
 #endif;
 #ifdef __ARCH_ARM64__
     // Naked: sp is what the kernel handed us, argc is at [sp] and the argv pointers follow it.
@@ -389,7 +478,6 @@ def !!_start() -> void
         and x0, x0, #-16
         mov sp, x0
         bl FRTStartup
-        bl exit
         brk #1
     } : : : "memory", "cc";
 #endif;
@@ -458,40 +546,36 @@ def !!FRTStartup() -> int
     // Initialize stdout handle for win_print
     WIN_STDOUT_HANDLE = GetStdHandle(-11);
 
-    // Initialize the IDEKA standard heap allocator
-    // For reference, see runtime/redallocators.idk
-    standard::memory::allocators::stdheap::table_init();
-
     // Parse command line manually from GetCommandLineW
     cmdLine = GetCommandLineW();
 
-    while (cmdLine[pos] !== (wchar)0)
+    while (cmdLine[pos]!?)
     {
         // Skip whitespace
-        while (cmdLine[pos] == (wchar)32 | cmdLine[pos] == (wchar)9)
+        while (cmdLine[pos] == 32 | cmdLine[pos] == 9)
         {
             pos = pos + 1;
         };
-        if (cmdLine[pos] == (wchar)0)
+        if (cmdLine[pos] == 0)
         {
             break;
         };
         // Skip quoted or unquoted token
-        if (cmdLine[pos] == (wchar)34)
+        if (cmdLine[pos] == 34)
         {
             pos = pos + 1;
-            while (cmdLine[pos] !== (wchar)0 & cmdLine[pos] !== (wchar)34)
+            while (cmdLine[pos]!? & cmdLine[pos] !== 34)
             {
                 pos = pos + 1;
             };
-            if (cmdLine[pos] == (wchar)34)
+            if (cmdLine[pos] == 34)
             {
                 pos = pos + 1;
             };
         }
         else
         {
-            while (cmdLine[pos] !== (wchar)0 & cmdLine[pos] !== (wchar)32 & cmdLine[pos] !== (wchar)9)
+            while (cmdLine[pos]!? & cmdLine[pos] !== 32 & cmdLine[pos] !== 9)
             {
                 pos = pos + 1;
             };
@@ -499,21 +583,21 @@ def !!FRTStartup() -> int
         argc = argc + 1;
     };
 
-    // Allocate argv
-    argv = (byte**)fmalloc((u64)argc * (u64)8);
-    defer ffree(ulong(argv));
+    // Allocate argv, set it to our stack xargv
+    byte[argc*8] xargv = {0}; // allocate on stack so we dont hit
+    argv = xargv;             // fmalloc before the programmer
 
     // Fill argv
     argi = 0;
     pos = 0;
-    while (cmdLine[pos] !== (wchar)0)
+    while (cmdLine[pos]!?)
     {
         // Skip whitespace
-        while (cmdLine[pos] == (wchar)32 | cmdLine[pos] == (wchar)9)
+        while (cmdLine[pos] == 32 | cmdLine[pos] == 9)
         {
             pos = pos + 1;
         };
-        if (cmdLine[pos] == (wchar)0)
+        if (cmdLine[pos] == 0)
         {
             break;
         };
@@ -521,24 +605,24 @@ def !!FRTStartup() -> int
         // Measure token length
         start = pos;
         len = 0;
-        if (cmdLine[pos] == (wchar)34)
+        if (cmdLine[pos] == 34)
         {
             quoted = true;
             pos = pos + 1;
             start = pos;
-            while (cmdLine[pos] !== (wchar)0 & cmdLine[pos] !== (wchar)34)
+            while (cmdLine[pos]!? & cmdLine[pos] !== 34)
             {
                 len = len + 1;
                 pos = pos + 1;
             };
-            if (cmdLine[pos] == (wchar)34)
+            if (cmdLine[pos] == 34)
             {
                 pos = pos + 1;
             };
         }
         else
         {
-            while (cmdLine[pos] !== (wchar)0 & cmdLine[pos] !== (wchar)32 & cmdLine[pos] !== (wchar)9)
+            while (cmdLine[pos]!? & cmdLine[pos] !== 32 & cmdLine[pos] !== 9)
             {
                 len = len + 1;
                 pos = pos + 1;
@@ -546,8 +630,9 @@ def !!FRTStartup() -> int
         };
 
         // Copy low byte of each wchar into byte buffer
-        arg = (byte*)fmalloc((u64)len + (u64)1);
-        j = 0;
+        byte[len+1] xarg = {0}; // allocate on stack so we don't
+        arg = xarg;             // hit fmalloc before
+        j = 0;                  // the programmer does
         while (j < len)
         {
             arg[j] = (byte)cmdLine[start + j];
@@ -576,6 +661,7 @@ def !!FRTStartup() -> int
         return_code = main__2__intE1__byteE1_ptr2__ret_intE1(argc, argv);
         // #else
         // 64 bit should call this one
+        // we'll define `main()->long` and `main(int,byte**)->long`
         // return_code = main__2__intE1__byteE1_ptr2__ret_longE1(argc, argv);
     }
     else
@@ -588,13 +674,16 @@ def !!FRTStartup() -> int
 #endif; // IDEKA_SHADOW_STACK
 
     // Free converted argv
+    ///
+    // No need to free since we swapped to the stack
     while (k < argc)
     {
         ffree((u64)argv[k]);
         k = k + 1;
     };
+    ///
 
-    if (return_code !== 0)
+    if (return_code!?)
     {
         // Handle error
         if (return_code == -1073741819)
@@ -617,10 +706,6 @@ def !!FRTStartup() -> int
     i64* pargc;
     byte** argv;
 
-    // Initialize the IDEKA standard heap allocator
-    // For reference, see runtime/redallocators.idk
-    standard::memory::allocators::stdheap::table_init();
-
 #ifdef IDEKA_SHADOW_STACK
     if (!fss_init())
     {
@@ -634,6 +719,15 @@ def !!FRTStartup() -> int
     pargc = (i64*)FRT_ENTRY_SP;
     argc  = (int)*pargc;
     argv  = (byte**)(FRT_ENTRY_SP + 8);
+#endif;
+#ifdef __ARCH_X86__
+    // Same layout with 4 byte words: argc at the entry esp, the argv pointers after it.
+    pargc = (i64*)FRT_ENTRY_SP;
+    argc  = (int)*(int*)pargc;
+    argv  = (byte**)(FRT_ENTRY_SP + 4);
+#ifdef __LINUX__
+    lc_init_environ(argc, argv);
+#endif;
 #endif;
 #ifdef __ARCH_ARM64__
     // Same layout on AArch64: argc at the entry sp, the argv pointers after it.
@@ -655,7 +749,7 @@ def !!FRTStartup() -> int
     fss_teardown();
 #endif; // IDEKA_SHADOW_STACK
 
-    if (return_code !== 0)
+    if (return_code!?)
     {
         // Handle error
         if (return_code == -1073741819)
@@ -663,8 +757,8 @@ def !!FRTStartup() -> int
             standard::io::console::print("SEGFAULT\n\0");
         };
     };
-    // the entry stub ends the process through libc exit, which does not know our output buffer
-    standard::io::console::flush();
+    // end the process through our own exit (it flushes our output buffer); no libc is involved
+    exit(return_code);
     return return_code;
 };
 #endif; // __LINUX__
@@ -674,9 +768,6 @@ def !!FRTStartup() -> int
 {
     int return_code, argc;
     byte** argv;
-
-    // Initialize the IDEKA standard heap allocator
-    standard::memory::allocators::stdheap::table_init();
 
 #ifdef IDEKA_SHADOW_STACK
     if (!fss_init())
@@ -702,7 +793,7 @@ def !!FRTStartup() -> int
     fss_teardown();
 #endif; // IDEKA_SHADOW_STACK
 
-    if (return_code !== 0)
+    if (return_code!?)
     {
         // Handle error
         if (return_code == -1073741819)

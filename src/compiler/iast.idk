@@ -60,6 +60,7 @@
 #def NF_STR_RAW 67108864;     // s"" literal: global constant, never null terminated
 #def NF_TIED_THIS 33554432;   // method call whose callee has a tied this (-> ~T): it consumes its receiver
 #def NF_LEXT 1073741824;       // EXTERN_BLOCK written as lext: linked externally, the compiler emits the symbol (trap stub and pointer slot for a function, zeroed storage and pointer slot for a variable)
+#def NF_RAWNUM 268435456;      // LITERAL: an unsuffixed decimal literal still open to retyping from its context (cleared once it is resolved)
 #def NF_NOBRANCH 536870912;   // function whose effects exclude Control.Branch: the backend must emit no conditional jump (set after the effect pass)
 #def NF_LAUNCH_POS 134217728;  // call in a position that launches a task: statement, declaration initializer, assignment value (set by the effect pass)
 
@@ -108,7 +109,8 @@ namespace IDEKA
             VOID,
             THIS,
             FUNC_PTR,
-            DICT
+            DICT,
+            F80
         };
 
         enum StorageClass
@@ -236,6 +238,7 @@ namespace IDEKA
             MEMBER_ACCESS,    // MemberAccess: a = object, text = member
             METHOD_CALL,    // MethodCall: a = object, text = method_name, l0 = arguments
             VARIADIC_ACCESS,    // VariadicAccess: a = index
+            VARIADIC_COUNT,    // VariadicCount: sizeof(...), the number of arguments passed to a variadic function
             ARRAY_ACCESS,    // ArrayAccess: a = array, b = index
             ARRAY_SLICE,    // ArraySlice: a = array, b = start, c = end
             BIT_SLICE,    // BitSlice: a = value, b = start, c = end
@@ -288,7 +291,7 @@ namespace IDEKA
             TRY_BLOCK,    // TryBlock: a = try_body, l0 = CATCH_CLAUSE nodes
             THROW_STATEMENT,    // ThrowStatement: a = expression
             ASSERT_STATEMENT,    // AssertStatement: a = condition, b = message
-            PARAMETER,    // Parameter: text = name, ts = type_spec, a = default_value
+            PARAMETER,    // Parameter: text = name, ts = type_spec, a = default_value; a dual parameter of a '<~' function (T ^| E ok, err) has ts = T, text = ok, ts2 = E, text2 = err
             IDEKAVM_BLOCK,    // IDEKAVMBlock: text = body
             INLINE_ASM,    // InlineAsm: text = body, text2 = constraints, NF_VOLATILE
             DEPRECATE_STATEMENT,    // DeprecateStatement: text = namespace_path
@@ -370,19 +373,21 @@ namespace IDEKA
 
         struct TypeSpec
         {
-            int base_type;          // DataType
-            int flags;              // TS_* bit flags
-            int bit_width;          // -1 when unset
-            int alignment;          // -1 when unset
-            int endianness;         // 1 default
-            int pointer_depth;
-            int storage_class;      // StorageClass, -1 when unset
-            int dict_capacity;      // -1 when unset
-            int fp_nparams;
+            int base_type,          // DataType
+                flags,              // TS_* bit flags
+                bit_width,          // -1 when unset
+                alignment,          // -1 when unset
+                endianness,         // 1 default
+                pointer_depth,
+                storage_class,      // StorageClass, -1 when unset
+                dict_capacity,      // -1 when unset
+                fp_nparams;
             Node* array_size;
             NodeVec* array_dims;    // array dimension expressions
-            TypeSpec* array_elem, dict_key, dict_value;
-            TypeSpec* fp_ret;       // function pointer type: return type
+            TypeSpec* array_elem,
+                      dict_key,
+                      dict_value,
+                      fp_ret;       // function pointer type: return type
             TypeSpec** fp_params;   // function pointer type: parameter types
             byte* custom_typename, calling_conv;
         };
@@ -395,8 +400,9 @@ namespace IDEKA
             byte* text, text2, text3;
             Node* a, b, c, d, e;
             NodeVec* l0, l1, l2, l3, l4, l5;
-            TypeSpec* ts, ts2;
-            TypeSpec* ety;          // expression type set by ExprTyper, borrowed, never freed
+            TypeSpec* ts,
+                      ts2,
+                      ety;          // expression type set by ExprTyper, borrowed, never freed
         };
 
         // ===== NODE VECTORS =====
@@ -456,6 +462,10 @@ namespace IDEKA
 
         // ===== TYPE SPECS =====
 
+        // The endianness of a type written without one (config default_endianness, 0 little, 1 big). idkc sets it
+        // from the config before anything is parsed.
+        global int idk_default_endian = 1;
+
         def typespec_new() -> TypeSpec*
         {
             TypeSpec* t = (TypeSpec*)fmalloc((u64)(sizeof(TypeSpec) / 8));
@@ -464,7 +474,7 @@ namespace IDEKA
             t.flags = 0;
             t.bit_width = -1;
             t.alignment = -1;
-            t.endianness = 1;
+            t.endianness = idk_default_endian;
             t.pointer_depth = 0;
             t.storage_class = -1;
             t.dict_capacity = -1;
@@ -844,6 +854,7 @@ namespace IDEKA
                 case (NodeKind.MEMBER_ACCESS) { return g"MEMBER_ACCESS\0"; }
                 case (NodeKind.METHOD_CALL) { return g"METHOD_CALL\0"; }
                 case (NodeKind.VARIADIC_ACCESS) { return g"VARIADIC_ACCESS\0"; }
+                case (NodeKind.VARIADIC_COUNT) { return g"VARIADIC_COUNT\0"; }
                 case (NodeKind.ARRAY_ACCESS) { return g"ARRAY_ACCESS\0"; }
                 case (NodeKind.ARRAY_SLICE) { return g"ARRAY_SLICE\0"; }
                 case (NodeKind.BIT_SLICE) { return g"BIT_SLICE\0"; }
@@ -1003,7 +1014,7 @@ namespace IDEKA
                 case (Operator.BITXOR) { return g"`^|\0"; }
                 case (Operator.BITXNOT) { return g"`^|!\0"; }
                 case (Operator.BITXNAND) { return g"`^|!&\0"; }
-                case (Operator.BITXNOR) { return g"`^|!|\0"; }
+                case (Operator.BITXNOR) { return g"`^!|\0"; }
                 case (Operator.AND_ASSIGN) { return g"&=\0"; }
                 case (Operator.OR_ASSIGN) { return g"|=\0"; }
                 case (Operator.XOR_ASSIGN) { return g"^|=\0"; }
@@ -1014,7 +1025,7 @@ namespace IDEKA
                 case (Operator.BITXOR_ASSIGN) { return g"`^|=\0"; }
                 case (Operator.BITXNOT_ASSIGN) { return g"`^|!=\0"; }
                 case (Operator.BITXNAND_ASSIGN) { return g"`^|!&=\0"; }
-                case (Operator.BITXNOR_ASSIGN) { return g"`^|!|=\0"; }
+                case (Operator.BITXNOR_ASSIGN) { return g"`^!|=\0"; }
                 case (Operator.BITSHIFT_LEFT) { return g"<<\0"; }
                 case (Operator.BITSHIFT_RIGHT) { return g">>\0"; }
                 case (Operator.BITSHIFT_LEFT_ASSIGN) { return g"<<=\0"; }

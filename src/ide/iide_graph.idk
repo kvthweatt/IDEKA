@@ -1,0 +1,3013 @@
+// Author: Karac V. Thweatt
+//
+// iide_graph.idk - graph modes of the praetor IDE (build graph, execution graph).
+// Imported by praetor.idk at the point where its window state and drawing helpers are already defined.
+// The state (gmode, gdrag, GCX, GCY, GZ, ...) lives in the STATE block of praetor.idk.
+
+// gmode 0 is the text editor, 1 the build graph, 2 the execution graph. A graph takes the editor pane it was opened from and
+// nothing else. Each pane keeps its own views, one per graph mode: the world point at the middle of the canvas and a zoom.
+
+#import <math.idk>;
+
+#def GRAPH_ZMIN 0.005;
+#def GRAPH_ZMAX 16.0;
+
+// The slot of the view of the pane in use and its graph mode
+def gi() -> int -> cur_pane * 4 + gmode;
+
+// Which graph of the pane in use is in the variables: 0 to 5 the execution graph of the pane, 6 to 11 its effect graph
+def gn_slot() -> int -> cur_pane + (gmode == 3 ? 6 : 0);
+
+def graph_mid_x() -> int -> pn_x + pn_w / 2;
+
+def graph_mid_y() -> int -> pn_y + pn_h / 2;
+
+// Ctrl+Tab+1 returns to the text editor, Ctrl+Tab+2 opens the build graph and Ctrl+Tab+3 the execution graph, with Tab held or just pressed
+def graph_chord() -> bool
+{
+    GuiWindow* W = G_W;
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current();
+    int k = -1;
+    if (!W.key_held(17)) { -> false; };
+    if (W.key_pressed(9) & d!?)
+    {
+        // where the caret was before Ctrl+Tab did its work, in case a number follows
+        ct_t = now_ms();
+        ct_y = d.cy; ct_x = d.cx; ct_ay = d.ay; ct_ax = d.ax; ct_sel = d.has_selection();
+    };
+    if (!W.key_held(9) & now_ms() - ct_t > 1500) { -> false; };
+    if (W.key_pressed(49)) { k = 0; };
+    if (W.key_pressed(50)) { k = 1; };
+    if (W.key_pressed(51)) { k = 2; };
+    if (W.key_pressed(52)) { k = 3; };
+    if (k < 0) { -> false; };
+    HOLD_T[49] = now_ms() + 400;
+    HOLD_T[50] = now_ms() + 400;
+    HOLD_T[51] = now_ms() + 400;
+    HOLD_T[52] = now_ms() + 400;
+    if (d!? & gmode == 0 & now_ms() - ct_t <= 1500)
+    {
+        d.set_cursor(ct_y, ct_x, false);
+        if (ct_sel) { d.ay = ct_ay; d.ax = ct_ax; d.has_sel = true; };
+    };
+    ct_t = 0;
+    gmode = k;
+    if (k >= 2) { graph_enter(); };
+    gdrag = false;
+    open_menu = -1;
+    -> true;
+};
+
+
+// ================================================================
+// GRAPH NODES
+// A node is a box in world coordinates: a header with a title, then rows of text. Inputs sit on the left edge, outputs on
+// the right. The node does not know what it stands for; a graph fills it with rows and links and gives the row kinds meaning.
+// Pins are squares coloured by what runs through them. A row may carry pins on its right edge (a call going out, the value
+// and the error coming back) and a link to the node it calls. Every node has one entry pin at the top left and one return
+// pin at the bottom left, where the value and the error of a call come back from.
+// ================================================================
+
+#def GN_HEAD  28;
+#def GN_CELL  8;
+#def GN_PIN   6;
+
+// row kinds
+#def GR_INFO  0;   // dim text: signature, tags, contracts
+#def GR_RULE  1;   // a divider
+#def GR_CALL  2;   // a call made at the top level of the function: green line
+#def GR_FLOW  3;   // the head of a control flow construct, no pin
+#def GR_CALLC 4;   // a call made inside control flow: orange line
+#def GR_HAS   5;   // effect graph: an effect a function has: line to the effect, in the color of the relationship
+#def GR_FXL   6;   // effect graph: a call to another function
+#def GR_KWG   7;   // effect graph: an effect gained that a keyword introduces: cyan text, no pin
+#def GR_FXE   8;   // effect graph: an effect inside its family: pin on the left
+#def GR_FAM   9;   // effect graph: the header of a family inside a family: pin on the left when a line goes into it
+// effect graph: what a function says about an effect, one kind for every operator that the annotation was written with. GR_HAS is
+// the effect with no operator. The bans are the mirror of the rest: a line of effects leaves from the right edge of its row and
+// goes to the left pin of the effect, a ban leaves from the top right corner of the function and goes to the same pin.
+#def GR_IMP   10;  // `*X`: implies
+#def GR_REQ   11;  // `~X`: requires
+#def GR_WEK   12;  // `?X`: weak
+#def GR_SUP   13;  // `^X`: suppress
+#def GR_BAN   14;  // `!X`: banned
+#def GR_HBN   15;  // `!@X`: banned, and cannot be attenuated
+
+// pin bits of a row: the value coming back, the second return value (the error) coming back
+#def GP_RET   1;
+#def GP_ERR   2;
+
+#def GC_CALL PAL[42];
+#def GC_BRANCH PAL[43];
+#def GC_RET PAL[44];
+#def GC_ERR PAL[45];
+#def GC_BODY PAL[46];
+#def GC_HEAD PAL[47];
+#def GC_EDGE PAL[48];
+#def GC_BOXA PAL[49];
+#def GC_BOXB PAL[50];
+#def GC_BOXH PAL[51];
+#def GC_BOXE PAL[52];
+#def GC_BOXT PAL[53];
+#def GC_FX PAL[58];     // an effect a function has
+#def GC_KW PAL[59];
+#def GC_FIMP PAL[60];   // implies
+#def GC_FREQ PAL[61];   // requires
+#def GC_FWEAK PAL[62];  // weak
+#def GC_FSUP PAL[63];   // suppress
+#def GC_FBAN PAL[64];   // banned
+#def GC_FHBAN PAL[65];  // banned for good
+#def GC_FCALL PAL[66];  // a call
+#def GB_PAD    24;
+#def GB_TH     28;
+
+// The graph of the pane in use. Nodes and rows are kept in arrays that grow as needed, a node owns the rows from GN_R0 on. Every
+// pane has its own graph: gn_use puts the one of a pane in these variables.
+int gn_n, gn_rn, gn_ncap, gn_rcap, gn_drag = -1, gn_ox, gn_oy, gn_cur = -1;
+int gb_n;
+int* GN_NB;      // the box every node is in
+int* GN_LN;      // the line and column of the declaration of the function of every node, and the file when it is not the one of the graph
+int* GN_COL;
+byte** GN_FILE;
+int* GB_P;       // the box a box is in
+int* GB_X;
+int* GB_Y;
+int* GB_W;
+int* GB_H;
+int* GB_D;
+byte** GB_TITLE;
+int* GN_X;
+int* GN_Y;
+int* GN_W;
+int* GN_H;
+int* GN_NR;
+int* GN_R0;
+int* GN_DEPTH;
+bool* GN_PLACED;
+byte** GN_TITLE;
+byte** GR_TXT;
+int* GR_KIND;
+int* GR_PINS;
+int* GR_TGT;
+int* GR_TROW;
+int gr_sel = -1;   // effect graph: the row of the selected node that is selected, -1 for the node itself
+int* GR_LP;
+int* GN_HP;
+int* GR_IND;
+int* GR_Y;
+Doc* GN_DOC;      // the document the graph was built from, null when it has to be built
+int gn_sel = -1;   // the selected node, -1 for none: a click on a node selects it
+bool gn_hide;      // only the lines that come to or go from the selected node are drawn
+bool gn_wait;      // GN_MSG says the analysis is running, a throbber is drawn beside it
+byte* GN_MSG;     // what to show instead of a graph, null when there is one
+
+GnSet*[12] GN_SETS;   // 6 panes, the execution graph of each, then the effect graph of each
+
+// Nodes selected together: SHIFT+drag a rectangle adds every node it touches to the selection. Kept by graph slot (gn_cur) beside
+// the single selection gn_sel: 0 not selected, 1 selected, 2 inside the rectangle that is being dragged. A rebuilt graph drops it.
+byte*[12] GMS_P;
+int[12] GMS_C;
+bool grect;                    // a rectangle is being dragged
+int grx0, gry0, grx1, gry1;    // its corners, in pixels
+int gm_px, gm_py;              // how far a dragged group has moved so far, in graph units
+bool GM_ANY;                   // more than the single selection is selected, set for each frame that is drawn
+int[12] GBS_K;                 // the selected namespace or object box of each graph slot, 0 for none: its boxes and nodes are in the group
+int gb_drag, gb_dx, gb_dy;     // the box that is being dragged (0 for none) and how far its ghost has moved, in graph units
+int ge_n = -1, ge_i = -1;      // the line under the pointer: the node it leaves and its row, -1 for none. Zoomed in far enough it is drawn thick.
+int ge_lx, ge_ly;              // where the pointer was when that was last worked out, and the view then
+double ge_lcx, ge_lcy, ge_lz;
+bool gx_on;                    // the go to list of a line is open
+int gx_x, gx_y, gx_a, gx_i, gx_b;   // where it is, the node the line leaves, its row and the node it goes to
+int gt_n = -1, gt_x, gt_y;     // a click on a selected node: letting go without moving takes it out of the selection
+bool gb_was;                   // the box that is dragged was already selected when it was pressed
+#def GE_ZOOM 0.65;
+#def GX_ROWH 24;
+
+// The flags of the graph in use, one for each node
+def gms_fit() -> byte*
+{
+    int s = gn_cur, i, nc = gn_n + 16;
+    if (s < 0) { -> (byte*)0; };
+    if (GMS_C[s] < nc)
+    {
+        GMS_P[s] = (byte*)frealloc((u64)GMS_P[s], (u64)nc);
+        i = GMS_C[s];
+        while (i < nc) { GMS_P[s][i] = (byte)0; i++; };
+        GMS_C[s] = nc;
+    };
+    -> GMS_P[s];
+};
+
+def gms_at(int n) -> int
+{
+    int s = gn_cur;
+    if (s < 0 | n < 0) { -> 0; };
+    if (n >= GMS_C[s]) { -> 0; };
+    -> (int)GMS_P[s][n];
+};
+
+// True for the single selection and for every node of the group
+def gn_isel(int n) -> bool -> n >= 0 & (n == gn_sel | gms_at(n)!?);
+
+def gms_any() -> bool
+{
+    int s = gn_cur, i;
+    if (s < 0) { -> false; };
+    while (i < GMS_C[s] & i < gn_n)
+    {
+        if (GMS_P[s][i]!?) { -> true; };
+        i++;
+    };
+    -> false;
+};
+
+def gms_clear() -> void
+{
+    int s = gn_cur, i;
+    if (s < 0) { ->; };
+    while (i < GMS_C[s]) { GMS_P[s][i] = (byte)0; i++; };
+    GBS_K[s] = 0;
+};
+
+def gn_dup(byte* s) -> byte*
+{
+    int i, n = strlen(s);
+    byte* r = (byte*)fmalloc((u64)(n + 1));
+    while (i < n) { r[i] = s[i]; i++; };
+    r[n] = (byte)0;
+    -> r;
+};
+
+// An empty graph of its own, the arrays are made as it grows
+def gn_set_new() -> GnSet*
+{
+    GnSet* t = (GnSet*)fmalloc((u64)(sizeof(GnSet) / 8));
+    t.n = 0; t.rn = 0; t.ncap = 0; t.rcap = 0;
+    t.x = (int*)0; t.y = (int*)0; t.w = (int*)0; t.h = (int*)0; t.nr = (int*)0; t.r0 = (int*)0; t.depth = (int*)0;
+    t.kind = (int*)0; t.pins = (int*)0; t.tgt = (int*)0; t.ind = (int*)0; t.ry = (int*)0;
+    t.placed = (bool*)0; t.title = (byte**)0; t.txt = (byte**)0; t.doc = (Doc*)0; t.msg = (byte*)0; t.wait = false; t.sel = 0 - 1; t.hide = false;
+    t.nsp = (byte**)0; t.own = (byte**)0; t.ln = (int*)0; t.bn = 0; t.bx = (int*)0; t.by = (int*)0; t.bw = (int*)0; t.bh = (int*)0; t.bd = (int*)0; t.btitle = (byte**)0; t.nb = (int*)0; t.bp = (int*)0; t.trow = (int*)0; t.lp = (int*)0; t.hp = (int*)0; t.cl = (int*)0; t.fl = (byte**)0;
+    -> t;
+};
+
+def gn_save(GnSet* t) -> void
+{
+    t.n = gn_n; t.rn = gn_rn; t.ncap = gn_ncap; t.rcap = gn_rcap;
+    t.x = GN_X; t.y = GN_Y; t.w = GN_W; t.h = GN_H; t.nr = GN_NR; t.r0 = GN_R0; t.depth = GN_DEPTH;
+    t.placed = GN_PLACED; t.title = GN_TITLE; t.txt = GR_TXT;
+    t.kind = GR_KIND; t.pins = GR_PINS; t.tgt = GR_TGT; t.ind = GR_IND; t.ry = GR_Y;
+    t.doc = GN_DOC; t.msg = GN_MSG; t.wait = gn_wait; t.sel = gn_sel; t.hide = gn_hide;
+    t.bn = gb_n; t.bx = GB_X; t.by = GB_Y; t.bw = GB_W; t.bh = GB_H; t.bd = GB_D; t.btitle = GB_TITLE; t.nb = GN_NB; t.bp = GB_P; t.ln = GN_LN; t.cl = GN_COL; t.fl = GN_FILE;
+    t.trow = GR_TROW; t.lp = GR_LP; t.hp = GN_HP;
+};
+
+def gn_load(GnSet* t) -> void
+{
+    gn_n = t.n; gn_rn = t.rn; gn_ncap = t.ncap; gn_rcap = t.rcap;
+    GN_X = t.x; GN_Y = t.y; GN_W = t.w; GN_H = t.h; GN_NR = t.nr; GN_R0 = t.r0; GN_DEPTH = t.depth;
+    GN_PLACED = t.placed; GN_TITLE = t.title; GR_TXT = t.txt;
+    GR_KIND = t.kind; GR_PINS = t.pins; GR_TGT = t.tgt; GR_IND = t.ind; GR_Y = t.ry;
+    gr_sel = -1;
+    GN_DOC = t.doc; GN_MSG = t.msg; gn_wait = t.wait; gn_sel = t.sel; gn_hide = t.hide;
+    gb_n = t.bn; GB_X = t.bx; GB_Y = t.by; GB_W = t.bw; GB_H = t.bh; GB_D = t.bd; GB_TITLE = t.btitle; GN_NB = t.nb; GB_P = t.bp; GN_LN = t.ln; GN_COL = t.cl; GN_FILE = t.fl;
+    GR_TROW = t.trow; GR_LP = t.lp; GN_HP = t.hp;
+};
+
+// Makes the graph of pane p the one in the variables, the one in use goes back to its pane
+def gn_use(int p) -> void
+{
+    GnSet* t;
+    if (p == gn_cur) { ->; };
+    if (gn_cur >= 0)
+    {
+        t = GN_SETS[gn_cur];
+        gn_save(t);
+    };
+    if (GN_SETS[p] == (GnSet*)0) { GN_SETS[p] = gn_set_new(); };
+    t = GN_SETS[p];
+    gn_load(t);
+    gn_cur = p;
+    gn_drag = -1;
+    gb_drag = 0;
+    gx_on = false;
+    ge_n = -1;
+    ge_i = -1;
+    grect = false;
+};
+
+def gn_grow_nodes(GnSet* g, int need) -> void
+{
+    int nc = g.ncap * 2;
+    if (need <= g.ncap) { ->; };
+    if (nc < 64) { nc = 64; };
+    if (nc < need) { nc = need; };
+    g.x = (int*)frealloc((u64)g.x, (u64)(nc * 4));
+    g.y = (int*)frealloc((u64)g.y, (u64)(nc * 4));
+    g.w = (int*)frealloc((u64)g.w, (u64)(nc * 4));
+    g.h = (int*)frealloc((u64)g.h, (u64)(nc * 4));
+    g.nr = (int*)frealloc((u64)g.nr, (u64)(nc * 4));
+    g.r0 = (int*)frealloc((u64)g.r0, (u64)(nc * 4));
+    g.depth = (int*)frealloc((u64)g.depth, (u64)(nc * 4));
+    g.placed = (bool*)frealloc((u64)g.placed, (u64)nc);
+    g.title = (byte**)frealloc((u64)g.title, (u64)(nc * 8));
+    g.nsp = (byte**)frealloc((u64)g.nsp, (u64)(nc * 8));
+    g.own = (byte**)frealloc((u64)g.own, (u64)(nc * 8));
+    g.ln = (int*)frealloc((u64)g.ln, (u64)(nc * 4));
+    g.cl = (int*)frealloc((u64)g.cl, (u64)(nc * 4));
+    g.fl = (byte**)frealloc((u64)g.fl, (u64)(nc * 8));
+    g.hp = (int*)frealloc((u64)g.hp, (u64)(nc * 4));
+    g.ncap = nc;
+};
+
+def gn_grow_rows(GnSet* g, int need) -> void
+{
+    int nc = g.rcap * 2;
+    if (need <= g.rcap) { ->; };
+    if (nc < 256) { nc = 256; };
+    if (nc < need) { nc = need; };
+    g.txt = (byte**)frealloc((u64)g.txt, (u64)(nc * 8));
+    g.kind = (int*)frealloc((u64)g.kind, (u64)(nc * 4));
+    g.pins = (int*)frealloc((u64)g.pins, (u64)(nc * 4));
+    g.tgt = (int*)frealloc((u64)g.tgt, (u64)(nc * 4));
+    g.ind = (int*)frealloc((u64)g.ind, (u64)(nc * 4));
+    g.ry = (int*)frealloc((u64)g.ry, (u64)(nc * 4));
+    g.trow = (int*)frealloc((u64)g.trow, (u64)(nc * 4));
+    g.lp = (int*)frealloc((u64)g.lp, (u64)(nc * 4));
+    g.rcap = nc;
+};
+
+// Empties the graph, the texts it holds are freed
+def gn_clear() -> void
+{
+    int i;
+    while (i < gn_n) { ffree(GN_TITLE[i]); ffree(GN_FILE[i]); i++; };
+    i = 0;
+    while (i < gn_rn) { ffree(GR_TXT[i]); i++; };
+    i = 1;
+    while (i < gb_n) { ffree(GB_TITLE[i]); i++; };
+    gn_n = 0;
+    gn_rn = 0;
+    gb_n = 0;
+    gn_drag = -1;
+    gb_drag = 0;
+    gx_on = false;
+    ge_n = -1;
+    ge_i = -1;
+    gn_sel = 0 - 1;
+    gr_sel = -1;
+    gms_clear();
+    grect = false;
+    if (GN_MSG!?) { ffree(GN_MSG); GN_MSG = (byte*)0; };
+    gn_wait = false;
+};
+
+// Gives back the arrays of the graph in use, after gn_clear. The graph that replaces it brings its own.
+def gn_free_arrays() -> void
+{
+    ffree((u64)GN_X); ffree((u64)GN_Y); ffree((u64)GN_W); ffree((u64)GN_H); ffree((u64)GN_NR); ffree((u64)GN_R0); ffree((u64)GN_DEPTH); ffree((u64)GN_PLACED); ffree((u64)GN_TITLE);
+    ffree((u64)GR_TXT); ffree((u64)GR_KIND); ffree((u64)GR_PINS); ffree((u64)GR_TGT); ffree((u64)GR_IND); ffree((u64)GR_Y);
+    GN_X = (int*)0; GN_Y = (int*)0; GN_W = (int*)0; GN_H = (int*)0; GN_NR = (int*)0; GN_R0 = (int*)0; GN_DEPTH = (int*)0;
+    GN_PLACED = (bool*)0; GN_TITLE = (byte**)0; GR_TXT = (byte**)0;
+    GR_KIND = (int*)0; GR_PINS = (int*)0; GR_TGT = (int*)0; GR_IND = (int*)0; GR_Y = (int*)0;
+    ffree((u64)GB_X); ffree((u64)GB_Y); ffree((u64)GB_W); ffree((u64)GB_H); ffree((u64)GB_D); ffree((u64)GB_TITLE); ffree((u64)GN_NB); ffree((u64)GB_P); ffree((u64)GN_LN); ffree((u64)GN_COL); ffree((u64)GN_FILE);
+    ffree((u64)GR_TROW); ffree((u64)GR_LP); ffree((u64)GN_HP);
+    GR_TROW = (int*)0; GR_LP = (int*)0; GN_HP = (int*)0;
+    GB_X = (int*)0; GB_Y = (int*)0; GB_W = (int*)0; GB_H = (int*)0; GB_D = (int*)0; GB_TITLE = (byte**)0; GN_NB = (int*)0; GB_P = (int*)0; GN_LN = (int*)0; GN_COL = (int*)0; GN_FILE = (byte**)0;
+    gn_ncap = 0;
+    gn_rcap = 0;
+};
+
+// A new node; title is copied. Rows are added to the node created last.
+def gn_new(GnSet* g, byte* title, byte* ns, byte* owner, int line, int col, byte* file) -> int
+{
+    int n = g.n;
+    gn_grow_nodes(g, n + 1);
+    g.title[n] = gn_dup(title);
+    g.nsp[n] = gn_dup(ns);
+    g.own[n] = gn_dup(owner);
+    g.ln[n] = line;
+    g.cl[n] = col;
+    g.fl[n] = gn_dup(file);
+    g.nr[n] = 0;
+    g.r0[n] = g.rn;
+    g.x[n] = 0;
+    g.y[n] = 0;
+    g.w[n] = 0;
+    g.h[n] = 0;
+    g.depth[n] = 0;
+    g.placed[n] = false;
+    g.hp[n] = 0;
+    g.n++;
+    -> n;
+};
+
+// Adds a row to the node created last, text is copied; tgt is the node a call row calls or -1
+def gn_row(GnSet* g, int n, byte* text, int kind, int indent, int pins, int tgt) -> int
+{
+    int i = g.rn;
+    if (n !== g.n - 1) { -> -1; };
+    gn_grow_rows(g, i + 1);
+    g.txt[i] = gn_dup(text);
+    g.kind[i] = kind;
+    g.ind[i] = indent;
+    g.pins[i] = pins;
+    g.tgt[i] = tgt;
+    g.ry[i] = 0;
+    g.trow[i] = -1;
+    g.lp[i] = 0;
+    g.rn++;
+    g.nr[n]++;
+    -> g.nr[n] - 1;
+};
+
+def gr_h(int kind) -> int
+{
+    if (kind == GR_RULE) { -> 12; };
+    if (kind == GR_INFO | kind == GR_KWG) { -> 20; };
+    if (kind == GR_FAM) { -> 28; };
+    -> 24;
+};
+
+// Sizes the node from its rows: wide enough for the longest one, tall enough for all of them and the return pin
+def gn_finish(GnSet* g, int n) -> void
+{
+    int r, i, y = GN_HEAD + 6, w = strlen(g.title[n]) * GN_CELL + 24, t;
+    for (r = 0; r < g.nr[n]; r++)
+    {
+        i = g.r0[n] + r;
+        // room under a family inside a family
+        if (r > 0)
+        {
+            if (g.ind[i] < g.ind[i - 1] | (g.kind[i] == GR_FAM & g.ind[i] <= g.ind[i - 1])) { y = y + 8; };
+        };
+        g.ry[i] = y;
+        y = y + gr_h(g.kind[i]);
+        if (g.kind[i] !== GR_RULE)
+        {
+            t = (strlen(g.txt[i]) + g.ind[i] * 2) * GN_CELL + 40;
+            if (t > w) { w = t; };
+        };
+    };
+    g.w[n] = w;
+    g.h[n] = y + 22;
+};
+
+// ----- the layout: namespace boxes, columns inside them -----
+// A node belongs to the box of its namespace, the box of "a::b" is inside the box of "a". Every box, and the top level, is laid out
+// the same way: its contents are its nodes and the boxes inside it, and they are put in columns so that a call from one item to
+// another goes to a column on the right wherever that can be. A call between two nodes in different boxes goes between the two
+// items of the smallest box that holds both. The items of a column are stacked, a box is as big as its columns and a box never
+// overlaps what is next to it, because what is inside it is laid out first and the box takes its size. A call that closes a
+// cycle (every self call too) cannot point right and is left out of the columns. A column is made after the furthest caller.
+
+// A block of n ints, zero
+def gn_zi(int n) -> int* -> (int*)standard::memory::allocators::threaded::tfcalloc((size_t)(n + 1), (size_t)4);
+
+def gn_layout(GnSet* g) -> void
+{
+    int nn = g.n, gg = 1, gi0 = nn - 1, ni, n, i, j, k, l, o, a, b, cu, cv, u, t, r, ne, m, sp, v, e, s, ml, len, cur, found, kmax, tw, th, mn, w, f, yy, pb, c, b0, b1, miny;
+    bool fr;
+    int* cst, cf, ci, sumy, cnt, des, ecnt, gpar, gdep, gobj, ng, ipar, iw, ih, ix, iy, key, eu, ev, ord, kc, gs, gc, fl, lst, ostart, adj, bk, state, pos, stk, ordg, lay, cols, cox, coy;
+    byte** gt;
+    byte* path, nm;
+    if (nn == 0) { ->; };
+    gpar = gn_zi(nn + 1);
+    gdep = gn_zi(nn + 1);
+    gobj = gn_zi(nn + 1);
+    ng = gn_zi(nn);
+    gt = (byte**)standard::memory::allocators::threaded::tfcalloc((size_t)(nn + 1), (size_t)8);
+    // the boxes: one for every namespace that a node is in, made in the order the paths are met, so a box comes after the one it is in
+    for (n = 0; n < nn; n++)
+    {
+        path = g.nsp[n];
+        cur = 0;
+        i = 0;
+        while (path[i]!?)
+        {
+            j = i;
+            while (path[j]!? & path[j] !== ':') { j++; };
+            len = j - i;
+            found = -1;
+            k = 1;
+            while (k < gg)
+            {
+                if (gobj[k] == 0 & gpar[k] == cur & strlen(gt[k]) == len & strncmp(gt[k], path + i, len) == 0) { found = k; break; };
+                k++;
+            };
+            if (found < 0)
+            {
+                nm = (byte*)fmalloc((u64)(len + 1));
+                for (l = 0; l < len; l++) { nm[l] = path[i + l]; };
+                nm[len] = (byte)0;
+                gt[gg] = nm;
+                gpar[gg] = cur;
+                gdep[gg] = gdep[cur] + 1;
+                found = gg;
+                gg++;
+            };
+            cur = found;
+            i = j;
+            while (path[i] == ':') { i++; };
+        };
+        // a method is in the box of its object, inside the box of the namespace
+        if (g.own[n][0]!?)
+        {
+            len = strlen(g.own[n]);
+            found = -1;
+            for (k = 1; k < gg; k++)
+            {
+                if (gobj[k] == 1 & gpar[k] == cur & strlen(gt[k]) == len & strncmp(gt[k], g.own[n], len) == 0) { found = k; break; };
+            };
+            if (found < 0)
+            {
+                nm = (byte*)fmalloc((u64)(len + 1));
+                for (l = 0; l < len; l++) { nm[l] = g.own[n][l]; };
+                nm[len] = (byte)0;
+                gt[gg] = nm;
+                gpar[gg] = cur;
+                gdep[gg] = gdep[cur] + 1;
+                gobj[gg] = 1;
+                found = gg;
+                gg++;
+            };
+            cur = found;
+        };
+        ng[n] = cur;
+    };
+    // items: the nodes are 0 to nn - 1, the box k is gi0 + k
+    ni = nn + gg - 1;
+    ipar = gn_zi(ni);
+    iw = gn_zi(ni);
+    ih = gn_zi(ni);
+    ix = gn_zi(ni);
+    iy = gn_zi(ni);
+    key = gn_zi(ni);
+    for (n = 0; n < nn; n++)
+    {
+        ipar[n] = ng[n];
+        iw[n] = g.w[n];
+        ih[n] = g.h[n];
+        key[n] = g.depth[n];
+    };
+    for (k = 1; k < gg; k++)
+    {
+        ipar[gi0 + k] = gpar[k];
+        key[gi0 + k] = 1073741823;
+    };
+    // an item is as early as the earliest node in it, the entry point has depth 0
+    for (n = 0; n < nn; n++)
+    {
+        a = ng[n];
+        while (a > 0)
+        {
+            if (g.depth[n] < key[gi0 + a]) { key[gi0 + a] = g.depth[n]; };
+            a = gpar[a];
+        };
+    };
+    // the calls between items
+    eu = gn_zi(g.rn);
+    ev = gn_zi(g.rn);
+    for (u = 0; u < nn; u++)
+    {
+        for (r = 0; r < g.nr[u]; r++)
+        {
+            t = g.tgt[g.r0[u] + r];
+            if (t < 0 | t == u) { continue; };
+            cu = u;
+            cv = t;
+            a = ng[u];
+            b = ng[t];
+            while (a !== b)
+            {
+                if (gdep[a] >= gdep[b]) { cu = gi0 + a; a = gpar[a]; }
+                else { cv = gi0 + b; b = gpar[b]; };
+            };
+            eu[ne] = cu;
+            ev[ne] = cv;
+            ne++;
+        };
+    };
+    // the items by when they are met, then split by box: the order inside a box
+    for (i = 0; i < ni; i++) { if (key[i] > kmax) { kmax = key[i]; }; };
+    kc = gn_zi(kmax + 2);
+    for (i = 0; i < ni; i++) { kc[key[i] + 1]++; };
+    for (k = 1; k <= kmax + 1; k++) { kc[k] = kc[k] + kc[k - 1]; };
+    ord = gn_zi(ni);
+    for (i = 0; i < ni; i++) { ord[kc[key[i]]] = i; kc[key[i]]++; };
+    gs = gn_zi(gg);
+    gc = gn_zi(gg);
+    fl = gn_zi(gg);
+    lst = gn_zi(ni);
+    for (i = 0; i < ni; i++) { gc[ipar[i]]++; };
+    for (k = 1; k < gg; k++) { gs[k] = gs[k - 1] + gc[k - 1]; };
+    for (k = 0; k < gg; k++) { fl[k] = gs[k]; };
+    for (o = 0; o < ni; o++)
+    {
+        i = ord[o];
+        lst[fl[ipar[i]]] = i;
+        fl[ipar[i]]++;
+    };
+    // the methods of an object stand in the order they are written
+    for (k = 1; k < gg; k++)
+    {
+        if (gobj[k] == 0) { continue; };
+        for (o = gs[k] + 1; o < gs[k] + gc[k]; o++)
+        {
+            v = lst[o];
+            j = o - 1;
+            while (j >= gs[k] & g.ln[lst[j]] > g.ln[v])
+            {
+                lst[j + 1] = lst[j];
+                j--;
+            };
+            lst[j + 1] = v;
+        };
+    };
+    // the calls of every item, as lists
+    ostart = gn_zi(ni + 1);
+    adj = gn_zi(ne);
+    bk = gn_zi(ne);
+    for (e = 0; e < ne; e++) { ostart[eu[e] + 1]++; };
+    for (i = 1; i <= ni; i++) { ostart[i] = ostart[i] + ostart[i - 1]; };
+    pos = gn_zi(ni);
+    for (e = 0; e < ne; e++)
+    {
+        adj[ostart[eu[e]] + pos[eu[e]]] = ev[e];
+        pos[eu[e]]++;
+    };
+    for (i = 0; i < ni; i++) { pos[i] = 0; };
+    // the columns of every box: a walk from the earliest item finds the calls that close a cycle, the others make the columns
+    state = gn_zi(ni);
+    stk = gn_zi(ni);
+    ordg = gn_zi(ni);
+    lay = gn_zi(ni);
+    for (k = 0; k < gg; k++)
+    {
+        m = 0;
+        for (o = gs[k]; o < gs[k] + gc[k]; o++)
+        {
+            s = lst[o];
+            if (state[s]!?) { continue; };
+            state[s] = 1;
+            pos[s] = 0;
+            stk[0] = s;
+            sp = 1;
+            while (sp > 0)
+            {
+                v = stk[sp - 1];
+                if (ostart[v] + pos[v] < ostart[v + 1])
+                {
+                    e = ostart[v] + pos[v];
+                    pos[v]++;
+                    t = adj[e];
+                    if (state[t] == 1) { bk[e] = 1; continue; };
+                    if (state[t] == 0)
+                    {
+                        state[t] = 1;
+                        pos[t] = 0;
+                        stk[sp] = t;
+                        sp++;
+                    };
+                }
+                else
+                {
+                    state[v] = 2;
+                    ordg[gs[k] + m] = v;
+                    m++;
+                    sp--;
+                };
+            };
+        };
+        // last finished first: every call that is not a back call goes from an earlier item to a later one. The methods of an object are
+        // laid out the same way, so a method that calls another is never in its column: only the methods that call nothing in the object
+        // share the first column, and the box stays as tall as it can while no call loops back around the left.
+        for (o = m - 1; o >= 0; o--)
+        {
+            v = ordg[gs[k] + o];
+            for (e = ostart[v]; e < ostart[v + 1]; e++)
+            {
+                t = adj[e];
+                if (bk[e] == 0 & lay[t] < lay[v] + 1) { lay[t] = lay[v] + 1; };
+            };
+        };
+    };
+    ci = gn_zi(ni);
+    sumy = gn_zi(ni);
+    cnt = gn_zi(ni);
+    des = gn_zi(ni);
+    // sizes, the boxes inside first: the box k is after its parent, so the last box is done first
+    for (k = gg - 1; k >= 0; k--)
+    {
+        ml = 0;
+        for (o = gs[k]; o < gs[k] + gc[k]; o++) { if (lay[lst[o]] > ml) { ml = lay[lst[o]]; }; };
+        // two numbers per column: how wide it is and where it starts. A column starts after the one before it by a gap that grows with the
+        // number of calls going into it, so a lot of calls fan out and are not a wall.
+        cols = gn_zi((ml + 1) * 2);
+        ecnt = gn_zi(ml + 1);
+        cst = gn_zi(ml + 2);
+        cf = gn_zi(ml + 1);
+        for (o = gs[k]; o < gs[k] + gc[k]; o++)
+        {
+            i = lst[o];
+            if (iw[i] > cols[lay[i]]) { cols[lay[i]] = iw[i]; };
+            cst[lay[i] + 1]++;
+            for (e = ostart[i]; e < ostart[i + 1]; e++)
+            {
+                if (bk[e] == 0 & lay[adj[e]] > lay[i]) { ecnt[lay[adj[e]]]++; };
+            };
+        };
+        for (l = 1; l <= ml; l++)
+        {
+            f = 90 + 60 * ecnt[l];
+            if (f > 5700) { f = 5700; };
+            cols[ml + 1 + l] = cols[ml + l] + cols[l - 1] + f;
+        };
+        for (l = 1; l <= ml + 1; l++) { cst[l] = cst[l] + cst[l - 1]; };
+        for (o = gs[k]; o < gs[k] + gc[k]; o++)
+        {
+            i = lst[o];
+            l = lay[i];
+            ci[gs[k] + cst[l] + cf[l]] = i;
+            cf[l]++;
+        };
+        // column by column: an item is halfway between the items that call it, the items of a column are in the order of that so the
+        // calls do not cross, and an item that would touch the one above it goes under it
+        miny = 0;
+        for (l = 0; l <= ml; l++)
+        {
+            b0 = gs[k] + cst[l];
+            b1 = gs[k] + cst[l + 1];
+            for (o = b0; o < b1; o++)
+            {
+                i = ci[o];
+                des[i] = 1073741823;
+                if (cnt[i] > 0) { des[i] = sumy[i] / cnt[i]; };
+            };
+            for (o = b0 + 1; o < b1; o++)
+            {
+                v = ci[o];
+                j = o - 1;
+                while (j >= b0 & des[ci[j]] > des[v])
+                {
+                    ci[j + 1] = ci[j];
+                    j--;
+                };
+                ci[j + 1] = v;
+            };
+            fr = true;
+            for (o = b0; o < b1; o++)
+            {
+                i = ci[o];
+                yy = 0;
+                if (cnt[i] > 0) { yy = sumy[i] / cnt[i] - ih[i] / 2; };
+                if (!fr & (cnt[i] == 0 | yy < pb + 40)) { yy = pb + 40; };
+                iy[i] = yy;
+                ix[i] = cols[ml + 1 + l];
+                pb = yy + ih[i];
+                fr = false;
+                if (yy < miny) { miny = yy; };
+                c = yy + ih[i] / 2;
+                for (e = ostart[i]; e < ostart[i + 1]; e++)
+                {
+                    if (bk[e] == 0 & lay[adj[e]] > l)
+                    {
+                        sumy[adj[e]] = sumy[adj[e]] + c;
+                        cnt[adj[e]]++;
+                    };
+                };
+            };
+        };
+        tw = cols[ml + 1 + ml] + cols[ml];
+        th = 0;
+        for (o = gs[k]; o < gs[k] + gc[k]; o++)
+        {
+            i = lst[o];
+            iy[i] = iy[i] - miny;
+            if (iy[i] + ih[i] > th) { th = iy[i] + ih[i]; };
+        };
+        if (k > 0)
+        {
+            w = tw + 2 * GB_PAD;
+            mn = strlen(gt[k]) * GN_CELL + 2 * GB_PAD;
+            if (w < mn) { w = mn; };
+            iw[gi0 + k] = w;
+            ih[gi0 + k] = th + GB_TH + 2 * GB_PAD;
+        };
+        ffree((u64)cols); ffree((u64)ecnt); ffree((u64)cst); ffree((u64)cf);
+    };
+    // where everything is, a box before what is in it
+    g.bn = gg;
+    g.bx = gn_zi(gg);
+    g.by = gn_zi(gg);
+    g.bw = gn_zi(gg);
+    g.bh = gn_zi(gg);
+    g.bd = gn_zi(gg);
+    g.btitle = gt;
+    g.nb = gn_zi(nn);
+    g.bp = gn_zi(gg);
+    for (n = 0; n < nn; n++) { g.nb[n] = ng[n]; };
+    for (k = 0; k < gg; k++) { g.bp[k] = gpar[k]; };
+    cox = gn_zi(gg);
+    coy = gn_zi(gg);
+    for (k = 0; k < gg; k++)
+    {
+        for (o = gs[k]; o < gs[k] + gc[k]; o++)
+        {
+            i = lst[o];
+            if (i < nn)
+            {
+                g.x[i] = cox[k] + ix[i];
+                g.y[i] = coy[k] + iy[i];
+                g.placed[i] = true;
+            }
+            else
+            {
+                j = i - gi0;
+                g.bx[j] = cox[k] + ix[i];
+                g.by[j] = coy[k] + iy[i];
+                g.bw[j] = iw[i];
+                g.bh[j] = ih[i];
+                g.bd[j] = gdep[j];
+                cox[j] = g.bx[j] + GB_PAD;
+                coy[j] = g.by[j] + GB_TH + GB_PAD;
+            };
+        };
+    };
+    for (n = 0; n < nn; n++) { ffree(g.nsp[n]); ffree(g.own[n]); };
+    ffree((u64)g.nsp);
+    ffree((u64)g.own);
+    g.nsp = (byte**)0;
+    g.own = (byte**)0;
+    ffree((u64)gpar); ffree((u64)gdep); ffree((u64)gobj); ffree((u64)ng); ffree((u64)ipar); ffree((u64)iw); ffree((u64)ih); ffree((u64)ix); ffree((u64)iy);
+    ffree((u64)key); ffree((u64)eu); ffree((u64)ev); ffree((u64)ord); ffree((u64)kc); ffree((u64)gs); ffree((u64)gc); ffree((u64)fl);
+    ffree((u64)lst); ffree((u64)ostart); ffree((u64)adj); ffree((u64)bk); ffree((u64)state); ffree((u64)pos); ffree((u64)stk);
+    ffree((u64)ordg); ffree((u64)lay); ffree((u64)ci); ffree((u64)sumy); ffree((u64)cnt); ffree((u64)des); ffree((u64)cox); ffree((u64)coy);
+};
+
+
+// ----- drawing in the pane: nothing is painted outside its rectangle -----
+
+// A tile is four ints at T: left, top, right and bottom, the last two one past the end. Every piece of drawing below is given
+// the tile it may write into, so tiles drawn at the same time by different threads never write the same pixel.
+def gfill(int* T, int x, int y, int w, int h, u32 c) -> void
+{
+    int x2 = x + w, y2 = y + h;
+    if (x < T[0]) { x = T[0]; };
+    if (y < T[1]) { y = T[1]; };
+    if (x2 > T[2]) { x2 = T[2]; };
+    if (y2 > T[3]) { y2 = T[3]; };
+    if (x2 <= x | y2 <= y) { ->; };
+    fillr(x, y, x2 - x, y2 - y, c);
+};
+
+// A glyph is drawn only when it lies wholly inside the pane, and only the part of it inside the tile
+def gtext(int* T, int x, int y, byte* s, u32 col, int w, int h) -> void
+{
+    GuiWindow* W = G_W;
+    u32* px = W.pixels;
+    GlyphSel gs;
+    int i, gx, dy, dx, a, oy, x0, x1, y0, y1;
+    if (y < pn_y | y + h > pn_y + pn_h | y + h <= T[1] | y >= T[3]) { ->; };
+    y0 = y < T[1] ? T[1] - y : 0;
+    y1 = y + h > T[3] ? T[3] - y : h;
+    while (s[i]!?)
+    {
+        gx = x + i * w;
+        i++;
+        if (gx < pn_x | gx + w > pn_x + pn_w | gx + w <= T[0] | gx >= T[2]) { continue; };
+        if (!glyph_prep(@gs, (int)s[i - 1], w, h)) { continue; };
+        x0 = gx < T[0] ? T[0] - gx : 0;
+        x1 = gx + w > T[2] ? T[2] - gx : w;
+        for (dy = y0; dy < y1; dy++)
+        {
+            oy = (y + dy) * W.width;
+            for (dx = x0; dx < x1; dx++)
+            {
+                a = glyph_a(@gs, dx, dy);
+                if (a > 0) { blend_px(px, oy + gx + dx, col, a); };
+            };
+        };
+    };
+};
+
+// The outcode of a point against the pane for the clipping below: one bit for each side it is beyond
+def gcode(int x, int y, int l, int t, int r, int b) -> int
+{
+    int c;
+    if (x < l) { c = c `| 1; } else if (x > r) { c = c `| 2; };
+    if (y < t) { c = c `| 4; } else if (y > b) { c = c `| 8; };
+    -> c;
+};
+
+// The part of a straight line that lies inside the tile, two pixels thick (the second one a row below), written straight into
+// the frame buffer. The line is cut to the tile with one row to spare above, so the second pixel of a line that starts there
+// is still drawn, and each pixel is kept only when its row is inside the tile.
+def gseg(int* T, int x1, int y1, int x2, int y2, u32 c) -> void
+{
+    GuiWindow* W = G_W;
+    u32* px = W.pixels;
+    int ww = W.width, l = T[0], t = T[1] - 1, r = T[2] - 1, b = T[3] - 1, rt = T[1];
+    int c1, c2, co, x, y, dx, dy, sx, sy, err, e2, i;
+    c1 = gcode(x1, y1, l, t, r, b);
+    c2 = gcode(x2, y2, l, t, r, b);
+    while (true)
+    {
+        if ((c1 `| c2) == 0) { break; };
+        if ((c1 `& c2) !== 0) { ->; };
+        co = c1!? ? c1 : c2;
+        if ((co `& 8) !== 0) { x = x1 + (int)((i64)(x2 - x1) * (i64)(b - y1) / (i64)(y2 - y1)); y = b; }
+        else if ((co `& 4) !== 0) { x = x1 + (int)((i64)(x2 - x1) * (i64)(t - y1) / (i64)(y2 - y1)); y = t; }
+        else if ((co `& 2) !== 0) { y = y1 + (int)((i64)(y2 - y1) * (i64)(r - x1) / (i64)(x2 - x1)); x = r; }
+        else { y = y1 + (int)((i64)(y2 - y1) * (i64)(l - x1) / (i64)(x2 - x1)); x = l; };
+        if (co == c1) { x1 = x; y1 = y; c1 = gcode(x1, y1, l, t, r, b); }
+        else { x2 = x; y2 = y; c2 = gcode(x2, y2, l, t, r, b); };
+    };
+    dx = x2 - x1;
+    dy = y2 - y1;
+    sx = 1;
+    sy = 1;
+    if (dx < 0) { dx = 0 - dx; sx = 0 - 1; };
+    if (dy < 0) { dy = 0 - dy; sy = 0 - 1; };
+    err = dx - dy;
+    while (true)
+    {
+        i = y1 * ww + x1;
+        if (y1 >= rt) { px[i] = c; };
+        if (y1 + 1 <= b) { px[i + ww] = c; };
+        if (x1 == x2 & y1 == y2) { break; };
+        e2 = err * 2;
+        if (e2 > 0 - dy) { err = err - dy; x1 = x1 + sx; };
+        if (e2 < dx) { err = err + dx; y1 = y1 + sy; };
+    };
+};
+
+// A cubic curve, two pixels thick, drawn as straight pieces. dir is 1 for a line leaving a right edge to a left edge, -1 for
+// one leaving a left edge to a right edge. A curve lies inside the box of its four control points, so one whose box is
+// outside the pane is not drawn at all, and the pieces of the others are clipped to the pane.
+def gcurve(int* T, int x1, int y1, int x2, int y2, int dir, u32 c) -> void
+{
+    int dx = x2 - x1, dy = y2 - y1, k, n, px, py, qx, qy, lo, hi;
+    double off, t, u, cx1, cx2;
+    if (dx < 0) { dx = 0 - dx; };
+    if (dy < 0) { dy = 0 - dy; };
+    off = (double)(dx / 2 + 40) * (double)dir;
+    cx1 = (double)x1 + off;
+    cx2 = (double)x2 - off;
+    lo = x1 < x2 ? x1 : x2;
+    hi = x1 < x2 ? x2 : x1;
+    if ((double)lo > cx1) { lo = (int)cx1; };
+    if ((double)lo > cx2) { lo = (int)cx2; };
+    if ((double)hi < cx1) { hi = (int)cx1 + 1; };
+    if ((double)hi < cx2) { hi = (int)cx2 + 1; };
+    if (hi < T[0] | lo >= T[2]) { ->; };
+    if ((y1 < y2 ? y2 : y1) < T[1] - 1 | (y1 < y2 ? y1 : y2) >= T[3]) { ->; };
+    n = 6 + (dx + dy) / 20;
+    if (n > 96) { n = 96; };
+    qx = x1;
+    qy = y1;
+    for (k = 1; k <= n; k++)
+    {
+        t = (double)k / (double)n;
+        u = 1.0 - t;
+        px = (int)(u * u * u * (double)x1 + 3.0 * u * u * t * cx1 + 3.0 * u * t * t * cx2 + t * t * t * (double)x2);
+        py = (int)(u * u * u * (double)y1 + 3.0 * u * u * t * (double)y1 + 3.0 * u * t * t * (double)y2 + t * t * t * (double)y2);
+        gseg(T, qx, qy, px, py, c);
+        qx = px;
+        qy = py;
+    };
+};
+
+// world to screen
+def gsx(int wx) -> int -> graph_mid_x() + (int)(((double)wx - GCX[gi()]) * GZ[gi()]);
+def gsy(int wy) -> int -> graph_mid_y() + (int)(((double)wy - GCY[gi()]) * GZ[gi()]);
+def gsz(int v) -> int -> (int)((double)v * GZ[gi()]);
+
+// The view of the graph being drawn, worked out once for a frame: the middle of the pane, the zoom and the world point
+// at the middle. Drawing the nodes and the lines goes through these and not through gi() again for every point.
+int GV_MX, GV_MY;
+double GV_Z, GV_OX, GV_OY;
+bool GV_TEXT;
+
+def gv_set() -> void
+{
+    GV_MX = graph_mid_x();
+    GV_MY = graph_mid_y();
+    GV_Z = GZ[gi()];
+    GV_OX = GCX[gi()];
+    GV_OY = GCY[gi()];
+    GV_TEXT = GV_Z >= 0.45;
+};
+
+def vx(int wx) -> int -> GV_MX + (int)(((double)wx - GV_OX) * GV_Z);
+def vy(int wy) -> int -> GV_MY + (int)(((double)wy - GV_OY) * GV_Z);
+def vz(int v) -> int -> (int)((double)v * GV_Z);
+
+def gpin(int* T, int sx, int sy, u32 c) -> void
+{
+    int h = vz(GN_PIN) / 2 + 1;
+    gfill(T, sx - h, sy - h, h * 2, h * 2, c);
+};
+
+def gr_col(int kind) -> u32
+{
+    if (kind == GR_HAS) { -> GC_FX; };
+    if (kind == GR_FXL) { -> GC_FCALL; };
+    if (kind == GR_IMP) { -> GC_FIMP; };
+    if (kind == GR_REQ) { -> GC_FREQ; };
+    if (kind == GR_WEK) { -> GC_FWEAK; };
+    if (kind == GR_SUP) { -> GC_FSUP; };
+    if (kind == GR_BAN) { -> GC_FBAN; };
+    if (kind == GR_HBN) { -> GC_FHBAN; };
+    -> kind == GR_CALLC ? GC_BRANCH : GC_CALL;
+};
+
+// A row of a function that says something about an effect, and has a line to it
+def gr_isfx(int kind) -> bool
+    -> kind == GR_HAS | kind == GR_IMP | kind == GR_REQ | kind == GR_WEK | kind == GR_SUP | kind == GR_BAN | kind == GR_HBN;
+
+// The bans leave from the top right corner of the function, not from their row
+def gr_isban(int kind) -> bool -> kind == GR_BAN | kind == GR_HBN;
+
+// The color of a pin that lines of several kinds end at, mask having a bit for every kind of row there is a line of: the one
+// that matters most wins, a ban over what a function has over a call
+def gr_mask_col(int mask) -> u32
+{
+    if ((mask `& (1 << GR_HBN)) !== 0) { -> GC_FHBAN; };
+    if ((mask `& (1 << GR_BAN)) !== 0) { -> GC_FBAN; };
+    if ((mask `& (1 << GR_REQ)) !== 0) { -> GC_FREQ; };
+    if ((mask `& (1 << GR_IMP)) !== 0) { -> GC_FIMP; };
+    if ((mask `& (1 << GR_SUP)) !== 0) { -> GC_FSUP; };
+    if ((mask `& (1 << GR_WEK)) !== 0) { -> GC_FWEAK; };
+    if ((mask `& (1 << GR_HAS)) !== 0) { -> GC_FX; };
+    if ((mask `& (1 << GR_FXL)) !== 0) { -> GC_FCALL; };
+    -> COL_DIM;
+};
+
+// The rows that have a pin on the right edge and a line from it. The bans have the line, but their pin is the one in the corner.
+def gr_linked(int kind) -> bool -> kind == GR_CALL | kind == GR_CALLC | kind == GR_FXL | gr_isfx(kind);
+
+// The ban of node n that its corner pin is the color of: a ban for good when there is one and no other, 0 when the node has none
+def gn_ban_kind(int n) -> int
+{
+    int r, k;
+    for (r = 0; r < GN_NR[n]; r++)
+    {
+        if (GR_KIND[GN_R0[n] + r] == GR_BAN) { -> GR_BAN; };
+        if (GR_KIND[GN_R0[n] + r] == GR_HBN) { k = GR_HBN; };
+    };
+    -> k;
+};
+
+def gr_text_col(int kind) -> u32
+{
+    if (kind == GR_INFO) { -> COL_DIM; };
+    if (kind == GR_CALLC) { -> GC_BRANCH; };
+    if (gr_isfx(kind)) { -> gr_col(kind); };
+    if (kind == GR_KWG) { -> GC_KW; };
+    -> COL_FG;
+};
+
+// The find panel: the nodes its list holds, one flag for each of the gf_sn nodes of the view gf_v
+bool gfind;
+int gf_v, gf_sn;
+int* gf_show;
+
+// The last row of the family box that starts at row i of node n: the rows below it that are deeper, and the effects beside its own
+def gr_last(int n, int i) -> int
+{
+    int last = i;
+    if (GR_KIND[i] !== GR_FAM) { -> i; };
+    while (last + 1 < GN_R0[n] + GN_NR[n])
+    {
+        if (GR_IND[last + 1] < GR_IND[i] | (GR_IND[last + 1] == GR_IND[i] & GR_KIND[last + 1] !== GR_FXE)) { break; };
+        last++;
+    };
+    -> last;
+};
+
+// The effect or family row of node n under the screen point, the deepest one; -1 when none
+def gr_row_at(int n, int mx, int my) -> int
+{
+    int r, i, l, f = -1, x0 = gsx(GN_X[n]), top, bot;
+    for (r = 0; r < GN_NR[n]; r++)
+    {
+        i = GN_R0[n] + r;
+        if (GR_KIND[i] !== GR_FXE & GR_KIND[i] !== GR_FAM) { continue; };
+        top = gsy(GN_Y[n] + GR_Y[i]);
+        bot = top + gsz(gr_h(GR_KIND[i]));
+        if (GR_KIND[i] == GR_FAM) { bot = gsy(GN_Y[n] + GR_Y[gr_last(n, i)] + gr_h(GR_KIND[gr_last(n, i)]) + 4); };
+        l = x0 + gsz(GR_IND[i] * 16);
+        if (in_rect(mx, my, l, top, x0 + gsz(GN_W[n]) - gsz(GR_IND[i] * 8) - l, bot - top)) { f = i; };
+    };
+    -> f;
+};
+
+// The lines first, so the nodes are on top of them. A line is looked at only when a call row's node or its target is
+// near the pane; the curve itself then drops what lies outside.
+def draw_gn_edges(int* T) -> void
+{
+    int n, r, i, t, sx, sy, ex, ey, rx, ry, dx, lo, hi;
+    bool found = gfind & gf_v == gi();
+    for (n = 0; n < gn_n; n++)
+    {
+        for (r = 0; r < GN_NR[n]; r++)
+        {
+            i = GN_R0[n] + r;
+            t = GR_TGT[i];
+            if (t < 0 | !gr_linked(GR_KIND[i])) { continue; };
+            if (gn_hide & (gn_sel >= 0 | GM_ANY))
+            {
+                if (gr_sel >= 0 & gmode == 3 & !GM_ANY)
+                {
+                    if (t !== gn_sel | GR_TROW[i] < gr_sel | GR_TROW[i] > gr_last(gn_sel, gr_sel)) { continue; };
+                }
+                elif (!gn_isel(n) & !gn_isel(t)) { continue; };
+            };
+            if (found & n < gf_sn & t < gf_sn)
+            {
+                if (gf_show[n] == 0 & gf_show[t] == 0) { continue; };
+            };
+            sx = vx(GN_X[n] + GN_W[n]);
+            ex = vx(GN_X[t]);
+            // the curve bulges past both ends by half the distance between them and 40 pixels
+            dx = ex > sx ? ex - sx : sx - ex;
+            lo = (ex < sx ? ex : sx) - dx / 2 - 40;
+            hi = (ex > sx ? ex : sx) + dx / 2 + 40;
+            if (hi < T[0] | lo >= T[2]) { continue; };
+            sy = vy(GN_Y[n] + GR_Y[i] + (GR_PINS[i]!? ? 4 : 12));
+            if (gr_isban(GR_KIND[i])) { sy = vy(GN_Y[n] + GN_HEAD / 2); };
+            ey = vy(GN_Y[t] + GN_HEAD / 2);
+            if (gmode == 3)
+            {
+                if (GR_TROW[i] >= 0) { ey = vy(GN_Y[t] + GR_Y[GR_TROW[i]] + gr_h(GR_KIND[GR_TROW[i]]) / 2); };
+            };
+            ry = vy(GN_Y[t] + GN_H[t] - 11);
+            if ((sy < T[1] & ey < T[1] & ry < T[1]) | (sy >= T[3] & ey >= T[3] & ry >= T[3])) { continue; };
+            rx = ex;
+            gcurve(T, sx, sy, ex, ey, 1, gr_col(GR_KIND[i]));
+            if (n == ge_n & i == ge_i)
+            {
+                gcurve(T, sx - 1, sy, ex - 1, ey, 1, gr_col(GR_KIND[i]));
+                gcurve(T, sx + 1, sy, ex + 1, ey, 1, gr_col(GR_KIND[i]));
+                gcurve(T, sx, sy - 1, ex, ey - 1, 1, gr_col(GR_KIND[i]));
+                gcurve(T, sx, sy + 1, ex, ey + 1, 1, gr_col(GR_KIND[i]));
+            };
+            if ((GR_PINS[i] `& GP_RET) !== 0)
+            {
+                gcurve(T, rx, ry, sx, vy(GN_Y[n] + GR_Y[i] + 12), 0 - 1, GC_RET);
+            };
+            if ((GR_PINS[i] `& GP_ERR) !== 0)
+            {
+                gcurve(T, rx, ry, sx, vy(GN_Y[n] + GR_Y[i] + 20), 0 - 1, GC_ERR);
+            };
+        };
+    };
+};
+
+// True when box b is box k or is inside it, box 0 is the top level
+def gb_under(int b, int k) -> bool
+{
+    while (b > 0)
+    {
+        if (b == k) { -> true; };
+        b = GB_P[b];
+    };
+    -> false;
+};
+
+// The box of the selected group, 0 for none
+def gb_selected() -> int
+{
+    if (gn_cur < 0) { -> 0; };
+    -> GBS_K[gn_cur];
+};
+
+// The box whose title bar is under the screen point, the innermost first; 0 when none
+def gb_header_at(int mx, int my) -> int
+{
+    int k;
+    for (k = gb_n - 1; k > 0; k--)
+    {
+        if (in_rect(mx, my, gsx(GB_X[k]), gsy(GB_Y[k]), gsz(GB_W[k]), gsz(GB_TH))) { -> k; };
+    };
+    -> 0;
+};
+
+// Selects box k: every box inside it and every node under it joins the group
+def gb_select(int k) -> void
+{
+    byte* m;
+    int n;
+    gms_clear();
+    gn_sel = -1;
+    gr_sel = -1;
+    m = gms_fit();
+    for (n = 0; n < gn_n; n++) { if (gb_under(GN_NB[n], k)) { m[n] = (byte)1; }; };
+    GBS_K[gn_cur] = k;
+};
+
+// Letting go of a dragged box: the box, the boxes inside it and the nodes under it move by the ghost's offset, all at once
+def gb_apply(int k, int dx, int dy) -> void
+{
+    int b, n;
+    for (b = 1; b < gb_n; b++)
+    {
+        if (gb_under(b, k)) { GB_X[b] = GB_X[b] + dx; GB_Y[b] = GB_Y[b] + dy; };
+    };
+    for (n = 0; n < gn_n; n++)
+    {
+        if (gb_under(GN_NB[n], k)) { GN_X[n] = GN_X[n] + dx; GN_Y[n] = GN_Y[n] + dy; };
+    };
+};
+
+// A fill that lets what is under it show: a is 0 to 255
+def gblend(int* T, int x, int y, int w, int h, u32 c, int a) -> void
+{
+    GuiWindow* W = G_W;
+    u32* px = W.pixels;
+    int x2 = x + w, y2 = y + h, i, j;
+    if (x < T[0]) { x = T[0]; };
+    if (y < T[1]) { y = T[1]; };
+    if (x2 > T[2]) { x2 = T[2]; };
+    if (y2 > T[3]) { y2 = T[3]; };
+    for (j = y; j < y2; j++)
+    {
+        for (i = x; i < x2; i++) { blend_px(px, j * W.width + i, c, a); };
+    };
+};
+
+// What is being dragged: the box alone, a see-through copy where it will land. Nothing inside it is drawn.
+def draw_gb_ghost(int* T) -> void
+{
+    int k = gb_drag, x, y, w, h, hd = vz(GB_TH);
+    if (k <= 0 | k >= gb_n) { ->; };
+    x = vx(GB_X[k] + gb_dx);
+    y = vy(GB_Y[k] + gb_dy);
+    w = vz(GB_W[k]);
+    h = vz(GB_H[k]);
+    if (x >= T[2] | y >= T[3] | x + w <= T[0] | y + h <= T[1]) { ->; };
+    gblend(T, x, y, w, h, COL_ACCENT, 50);
+    gblend(T, x, y, w, hd, COL_ACCENT, 70);
+    gfill(T, x, y, w, 2, COL_ACCENT);
+    gfill(T, x, y + h - 2, w, 2, COL_ACCENT);
+    gfill(T, x, y, 2, h, COL_ACCENT);
+    gfill(T, x + w - 2, y, 2, h, COL_ACCENT);
+};
+
+
+// The namespace boxes, outermost first so the ones inside are drawn over them
+def draw_gn_boxes(int* T) -> void
+{
+    int k, x, y, w, h, pr = T[2], pb = T[3], hd = vz(GB_TH), cw = vz(GN_CELL), ch = vz(16);
+    u32 c;
+    for (k = 1; k < gb_n; k++)
+    {
+        x = vx(GB_X[k]);
+        y = vy(GB_Y[k]);
+        if (x >= pr | y >= pb) { continue; };
+        w = vz(GB_W[k]);
+        h = vz(GB_H[k]);
+        if (x + w < T[0] | y + h < T[1]) { continue; };
+        c = GB_D[k] % 2 == 1 ? GC_BOXA : GC_BOXB;
+        gfill(T, x, y, w, h, c);
+        gfill(T, x, y, w, hd, GC_BOXH);
+        gfill(T, x, y, w, 1, GC_BOXE);
+        gfill(T, x, y + h - 1, w, 1, GC_BOXE);
+        gfill(T, x, y, 1, h, GC_BOXE);
+        gfill(T, x + w - 1, y, 1, h, GC_BOXE);
+        // the box of the group and the boxes inside it have the accent edge
+        if (gb_selected() > 0 & gb_under(k, gb_selected()))
+        {
+            gfill(T, x, y, w, 2, COL_ACCENT);
+            gfill(T, x, y + h - 2, w, 2, COL_ACCENT);
+            gfill(T, x, y, 2, h, COL_ACCENT);
+            gfill(T, x + w - 2, y, 2, h, COL_ACCENT);
+        };
+        if (GV_TEXT) { gtext(T, x + vz(10), y + (hd - ch) / 2, GB_TITLE[k], GC_BOXT, cw, ch); };
+    };
+};
+
+// The connectors of a node on its left edge. A graph with its own kind of node inherits this and overrides them.
+object GnNode
+{
+    def __init() -> this { -> this; };
+    def __expr() -> GnNode* { -> this; };
+    def __exit() -> void {};
+
+    // the entry pin at the top, the return pin and the error pin at the bottom; x, y, h and hd are on screen
+    def pins(int* T, int x, int y, int h, int hd) -> void
+    {
+        gpin(T, x, y + hd / 2, GC_CALL);
+        gpin(T, x, y + h - vz(11), GC_ERR);
+        gfill(T, x - vz(2), y + h - vz(11) - vz(2), vz(5), vz(5), GC_RET);
+    };
+};
+
+// A node of the effect graph has the entry pin only, drawn with the nodes: its color is the one of the lines that end at it
+
+def draw_gn_nodes(int* T) -> void
+{
+    GnNode node;
+    bool fx = gmode == 3;
+    int n, r, i, x, y, w, h, cw = vz(GN_CELL), ch = vz(16), ty, hd = vz(GN_HEAD), pr = T[2], pb = T[3];
+    bool text = GV_TEXT;
+    u32 ec;
+    int bt, bl, bw, bh, last, py, br;
+    for (n = 0; n < gn_n; n++)
+    {
+        x = vx(GN_X[n]);
+        y = vy(GN_Y[n]);
+        if (x >= pr | y >= pb) { continue; };
+        w = vz(GN_W[n]);
+        h = vz(GN_H[n]);
+        if (x + w < T[0] | y + h < T[1]) { continue; };
+        gfill(T, x, y, w, h, GC_BODY);
+        gfill(T, x, y, w, hd, GC_HEAD);
+        // too small to hold anything: a filled box and its header only
+        if (w < 6 | h < 6) { continue; };
+        ec = ((n == gn_sel & gr_sel < 0) | gms_at(n)!?) ? COL_ACCENT : GC_EDGE;
+        bt = ((n == gn_sel & gr_sel < 0) | gms_at(n)!?) ? 2 : 1;
+        gfill(T, x, y, w, bt, ec);
+        gfill(T, x, y + h - bt, w, bt, ec);
+        gfill(T, x, y, bt, h, ec);
+        gfill(T, x + w - bt, y, bt, h, ec);
+        if (text) { gtext(T, x + vz(10), y + (hd - ch) / 2, GN_TITLE[n], COL_FG, cw, ch); };
+        if (fx)
+        {
+            if (GN_HP[n]!?) { gpin(T, x, y + hd / 2, gr_mask_col(GN_HP[n])); };
+            // a function that bans effects: the corner where the lines of its bans leave, the mirror of the entry pin
+            if (gn_ban_kind(n)!?) { gpin(T, x + w, y + hd / 2, gr_col(gn_ban_kind(n))); };
+        }
+        else { node.pins(T, x, y, h, hd); };
+        for (r = 0; r < GN_NR[n]; r++)
+        {
+            i = GN_R0[n] + r;
+            ty = y + vz(GR_Y[i]);
+            if (ty >= pb) { break; };
+            if (ty + vz(gr_h(GR_KIND[i])) < T[1]) { continue; };
+            if (GR_KIND[i] == GR_RULE) { gfill(T, x + 1, ty + vz(5), w - 2, 1, GC_EDGE); continue; };
+            if (GR_KIND[i] == GR_FAM)
+            {
+                // a node inside the node: from its header to the last row below it
+                bl = x + vz(GR_IND[i] * 16);
+                bw = x + w - vz(GR_IND[i] * 8) - bl;
+                last = gr_last(n, i);
+                bh = y + vz(GR_Y[last] + gr_h(GR_KIND[last]) + 4) - ty;
+                gfill(T, bl, ty, bw, vz(gr_h(GR_FAM)), GC_HEAD);
+                gfill(T, bl, ty, bw, 1, GC_EDGE);
+                gfill(T, bl, ty + bh - 1, bw, 1, GC_EDGE);
+                gfill(T, bl, ty, 1, bh, GC_EDGE);
+                gfill(T, bl + bw - 1, ty, 1, bh, GC_EDGE);
+            };
+            if (i == gr_sel & n == gn_sel)
+            {
+                bl = x + vz(GR_IND[i] * 16);
+                bh = GR_KIND[i] == GR_FAM ? y + vz(GR_Y[gr_last(n, i)] + gr_h(GR_KIND[gr_last(n, i)]) + 4) - ty : vz(gr_h(GR_KIND[i]));
+                br = x + w - vz(GR_IND[i] * 8);
+                gfill(T, bl, ty, br - bl, 2, COL_ACCENT);
+                gfill(T, bl, ty + bh - 2, br - bl, 2, COL_ACCENT);
+                gfill(T, bl, ty, 2, bh, COL_ACCENT);
+                gfill(T, br - 2, ty, 2, bh, COL_ACCENT);
+            };
+            if (GR_KIND[i] == GR_FXE | GR_KIND[i] == GR_FAM)
+            {
+                py = ty + vz(gr_h(GR_KIND[i]) / 2);
+                bl = x + vz(GR_IND[i] * 16);
+                // the line goes on from the edge of the node to the pin
+                if (GR_LP[i]!? & bl > x) { gseg(T, x, py, bl, py, gr_mask_col(GR_LP[i])); };
+                if (GR_KIND[i] == GR_FXE | GR_LP[i]!?) { gpin(T, bl, py, gr_mask_col(GR_LP[i])); };
+            };
+            if (text)
+            {
+                gtext(T, x + vz(12 + GR_IND[i] * 16), ty + (vz(gr_h(GR_KIND[i])) - ch) / 2, GR_TXT[i],
+                      gr_text_col(GR_KIND[i]), cw, ch);
+            };
+            if (gr_linked(GR_KIND[i]) & !gr_isban(GR_KIND[i]))
+            {
+                gpin(T, x + w, ty + vz(GR_PINS[i]!? ? 4 : 12), gr_col(GR_KIND[i]));
+                if ((GR_PINS[i] `& GP_RET) !== 0) { gpin(T, x + w, ty + vz(12), GC_RET); };
+                if ((GR_PINS[i] `& GP_ERR) !== 0) { gpin(T, x + w, ty + vz(20), GC_ERR); };
+            };
+        };
+    };
+};
+
+// The node whose header is under the screen point, the one drawn last first; -1 when none
+def gn_header_at(int mx, int my) -> int
+{
+    int n, x, y;
+    for (n = gn_n - 1; n >= 0; n--)
+    {
+        x = gsx(GN_X[n]);
+        y = gsy(GN_Y[n]);
+        if (in_rect(mx, my, x, y, gsz(GN_W[n]), gsz(GN_HEAD))) { -> n; };
+    };
+    -> -1;
+};
+
+// The node under a point, any part of it, -1 when there is none
+def gn_node_at(int mx, int my) -> int
+{
+    int n;
+    for (n = gn_n - 1; n >= 0; n--)
+    {
+        if (in_rect(mx, my, gsx(GN_X[n]), gsy(GN_Y[n]), gsz(GN_W[n]), gsz(GN_H[n]))) { -> n; };
+    };
+    -> -1;
+};
+
+// Back to the text with the caret on the declaration of the function of the node: its file when it is another one
+def gn_goto(int n) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    Doc* d = DS.current(),
+         t = d;
+    byte* l;
+    int c = GN_COL[n], len, m;
+    if (GN_FILE[n][0]!?)
+    {
+        t = DS.open_path(GN_FILE[n]);
+        if (t == (Doc*)0) { say2("Could not open \0", GN_FILE[n]); ->; };
+        // the column of the name on its line of the other file
+        if (GN_LN[n] < t.nlines)
+        {
+            l = t.lines[GN_LN[n]];
+            len = t.lens[GN_LN[n]];
+            m = strlen(GN_TITLE[n]);
+            c = 0;
+            while (c + m <= len)
+            {
+                if (strncmp(l + c, GN_TITLE[n], m) == 0 & (c == 0 | !is_identifier_char(l[c - 1])) & (c + m >= len | !is_identifier_char(l[c + m]))) { break; };
+                c++;
+            };
+            if (c + m > len) { c = GN_COL[n]; };
+        };
+    };
+    if (t == (Doc*)0) { ->; };
+    gmode = 0;
+    gdrag = false;
+    gmax = -1;
+    lh_goto(t, GN_LN[n], c);
+};
+
+// Entering the execution graph: it is made again from the document the next time it is drawn
+def graph_enter() -> void
+{
+    gn_use(gn_slot());
+    GN_DOC = (Doc*)0;
+};
+
+// Where a function already is in the list of nodes, -1 when it is not
+def gn_index(PtrVec* q, LspSym* s) -> int
+{
+    int i;
+    while (i < q.len)
+    {
+        if (q.items[i] == (void*)s) { -> i; };
+        i++;
+    };
+    -> -1;
+};
+
+// The title of the node of a function: where it lives and its name
+def gn_title(LspSym* s, Buf* b) -> void
+{
+    b.put_str(s.name);
+};
+
+// Asks the analysis thread for the graph of d. The graph says so until the result is there; false when the thread is busy,
+// the next frame asks again.
+def gn_request(Doc* d) -> bool
+{
+    if (GN_MSG == (byte*)0) { GN_MSG = gn_dup("Analyzing...\0"); gn_wait = true; };
+    -> lh_submit(d, gmode == 3 ? 2 : 1);
+};
+
+// A node of the graph being built: pushes the function on the queue q and the analysis it belongs to on qr, returns where it went.
+// A file with several programs is analyzed once for each, a function is resolved in the analysis it was found in.
+def gn_enqueue(PtrVec* q, PtrVec* qr, LspSym* t, LspResult* res) -> int
+{
+    int k = q.len;
+    pv_push(q, (void*)t);
+    pv_push(qr, (void*)res);
+    -> k;
+};
+
+// True when a and b are the same declaration. Programs that share a module each have symbols of their own for what it declares,
+// a node stands for the declaration.
+def gn_same(LspSym* a, LspSym* b) -> bool
+{
+    if (a == b) { -> true; };
+    if (a.line !== b.line | a.col !== b.col) { -> false; };
+    -> cstr_eq(a.name, b.name) & cstr_eq(a.file, b.file);
+};
+
+// Where a function already is in the queue of nodes, -1 when it is not
+def gn_find(PtrVec* q, LspSym* t) -> int
+{
+    int i;
+    while (i < q.len)
+    {
+        if (gn_same((LspSym*)q.items[i], t)) { -> i; };
+        i++;
+    };
+    -> -1;
+};
+
+// The function a program starts at: the main of its own module, or the entry point of the configuration when the module has none
+def gn_prog_entry(LspResult* r, byte* en) -> LspSym*
+{
+    int i;
+    LspSym* s;
+    while (i < r.syms.len)
+    {
+        s = (LspSym*)r.syms.items[i];
+        i++;
+        if (s.kind !== LSK_FUNCTION | s.steps == (PtrVec*)0) { continue; };
+        if (cstr_eq(s.name, "main\0") & cstr_eq(s.mod, r.prog)) { -> s; };
+    };
+    -> lsp_entry(r, en);
+};
+
+// Frees the analyses a graph was made of and the lists that held them
+def gn_free_results(PtrVec* rs, PtrVec* qr) -> void
+{
+    int i;
+    while (i < rs.len) { lsp_free((LspResult*)rs.items[i]); i++; };
+    pv_free(rs);
+    pv_free(qr);
+};
+
+// The execution graph of the analyses rs, one for each program of the file (one when the file has no modules or one program). It starts at
+// the entry point of the program, the function the compiler enters it by, and a file with several programs starts at the main of each.
+// It has a node for every function that can be reached from there through the calls the program holds. A function is in the
+// graph once, a call goes to the node of the function it resolves to. Columns are the number of calls from the entry point.
+// The graph is made whole in a graph of its own and handed back, the result is freed. This runs on the analysis thread: it
+// reads nothing of the graph the IDE shows, the IDE thread takes the new one with gn_apply. The graph's msg says why there is
+// no graph when there is none. The analyses and the list rs are freed.
+def gn_build(PtrVec* rs) -> GnSet*
+{
+    GnSet* g = gn_set_new();
+    LspResult* r = (LspResult*)rs.items[0];
+    LspResult* res;
+    LspSym* s, t;
+    LspStep* st;
+    LspDiag* dg;
+    PtrVec* q = pv_new(),
+            qr = pv_new();
+    PtrVec* called;
+    IntVec dv;
+    byte* en;
+    Buf b, mp;
+    int i, j, k, nj, id, pins, kind, tgt;
+    bool noent;
+    LspSym* u;
+    en = lsp_entry_name();
+    s = lsp_entry(r, en);
+    dv.__init();
+    if (rs.len > 1)
+    {
+        // several programs: the graph of each starts at the main of its own module
+        k = 0;
+        while (k < rs.len)
+        {
+            res = (LspResult*)rs.items[k];
+            k++;
+            t = gn_prog_entry(res, en);
+            if (t!? & gn_find(q, t) < 0)
+            {
+                gn_enqueue(q, qr, t, res);
+                dv.push(0);
+            };
+        };
+    }
+    elif (s!?)
+    {
+        gn_enqueue(q, qr, s, r);
+        dv.push(0);
+    }
+    elif (r.ok)
+    {
+        // no entry point: the functions of the file that no other function of it calls are the roots
+        noent = true;
+        called = pv_new();
+        while (j < r.syms.len)
+        {
+            t = (LspSym*)r.syms.items[j];
+            j++;
+            if (!t.in_doc | t.steps == (PtrVec*)0) { continue; };
+            k = 0;
+            while (k < t.steps.len)
+            {
+                st = (LspStep*)t.steps.items[k];
+                k++;
+                if (st.kind !== LST_CALL) { continue; };
+                u = lsp_resolve(r, t, st);
+                if (u!? & u !== t) { pv_push(called, (void*)u); };
+            };
+        };
+        j = 0;
+        while (j < r.syms.len)
+        {
+            t = (LspSym*)r.syms.items[j];
+            j++;
+            if (t.in_doc & (t.kind == LSK_FUNCTION | t.kind == LSK_METHOD) & gn_find(called, t) < 0)
+            {
+                gn_enqueue(q, qr, t, r);
+                dv.push(0);
+            };
+        };
+        pv_free(called);
+    };
+    ffree(en);
+    if (q.len == 0)
+    {
+        b.__init();
+        if (r.ok) { b.put_str("No functions in this file\0"); }
+        else
+        {
+            b.put_str("The program does not parse\0");
+            if (r.diags.len > 0)
+            {
+                dg = (LspDiag*)r.diags.items[0];
+                b.put_str(": \0");
+                b.put_str(dg.msg);
+            };
+        };
+        g.msg = gn_dup(b.mem);
+        b.__exit();
+        dv.__exit();
+        pv_free(q);
+        gn_free_results(rs, qr);
+        -> g;
+    };
+    for (;;)
+    {
+        while (i < q.len)
+        {
+            s = (LspSym*)q.items[i];
+            res = (LspResult*)qr.items[i];
+            b.__init();
+            gn_title(s, @b);
+            // the box of its module is outside the boxes of its namespaces
+            mp.__init();
+            if (s.mod[0]!?)
+            {
+                mp.put_str("module \0");
+                mp.put_str(s.mod);
+                if (s.ns[0]!?) { mp.put_str("::\0"); };
+            };
+            mp.put_str(s.ns);
+            if (s.in_doc) { id = gn_new(g, b.mem, mp.mem, s.owner, s.line, lsp_name_col(r, s), "\0"); }
+            else { id = gn_new(g, b.mem, mp.mem, s.owner, s.line, s.col, s.file); };
+            mp.__exit();
+            b.__exit();
+            b.__init();
+            b.put_str(s.name);
+            b.put('(');
+            b.put_str(s.params);
+            b.put(')');
+            if (s.type[0]!?) { b.put_str(" -> \0"); b.put_str(s.type); };
+            if (s.err_type[0]!?) { b.put_str(" ^| \0"); b.put_str(s.err_type); };
+            gn_row(g, id, b.mem, GR_INFO, 0, 0, -1);
+            b.__exit();
+            if (s.effects[0]!?)
+            {
+                b.__init();
+                b.put_str("# effect {\0");
+                b.put_str(s.effects);
+                b.put('}');
+                gn_row(g, id, b.mem, GR_INFO, 0, 0, -1);
+                b.__exit();
+            };
+            if (s.steps!?)
+            {
+                if (s.steps.len > 0) { gn_row(g, id, "\0", GR_RULE, 0, 0, -1); };
+                j = 0;
+                while (j < s.steps.len)
+                {
+                    st = (LspStep*)s.steps.items[j];
+                    j++;
+                    if (st.kind == LST_FLOW) { gn_row(g, id, st.text, GR_FLOW, st.depth, 0, -1); continue; };
+                    tgt = -1;
+                    t = lsp_resolve(res, s, st);
+                    if (t!?)
+                    {
+                        tgt = gn_find(q, t);
+                        if (tgt < 0)
+                        {
+                            tgt = gn_enqueue(q, qr, t, res);
+                            dv.push(dv.arr[i] + 1);
+                        }
+                        elif (tgt > i & dv.arr[tgt] == 0) { dv.arr[tgt] = dv.arr[i] + 1; };
+                    };
+                    kind = GR_CALL;
+                    if (st.depth > 0) { kind = GR_CALLC; };
+                    pins = 0;
+                    if (st.recv > 0) { pins = GP_RET; };
+                    if (st.recv > 1) { pins = pins `| GP_ERR; };
+                    gn_row(g, id, st.text, kind, st.depth, pins, tgt);
+                };
+            };
+            gn_finish(g, id);
+            g.depth[id] = dv.arr[i];
+            i++;
+        };
+        if (!noent) { break; };
+        // functions that only call each other are no one's callee in the file but are not reached either: each starts a column.
+        // Everything before nj is in the queue already, so the search goes on from where it stopped.
+        while (nj < r.syms.len)
+        {
+            t = (LspSym*)r.syms.items[nj];
+            if (t.in_doc & (t.kind == LSK_FUNCTION | t.kind == LSK_METHOD) & gn_find(q, t) < 0) { break; };
+            nj++;
+        };
+        if (nj >= r.syms.len) { break; };
+        gn_enqueue(q, qr, t, r);
+        dv.push(0);
+    };
+    dv.__exit();
+    pv_free(q);
+    gn_free_results(rs, qr);
+    gn_layout(g);
+    -> g;
+};
+
+// The effect graph of the result r of an analysis that recorded it (LSP_FXGRAPH): a node for every function the effect pass saw, a node
+// for every effect that a function has or gains and every effect they are below. A function node lists the effects it has itself,
+// each with a line to the node of that effect, the effects it gains from what it calls, and the functions it calls, each with a line
+// to its node. An effect node lists the effects directly below it, each with a line. Methods are in the box of their object and the
+// effects in a box of their own. Made on the analysis thread like the execution graph, the result is freed.
+// The rows of the effects below parent, a family inside the node followed by its own. fxn and fxr get the node and the row of
+// every effect, by its place in efx.
+def gn_fam_rows(GnSet* g, int id, PtrVec* efx, byte* parent, int ind, int* fxn, int* fxr) -> void
+{
+    EfFx* y, z;
+    int j, k, d, i;
+    bool fam;
+    for (j = 0; j < efx.len; j++)
+    {
+        y = (EfFx*)efx.items[j];
+        if (!cstr_eq(y.parent, parent)) { continue; };
+        fam = false;
+        for (k = 0; k < efx.len; k++)
+        {
+            z = (EfFx*)efx.items[k];
+            if (cstr_eq(z.parent, y.name)) { fam = true; };
+        };
+        // the name under the family: what follows the last dot
+        d = -1;
+        for (k = 0; y.name[k]!?; k++) { if (y.name[k] == '.') { d = k; }; };
+        i = g.rn;
+        gn_row(g, id, y.name + d + 1, fam ? GR_FAM : GR_FXE, fam ? ind + 1 : ind, 0, -1);
+        fxn[j] = id;
+        fxr[j] = i;
+        if (fam) { gn_fam_rows(g, id, efx, y.name, ind + 1, fxn, fxr); };
+    };
+};
+
+def gn_build_fx(LspResult* r) -> GnSet*
+{
+    GnSet* g = gn_set_new();
+    OMap* fi = om_new(),
+          ei = om_new();
+    EfFn* f;
+    EfFx* x;
+    Buf b;
+    int i, j, id, nf, ne, d, tgt, kind;
+    int* fxn, fxr;
+    byte* nm, own;
+    if (!r.ok | r.efn == (PtrVec*)0)
+    {
+        b.__init();
+        if (r.ok) { b.put_str("No effect graph\0"); }
+        else
+        {
+            b.put_str("The program does not parse\0");
+            if (r.diags.len > 0)
+            {
+                b.put_str(": \0");
+                b.put_str(((LspDiag*)r.diags.items[0]).msg);
+            };
+        };
+        g.msg = gn_dup(b.mem);
+        b.__exit();
+        om_free(fi);
+        om_free(ei);
+        lsp_free(r);
+        -> g;
+    };
+    nf = r.efn.len;
+    ne = r.efx.len;
+    for (i = 0; i < nf; i++) { om_push(fi, (void*)((EfFn*)r.efn.items[i]).name, (void*)(i64)(i + 1)); };
+    for (i = 0; i < ne; i++) { om_push(ei, (void*)((EfFx*)r.efx.items[i]).name, (void*)(i64)(i + 1)); };
+    for (i = 0; i < nf; i++)
+    {
+        f = (EfFn*)r.efn.items[i];
+        // a method is named Object.method
+        nm = f.name;
+        d = -1;
+        for (j = 0; f.name[j]!?; j++) { if (f.name[j] == '.') { d = j; }; };
+        own = gn_dup(f.name);
+        if (d > 0)
+        {
+            own[d] = (byte)0;
+            nm = f.name + d + 1;
+        }
+        else { own[0] = (byte)0; };
+        id = gn_new(g, nm, "\0", own, i, 0, "\0");
+        ffree(own);
+        gn_row(g, id, nm, GR_INFO, 0, 0, -1);
+        for (j = 0; j < f.own.len; j++)
+        {
+            // the operator the effect was written with says what the function does with it
+            kind = (int)(i64)f.ownk.items[j];
+            b.__init();
+            if (kind == 1) { b.put_str("implies \0"); }
+            elif (kind == 2) { b.put_str("requires \0"); }
+            elif (kind == 3) { b.put_str("weak \0"); }
+            elif (kind == 4) { b.put_str("suppresses \0"); }
+            else { b.put_str("has \0"); };
+            b.put_str((byte*)f.own.items[j]);
+            d = g.rn;
+            gn_row(g, id, b.mem, kind == 1 ? GR_IMP : (kind == 2 ? GR_REQ : (kind == 3 ? GR_WEK : (kind == 4 ? GR_SUP : GR_HAS))), 0, 0, -1);
+            // the effect for now, its node and row once the families are made
+            g.trow[d] = (int)(i64)om_get(ei, (byte*)f.own.items[j]) - 1;
+            b.__exit();
+        };
+        for (j = 0; j < f.ban.len; j++)
+        {
+            kind = (int)(i64)f.bank.items[j];
+            b.__init();
+            b.put_str("bans \0");
+            b.put_str((byte*)f.ban.items[j]);
+            if (kind == 1) { b.put_str(" (!@)\0"); };
+            d = g.rn;
+            gn_row(g, id, b.mem, kind == 1 ? GR_HBN : GR_BAN, 0, 0, -1);
+            g.trow[d] = (int)(i64)om_get(ei, (byte*)f.ban.items[j]) - 1;
+            b.__exit();
+        };
+        for (j = 0; j < f.gain.len; j++)
+        {
+            b.__init();
+            b.put_str("gains \0");
+            b.put_str((byte*)f.gain.items[j]);
+            kind = GR_INFO;
+            for (d = 0; d < f.kwgain.len; d++)
+            {
+                if (cstr_eq((byte*)f.kwgain.items[d], (byte*)f.gain.items[j])) { kind = GR_KWG; };
+            };
+            gn_row(g, id, b.mem, kind, 0, 0, -1);
+            b.__exit();
+        };
+        for (j = 0; j < f.calls.len; j++)
+        {
+            tgt = (int)(i64)om_get(fi, (byte*)f.calls.items[j]) - 1;
+            b.__init();
+            b.put_str("calls \0");
+            b.put_str((byte*)f.calls.items[j]);
+            gn_row(g, id, b.mem, GR_FXL, 0, 0, tgt);
+            b.__exit();
+        };
+        gn_finish(g, id);
+        g.depth[id] = 0;
+    };
+    // one node for every family, everything below it is inside
+    fxn = gn_zi(ne);
+    fxr = gn_zi(ne);
+    for (i = 0; i < ne; i++)
+    {
+        x = (EfFx*)r.efx.items[i];
+        if (x.parent[0]!?) { continue; };
+        id = gn_new(g, x.name, "Effects\0", "\0", nf + i, 0, "\0");
+        fxn[i] = id;
+        fxr[i] = -1;
+        gn_fam_rows(g, id, r.efx, x.name, 0, fxn, fxr);
+        gn_finish(g, id);
+        g.depth[id] = 0;
+    };
+    // the lines of the functions go into the family nodes; a header has its pin only when a line goes into it
+    for (i = 0; i < g.rn; i++)
+    {
+        // a pin keeps a bit for every kind of row that has a line to it, which is what its color is made from
+        if (g.kind[i] == GR_FXL & g.tgt[i] >= 0) { g.hp[g.tgt[i]] = g.hp[g.tgt[i]] `| (1 << GR_FXL); };
+        if (!gr_isfx(g.kind[i])) { continue; };
+        j = g.trow[i];
+        if (j < 0) { continue; };
+        g.tgt[i] = fxn[j];
+        g.trow[i] = fxr[j];
+        if (fxr[j] < 0) { g.hp[fxn[j]] = g.hp[fxn[j]] `| (1 << g.kind[i]); }
+        else { g.lp[fxr[j]] = g.lp[fxr[j]] `| (1 << g.kind[i]); };
+    };
+    ffree((u64)fxn);
+    ffree((u64)fxr);
+    om_free(fi);
+    om_free(ei);
+    lsp_free(r);
+    gn_layout(g);
+    -> g;
+};
+
+// Gives back a graph that was never shown: its texts, its arrays and itself
+def gn_set_free(GnSet* g) -> void
+{
+    int i;
+    while (i < g.n) { ffree(g.title[i]); i++; };
+    i = 0;
+    while (i < g.rn) { ffree(g.txt[i]); i++; };
+    if (g.msg!?) { ffree(g.msg); };
+    i = 1;
+    while (i < g.bn) { ffree(g.btitle[i]); i++; };
+    ffree((u64)g.bx); ffree((u64)g.by); ffree((u64)g.bw); ffree((u64)g.bh); ffree((u64)g.bd); ffree((u64)g.btitle); ffree((u64)g.nb); ffree((u64)g.bp);
+    if (g.nsp!?) { i = 0; while (i < g.n) { ffree(g.nsp[i]); ffree(g.own[i]); i++; }; ffree((u64)g.nsp); ffree((u64)g.own); };
+    i = 0;
+    while (i < g.n) { ffree(g.fl[i]); i++; };
+    ffree((u64)g.fl); ffree((u64)g.ln); ffree((u64)g.cl);
+    ffree((u64)g.trow); ffree((u64)g.lp); ffree((u64)g.hp);
+    ffree((u64)g.x); ffree((u64)g.y); ffree((u64)g.w); ffree((u64)g.h); ffree((u64)g.nr); ffree((u64)g.r0); ffree((u64)g.depth); ffree((u64)g.placed); ffree((u64)g.title);
+    ffree((u64)g.txt); ffree((u64)g.kind); ffree((u64)g.pins); ffree((u64)g.tgt); ffree((u64)g.ind); ffree((u64)g.ry);
+    ffree((byte*)g);
+};
+
+// The graph the analysis thread made for a pane: it takes the place of the graph of the pane when the pane still shows the
+// document, so the IDE thread only swaps pointers
+def gn_apply(Doc* d, int pane, GnSet* g) -> void
+{
+    gn_use(pane);
+    if (GN_DOC !== d) { gn_set_free(g); ->; };
+    bool hide = gn_hide;
+    gn_clear();
+    gn_free_arrays();
+    gn_load(g);
+    gn_hide = hide;
+    GN_DOC = d;
+    gn_drag = -1;
+    ffree((byte*)g);
+};
+
+// ================================================================
+// FIND IN THE EXECUTION GRAPH
+// Ctrl+F opens a panel on the left of the graph pane with the search text at its bottom. What is typed is matched anywhere in the
+// declarations of the graph: the signature of every function with the namespaces and the object it is in in front of it, and the path of
+// every namespace and object box. The ones that match are listed in the panel, the ones that start with the text first. Up, Down and a
+// click select an entry and the view glides to it, at 100 percent zoom, centered in what the panel leaves of the pane. Tab completes
+// the text with the selected entry (the first when none is selected), Enter goes to the entry and closes the panel, Esc closes it.
+// While the panel is open only the lines that start or end at a listed node are drawn.
+// ================================================================
+#def GF_ROWH 22;
+#def GF_FH   32;
+#def GF_PW   320;
+#def GF_MS   400;    // how long the view takes to glide to an entry
+#def GF_MAXQ 1023;
+
+bool gf_miss;
+int gdbl_n = -1;   // the node of the last click and when it was, for the double click
+i64 gdbl_t;
+int gf_pane;     // the pane the bar belongs to
+byte[1024] gf_q;
+int gf_n, gf_cn, gf_mn, gf_sel, gf_top;
+byte** gf_c;     // what can be searched for
+int* gf_id;      // what an entry stands for: the node, or the box k as -k
+int* gf_m;       // the entries that match the text, as indexes of gf_c
+
+bool gl_on;                  // the view is gliding
+int gl_v;                    // the view that glides, as gi()
+i64 gl_t;                    // when it started
+double gl_x0, gl_y0, gl_z0,  // from
+       gl_x1, gl_y1, gl_z1;  // to
+
+def gf_w() -> int -> pn_w / 2 < GF_PW ? pn_w / 2 : GF_PW;
+
+// How many entries fit above the search text
+def gf_vis() -> int
+{
+    int r = (pn_h - GF_FH) / GF_ROWH;
+    if (r < 1) { r = 1; };
+    -> r;
+};
+
+// Starts a glide of the view of the pane to the entry c of gf_c. left is the width of what covers the left of the pane.
+def gf_glide(int c, int left) -> void
+{
+    int id = gf_id[c], k = 0 - gf_id[c];
+    double x, y;
+    if (id >= 0 & id < gn_n)
+    {
+        x = (double)GN_X[id] + (double)GN_W[id] / 2.0;
+        y = (double)GN_Y[id] + (double)GN_H[id] / 2.0;
+    }
+    elif (id < 0 & k < gb_n)
+    {
+        x = (double)GB_X[k] + (double)GB_W[k] / 2.0;
+        y = (double)GB_Y[k] + (double)GB_H[k] / 2.0;
+    }
+    else { ->; };
+    gl_v = gi();
+    gl_t = now_ms();
+    gl_x0 = GCX[gl_v];
+    gl_y0 = GCY[gl_v];
+    gl_z0 = GZ[gl_v];
+    gl_x1 = x - (double)(left / 2);
+    gl_y1 = y;
+    gl_z1 = 1.0;
+    gl_on = true;
+    dirty = true;
+};
+
+// One frame of the glide: it starts gently, and slows down as the entry comes into the middle
+def gl_tick() -> void
+{
+    double t = (double)(now_ms() - gl_t) / (double)GF_MS, u, e;
+    if (t >= 1.0) { t = 1.0; gl_on = false; };
+    u = 1.0 - t;
+    e = t < 0.5 ? 4.0 * t * t * t : 1.0 - 4.0 * u * u * u;
+    GCX[gl_v] = gl_x0 + (gl_x1 - gl_x0) * e;
+    GCY[gl_v] = gl_y0 + (gl_y1 - gl_y0) * e;
+    GZ[gl_v] = gl_z0 + (gl_z1 - gl_z0) * e;
+};
+
+// The entry r of the list is selected: it is scrolled into the list and the view glides to it
+def gf_select(int r) -> void
+{
+    gf_sel = r;
+    if (gf_sel < gf_top) { gf_top = gf_sel; };
+    if (gf_sel >= gf_top + gf_vis()) { gf_top = gf_sel - gf_vis() + 1; };
+    gf_glide(gf_m[r], gf_w());
+    dirty = true;
+};
+
+def gf_free() -> void
+{
+    int i;
+    for (i = 0; i < gf_cn; i++) { ffree(gf_c[i]); };
+    ffree((u64)gf_c);
+    ffree((u64)gf_id);
+    ffree((u64)gf_m);
+    ffree((u64)gf_show);
+    gf_show = (int*)0;
+    gf_sn = 0;
+    gf_c = (byte**)0;
+    gf_id = (int*)0;
+    gf_m = (int*)0;
+    gf_cn = 0;
+    gf_mn = 0;
+};
+
+// The path of the box k: the namespaces and the object it is in, then its own name
+def gf_path(int k, Buf* b) -> void
+{
+    if (GB_P[k] > 0)
+    {
+        gf_path(GB_P[k], b);
+        b.put_str("::\0");
+    };
+    b.put_str(GB_TITLE[k]);
+};
+
+// Where the text is in s, ignoring case, -1 when it is not there
+def gf_pos(byte* s) -> int
+{
+    int i, j, sl = strlen(s);
+    for (i = 0; i + gf_n <= sl; i++)
+    {
+        for (j = 0; j < gf_n; j++) { if (lh_lc(s[i + j]) !== lh_lc(gf_q[j])) { break; }; };
+        if (j == gf_n) { -> i; };
+    };
+    -> -1;
+};
+
+// The entries that match: the ones that start with the text, then the ones that have it further in
+def gf_filter() -> void
+{
+    int p, i, v;
+    gf_mn = 0;
+    for (p = 0; p < 2; p++)
+    {
+        for (i = 0; i < gf_cn; i++)
+        {
+            v = gf_pos(gf_c[i]);
+            if ((p == 0 & v == 0) | (p == 1 & v > 0))
+            {
+                gf_m[gf_mn] = i;
+                gf_mn++;
+            };
+        };
+    };
+    gf_sel = -1;
+    gf_top = 0;
+    for (i = 0; i < gf_sn; i++) { gf_show[i] = 0; };
+    for (i = 0; i < gf_mn; i++)
+    {
+        v = gf_id[gf_m[i]];
+        if (v >= 0 & v < gf_sn) { gf_show[v] = 1; };
+    };
+};
+
+def gfind_open() -> void
+{
+    Buf b;
+    int n, k, c;
+    if (gmode < 2) { ->; };
+    gn_use(gn_slot());
+    gf_free();
+    c = gn_n;
+    if (gb_n > 1) { c = c + gb_n - 1; };
+    gf_c = (byte**)fmalloc((u64)(c + 1) * (u64)8);
+    gf_id = gn_zi(c);
+    gf_m = gn_zi(c);
+    gf_show = gn_zi(gn_n);
+    gf_sn = gn_n;
+    gf_v = gi();
+    for (n = 0; n < gn_n; n++)
+    {
+        b.__init();
+        if (GN_NB[n] > 0)
+        {
+            gf_path(GN_NB[n], @b);
+            b.put_str("::\0");
+        };
+        if (GN_NR[n] > 0 & GR_KIND[GN_R0[n]] == GR_INFO) { b.put_str(GR_TXT[GN_R0[n]]); } else { b.put_str(GN_TITLE[n]); };
+        gf_c[gf_cn] = gn_dup(b.mem);
+        gf_id[gf_cn] = n;
+        gf_cn++;
+        b.__exit();
+    };
+    for (k = 1; k < gb_n; k++)
+    {
+        b.__init();
+        gf_path(k, @b);
+        gf_c[gf_cn] = gn_dup(b.mem);
+        gf_id[gf_cn] = -k;
+        gf_cn++;
+        b.__exit();
+    };
+    gf_n = 0;
+    gf_q[0] = (byte)0;
+    gf_miss = false;
+    gf_filter();
+    open_menu = -1;
+    gfind = true;
+    gf_pane = cur_pane;
+    dirty = true;
+};
+
+def gf_close() -> void
+{
+    gfind = false;
+    gf_free();
+    dirty = true;
+};
+
+// The entry Enter goes to: the hovered one, else the one that says what was typed, else the first that matches. -1 when none
+def gf_target() -> int
+{
+    int i;
+    if (gf_sel >= 0) { -> gf_m[gf_sel]; };
+    for (i = 0; i < gf_cn; i++)
+    {
+        if (strlen(gf_c[i]) == gf_n & gf_pos(gf_c[i]) == 0) { -> i; };
+    };
+    if (gf_mn > 0) { -> gf_m[0]; };
+    -> -1;
+};
+
+// The text becomes the hovered entry, the first one when none is hovered
+def gf_complete() -> void
+{
+    int c = gf_sel >= 0 ? gf_m[gf_sel] : (gf_mn > 0 ? gf_m[0] : -1), i;
+    if (c < 0) { ->; };
+    while (gf_c[c][i]!? & i < GF_MAXQ)
+    {
+        gf_q[i] = gf_c[c][i];
+        i++;
+    };
+    gf_q[i] = (byte)0;
+    gf_n = i;
+    gf_miss = false;
+    gf_filter();
+};
+
+// Glides to the declaration and closes the panel
+def gf_go() -> void
+{
+    int c = gf_target();
+    if (c < 0) { gf_miss = true; ->; };
+    gf_glide(c, 0);
+    gf_close();
+};
+
+def gfind_input() -> void
+{
+    GuiWindow* W = G_W;
+    bool shift = W.key_held(16), edited;
+    int k, ch;
+    if (key_fire(27)) { gf_close(); ->; };
+    if (key_fire(9)) { gf_complete(); dirty = true; ->; };
+    if (key_fire(13)) { gf_go(); dirty = true; ->; };
+    if (key_fire(38) & gf_mn > 0) { gf_select(gf_sel > 0 ? gf_sel - 1 : gf_mn - 1); };
+    if (key_fire(40) & gf_mn > 0) { gf_select((gf_sel >= 0 & gf_sel < gf_mn - 1) ? gf_sel + 1 : 0); };
+    if (key_fire(8) & gf_n > 0)
+    {
+        if (W.key_held(17))
+        {
+            // Ctrl+Backspace: blanks first, then one run of word characters or of delimiters
+            while (gf_n > 0 & (gf_q[gf_n - 1] == ' ' | gf_q[gf_n - 1] == '\t')) { gf_n--; };
+            if (gf_n > 0)
+            {
+                if (is_identifier_char(gf_q[gf_n - 1])) { while (gf_n > 0 & is_identifier_char(gf_q[gf_n - 1])) { gf_n--; }; }
+                else { while (gf_n > 0 & !is_identifier_char(gf_q[gf_n - 1]) & gf_q[gf_n - 1] !== ' ' & gf_q[gf_n - 1] !== '\t') { gf_n--; }; };
+            };
+        }
+        else { gf_n--; };
+        gf_q[gf_n] = (byte)0;
+        edited = true;
+    };
+    if (!W.key_held(17))
+    {
+        for (k = 0; k < 256; k++)
+        {
+            if (k == 8 | k == 9 | k == 13 | k == 27 | (k >= 37 & k <= 40)) { continue; };
+            if (key_fire(k))
+            {
+                ch = char_for(k, shift);
+                if (ch!? & gf_n < GF_MAXQ)
+                {
+                    gf_q[gf_n] = (byte)ch;
+                    gf_n++;
+                    gf_q[gf_n] = (byte)0;
+                    edited = true;
+                };
+            };
+        };
+    };
+    if (edited)
+    {
+        gf_miss = false;
+        gf_filter();
+        dirty = true;
+    };
+};
+
+// The pointer over the panel is taken here: the wheel scrolls the list, a click selects an entry
+def gfind_mouse() -> bool
+{
+    GuiWindow* W = G_W;
+    int mx = W.mouse_x, my = W.mouse_y, r, last;
+    if (gdrag | gn_drag >= 0) { -> false; };
+    if (!in_rect(mx, my, pn_x, pn_y, gf_w(), pn_h)) { -> false; };
+    if (W.wheel!?)
+    {
+        last = gf_mn - gf_vis();
+        gf_top -= W.wheel * 3;
+        if (gf_top > last) { gf_top = last; };
+        if (gf_top < 0) { gf_top = 0; };
+        dirty = true;
+    };
+    if (W.button_pressed(1) & my < pn_y + pn_h - GF_FH)
+    {
+        r = gf_top + (my - pn_y) / GF_ROWH;
+        if (r < gf_mn) { gf_select(r); };
+    };
+    -> true;
+};
+
+// A magnifying glass: a ring and a handle
+def draw_loupe(int x, int y, u32 c) -> void
+{
+    int dx, dy, d, i;
+    for (dy = -6; dy <= 6; dy++)
+    {
+        for (dx = -6; dx <= 6; dx++)
+        {
+            d = dx * dx + dy * dy;
+            if (d >= 20 & d <= 38) { put_px(x + dx, y + dy, c); };
+        };
+    };
+    for (i = 4; i <= 9; i++) { fillr(x + i, y + i, 2, 2, c); };
+};
+
+def draw_gfind() -> void
+{
+    int x = pn_x, y = pn_y, w = gf_w(), fy = pn_y + pn_h - GF_FH, tx = pn_x + 30 + 8 * CW, maxc = (w - 30 - 8 * CW - 8) / CW, off, r, i, ry, lc = (w - 16) / CW;
+    fillr(x, y, w, pn_h, COL_MENU);
+    for (r = 0; r < gf_vis() & gf_top + r < gf_mn; r++)
+    {
+        i = gf_top + r;
+        ry = y + r * GF_ROWH;
+        if (i == gf_sel) { fillr(x, ry, w, GF_ROWH, COL_SEL); };
+        draw_n(x + 8, ry + 3, gf_c[gf_m[i]], lc, COL_FG);
+    };
+    if (gf_mn == 0 & gf_n > 0) { draw_text(x + 8, y + 3, "No match\0", COL_DIM); };
+    fillr(x, fy, w, GF_FH, COL_BG);
+    fillr(x, fy, w, 1, gf_miss ? COL_ERR : COL_ACCENT);
+    fillr(x + w - 1, y, 1, pn_h, COL_BORDER);
+    draw_loupe(x + 13, fy + 14, COL_FG);
+    draw_text(x + 30, fy + 8, "Search:\0", COL_DIM);
+    if (maxc < 1) { maxc = 1; };
+    off = gf_n > maxc ? gf_n - maxc : 0;
+    draw_n(tx, fy + 8, gf_q + off, maxc, COL_FG);
+    if (blink_on()) { fillr(tx + (gf_n - off) * CW, fy + 7, 2, 18, COL_FG); };
+};
+
+// Ctrl+Alt+H: only the lines of the selected node are drawn, or all of them again
+def graph_hide_toggle() -> void
+{
+    gn_use(gn_slot());
+    gn_hide = !gn_hide;
+    dirty = true;
+};
+
+// Keys inside a graph: Ctrl+Esc or Esc twice leaves
+def graph_input() -> void
+{
+    GuiWindow* W = G_W;
+    bool ctrl = W.key_held(17);
+    i64 t;
+    if (gfind & gf_pane == cur_pane) { gfind_input(); ->; };
+    if (W.key_pressed(27))
+    {
+        t = now_ms();
+        if (ctrl | t - g_esc_t < 500) { gmode = 0; gdrag = false; gmax = -1; g_esc_t = 0; dirty = true; ->; };
+        g_esc_t = t;
+    };
+    if (ctrl)
+    {
+        if (key_fire(81)) { do_action(A_QUIT); };
+        if (key_fire(72)) { do_action(A_INDEX); };
+        if (key_fire(70) & gmode >= 2) { gfind_open(); };
+    };
+};
+
+// The maximize button of a graph pane, in its upper right corner: shown when there are other panes to hide
+def gbtn_x() -> int -> pn_x + pn_w - MAXBTN - 6;
+
+def gbtn_y() -> int -> pn_y + 6;
+
+// True when the pointer is over the button of the graph pane under it
+def gbtn_hot_any() -> bool
+{
+    GuiWindow* W = G_W;
+    int p = pane_at(W.mouse_x, W.mouse_y), x, y, w, h, m;
+    if (p < 0 | prompt !== P_NONE | pane_count() < 2) { -> false; };
+    m = p == cur_pane ? gmode : P_GM[p];
+    if (m == 0) { -> false; };
+    pane_rect(p, @x, @y, @w, @h);
+    -> in_rect(W.mouse_x, W.mouse_y, x + w - MAXBTN - 6, y + 6, MAXBTN, MAXBTN);
+};
+
+// Four corners that do not touch, nothing behind them. Maximize: each corner sits on a corner of the square, its arms along the
+// sides. Restore: the same corners turned over, each corner pointing into the square, its arms going out to the sides.
+def draw_gbtn() -> void
+{
+    GuiWindow* W = G_W;
+    int x = gbtn_x() + 2, y = gbtn_y() + 2, s = MAXBTN - 4, a = 6, t = 2;
+    u32 c = in_rect(W.mouse_x, W.mouse_y, gbtn_x(), gbtn_y(), MAXBTN, MAXBTN) ? COL_FG : COL_DIM;
+    if (pane_count() < 2) { ->; };
+    if (gmax !== cur_pane)
+    {
+        fillr(x, y, a, t, c);                 fillr(x, y, t, a, c);
+        fillr(x + s - a, y, a, t, c);         fillr(x + s - t, y, t, a, c);
+        fillr(x, y + s - t, a, t, c);         fillr(x, y + s - a, t, a, c);
+        fillr(x + s - a, y + s - t, a, t, c); fillr(x + s - t, y + s - a, t, a, c);
+        ->;
+    };
+    fillr(x, y + a - t, a, t, c);                 fillr(x + a - t, y, t, a, c);
+    fillr(x + s - a, y + a - t, a, t, c);         fillr(x + s - a, y, t, a, c);
+    fillr(x, y + s - a, a, t, c);                 fillr(x + a - t, y + s - a, t, a, c);
+    fillr(x + s - a, y + s - a, a, t, c);         fillr(x + s - a, y + s - a, t, a, c);
+};
+
+// ----- going along a line: the line under the pointer, and the list of where it can go -----
+
+// True when the line of row i of node n, to node t, is drawn: what the hide and find filters leave
+def ge_show(int n, int i, int t) -> bool
+{
+    if (t < 0 | !gr_linked(GR_KIND[i])) { -> false; };
+    if (gn_hide & (gn_sel >= 0 | GM_ANY))
+    {
+        if (gr_sel >= 0 & gmode == 3 & !GM_ANY)
+        {
+            if (t !== gn_sel | GR_TROW[i] < gr_sel | GR_TROW[i] > gr_last(gn_sel, gr_sel)) { -> false; };
+        }
+        elif (!gn_isel(n) & !gn_isel(t)) { -> false; };
+    };
+    if (gfind & gf_v == gi() & n < gf_sn & t < gf_sn)
+    {
+        if (gf_show[n] == 0 & gf_show[t] == 0) { -> false; };
+    };
+    -> true;
+};
+
+// The squared distance from the point to the straight piece a to b
+def ge_seg(double px, double py, double ax, double ay, double bx, double by) -> double
+{
+    double dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy, t, qx, qy;
+    if (l > 0.0)
+    {
+        t = ((px - ax) * dx + (py - ay) * dy) / l;
+        if (t < 0.0) { t = 0.0; };
+        if (t > 1.0) { t = 1.0; };
+    };
+    qx = ax + t * dx - px;
+    qy = ay + t * dy - py;
+    -> qx * qx + qy * qy;
+};
+
+// The line the pointer is on, if it is near one: the closest, within 7 pixels. Sets ge_n and ge_i, true when there is one.
+def ge_find(int mx, int my) -> bool
+{
+    int n, r, i, t, sx, sy, ex, ey, dx, dy, lo, hi, k, m, bn = -1, bi = -1;
+    double best = 49.0, d, off, c1, c2, tt, u, ax, ay, bx, by;
+    gv_set();
+    for (n = 0; n < gn_n; n++)
+    {
+        for (r = 0; r < GN_NR[n]; r++)
+        {
+            i = GN_R0[n] + r;
+            t = GR_TGT[i];
+            if (!ge_show(n, i, t)) { continue; };
+            sx = vx(GN_X[n] + GN_W[n]);
+            ex = vx(GN_X[t]);
+            dx = ex > sx ? ex - sx : sx - ex;
+            lo = (ex < sx ? ex : sx) - dx / 2 - 40 - 8;
+            hi = (ex > sx ? ex : sx) + dx / 2 + 40 + 8;
+            if (mx < lo | mx > hi) { continue; };
+            sy = vy(GN_Y[n] + GR_Y[i] + (GR_PINS[i]!? ? 4 : 12));
+            if (gr_isban(GR_KIND[i])) { sy = vy(GN_Y[n] + GN_HEAD / 2); };
+            ey = vy(GN_Y[t] + GN_HEAD / 2);
+            if (gmode == 3)
+            {
+                if (GR_TROW[i] >= 0) { ey = vy(GN_Y[t] + GR_Y[GR_TROW[i]] + gr_h(GR_KIND[GR_TROW[i]]) / 2); };
+            };
+            if (my < (sy < ey ? sy : ey) - 8 | my > (sy > ey ? sy : ey) + 8) { continue; };
+            dy = ey > sy ? ey - sy : sy - ey;
+            off = (double)(dx / 2 + 40);
+            c1 = (double)sx + off;
+            c2 = (double)ex - off;
+            m = 6 + (dx + dy) / 20;
+            if (m > 96) { m = 96; };
+            ax = (double)sx;
+            ay = (double)sy;
+            for (k = 1; k <= m; k++)
+            {
+                tt = (double)k / (double)m;
+                u = 1.0 - tt;
+                bx = u * u * u * (double)sx + 3.0 * u * u * tt * c1 + 3.0 * u * tt * tt * c2 + tt * tt * tt * (double)ex;
+                by = u * u * u * (double)sy + 3.0 * u * u * tt * (double)sy + 3.0 * u * tt * tt * (double)ey + tt * tt * tt * (double)ey;
+                d = ge_seg((double)mx, (double)my, ax, ay, bx, by);
+                if (d < best) { best = d; bn = n; bi = i; };
+                ax = bx;
+                ay = by;
+            };
+        };
+    };
+    ge_n = bn;
+    ge_i = bi;
+    -> bn >= 0;
+};
+
+// The rectangle of the go to list: x, y, width
+def gx_w() -> int
+{
+    int a = strlen(GN_TITLE[gx_a]), b = strlen(GN_TITLE[gx_b]);
+    -> (14 + (a > b ? a : b)) * CW + 24;
+};
+
+def gx_px() -> int -> gx_x + gx_w() > pn_x + pn_w ? pn_x + pn_w - gx_w() : gx_x;
+
+def gx_py() -> int -> gx_y + 2 * GX_ROWH + 8 > pn_y + pn_h ? pn_y + pn_h - 2 * GX_ROWH - 8 : gx_y;
+
+// The entry of the list under the point, -1 for none
+def gx_item_at(int mx, int my) -> int
+{
+    int k;
+    for (k = 0; k < 2; k++)
+    {
+        if (in_rect(mx, my, gx_px(), gx_py() + 4 + k * GX_ROWH, gx_w(), GX_ROWH)) { -> k; };
+    };
+    -> -1;
+};
+
+// Goes to the node the entry k stands for: it is selected and the view glides to it, keeping the zoom
+def gx_go(int k) -> void
+{
+    int id = k == 0 ? gx_a : gx_b;
+    double left;
+    if (id < 0 | id >= gn_n) { ->; };
+    gms_clear();
+    gn_sel = id;
+    gr_sel = -1;
+    if (k == 1 & gmode == 3 & GR_TROW[gx_i] >= 0) { gr_sel = GR_TROW[gx_i]; };
+    if (gfind & gf_pane == cur_pane) { left = (double)gf_w(); };
+    gl_v = gi();
+    gl_t = now_ms();
+    gl_x0 = GCX[gl_v];
+    gl_y0 = GCY[gl_v];
+    gl_z0 = GZ[gl_v];
+    gl_x1 = (double)GN_X[id] + (double)GN_W[id] / 2.0 - left / (2.0 * GZ[gl_v]);
+    gl_y1 = (double)GN_Y[id] + (double)GN_H[id] / 2.0;
+    gl_z1 = GZ[gl_v];
+    gl_on = true;
+    dirty = true;
+};
+
+// The button of a click on a selected node is up: without the pointer having moved the node leaves the selection
+def gt_toggle(int mx, int my) -> void
+{
+    if (gmode >= 2 & gt_n < gn_n & mx - gt_x > -4 & mx - gt_x < 4 & my - gt_y > -4 & my - gt_y < 4)
+    {
+        if (gt_n == gn_sel) { gn_sel = -1; gr_sel = -1; };
+        if (gt_n < GMS_C[gn_cur]) { gms_fit()[gt_n] = (byte)0; };
+        dirty = true;
+    };
+    gt_n = -1;
+};
+
+def gx_draw() -> void
+{
+    Buf b;
+    int x = gx_px(), y = gx_py(), w = gx_w(), k, hot = gx_item_at(G_W.mouse_x, G_W.mouse_y);
+    fillr(x, y, w, 2 * GX_ROWH + 8, COL_MENU);
+    frame_rect(x, y, w, 2 * GX_ROWH + 8, COL_BORDER);
+    for (k = 0; k < 2; k++)
+    {
+        if (k == hot) { fillr(x + 1, y + 4 + k * GX_ROWH, w - 2, GX_ROWH, COL_SEL); };
+        b.__init();
+        b.put_str(k == 0 ? "Go to parent  \0" : "Go to child  \0");
+        b.put_str(GN_TITLE[k == 0 ? gx_a : gx_b]);
+        draw_text(x + 12, y + 4 + k * GX_ROWH + 5, b.mem, COL_FG);
+        b.__exit();
+    };
+};
+
+// The nodes the rectangle touches are marked 2 while it is dragged, a node it no longer touches loses the mark
+def gr_rect_update() -> void
+{
+    byte* m = gms_fit();
+    int n, lx, ly, hx, hy, x, y, w, h;
+    bool hit;
+    lx = grx0 < grx1 ? grx0 : grx1;
+    hx = grx0 < grx1 ? grx1 : grx0;
+    ly = gry0 < gry1 ? gry0 : gry1;
+    hy = gry0 < gry1 ? gry1 : gry0;
+    for (n = 0; n < gn_n; n++)
+    {
+        x = gsx(GN_X[n]);
+        y = gsy(GN_Y[n]);
+        w = gsz(GN_W[n]);
+        h = gsz(GN_H[n]);
+        hit = x <= hx & x + w >= lx & y <= hy & y + h >= ly;
+        if (hit) { if (m[n] == 0) { m[n] = (byte)2; }; }
+        elif (m[n] == 2) { m[n] = (byte)0; };
+    };
+};
+
+// Letting go keeps the marked nodes selected
+def gr_rect_commit() -> void
+{
+    byte* m = gms_fit();
+    int n;
+    for (n = 0; n < gn_n; n++) { if (m[n] == 2) { m[n] = (byte)1; }; };
+};
+
+def gr_draw_rect() -> void
+{
+    int x0 = grx0, y0 = gry0, x1 = grx1, y1 = gry1, t;
+    if (x0 < pn_x) { x0 = pn_x; };
+    if (x1 < pn_x) { x1 = pn_x; };
+    if (y0 < pn_y) { y0 = pn_y; };
+    if (y1 < pn_y) { y1 = pn_y; };
+    if (x0 > pn_x + pn_w - 1) { x0 = pn_x + pn_w - 1; };
+    if (x1 > pn_x + pn_w - 1) { x1 = pn_x + pn_w - 1; };
+    if (y0 > pn_y + pn_h - 1) { y0 = pn_y + pn_h - 1; };
+    if (y1 > pn_y + pn_h - 1) { y1 = pn_y + pn_h - 1; };
+    if (x0 > x1) { t = x0; x0 = x1; x1 = t; };
+    if (y0 > y1) { t = y0; y0 = y1; y1 = t; };
+    frame_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, COL_ACCENT);
+};
+
+def graph_mouse() -> void
+{
+    GuiWindow* W = G_W;
+    int mx = W.mouse_x, my = W.mouse_y, n, cx = graph_mid_x(), cy = graph_mid_y(), ow, oh, nx, ny, nw, nh, tx, ty;
+    double z = GZ[gi()], wx, wy, pf;
+    gn_use(gn_slot());
+    if (gfind & gf_pane == cur_pane & gmode >= 2) { if (gfind_mouse()) { ->; }; };
+    bool inside = in_rect(mx, my, pn_x, pn_y, pn_w, pn_h);
+    if (inside & (W.wheel!? | W.button_pressed(1))) { gl_on = false; };
+    if (W.wheel!? & inside)
+    {
+        // zoom about the pointer: the world point under it stays put
+        wx = GCX[gi()] + (double)(mx - cx) / z;
+        wy = GCY[gi()] + (double)(my - cy) / z;
+        n = W.wheel;
+        while (n > 0) { z = z * 1.1; n--; };
+        while (n < 0) { z = z / 1.1; n++; };
+        if (z < GRAPH_ZMIN) { z = GRAPH_ZMIN; };
+        if (z > GRAPH_ZMAX) { z = GRAPH_ZMAX; };
+        GZ[gi()] = z;
+        GCX[gi()] = wx - (double)(mx - cx) / z;
+        GCY[gi()] = wy - (double)(my - cy) / z;
+        dirty = true;
+    };
+    if (W.button_pressed(1) & inside & pane_count() > 1 & in_rect(mx, my, gbtn_x(), gbtn_y(), MAXBTN, MAXBTN))
+    {
+        ow = pn_w;
+        oh = pn_h;
+        gmax = gmax == cur_pane ? -1 : cur_pane;
+        active_pane = cur_pane;
+        pane_rect(cur_pane, @nx, @ny, @nw, @nh);
+        // the view is kept by its middle, so the pane growing or shrinking moves the middle by half the change: the world point
+        // at the top left corner of the pane stays where it was, and so does the origin in the viewport
+        GCX[gi()] = GCX[gi()] + (double)(nw - ow) / (2.0 * GZ[gi()]);
+        GCY[gi()] = GCY[gi()] + (double)(nh - oh) / (2.0 * GZ[gi()]);
+        dirty = true;
+        ->;
+    };
+    // the go to list of a line: a click on an entry goes there, any other click closes it
+    if (gx_on & (W.button_pressed(1) | W.button_pressed(2)))
+    {
+        n = gx_item_at(mx, my);
+        gx_on = false;
+        dirty = true;
+        if (n >= 0) { gx_go(n); };
+        ->;
+    };
+    // a click on what is selected, let go without moving, deselects it
+    if (gt_n >= 0 & W.button_released(1)) { gt_toggle(mx, my); };
+    // the line under the pointer is thick, and a right click on it opens the list. Only zoomed in: further out the lines are too close.
+    if (gmode >= 2 & inside & !gx_on & !gdrag & !grect & gn_drag < 0 & gb_drag == 0 & z >= GE_ZOOM & GN_MSG == (byte*)0 & gn_node_at(mx, my) < 0 & ((gfind & gf_pane == cur_pane) !& (mx < pn_x + gf_w())))
+    {
+        if (mx !== ge_lx | my !== ge_ly | GCX[gi()] !== ge_lcx | GCY[gi()] !== ge_lcy | z !== ge_lz | W.button_pressed(2))
+        {
+            ge_lx = mx;
+            ge_ly = my;
+            ge_lcx = GCX[gi()];
+            ge_lcy = GCY[gi()];
+            ge_lz = z;
+            tx = ge_n;
+            ty = ge_i;
+            ge_find(mx, my);
+            if (tx !== ge_n | ty !== ge_i) { dirty = true; };
+        };
+        if (ge_n >= 0 & W.button_pressed(2))
+        {
+            gx_on = true;
+            gx_x = mx;
+            gx_y = my;
+            gx_a = ge_n;
+            gx_i = ge_i;
+            gx_b = GR_TGT[ge_i];
+            dirty = true;
+            ->;
+        };
+    }
+    elif (ge_n >= 0) { ge_n = -1; ge_i = -1; dirty = true; };
+    if (grect)
+    {
+        if (W.button_held(1))
+        {
+            grx1 = mx;
+            gry1 = my;
+            gr_rect_update();
+        }
+        else { gr_rect_commit(); grect = false; };
+        dirty = true;
+        ->;
+    };
+    // SHIFT+press starts a rectangle: what it touches joins the selection
+    if (W.button_pressed(1) & inside & gmode >= 2 & W.key_held(16))
+    {
+        gms_fit();
+        grect = true;
+        grx0 = mx;
+        gry0 = my;
+        grx1 = mx;
+        gry1 = my;
+        gr_rect_update();
+        dirty = true;
+        ->;
+    };
+    if (W.button_pressed(1) & inside & gmode >= 2)
+    {
+        n = gn_node_at(mx, my);
+        // a click on what is selected already (the same row of an effect node) takes it out when the button comes up
+        gt_n = -1;
+        if (n >= 0 & gn_isel(n) & (gmode !== 3 | n !== gn_sel | gr_row_at(n, mx, my) == gr_sel))
+        {
+            gt_n = n;
+            gt_x = mx;
+            gt_y = my;
+        };
+        // a node outside the group is selected alone, one inside it keeps the group
+        if (n >= 0 & !gn_isel(n)) { gms_clear(); gn_sel = n; dirty = true; };
+        if (n >= 0 & n == gn_sel & gmode == 3) { gr_sel = gr_row_at(n, mx, my); dirty = true; }
+        elif (n >= 0) { gr_sel = -1; };
+        // a click that is over within the frame
+        if (gt_n >= 0 & !W.button_held(1)) { gt_toggle(mx, my); };
+        // only CTRL+click on the empty background deselects, so the click that arms a touchpad drag keeps the selection
+        if (n < 0 & W.key_held(17) & (gn_sel >= 0 | gms_any())) { gn_sel = -1; gr_sel = -1; gms_clear(); dirty = true; };
+        // the title bar of a box selects it with everything inside, and drags it as a ghost
+        if (n < 0)
+        {
+            gb_drag = gb_header_at(mx, my);
+            if (gb_drag > 0)
+            {
+                gb_was = gb_selected() == gb_drag;
+                gb_select(gb_drag);
+                gdx = mx;
+                gdy = my;
+                gb_dx = 0;
+                gb_dy = 0;
+                dirty = true;
+                ->;
+            };
+        };
+    };
+    if (W.button_pressed(1) & inside & gmode == 2)
+    {
+        n = gn_node_at(mx, my);
+        if (n >= 0 & n == gdbl_n & now_ms() - gdbl_t < 400)
+        {
+            gdbl_n = -1;
+            gn_goto(n);
+            dirty = true;
+            ->;
+        };
+        gdbl_n = n;
+        gdbl_t = now_ms();
+    };
+    if (W.button_pressed(1) & inside)
+    {
+        gn_drag = gmode >= 2 ? gn_header_at(mx, my) : -1;
+        if (gn_drag >= 0)
+        {
+            gdx = mx;
+            gdy = my;
+            gn_ox = GN_X[gn_drag];
+            gn_oy = GN_Y[gn_drag];
+            gm_px = 0;
+            gm_py = 0;
+            dirty = true;
+            ->;
+        };
+        gdrag = true;
+        gdx = mx;
+        gdy = my;
+        gcx0 = GCX[gi()];
+        gcy0 = GCY[gi()];
+    };
+    if (gb_drag > 0)
+    {
+        if (W.button_held(1))
+        {
+            gb_dx = (int)((double)(mx - gdx) / z);
+            gb_dy = (int)((double)(my - gdy) / z);
+        }
+        else
+        {
+            // pressed again without moving: the box is deselected
+            if (gb_was & mx - gdx > -4 & mx - gdx < 4 & my - gdy > -4 & my - gdy < 4) { gms_clear(); }
+            else { gb_apply(gb_drag, gb_dx, gb_dy); };
+            gb_drag = 0;
+        };
+        dirty = true;
+        ->;
+    };
+    if (gn_drag >= 0)
+    {
+        if (W.button_held(1))
+        {
+            tx = (int)((double)(mx - gdx) / z);
+            ty = (int)((double)(my - gdy) / z);
+            if (gn_isel(gn_drag) & gms_any())
+            {
+                // a node of the group: every node of the group moves by what the pointer has moved since the last frame
+                for (n = 0; n < gn_n; n++)
+                {
+                    if (gn_isel(n)) { GN_X[n] = GN_X[n] + tx - gm_px; GN_Y[n] = GN_Y[n] + ty - gm_py; };
+                };
+                gm_px = tx;
+                gm_py = ty;
+            }
+            else
+            {
+                GN_X[gn_drag] = gn_ox + tx;
+                GN_Y[gn_drag] = gn_oy + ty;
+            };
+            dirty = true;
+        }
+        else { gn_drag = -1; };
+        ->;
+    };
+    if (gdrag & W.button_held(1))
+    {
+        // zoomed out the view moves faster than the cursor: 1 / zoom times as far
+        pf = 1.0;
+        if (z < 1.0) { pf = 1.0 / z; };
+        GCX[gi()] = gcx0 - (double)(mx - gdx) * pf / z;
+        GCY[gi()] = gcy0 - (double)(my - gdy) * pf / z;
+        dirty = true;
+    };
+    if (!W.button_held(1)) { gdrag = false; };
+};
+
+#def GRAPH_BG PAL[54];
+#def GRAPH_MINOR PAL[55];
+#def GRAPH_MAJOR PAL[56];
+#def GRAPH_AXIS PAL[57];
+
+// ---------------------------------------------------------------------------------------
+// Drawing the graph in four tiles
+// The pane is cut into four quarters. The IDE thread draws the first and three threads that live as long as the IDE draw the
+// others. Each thread waits on its own semaphore, draws its tile from the view set by gv_set, and signals that it is done.
+// Nothing the threads read is written while they draw, and each writes only inside its own tile.
+// ---------------------------------------------------------------------------------------
+
+int[16] GT_R;
+Semaphore[8] GT_GO;
+Semaphore[8] GT_DONE;
+i32 GT_QUIT;
+
+def gt_tile(int k) -> void
+{
+    int* T = @GT_R[k * 4];
+    draw_gn_boxes(T);
+    draw_gn_edges(T);
+    draw_gn_nodes(T);
+    draw_gb_ghost(T);
+};
+
+def gt_worker(void* arg) -> void*
+{
+    int k = (int)(i64)arg;
+    while (true)
+    {
+        standard::threading::semaphore_wait(@GT_GO[k]);
+        if (standard::atomic::load32(@GT_QUIT)!?) { break; };
+        gt_tile(k);
+        standard::threading::semaphore_post(@GT_DONE[k]);
+    };
+    return (void*)0;
+};
+
+Thread[4] GT_THR;
+
+// Makes the semaphores and starts the three tasks, which then wait for their tile
+def gt_init() -> void
+{
+    int k;
+    for (k = 1; k < 4; k++)
+    {
+        standard::threading::semaphore_init(@GT_GO[k], 0);
+        standard::threading::semaphore_init(@GT_DONE[k], 0);
+        standard::threading::thread_create(@gt_worker, (void*)(i64)k, @GT_THR[k]);
+    };
+};
+
+// Wakes the threads with the quit flag set and waits for them to end
+def gt_stop() -> void
+{
+    int k;
+    standard::atomic::store32(@GT_QUIT, 1);
+    for (k = 1; k < 4; k++)
+    {
+        standard::threading::semaphore_post(@GT_GO[k]);
+        standard::threading::thread_join(@GT_THR[k]);
+    };
+};
+
+// The edges and the nodes of the graph, four tiles at once
+def gt_draw() -> void
+{
+    int mx = pn_x + pn_w / 2, my = pn_y + pn_h / 2, k;
+    GT_R[0] = pn_x;  GT_R[1] = pn_y;  GT_R[2] = mx;          GT_R[3] = my;
+    GT_R[4] = mx;    GT_R[5] = pn_y;  GT_R[6] = pn_x + pn_w; GT_R[7] = my;
+    GT_R[8] = pn_x;  GT_R[9] = my;    GT_R[10] = mx;         GT_R[11] = pn_y + pn_h;
+    GT_R[12] = mx;   GT_R[13] = my;   GT_R[14] = pn_x + pn_w; GT_R[15] = pn_y + pn_h;
+    for (k = 1; k < 4; k++) { standard::threading::semaphore_post(@GT_GO[k]); };
+    gt_tile(0);
+    for (k = 1; k < 4; k++) { standard::threading::semaphore_wait(@GT_DONE[k]); };
+};
+
+// A color between the background and fg, f of 255 is fg
+def gn_mix(u32 bg, u32 fg, int f) -> u32
+{
+    int sh, cb, cf, o;
+    for (sh = 0; sh <= 16; sh += 8)
+    {
+        cb = (int)((bg >> sh) `& 255);
+        cf = (int)((fg >> sh) `& 255);
+        o = o `| ((cb + (cf - cb) * f / 255) << sh);
+    };
+    -> (u32)o;
+};
+
+// A ring of discs that touch, one turn a second. The disc at the head is solid and the ones behind it fade into the background.
+// Records that it was drawn, so the IDE keeps drawing.
+def draw_throbber(int cx, int cy) -> void
+{
+    int n = 24, i, age, head, x, y, dx, dy, f;
+    double a;
+    GN_WAIT_T = now_ms();
+    head = (int)((GN_WAIT_T % 1000) * (i64)n / 1000);
+    for (age = n - 1; age >= 0; age--)
+    {
+        i = (head - age + n) % n;
+        a = 2.0 * standard::math::PID * (double)i / (double)n;
+        x = cx + (int)(standard::math::sin(a) * 10.0 + 0.5);
+        y = cy - (int)(standard::math::cos(a) * 10.0 + 0.5);
+        f = 255 - age * 235 / (n - 1);
+        for (dy = -3; dy <= 3; dy++)
+        {
+            for (dx = -3; dx <= 3; dx++)
+            {
+                if (dx * dx + dy * dy <= 9) { put_px(x + dx, y + dy, gn_mix(GRAPH_BG, COL_ACCENT, f)); };
+            };
+        };
+    };
+};
+
+def draw_graph() -> void
+{
+    int h = pn_h, cx = graph_mid_x(), cy = graph_mid_y(), k, k0, k1, sx, sy, r = pn_x + pn_w, b = pn_y + pn_h;
+    double z = GZ[gi()], sp = 32.0, ox = GCX[gi()], oy = GCY[gi()];
+    StrBuf s;
+    DocSet* DS;
+    Doc* d;
+    DS = G_DS;
+    fillr(pn_x, pn_y, pn_w, h, GRAPH_BG);
+    // grid lines stay between 14 and 112 pixels apart: the spacing doubles or halves as the zoom changes
+    while (sp * z < 14.0) { sp = sp * 2.0; };
+    while (sp * z > 112.0) { sp = sp / 2.0; };
+    k0 = (int)((ox - (double)(cx - pn_x) / z) / sp) - 1;
+    k1 = (int)((ox + (double)(r - cx) / z) / sp) + 1;
+    for (k = k0; k <= k1; k++)
+    {
+        sx = cx + (int)(((double)k * sp - ox) * z);
+        if (sx >= pn_x & sx < r) { fillr(sx, pn_y, 1, h, k % 4 == 0 ? GRAPH_MAJOR : GRAPH_MINOR); };
+    };
+    k0 = (int)((oy - (double)(cy - pn_y) / z) / sp) - 1;
+    k1 = (int)((oy + (double)(b - cy) / z) / sp) + 1;
+    for (k = k0; k <= k1; k++)
+    {
+        sy = cy + (int)(((double)k * sp - oy) * z);
+        if (sy >= pn_y & sy < b) { fillr(pn_x, sy, pn_w, 1, k % 4 == 0 ? GRAPH_MAJOR : GRAPH_MINOR); };
+    };
+    if (gmode >= 2)
+    {
+        gn_use(gn_slot());
+        d = DS.current();
+        if (GN_DOC !== d & d!?)
+        {
+            if (gn_request(d)) { GN_DOC = d; };
+            dirty = true;
+        };
+        if (GN_MSG!?)
+        {
+            if (gn_wait)
+            {
+                draw_throbber(pn_x + 33, pn_y + 100);
+                draw_text(pn_x + 60, pn_y + 92, GN_MSG, COL_DIM);
+            }
+            else { draw_text(pn_x + 20, pn_y + 92, GN_MSG, COL_DIM); };
+        }
+        else
+        {
+            GM_ANY = gms_any();
+            gv_set();
+            gt_draw();
+            if (grect) { gr_draw_rect(); };
+            if (gx_on) { gx_draw(); };
+        };
+    };
+    // the world origin
+    sx = cx + (int)((0.0 - ox) * z);
+    sy = cy + (int)((0.0 - oy) * z);
+    if (sx >= pn_x & sx < r - 1) { fillr(sx, pn_y, 2, h, GRAPH_AXIS); };
+    if (sy >= pn_y & sy < b - 1) { fillr(pn_x, sy, pn_w, 2, GRAPH_AXIS); };
+    // heading and status, the hint only where it fits
+    draw_text_big(pn_x + 20, pn_y + 16, gmode == 1 ? g"Build Graph\0" : (gmode == 3 ? g"Effect Graph\0" : g"Execution Graph\0"), COL_FG, 16, 32);
+    if (pn_w >= 53 * CW + 40) { draw_text(pn_x + 20, pn_y + 56, g"Wheel zooms. Drag pans. Ctrl+Esc or Esc Esc leaves.\0", COL_DIM); };
+    s.__init();
+    s.put(g"zoom \0");
+    if (z < 0.1)
+    {
+        // below 10% a tenth of a percent counts
+        s.put_int((int)(z * 1000.0) / 10);
+        s.put(g".\0");
+        s.put_int((int)(z * 1000.0) % 10);
+    }
+    else { s.put_int((int)(z * 100.0)); };
+    s.put(g"%   x \0");
+    s.put_int((int)ox);
+    s.put(g"   y \0");
+    s.put_int((int)oy);
+    draw_text(pn_x + 20, b - 28, s.buf, COL_DIM);
+    s.__exit();
+    if (gfind & gf_pane == cur_pane & gmode >= 2) { draw_gfind(); };
+    draw_gbtn();
+};

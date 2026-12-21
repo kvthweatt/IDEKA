@@ -3,6 +3,7 @@
 - [IDEKA](#IDEKA)
   - [The Preprocessor](#the-preprocessor)
     - [Importing with `#import`](#importing-with-import)
+      - [Code segments: `#segment` and `#endsegment`](#code-segments)
     - [Importing with `#package`](#importing-with-package)
     - [`#def`, `#dir`, `#warn`, and `#stop`](#def-dir-warn-and-stop)
       - [Parameterized Substitution: `#psub`](#parameterized-substitution)
@@ -153,6 +154,10 @@
     - [How to tell them apart](#how-to-tell-them-apart)
     - [Spliced code generation example](#spliced-code-generation-example)
     - [`comptime` Execution Order](#copmtime-execution-order)
+    - [Where `comptime` can appear](#comptime-placement)
+    - [Named blocks, `goto` and scope](#comptime-named-scope)
+    - [The `compiler` namespace outside `comptime`](#compiler-namespace-anywhere)
+    - [Dumping the VM and running it again: `idkvm`](#idkvm-blocks)
   - [You can also use in-line assembly directly](#you-can-also-use-inline-assembly-directly)
     - [`volatile asm`](#volatile-asm)
   - [Async Functions](#async-functions)
@@ -199,7 +204,7 @@
     - [Pure Enforcement](#pure-enforcement)
     - [Built-in Effects](#built-in-effects)
       - [IO family](#io-family)
-      - [Alloc family](#alloc-family)
+      - [Mem family](#alloc-family)
       - [Unsafe family](#unsafe-family)
       - [Mem family](#mem-family)
       - [Sync family](#sync-family)
@@ -319,6 +324,66 @@ def main() -> int
 ```
 Output:  
 `10`
+
+<a id="code-segments"></a>
+### Code segments: `#segment` and `#endsegment`
+
+A file can mark named ranges of lines, and an import can take only the ranges it needs instead of the whole file. An import with a selector behaves exactly like any other import: the chosen lines take the place of the import statement, and errors still report the original file and line.
+
+```
+a;
+#segment Base1
+b;
+#segment Seg1
+c;
+#segment Seg1_Sub1_overlap
+d;
+#endsegment Seg1;
+e;
+#endsegment Seg1_Sub1_overlap;
+f;
+#endsegment;
+g;
+#segment Base2
+h;
+#endsegment;
+```
+
+- `#segment NAME` opens a segment. It takes no semicolon. The name is an identifier.
+- `#endsegment;` closes the most recently opened segment that is still open. `#endsegment NAME;` closes `NAME` specifically. It ends with a semicolon.
+- Segments may overlap. A line belongs to every segment that is open when it appears. The directive lines themselves are never part of any segment and never reach the output.
+- A segment name may be used once per file. A duplicate name, a segment that is never closed, and an `#endsegment` with nothing to close are preprocessor errors.
+
+#### Import selectors
+
+A selector follows a single `:` in an import entry. An entry has at most one `:`. Several entries in one `#import` are separated by commas, inside `""` and `<>` alike, and each entry has its own selector.
+
+| Import | Lines taken from the file above |
+| --- | --- |
+| `#import "file_a.idk";` | `a b c d e f g h` (the whole file) |
+| `#import "file_a.idk:Base1";` | `b c d e f` |
+| `#import "file_a.idk:Seg1";` | `c d` |
+| `#import "file_a.idk:Seg1_Sub1_overlap";` | `d e` |
+| `#import "file_a.idk:Base1+Base2";` | `b c d e f h` |
+| `#import "file_a.idk : Base1 & Base2";` | `b c d e f h` |
+| `#import "file_a.idk:!";` | `a g` (every segment line dropped) |
+| `#import "file_a.idk:!Base1";` | `a g h` |
+| `#import "file_a.idk:!Seg1";` | `a b f g h` |
+| `#import "file_a.idk:^Seg1";` | `a b d e f g h` |
+| `#import "file_a.idk:!Base1 & !Base2";` | `a g` |
+| `#import "file_a.idk:Base1, other.idk:SomeBase";` | `Base1` of `file_a.idk`, then `SomeBase` of `other.idk` |
+
+- `NAME` selects the lines of that segment. `+` and `&` are the same: they join terms, and the selected lines are the union.
+- `!NAME` drops `NAME` and every segment that partly overlaps it. Two segments partly overlap when they share lines and neither contains the other. Above, `Seg1` and `Seg1_Sub1_overlap` partly overlap, so `!Seg1` drops both.
+- `^NAME` drops `NAME` but keeps the lines it shares with a segment that partly overlaps it. `^Seg1` drops only `c`, because `d` is shared with `Seg1_Sub1_overlap`.
+- A lone `!` drops every segment line.
+- `!` and `^` apply to the one name that follows them. To drop two segments, write `!Base1 & !Base2`.
+- When a selector has no plain `NAME` term, the whole file is the starting point and the `!` and `^` terms are removed from it. When it has plain terms, those are taken first and the `!` and `^` terms are removed from them.
+- `!^`, `^!`, `!!` and `^^` are preprocessor errors. An unknown segment name, an empty selector or term, and a second `:` in one entry are preprocessor errors too.
+
+A file is remembered by its path together with its selector, so the same selection is read once however many times it is imported. Importing a whole file and also one of its segments reads those lines twice.
+
+Dropped lines and directive lines become empty lines, so every other line keeps its number.
 
 <a id="importing-with-package"></a>
 ## **Importing with `#package`**
@@ -1744,6 +1809,11 @@ switch (e)
 
 If a case contains only one statement, the braces can be omitted, similar to a single-statement `if`.
 
+- Every switch is a jump table.
+There are no exceptions. A switch is never lowered to a chain of comparisons, never to a binary search, and a switch with one case is still a table. Case values form a table over their range and the holes go to `default`. A range too wide for one table is split into nested tables that each index by one byte of the value, which is still a table dispatch. The same holds on x86-64, ARM64 and in the IDKVM.
+- Every case label must be a constant integer.
+A switch that cannot be a jump table is a compile error: a case label that is not a constant integer, a switch on a string, and a `switch (typeof(...))` with a case that is not a `typeof`. Use `if` / `elif`, or a [dictionary](#dictionaries), for those.
+
 - Switch bodies are never optimized away.  
 DCE never removes code inside a `switch` body. This is not a conservative optimization setting you can turn off. It follows from how IDEKA values work. In IDEKA, a literal is a stack object with an address. `switch (5)` does not branch on the compile-time constant 5; it branches on whatever currently occupies the stack slot holding 5. The address of that slot can be taken with `@`, passed to a function, handed to another thread, and written through. Once anything else can reach that address, the value at the slot is no longer known to the compiler, regardless of what it was initialized to. Constant-folding a `switch` operand would therefore be unsound under IDEKA's pointer model, not merely aggressive. A `switch` body is a DCE root for the same reason volatile memory is: something outside the compiler's model may have written to the operand. The optimizer cannot prove a `case` is unreachable, so it does not pretend to.
 
@@ -1796,8 +1866,7 @@ def foo() -> ErrorUnion
 {
     ErrorUnion err;
 
-    err.bRval = false; // Set bool to active element
-    err.# = ErrorUnionEnum.BOOL_ACTIVE;
+    err.bRval = false; // Set bool to active element, tag becomes BOOL_ACTIVE automatically
 
     return err;
 };
@@ -2114,6 +2183,25 @@ def main() -> int
 };
 ```
 
+#### Error returns in `<~` functions
+
+A `<~` function may have a dual return type, `T ^| E`. A function with no parameters or with a single parameter has exactly one thing to take in, so its single parameter is the dual value itself, written as the dual type followed by the two names, success first:
+```
+def count(int ^| bool i, b) <~ int ^| bool
+{
+    if (b!?) { escape done(); };   // entered through an error return: leave
+    println(i);
+    if (i >= 3) { error -> true; };
+    return i + 1;
+};
+```
+- `i` is the success half and `b` the error half of the value the function was entered with. `b!?` tests the error half the way it does after `T ^| E ok, err = f();`.
+- `return v;` re-enters the function with `v` as the success half, and `error -> e;` re-enters it with `e` as the error half. An error return acts like `return`: the function is entered again, it does not hand the error to a caller.
+- The type before `^|` equals the return type before `^|`, and likewise after it. The parameter and the return type must be dual together.
+- The dual parameter form is only valid as the single parameter of a `<~` function.
+- A call passes a plain value as the success half, `count(0);`, or a dual value as it is, `count(f());`.
+- `escape` leaves the function with the result of its call, so for a dual return type the called function returns the same dual type.
+
 <a id="escaping-strict-recursion-with-escape"></a>
 ### **Escaping strict recursion with `escape`**
 `escape` can only be used inside a strictly-recursive function defined with a recurse arrow `<~`. Example:
@@ -2226,7 +2314,7 @@ i++;
 if (i < 3) { goto top; };
 ```
 
-Named `comptime` blocks can also be targets of `goto`, see [Compile-Time Execution](#compile-time-execution-with-comptime).
+Named `comptime` blocks can also be targets of `goto`, see [Named blocks, `goto` and scope](#comptime-named-scope). A `goto` whose target is neither a label of the function nor a visible named block is a compile error.
 
 <a id="jump"></a>
 ## **`jump`**
@@ -5568,23 +5656,30 @@ def main() -> int
 ```
 Result:
 ```
+[INFO] ====================================
+[INFO]   Preprocessing IDEKA file: test.idk
+[INFO] ====================================
 [INFO] [lexer] ► Lexical analysis
 [INFO] [parser] ► Parsing
 [INFO] [parser] ► AST generated.
-[INFO] [codegen] ► LLVM IR code generation
+[INFO] [DCE] ► Dead Code Elimination
+[DCE] Eliminated 280 unreferenced namespace declaration(s).
+[INFO] [effects] ► Effect analysis
+[INFO] [codegen] ► x86_64 assembly generation
+Hello from compile time!
 [AST] Begining codegen for IDEKA program ...
-[AST] Total statements in AST: 45
-[AST] Namespace definitions: 10
+[AST] Total statements in AST: 93
+[AST] Namespace definitions: 12
 [AST] Pass 1: Processing using statements...
 [AST] Pass 2: Processing not using statements...
 [AST] Pre-pass: Registering all object types and extern blocks...
 [AST] Pass 3: Processing all other statements...
-Hello from compile time!
 [AST] Pass 4: Re-emitting pending bodies...
 [INFO] [compiler] ► Compiling to object file (Windows)
-[INFO] [llc] opt IR optimization pass complete
-[INFO] [linker] ► Linking executable: ./test.exe
-✓ Compilation completed: ./test.exe
+[INFO] [assembler] ► Assembling with iasm
+[INFO] [linker] ► Linking executable: build\test\test.exe
+✓ Compilation completed: build\test\test.exe
+✓ Compilation successful: build\test\test.exe (executable)
 ```
 
 You can spread functions across `comptime` blocks like so:
@@ -5618,20 +5713,31 @@ def main() -> int
 ```
 Result:
 ```
+[INFO] ======================================
+[INFO]   Preprocessing IDEKA file: test.idk
+[INFO] ======================================
 [INFO] [lexer] ► Lexical analysis
 [INFO] [parser] ► Parsing
 [INFO] [parser] ► AST generated.
-[INFO] [codegen] ► LLVM IR code generation
+[INFO] [DCE] ► Dead Code Elimination
+[DCE] Eliminated 280 unreferenced namespace declaration(s).
+[INFO] [effects] ► Effect analysis
+[INFO] [codegen] ► x86_64 assembly generation
+comptime foo!!!
+Hello from comptime! 108
 [AST] Begining codegen for IDEKA program ...
-[AST] Total statements in AST: 47
-[AST] Namespace definitions: 10
+[AST] Total statements in AST: 94
+[AST] Namespace definitions: 12
 [AST] Pass 1: Processing using statements...
 [AST] Pass 2: Processing not using statements...
 [AST] Pre-pass: Registering all object types and extern blocks...
 [AST] Pass 3: Processing all other statements...
-comptime foo!!!
-Hello from comptime! 17
 [AST] Pass 4: Re-emitting pending bodies...
+[INFO] [compiler] ► Compiling to object file (Windows)
+[INFO] [assembler] ► Assembling with iasm
+[INFO] [linker] ► Linking executable: build\test\test.exe
+✓ Compilation completed: build\test\test.exe
+✓ Compilation successful: build\test\test.exe (executable)
 ```
 
 You may use any keyword inside `comptime` blocks except for `comptime` itself.  
@@ -5741,12 +5847,143 @@ Pass 4 collects all of the emitted fragments in order and finalizes `dispatch` a
 <a id="copmtime-execution-order"></a>
 ### `comptime` Execution Order
 
-| Pass | What happens |
-|---|---|
-| Pass 3 | `comptime` blocks execute; `emitideka` fragments are collected |
-| Pass 4 | All collected `emitideka` fragments are finalized into the surrounding scope |
+- Blocks run in program order, once each, before the program is typed and code is generated.
+- What a block emits with `emitideka` is spliced into the program at the position of the block, before the next block runs. A later block sees the definitions an earlier block emitted.
+- A block sees the program as parsed up to its own position, including imported files. Definitions further down the source are not visible to it.
+- Scalar, `data` and pointer locals of a top-level block are kept for the blocks that follow, so a later block can read them. Locals whose names start with `__` are internal and are not kept. Strings, arrays and structs are not carried over.
+- Output from `compiler.io.console.print` and `println` appears in the compiler's output while it compiles.
 
-This means emitted definitions are always available to runtime code, but are not visible to other `comptime` blocks that execute before Pass 4.
+```
+comptime { int k = 7; emitideka { def foo() -> int { return 5; }; }; };
+
+comptime
+{
+    // sees foo, emitted above, and k, kept from the block above
+    IDKC_SYMENTRY e = compiler.symbol_table.lookup("foo");
+    compiler.io.console.println(f"{e.kind} {k}");     // function 7
+};
+```
+
+<a id="comptime-placement"></a>
+### Where `comptime` can appear
+
+A `comptime` block can be written anywhere a block of code or a list of members can be written: at the top level, in namespaces, in function bodies and any block or loop inside them, and among the members of a `struct`, `union` or `object`. What the block emits with `emitideka` takes the place of the block.
+
+In a function body the emitted text is statements. Among the members of a `struct`, `union` or `object` the emitted text is members, so it can declare data members and, in an object, methods:
+
+```
+struct S
+{
+    int a;
+    comptime { emitideka { int b; }; };    // S has a, b and c
+    int c;
+};
+
+object O
+{
+    int x;
+    comptime { emitideka { int y; }; };
+    __init() -> this { this.x = 1; this.y = 2; return this; };
+    __exit() -> void { };
+    __expr() -> int { return this.x + this.y; };
+    comptime { emitideka { get_y() -> int { return this.y; }; }; };
+};
+```
+
+The emitted members of an object are added after the object is parsed. They take part in code generation like written members, but are not seen by the inheritance merge of the parser.
+
+<a id="comptime-named-scope"></a>
+### Named blocks, `goto` and scope
+
+A `comptime` block can be given a name, and `goto name;` runs it. The scope of the name follows where the block is written:
+
+- A named block at the top level is global. A `goto` to it is valid from any body, and runs the block there: the block executes at compile time and what it emits is placed where the `goto` stands.
+- A named block written inside a function body is local to that body. A `goto` in another body, or in a global block, cannot see it, and is a compile error.
+- A `label` of the same name inside a body is a plain `goto` target and takes precedence over a block of that name.
+
+```
+comptime A
+{
+    // goto B;   // error: B is local to main, a global block cannot see into it
+    emitideka { println("A"); };
+};
+
+main() -> int
+{
+    goto A;                  // valid, A is global: "A" is emitted here
+    comptime B { emitideka { println("B"); }; };
+    goto B;                  // valid, B is local to main
+    return 0;
+};
+```
+
+A global named block still runs once at its own position as well, like any other top level block.
+
+<a id="compiler-namespace-anywhere"></a>
+### The `compiler` namespace outside `comptime`
+
+`compiler.` can be written in runtime code too, not only inside `comptime` blocks. Once all `comptime` blocks have run, every expression that starts at `compiler` is executed at compile time and replaced by its value, a constant in the program:
+
+```
+int ptr_bits = compiler.target.ptr_width;       // the constant 64
+
+main() -> int
+{
+    compiler.io.console.print("building\n");     // runs at compile time, nothing is left in the program
+    byte* os = compiler.target.os;               // "linux", a string constant
+    return compiler.target.ptr_width + 1;        // 65
+};
+```
+
+- As a statement, the expression runs for its effects and leaves nothing at runtime.
+- In an expression, its value must be a number, bool, char or string; the program then holds that constant.
+- Everything the expression uses must itself be known at compile time. A runtime variable inside it is a compile error.
+- A function body is folded once, when the program is finished, so a function that is called from a `comptime` block still runs its `compiler.` code there, at the time of that call.
+
+<a id="idkvm-blocks"></a>
+### Dumping the VM and running it again: `idkvm`
+
+The compile-time VM (IDKVM) can write its program out as text, and an `idkvm` block can run text back in. Together with `compiler.idkvm.stack.print()` this lets compile-time code save, read, inspect and re-execute the VM program it is part of:
+
+```
+comptime
+{
+    compiler.io.console.println("\nHello during comptime inside main()!\n");   // first hello
+    compiler.idkvm.dump("helloworld.ivm");                                      // the VM program as text
+    byte* code = compiler.io.file.readall("helloworld.ivm");
+    compiler.idkvm.stack.print();                                               // frames, locals, operand stack
+    idkvm
+    {
+        ~$code;                                                                 // run the dumped text here
+    };
+};
+
+!!FRTStartup()->int->0;
+```
+
+The output is, in this order: the first hello, the `[IDKVM STACK]` report, then the hello again. The dump holds the `comptime` block's own program, so running it replays its output. The report goes to the error output, and the console output is flushed before it is written so the two stay in order.
+
+An `idkvm` block is written inside a `comptime` block and ends with `;`. Each non-empty line of its body is one of:
+
+- **`~$name;`** runs the IDKVM assembly text held by the local `name`, which must be a local of the surrounding block. The text is a `.ivm` dump, as written by `compiler.idkvm.dump`. Its main block runs at this point on top of the current frames, and its `HALT` ends only that run. This `~$` assembles text at compile time in the VM. It does not parse IDEKA source, which is what [codification](#codification) does outside an `idkvm` block.
+- **An instruction**: an opcode name followed by its operands, one instruction per line. An operand is an integer, a type tag name such as `INT` or `BOOL`, a quoted string, or the name of a local of the surrounding block, which stands for its slot number. `PUSH value [TAG]` pushes a value, and the tag defaults to `INT` for integers, `BYTES` for strings and `DOUBLE` for numbers with a decimal point. `//` starts a comment.
+
+```
+comptime
+{
+    int x = 0;
+    idkvm
+    {
+        PUSH 41 INT      // push 41
+        PUSH 1
+        ADD
+        LOCAL_SET x      // x is slot-resolved
+    };
+    compiler.io.console.println(f"{x}");     // 42
+};
+```
+
+An unknown opcode, an operand that is not valid for its instruction, or a `~$` of a name that is not a local is a compile error.
 
 ---
 
@@ -6005,7 +6242,7 @@ Async work introduces effects, so it can be tracked and excluded like any other 
 
 | Effect | Because |
 |--------|---------|
-| `Alloc.Heap` | the frame is allocated with `fmalloc` |
+| `Mem.Heap` | the frame is allocated with `fmalloc` |
 | `Process.Spawn` | the task is a thread |
 | `Sync.Wait` | the task is joined |
 | `Deferral` | the join and the free are emitted as `defer` |
@@ -6138,7 +6375,7 @@ A tag is written `#[name] = value`. The value forms are:
 
 | Form | Used by |
 |---|---|
-| `name` | `entrypoint`, `name`, `target`: a single name |
+| `name` | `entrypoint`, `name`, `target`, `subsystem`: a single name |
 | `true` / `false` | `debug`, `borrow_check`, `effect_check`, `dce` |
 | `{A, B, ...}` | `requires`, `using`, `platform`: a list |
 | `{ #[subtag], ... }` | `test`: a block of test subtags |
@@ -6148,6 +6385,7 @@ A tag is written `#[name] = value`. The value forms are:
 | `entrypoint` | `this` | `this` or a module name |
 | `name` | module name | Output name |
 | `target` | `executable` | `executable`, `bootloader`, `compact`, `library`, `driver` (validated only, other targets are not yet routed) |
+| `subsystem` | the config's `subsystem` | `console`, `windows` or `gui` (the same as `windows`). Overrides the config for this module, so one program can be a GUI program without a console while the compiler stays a console program. Windows output only |
 | `debug` | `false` | bool |
 | `borrow_check` | `false` | bool |
 | `effect_check` | `false` | bool |
@@ -6291,8 +6529,8 @@ There are two annotation sites: origin and boundary.
 escape a function's interface.
 
 Everything in between is inferred. Effects propagate transitively up the call chain
-without annotation. If `a` calls `b` calls `c`, and `c` introduces `Alloc.Heap`,
-then `a`'s transitive effect set includes `Alloc.Heap` even if `b` has no annotation.
+without annotation. If `a` calls `b` calls `c`, and `c` introduces `Mem.Heap`,
+then `a`'s transitive effect set includes `Mem.Heap` even if `b` has no annotation.
 The compiler computes this through fixed-point propagation over the full call graph.
 
 <a id="effect-syntax"></a>
@@ -6311,8 +6549,8 @@ Effect names may be dot-separated to express namespacing. User-defined effects
 compose on top of built-in effects.
 
 ```
-effect ShadowStack { *Hook & !@Unsafe & !Alloc };
-effect RealTime    { !Alloc & !IO & !Throw };
+effect ShadowStack { *Hook & !@Unsafe & !Mem.Heap };
+effect RealTime    { !Mem.Heap & !IO & !Throw };
 effect NetworkIO   { *IO.Socket & [Mem.Write | Mem.Read] };
 ```
 
@@ -6331,7 +6569,7 @@ definition site.
 Tags may be chained in any order after contracts:
 
 ```
-def foo() -> void : SomeContract # effect {*Alloc.Heap} # attenuate {IO};
+def foo() -> void : SomeContract # effect {*Mem.Heap} # attenuate {IO};
 def foo() -> void { ... };
 ```
 
@@ -6476,14 +6714,14 @@ def good() -> void
 ## Pure Enforcement
 
 `Pure` is a special anchor effect. A function declaring `Pure` must not
-transitively introduce any of: `IO`, `Alloc`, `Mem.Write`, `Throw`, `State.Global.Write`. The compiler
+transitively introduce any of: `IO`, allocation (`Mem.Heap`, `Mem.Pool`, `Mem.Stack`, `Mem.Virtual`, `Mem.Shared`), `Mem.Write`, `Throw`, `State.Global.Write`. The compiler
 verifies this against the full transitive call graph.
 
 ```
 // OK: only calls other Pure functions.
 def add(int a, int b) -> int { -> a + b; } # effect {Pure};
 
-// Violation: calls heap allocator, which introduces Alloc.Heap.
+// Violation: calls heap allocator, which introduces Mem.Heap.
 def bad() -> int
 {
     void* p = allocate_something();
@@ -6514,16 +6752,16 @@ effect namespaces from code namespaces (`IO.Socket` vs `standard::io::socket`).
 | `IO.GPU` | GPU command submission |
 
 <a id="alloc-family"></a>
-### Alloc family
+### Mem family
 
 | Effect | Description |
 |--------|-------------|
-| `Alloc` | Any allocation |
-| `Alloc.Heap` | Standard heap allocation |
-| `Alloc.Pool` | Pool or arena allocator |
-| `Alloc.Stack` | Stack allocation (VLAs etc.) |
-| `Alloc.Virtual` | VirtualAlloc / mmap -- page-level |
-| `Alloc.Shared` | Shared memory allocation |
+| `Mem` | Any allocation |
+| `Mem.Heap` | Standard heap allocation |
+| `Mem.Pool` | Pool or arena allocator |
+| `Mem.Stack` | Stack allocation (VLAs etc.) |
+| `Mem.Virtual` | VirtualMem / mmap -- page-level |
+| `Mem.Shared` | Shared memory allocation |
 
 <a id="unsafe-family"></a>
 ### Unsafe family
@@ -6558,6 +6796,17 @@ All `Unsafe.*` effects carry `!@` -- they are permanently non-attenuatable.
 | `Mem.Exec.JIT` | JIT-compiled execution |
 | `Mem.Exec.Shellcode` | Raw shellcode execution |
 | `Mem.Volatile` | A [`volatile asm`](#volatile-asm) block |
+| `Mem.Heap` | Standard heap allocation |
+| `Mem.Heap.Allocator` | Returns a fresh allocation that must be released (read by the borrow checker) |
+| `Mem.Heap.Deallocator` | Releases the pointer it is given. Both tags on one function make a reallocation |
+| `Mem.Pool` | Pool or arena allocator |
+| `Mem.Stack` | Stack allocation (VLAs etc.) |
+| `Mem.Stack.Allocator` / `Mem.Stack.Deallocator` | Roles for stack allocators |
+| `Mem.Virtual` | VirtualAlloc / mmap, page-level |
+| `Mem.Virtual.Allocator` / `Mem.Virtual.Deallocator` | Roles for page-based allocators |
+| `Mem.Shared` | Shared memory allocation |
+
+There is no separate allocation family: everything that allocates or releases memory lives under `Mem`. The borrow checker decides what allocates and what releases from the `.Allocator` and `.Deallocator` labels, not from function names, so a function you tag as an allocator is tracked for leaks, double free, and use after free.
 
 <a id="sync-family"></a>
 ### Sync family
@@ -6583,7 +6832,8 @@ Control effects describe how a function's control flow is built. `!Control` stat
 |--------|-------------|
 | `Control` | Any control flow construct |
 | `Control.Branch` | `if`, `elif`, `else`, `if` expressions, the ternary `?:`, the null coalesce `??`, and the short-circuiting logical `&`, `|`, `!&`, `!|` |
-| `Control.Branch.Indirection` | A call through a function pointer |
+| `Control.Branch.Direct` | A branch whose target is fixed, the counterpart of `Control.Branch.Indirect` |
+| `Control.Branch.Indirect` | A call through a function pointer |
 | `Control.Loop` | Any loop |
 | `Control.Loop.For` | `for (init; cond; update)` and `for (x in y)` |
 | `Control.Loop.While` | `while`, `do` and `do`-`while` |
@@ -6669,7 +6919,7 @@ Writing a global means assigning to it or to a member or element of it, a compou
 
 | Effect | Description |
 |--------|-------------|
-| `Pure` | No side effects -- implies `!IO & !Alloc & !Mem.Write & !Throw & !State.Global.Write` |
+| `Pure` | No side effects -- implies `!IO & !Mem & !Mem.Write & !Throw & !State.Global.Write` |
 | `Throw` | Can raise exceptions |
 | `Deferral` | Defers work to scope exit: `defer` statements, and the join and free of an async launch |
 | `Assertion` | Can abort on a failed [`assert`](#assertion-with-assert) |
@@ -6690,7 +6940,7 @@ applied transitively by the compiler without requiring explicit annotation.
 | `Hook.IAT` | `Hook`, `Mem.Write` |
 | `Hook.SSDT` | `Hook`, `Privilege`, `Mem.Write.Kernel`, `Unsafe` |
 | `Hook.Vtable` | `Hook`, `Mem.Write` |
-| `Process.Inject` | `Process`, `Alloc.Virtual`, `Mem.Write.Exec`, `Hook`, `Unsafe` |
+| `Process.Inject` | `Process`, `Mem.Virtual`, `Mem.Write.Exec`, `Hook`, `Unsafe` |
 | `Crypto.Key` | `Crypto` |
 
 <a id="primitive-effect-sources"></a>
@@ -6701,7 +6951,7 @@ annotation. The compiler seeds these into the call graph automatically.
 
 | Source | Effect introduced |
 |--------|------------------|
-| `heap` allocation | `Alloc.Heap` |
+| `heap` allocation | `Mem.Heap` |
 | Inline `asm` block | `Unsafe.ASM` |
 | Raw pointer dereference | `Unsafe.Ptr` |
 | `throw` statement | `Throw` |
@@ -6711,7 +6961,7 @@ annotation. The compiler seeds these into the call graph automatically.
 | `defer` statement | `Deferral` |
 | `assert` statement | `Assertion` |
 | `if`, `elif`, `else`, `if` expression, `?:`, `??`, logical `&` `|` `!&` `!|` | `Control.Branch` |
-| Call through a function pointer | `Control.Branch.Indirection` |
+| Call through a function pointer | `Control.Branch.Indirect` |
 | `for (;;)`, `for (x in y)` | `Control.Loop.For` |
 | `while`, `do`, `do`-`while` | `Control.Loop.While` |
 | `for switch (x in y)` | `Control.Loop.Switch` and `Control.JumpTable` |
@@ -6720,7 +6970,7 @@ annotation. The compiler seeds these into the call graph automatically.
 | `noreturn` | `Control.Diverge` |
 | Reading a global variable | `State.Global.Read` |
 | Writing a global variable | `State.Global.Write` |
-| Async task launch | `Alloc.Heap`, `Process.Spawn`, `Sync.Wait`, `Deferral` |
+| Async task launch | `Mem.Heap`, `Process.Spawn`, `Sync.Wait`, `Deferral` |
 | Async relation (`#`, `~`, `!`, `>`) | `Sync.Disjoint.Partition`, `Sync.Atomic`, `Sync.Lock`, `Sync.Wait` |
 | Call to an `inline` function | `Inline` |
 | Call to a function tagged `# deprecate` | `Deprecated` |
@@ -6762,10 +7012,10 @@ A counted loop whose start, step and bound are constants is written out once per
 
 ```
 // Real-time constraint: no allocation, no IO, no exceptions.
-effect RealTime { !Alloc & !IO & !Throw };
+effect RealTime { !Mem.Heap & !IO & !Throw };
 
 // Shadow stack: uses hooks, permanent Unsafe, no allocation.
-effect ShadowStack { *Hook & !@Unsafe & !Alloc };
+effect ShadowStack { *Hook & !@Unsafe & !Mem.Heap };
 
 // Pure math -- no side effects.
 def dot_product(float* a, float* b, uint n) -> float # effect {Pure};
@@ -6826,7 +7076,7 @@ Known limits: a function pointer is recognized by its `def{}*` declaration, whic
 
 The effect system is purely compile-time. Nothing is emitted. Effects disappear
 before codegen. The binary is affected only indirectly -- through what the effect
-system proves, which feeds optimizer signals like `Pure` and `!Alloc`.
+system proves, which feeds optimizer signals like `Pure` and `!Mem`.
 
 ---
 
@@ -6929,21 +7179,80 @@ volatile, while, xor
 
 <a id="the-compiler-namespace"></a>
 ## The `compiler.` namespace:
-- `compiler.io.console.print(byte*)`  
-- `compiler.io.console.input()->byte*`  
 
-- `compiler.io.file.readall(path)->byte*`  
-- `compiler.io.file.write(path,content,flags)`  
+The `compiler.` namespace is available inside `comptime` blocks and, folded to constants, in runtime code (see [The `compiler` namespace outside `comptime`](#compiler-namespace-anywhere)).
 
-- `compiler.import.stdlib(filename)`
-- `compiler.import.local(filename)`
-- `compiler.fpm.package(package-name)`
+**Console**
 
-- `compiler.ivm.trace.begin()`
-- `compiler.ivm.trace.end()`
+| Call | Description |
+|---|---|
+| `compiler.io.console.print(value)` | Prints to the compiler's output without a newline. |
+| `compiler.io.console.println(value)` | Prints followed by a newline. |
+| `compiler.io.console.input() -> byte*` | Reads a line from standard input. |
 
-- `compiler.ivm.loadlib(lib_name, type)` - `// "kernel32", "dll"`
-- `compiler.ivm.dump(path)`
+**Files**
+
+| Call | Description |
+|---|---|
+| `compiler.io.file.readall(path) -> byte*` | Reads a whole file as bytes. A failure stops the compile with the system error. Also spelled `compiler.io.readfile`. |
+| `compiler.io.file.write(path, content, flags)` | Writes `content` (bytes, a string, or any other value as its decimal text) to `path`. Also spelled `compiler.io.writefile`. |
+
+`flags` for `write`: `"w"` (also the default) writes and truncates in binary mode, `"wt"` the same in text mode, `"a"` and `"at"` append, `"r"` and `"rt"` open for reading, `"rw"` and `"rwt"` read and write without truncating.
+
+**Imports**
+
+| Call | Description |
+|---|---|
+| `compiler.import.stdlib(filename)` | Imports a standard library file, like `#import <filename>;`. |
+| `compiler.import.local(filename)` | Imports a file relative to the program source, like `#import "filename";`. |
+| `compiler.fpm.package(package-name)` | Imports a package from the local FPM registry. |
+
+**IDKVM**
+
+| Call | Description |
+|---|---|
+| `compiler.idkvm.dump(path)` | Writes the IDKVM program of the compile-time code as text (`.ivm`). |
+| `compiler.idkvm.bindump(path)` | Writes it as an `.idkb` binary image. |
+| `compiler.idkvm.loadlib(lib_name, type)` | Loads a shared library so its symbols can be called from compile-time code, for example `("kernel32", "dll")`. |
+| `compiler.idkvm.setbp()` | Prints a breakpoint report (function, instruction pointer, locals, stack) to the error output. |
+| `compiler.idkvm.trace.begin()`, `compiler.idkvm.trace.end()` | Starts and stops an instruction trace. |
+| `compiler.idkvm.stack` | An `IDKC_STACK` snapshot of the operand stack and the call frames with their locals. |
+| `compiler.idkvm.heap` | An `IDKC_HEAP` snapshot of every block the VM heap has handed out. |
+| `compiler.idkvm.stack.print()` | Prints the frames, their locals and the top of the stack to the error output. |
+| `compiler.idkvm.heap.print()` | Prints every heap block with its address, size and whether it is live. |
+
+`stack` and `heap` are storage-class keywords and are accepted as member names only directly after `compiler.idkvm`. The snapshot structs (`IDKC_STACK`, `IDKC_FRAME`, `IDKC_STACKENTRY`, `IDKC_HEAP`, `IDKC_HEAPBLOCK`) are defined in `runtime.idk`, which `standard.idk` imports.
+
+```
+comptime
+{
+    IDKC_HEAP hp = compiler.idkvm.heap;
+    compiler.io.console.println(f"{hp.count} blocks, {hp.bytes_used} bytes in use");
+};
+```
+
+**Reflection: `compiler.symbol_table`**
+
+The symbol table as queryable structs, read when the block starts executing: everything parsed so far, including imports and what earlier blocks emitted.
+
+| Access | Result |
+|---|---|
+| `compiler.symbol_table` | An `IDKC_SYMTABLE` (`entries`, `entry[]`) of all entries. |
+| `compiler.symbol_table.functions`, `.structs`, `.objects`, `.traits`, `.interfaces`, `.namespaces`, `.variables`, `.enums`, `.unions`, `.effects`, `.constraints`, `.contracts` | The table filtered to one kind. |
+| `compiler.symbol_table.lookup(name)` | The first `IDKC_SYMENTRY` (`name`, `kind`, `type`, `ns`) matching a bare or qualified name, or a zeroed entry with `kind == ""`. |
+| `compiler.symbol_table.funcinfo(name)` | An `IDKC_FUNCINFO` for a function: `param_count`, `params`, `return_type`, `calling_conv`, `is_variadic`, `is_recursive`, `is_inline`, `no_mangle`, `has_effect`, `has_attenuate`, `pre_contracts`, `post_contracts`. Flags are OR'd across overloads and the parameters come from the first. A name that is not a function gives all zeros. |
+
+**Target: `compiler.target`**
+
+| Property | Type | Meaning |
+|---|---|---|
+| `arch` | `byte*` | `"x86_64"`, `"arm64"`, `"x86"` |
+| `os` | `byte*` | `"windows"`, `"linux"`, `"macos"`, `"freestanding"` |
+| `abi` | `byte*` | `"msvc"`, `"gnu"`, `"musl"` |
+| `ptr_width` | `int` | pointer width in bits, `64` or `32` |
+| `endian` | `byte*` | `"little"` or `"big"` |
+| `cache_line`, `page_size` | `int` | sizes in bytes |
+| `has_sse`, `has_sse2`, `has_sse4`, `has_avx`, `has_avx2`, `has_avx512`, `has_aes`, `has_popcnt`, `has_bmi2` | `bool` | x86 instruction sets, all `false` on other targets |
 
 
 <a id="operators"></a>
@@ -7430,6 +7739,9 @@ otherwise resembles:
 | `#elif NAME` | Else-if branch of a conditional |
 | `#else` | Else branch of a conditional |
 | `#endif;` | Closes a conditional |
+| `#segment NAME` | Begin a code segment within a file |
+| `#endsegment NAME;` | End a named segment |
+| `#endsegment;` | End the most recent segment |
 | `#warn` | Prints a warning and continues |
 | `#stop` | Stops compilation with a message |
 

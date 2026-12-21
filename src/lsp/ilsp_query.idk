@@ -1,0 +1,1414 @@
+// Author: Karac V. Thweatt
+//
+// ilsp_query.idk - the queries of the IDEKA language server library (port of the feature handlers of ilsp.py)
+//
+// Every query takes the LspResult of lsp_analyze and the position, and returns plain data. Heap results are freed
+// by the matching lsp_*_free function. Symbols returned by a query are borrowed from the LspResult.
+
+#ifndef IDEKA_LSP_QUERY
+#def IDEKA_LSP_QUERY 1;
+
+#ifndef IDEKA_LSP
+#import "ilsp.idk";
+#endif;
+
+#import "../compiler/ilexer.idk";
+#import "../compiler/ieffects.idk";
+
+using IDEKA::lexer;
+using IDEKA::effects;
+
+using IDEKA::lsp;
+
+namespace IDEKA
+{
+    namespace lsp
+    {
+        // ---------------------------------------------------------------------------------------
+        // Resolution
+        // ---------------------------------------------------------------------------------------
+
+        def lsp_is_type_sym(LspSym* s) -> bool
+        {
+            -> s.kind == LSK_STRUCT | s.kind == LSK_OBJECT | s.kind == LSK_ENUM | s.kind == LSK_UNION |
+               s.kind == LSK_TRAIT | s.kind == LSK_INTERFACE;
+        };
+
+        // True for the symbols that are visible by their bare name from outside any owner
+        def lsp_is_global(LspSym* s) -> bool
+        {
+            -> s.owner[0] == 0 & s.kind !== LSK_LOCAL & s.kind !== LSK_PARAM;
+        };
+
+        def lsp_is_used(LspResult* r, byte* ns) -> bool
+        {
+            int i;
+            while (i < r.usings.len)
+            {
+                if (cstr_eq((byte*)r.usings.items[i], ns)) { -> true; };
+                i++;
+            };
+            -> false;
+        };
+
+        // Splits "a::b::c" into the namespace "a::b" (heap) and the name "c" (borrowed from q)
+        def lsp_split_qualified(byte* q, byte** ns) -> byte*
+        {
+            int n = strlen(q), i = n;
+            while (i >= 2)
+            {
+                if (q[i - 1] == ':' & q[i - 2] == ':')
+                {
+                    *ns = lsp_copy(q, i - 2);
+                    -> q + i;
+                };
+                i--;
+            };
+            *ns = lsp_copy("\0", 0);
+            -> q;
+        };
+
+        // True when n should replace o as the answer: the first match stays unless it is a prototype and n is not
+        def lsp_better(LspSym* o, LspSym* n) -> bool
+        {
+            if (o == (LspSym*)0) { -> true; };
+            -> (o.flags `& NF_PROTOTYPE) !== 0 & (n.flags `& NF_PROTOTYPE) == 0;
+        };
+
+        // The symbol a (possibly qualified) name refers to: the declaration in the analyzed file first, then a
+        // declaration of a namespace the file uses, then any declaration of that name. Null when unknown.
+        def lsp_resolve(LspResult* r, byte* q) -> LspSym*
+        {
+            byte* ns;
+            byte* name = lsp_split_qualified(q, @ns);
+            LspSym* s, any, used, here;
+            int i;
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if (s.kind == LSK_LOCAL | s.kind == LSK_PARAM | s.owner[0]!?) { continue; };
+                if (!cstr_eq(s.name, name)) { continue; };
+                if (ns[0]!?)
+                {
+                    if (cstr_eq(s.ns, ns) & s.owner[0] == 0)
+                    {
+                        if (s.in_doc & lsp_better(here, s)) { here = s; };
+                        if (lsp_better(any, s)) { any = s; };
+                    };
+                    continue;
+                };
+                if (s.owner[0]!?) { continue; };
+                if (s.ns[0] == 0 | lsp_is_used(r, s.ns))
+                {
+                    if (s.in_doc & lsp_better(here, s)) { here = s; };
+                    if (lsp_better(used, s)) { used = s; };
+                }
+                elif (lsp_better(any, s)) { any = s; };
+            };
+            ffree(ns);
+            if (here!?) { -> here; };
+            if (used!?) { -> used; };
+            -> any;
+        };
+
+        // The local variable or parameter in scope at the line: declared on or before it, inside the block (or function)
+        // that is still open there, the innermost one. Null when none.
+        def lsp_local(LspResult* r, byte* name, int line) -> LspSym*
+        {
+            LspSym* s, best;
+            int i;
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if ((s.kind !== LSK_LOCAL & s.kind !== LSK_PARAM) | !s.in_doc) { continue; };
+                if (!cstr_eq(s.name, name)) { continue; };
+                if (s.line > line | s.end_line < line) { continue; };
+                if (best == (LspSym*)0) { best = s; }
+                elif (s.line >= best.line) { best = s; };
+            };
+            -> best;
+        };
+
+        // The column of the name of a symbol: the symbol's column is where its declaration starts
+        def lsp_name_col(LspResult* r, LspSym* s) -> int
+        {
+            byte* l = r.doc.line_at(s.line);
+            int n = r.doc.line_len(s.line), i = s.col, m = strlen(s.name);
+            if (!s.in_doc) { -> s.col; };
+            while (i + m <= n)
+            {
+                if (lsp_starts(l + i, s.name))
+                {
+                    if ((i == 0 | !lsp_ident(l[i - 1])) & (i + m >= n | !lsp_ident(l[i + m]))) { -> i; };
+                };
+                i++;
+            };
+            -> s.col;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Definition
+        // ---------------------------------------------------------------------------------------
+
+        // The declaration of the name under the position (a local first, then the program). Null when none.
+        def lsp_definition(LspResult* r, int line, int col) -> LspSym*
+        {
+            byte* q = r.doc.qualified_at(line, col),
+                  w = r.doc.word_at(line, col);
+            LspSym* s;
+            if (q[0] == 0) { ffree(q); ffree(w); -> (LspSym*)0; };
+            s = (LspSym*)0;
+            if (!lsp_has(q, "::\0")) { s = lsp_local(r, w, line); };
+            if (s == (LspSym*)0) { s = lsp_resolve(r, q); };
+            ffree(q);
+            ffree(w);
+            -> s;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Hover
+        // ---------------------------------------------------------------------------------------
+
+        def lsp_kind_label(int k) -> byte*
+        {
+            switch (k)
+            {
+                case (LSK_FUNCTION) { -> g"function\0"; }
+                case (LSK_METHOD) { -> g"method\0"; }
+                case (LSK_STRUCT) { -> g"struct\0"; }
+                case (LSK_OBJECT) { -> g"object\0"; }
+                case (LSK_ENUM) { -> g"enum\0"; }
+                case (LSK_UNION) { -> g"union\0"; }
+                case (LSK_NAMESPACE) { -> g"namespace\0"; }
+                case (LSK_VARIABLE) { -> g"variable\0"; }
+                case (LSK_LOCAL) { -> g"variable\0"; }
+                case (LSK_PARAM) { -> g"parameter\0"; }
+                case (LSK_TRAIT) { -> g"trait\0"; }
+                case (LSK_INTERFACE) { -> g"interface\0"; }
+                case (LSK_FIELD) { -> g"field\0"; }
+                case (LSK_ENUM_MEMBER) { -> g"enum member\0"; }
+                case (LSK_EFFECT) { -> g"effect\0"; }
+                case (LSK_CONSTRAINT) { -> g"constraint\0"; }
+                default { -> g"symbol\0"; };
+            };
+        };
+
+        // "ns::name" of a symbol
+        def lsp_full_name(LspSym* s, Buf* out) -> void
+        {
+            if (s.ns[0]!?) { out.put_str(s.ns); out.put_str("::\0"); };
+            if (s.owner[0]!? & s.kind !== LSK_LOCAL & s.kind !== LSK_PARAM) { out.put_str(s.owner); out.put('.'); };
+            out.put_str(s.name);
+        };
+
+        // "name(params) -> ret" of a function symbol, with the second return type when there is one
+        def lsp_signature(LspSym* s, Buf* out) -> void
+        {
+            out.put_str(s.name);
+            out.put('(');
+            out.put_str(s.params);
+            out.put_str(") -> \0");
+            if (s.type[0]!?) { out.put_str(s.type); } else { out.put_str("void\0"); };
+            if (s.err_type[0]!?) { out.put_str(" ^| \0"); out.put_str(s.err_type); };
+        };
+
+        // The names of the effects the compiler defines, taken from its own registry once. The registry is built on the thread
+        // that analyzes (lsp_effect_init, called by lsp_analyze), the queries only read the result: the pointer is handed over
+        // with atomic operations.
+        i64 LSP_EFFECTS = 0;
+
+        def lsp_effect_init() -> void
+        {
+            EReg* er;
+            if (standard::atomic::load64(@LSP_EFFECTS)!?) { -> void; };
+            er = er_new();
+            standard::atomic::store64(@LSP_EFFECTS, (i64)er.builtins.ks);
+        };
+
+        // Null until the first analysis has run
+        def lsp_effect_names() -> PtrVec* -> (PtrVec*)standard::atomic::load64(@LSP_EFFECTS);
+
+        def lsp_builtin_effect(byte* w) -> bool
+        {
+            PtrVec* e = lsp_effect_names();
+            int i;
+            if (e == (PtrVec*)0) { -> false; };
+            while (i < e.len)
+            {
+                if (cstr_eq((byte*)e.items[i], w)) { -> true; };
+                i++;
+            };
+            -> false;
+        };
+
+        // The markdown of a function: signature, effects, the calls of its body
+        def lsp_hover_function(LspResult* r, LspSym* s, Buf* out) -> void
+        {
+            int i, k, n, best, bi, shown, distinct;
+            byte* nm;
+            LspSym* callee;
+            byte** names;
+            int* counts;
+            LspViol* vv;
+
+            out.put_str("**\0");
+            out.put_str(lsp_kind_label(s.kind));
+            out.put_str("** `\0");
+            if (s.ns[0]!?) { out.put_str(s.ns); out.put_str("::\0"); };
+            if (s.owner[0]!?) { out.put_str(s.owner); out.put('.'); };
+            lsp_signature(s, out);
+            out.put('`');
+            // The annotation is on the definition or on any prototype of it
+            byte* fx = s.effects;
+            i = 0;
+            while (fx[0] == 0 & i < r.syms.len)
+            {
+                callee = (LspSym*)r.syms.items[i];
+                i++;
+                if (callee.kind == s.kind & cstr_eq(callee.name, s.name) & cstr_eq(callee.ns, s.ns) & cstr_eq(callee.owner, s.owner))
+                {
+                    if (callee.effects[0]!?) { fx = callee.effects; };
+                };
+            };
+            if (fx[0]!?)
+            {
+                out.put_str("\n\n`# effect {` `\0");
+                out.put_str(fx);
+                out.put_str("` `}`\0");
+            };
+            // The effect violations of this function, as markers for the editor
+            i = 0;
+            while (i < r.viol.len)
+            {
+                vv = (LspViol*)r.viol.items[i];
+                i++;
+                if (cstr_eq(vv.fn, s.name))
+                {
+                    out.put_str("\n\n<!-- fx:violation:\0");
+                    out.put_str(vv.msg);
+                    out.put_str(" -->\0");
+                };
+            };
+            if (s.calls == (PtrVec*)0) { -> void; };
+
+            // Body summary: the most frequent calls, at most five
+            n = s.calls.len;
+            if (n > 0)
+            {
+                names = (byte**)fmalloc((u64)(n + 1) * (u64)8);
+                counts = (int*)fmalloc((u64)(n + 1) * (u64)(sizeof(int) / 8));
+                i = 0;
+                while (i < n)
+                {
+                    nm = (byte*)s.calls.items[i];
+                    k = 0;
+                    while (k < distinct)
+                    {
+                        if (cstr_eq(names[k], nm)) { counts[k]++; break; };
+                        k++;
+                    };
+                    if (k == distinct) { names[distinct] = nm; counts[distinct] = 1; distinct++; };
+                    i++;
+                };
+                out.put_str("\n\n\0");
+                out.put_int(n);
+                out.put_str(" call(s): \0");
+                while (shown < 5 & shown < distinct)
+                {
+                    best = 0 - 1;
+                    bi = 0 - 1;
+                    k = 0;
+                    while (k < distinct)
+                    {
+                        if (counts[k] > best) { best = counts[k]; bi = k; };
+                        k++;
+                    };
+                    if (shown > 0) { out.put_str(", \0"); };
+                    out.put_str(names[bi]);
+                    if (best > 1) { out.put_str(" x\0"); out.put_int(best); };
+                    callee = lsp_resolve(r, names[bi]);
+                    if (callee!?)
+                    {
+                        if (callee.effects[0]!?)
+                        {
+                            out.put_str(" `(\0");
+                            out.put_str(callee.effects);
+                            out.put_str(")`\0");
+                        };
+                    };
+                    counts[bi] = 0 - 1;
+                    shown++;
+                };
+                if (distinct > 5)
+                {
+                    out.put_str(", ...+\0");
+                    out.put_int(distinct - 5);
+                    out.put_str(" more\0");
+                };
+                ffree((byte*)names);
+                ffree((byte*)counts);
+            };
+            if (s.nret > 0)
+            {
+                out.put_str("\n\n\0");
+                out.put_int(s.nret);
+                out.put_str(" return site(s)\0");
+            };
+        };
+
+        // The hover markdown for the position, heap string, null when there is nothing to show
+        // The relations of the template a name refers to, "A & B ~= C; D !@ D", or null when it is none or has none
+        def lsp_tmpl_rels(LspResult* r, byte* q) -> byte*
+        {
+            int i, n = strlen(q), k;
+            LspTmpl* t;
+            // the last part of a qualified name
+            k = n;
+            while (k > 0 & q[k - 1] !== ':' & q[k - 1] !== '.') { k--; };
+            if (r.tmpl == (PtrVec*)0) { -> (byte*)0; };
+            while (i < r.tmpl.len)
+            {
+                t = (LspTmpl*)r.tmpl.items[i];
+                i++;
+                if (cstr_eq(t.name, q + k)) { -> t.rels; };
+            };
+            -> (byte*)0;
+        };
+
+        // The marker the IDE draws the type geometry from
+        def lsp_put_rel_marker(Buf* b, byte* rels) -> void
+        {
+            b.put_str("\n\n<!-- fx:constraint:\0");
+            b.put_str(rels);
+            b.put_str(" -->\0");
+        };
+
+        def lsp_hover(LspResult* r, int line, int col) -> byte*
+        {
+            byte* q = r.doc.qualified_at(line, col);
+            byte* res, tr;
+            LspSym* s, t;
+            Buf b;
+            if (q[0] == 0) { ffree(q); -> (byte*)0; };
+            b.__init();
+            tr = lsp_tmpl_rels(r, q);
+            s = lsp_definition(r, line, col);
+            if (s == (LspSym*)0)
+            {
+                // A namespace prefix with members, or an effect name
+                int i;
+                byte* pre = lsp_dup(q);
+                while (i < r.syms.len)
+                {
+                    t = (LspSym*)r.syms.items[i];
+                    i++;
+                    if (t.kind == LSK_NAMESPACE & cstr_eq(t.name, q)) { s = t; break; };
+                };
+                ffree(pre);
+                if (s == (LspSym*)0)
+                {
+                    if (lsp_builtin_effect(q))
+                    {
+                        b.put_str("**effect** `\0");
+                        b.put_str(q);
+                        b.put('`');
+                        res = lsp_dup(b.mem);
+                        b.__exit();
+                        ffree(q);
+                        -> res;
+                    };
+                    if (tr!?)
+                    {
+                        // a template nothing has used yet is no symbol, only its relations are known
+                        b.put_str("**template** `\0");
+                        b.put_str(q);
+                        b.put('`');
+                        lsp_put_rel_marker(@b, tr);
+                        res = lsp_dup(b.mem);
+                        b.__exit();
+                        ffree(q);
+                        -> res;
+                    };
+                    b.__exit();
+                    ffree(q);
+                    -> (byte*)0;
+                };
+            };
+            if (s.kind == LSK_FUNCTION | s.kind == LSK_METHOD) { lsp_hover_function(r, s, @b); }
+            elif (s.kind == LSK_CONSTRAINT)
+            {
+                b.put_str("**constraint** `\0");
+                b.put_str(s.name);
+                b.put('(');
+                b.put_str(s.params);
+                b.put_str(")`\n\n`\0");
+                b.put_str(s.type);
+                b.put('`');
+                if (s.type[0]!?) { lsp_put_rel_marker(@b, s.type); };
+            }
+            else
+            {
+                b.put_str("**\0");
+                b.put_str(lsp_kind_label(s.kind));
+                b.put_str("** `\0");
+                lsp_full_name(s, @b);
+                b.put('`');
+                if (s.kind == LSK_STRUCT | s.kind == LSK_OBJECT | s.kind == LSK_UNION | s.kind == LSK_ENUM)
+                {
+                    int mi, mc;
+                    LspSym* ms;
+                    while (mi < r.syms.len)
+                    {
+                        ms = (LspSym*)r.syms.items[mi];
+                        mi++;
+                        if ((ms.kind == LSK_FIELD | ms.kind == LSK_ENUM_MEMBER) & cstr_eq(ms.owner, s.name)) { mc++; };
+                    };
+                    b.put_str("\n\n\0");
+                    b.put_int(mc);
+                    b.put_str(" member(s)\0");
+                };
+                if (s.type[0]!?)
+                {
+                    b.put_str("\n\nType: `\0");
+                    b.put_str(s.type);
+                    b.put('`');
+                };
+            };
+            if (tr!? & s.kind !== LSK_CONSTRAINT) { lsp_put_rel_marker(@b, tr); };
+            res = lsp_dup(b.mem);
+            b.__exit();
+            ffree(q);
+            -> res;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Completion
+        // ---------------------------------------------------------------------------------------
+
+        // LSP CompletionItemKind numbers
+        const int CIK_TEXT = 1, CIK_METHOD = 2, CIK_FUNCTION = 3, CIK_FIELD = 5, CIK_VARIABLE = 6, CIK_CLASS = 7,
+                  CIK_INTERFACE = 8, CIK_MODULE = 9, CIK_ENUM = 13, CIK_KEYWORD = 14, CIK_FILE = 17,
+                  CIK_ENUM_MEMBER = 20, CIK_STRUCT = 22;
+
+        struct LspItem
+        {
+            byte* lbl, detail, insert, doc;   // insert is empty when the lbl is inserted as it is
+            int kind;
+            bool snippet;
+        };
+
+        def lsp_item_kind(int k) -> int
+        {
+            switch (k)
+            {
+                case (LSK_FUNCTION) { -> CIK_FUNCTION; }
+                case (LSK_METHOD) { -> CIK_METHOD; }
+                case (LSK_STRUCT) { -> CIK_STRUCT; }
+                case (LSK_UNION) { -> CIK_STRUCT; }
+                case (LSK_OBJECT) { -> CIK_CLASS; }
+                case (LSK_ENUM) { -> CIK_ENUM; }
+                case (LSK_NAMESPACE) { -> CIK_MODULE; }
+                case (LSK_VARIABLE) { -> CIK_VARIABLE; }
+                case (LSK_LOCAL) { -> CIK_VARIABLE; }
+                case (LSK_TRAIT) { -> CIK_INTERFACE; }
+                case (LSK_INTERFACE) { -> CIK_INTERFACE; }
+                case (LSK_CONSTRAINT) { -> CIK_INTERFACE; }
+                case (LSK_FIELD) { -> CIK_FIELD; }
+                case (LSK_ENUM_MEMBER) { -> CIK_ENUM_MEMBER; }
+                default { -> CIK_TEXT; };
+            };
+        };
+
+        def lsp_items_free(PtrVec* v) -> void
+        {
+            int i;
+            LspItem* it;
+            if (v == (PtrVec*)0) { -> void; };
+            while (i < v.len)
+            {
+                it = (LspItem*)v.items[i];
+                ffree(it.lbl);
+                ffree(it.detail);
+                ffree(it.insert);
+                ffree(it.doc);
+                ffree((byte*)it);
+                i++;
+            };
+            pv_free(v);
+        };
+
+        def lsp_item(PtrVec* v, byte* lbl, byte* detail, byte* insert, byte* doc, int kind, bool snippet) -> void
+        {
+            int i;
+            LspItem* it;
+            // One entry per lbl
+            while (i < v.len)
+            {
+                if (cstr_eq(((LspItem*)v.items[i]).lbl, lbl)) { -> void; };
+                i++;
+            };
+            it = (LspItem*)fmalloc((u64)(sizeof(LspItem) / 8));
+            it.lbl = lsp_dup(lbl);
+            it.detail = lsp_dup(detail);
+            it.insert = lsp_dup(insert);
+            it.doc = lsp_dup(doc);
+            it.kind = kind;
+            it.snippet = snippet;
+            pv_push(v, (void*)it);
+        };
+
+        // The snippet text of a call: name(${1:a}, ${2:b})
+        def lsp_call_snippet(LspSym* s, byte* lbl) -> byte*
+        {
+            Buf b;
+            byte* p = s.params;
+            int i, st, idx = 1, n = strlen(p), e;
+            byte* r;
+            b.__init();
+            b.put_str(lbl);
+            b.put('(');
+            if (n == 0) { b.put_str("$0\0"); }
+            else
+            {
+                while (i <= n)
+                {
+                    if (i == n | (p[i] == ',' & p[i + 1] == ' '))
+                    {
+                        // The parameter name is the last word of "type name"
+                        e = i;
+                        st = e;
+                        while (st > 0 & lsp_ident(p[st - 1])) { st--; };
+                        if (idx > 1) { b.put_str(", \0"); };
+                        b.put_str("${\0");
+                        b.put_int(idx);
+                        b.put(':');
+                        if (e > st) { b.put_n(p + st, e - st); }
+                        else { b.put_str("arg\0"); b.put_int(idx); };
+                        b.put('}');
+                        idx++;
+                        p = p + i + 2;
+                        n = strlen(p);
+                        i = 0 - 1;
+                        if (n == 0) { break; };
+                    };
+                    i++;
+                };
+            };
+            b.put(')');
+            r = lsp_dup(b.mem);
+            b.__exit();
+            -> r;
+        };
+
+        // True when w is a keyword of the language, asked of the lexer itself
+        def lsp_is_keyword(byte* w) -> bool
+        {
+            -> keyword_type(w, strlen(w)) !== TokenType.IDENTIFIER;
+        };
+
+        // Keywords and snippets offered everywhere. A word is offered only when the lexer treats it as a keyword, so
+        // the lists cannot go stale: a word the language drops disappears from completion.
+        def lsp_keyword_items(PtrVec* v) -> void
+        {
+            int i;
+            byte*[26] SL = ["cdecl\0", "struct\0", "object\0", "enum\0", "union\0", "namespace\0", "macro\0",
+                "interface\0", "trait\0", "comptime\0", "emitideka\0", "extern\0", "heap\0", "#import\0", "#def\0",
+                "#ifdef\0", "#ifndef\0", "#endif\0", "#psub\0", "if\0", "elif\0", "else\0", "while\0", "for\0",
+                "return\0", "break\0"];
+            byte*[26] SI = ["cdecl ${1:name}(${2:params}) -> ${3:void}\n{\n    $0\n};\0",
+                "struct ${1:Name}\n{\n    $0\n};\0", "object ${1:Name}\n{\n    $0\n};\0",
+                "enum ${1:Name}\n{\n    $0\n};\0", "union ${1:Name}\n{\n    $0\n};\0",
+                "namespace ${1:Name}\n{\n    $0\n};\0", "macro ${1:name}(${2:params})\n{\n    $0\n};\0",
+                "interface ${1:Name}(${2:A}: ${3:TraitA}, ${4:B}: ${5:TraitB})\n{\n    $0\n};\0",
+                "trait ${1:Name}\n{\n    $0\n};\0",
+                "comptime\n{\n    $0\n};\0", "emitideka\n{\n    $0\n};\0", "extern\n{\n    $0\n};\0",
+                "heap ${1:Type} ${2:name};\0", "#import <${1:file.idk}>;\0", "#def ${1:NAME} ${2:value};\0",
+                "#ifdef ${1:NAME};\0", "#ifndef ${1:NAME};\0", "#endif;\0",
+                "#psub ${1:name}(${2:params}) ${3:body};\0", "if (${1:cond})\n{\n    $0\n};\0",
+                "elif (${1:cond})\n{\n    $0\n};\0", "else\n{\n    $0\n};\0", "while (${1:cond})\n{\n    $0\n};\0",
+                "for (${1:init}; ${2:cond}; ${3:inc})\n{\n    $0\n};\0", "return ${1:value};\0", "break;\0"];
+            byte*[26] SD = ["function declaration\0", "struct definition\0", "object definition\0",
+                "enum definition\0", "union definition\0", "namespace\0", "macro\0", "interface definition\0",
+                "trait definition\0", "compile-time block\0", "inline IDEKA\0", "extern block\0",
+                "heap allocation\0", "import\0", "macro constant\0", "conditional compilation\0",
+                "conditional compilation\0", "end conditional\0", "parameterized substitution\0", "if statement\0",
+                "else if\0", "else\0", "while loop\0", "for loop\0", "return statement\0", "break\0"];
+            // Every keyword of docs/keyword_reference.md
+            byte*[95] KW = ["alignof\0", "and\0", "as\0", "asm\0", "assert\0", "async\0", "auto\0", "bool\0", "break\0",
+                "byte\0", "case\0", "catch\0", "cdecl\0", "char\0", "comptime\0", "const\0", "constraint\0", "continue\0",
+                "contract\0", "cstruct\0", "data\0", "def\0", "default\0", "defer\0", "deprecate\0", "dict\0", "do\0",
+                "double\0", "effect\0", "elif\0", "else\0", "emitideka\0", "endianof\0", "enum\0", "export\0", "extern\0",
+                "escape\0", "false\0", "fastcall\0", "float\0", "idkvm\0", "for\0", "from\0", "global\0", "goto\0",
+                "has\0", "heap\0", "if\0", "in\0", "inline\0", "int\0", "interface\0", "is\0", "jump\0", "label\0",
+                "lext\0", "local\0", "long\0", "macro\0", "namespace\0", "noinit\0", "noreturn\0", "not\0", "object\0",
+                "operator\0", "or\0", "private\0", "public\0", "register\0", "return\0", "signed\0", "singinit\0",
+                "sizeof\0", "stack\0", "stdcall\0", "struct\0", "switch\0", "this\0", "thiscall\0", "throw\0", "trait\0",
+                "true\0", "try\0", "typeof\0", "uint\0", "ulong\0", "union\0", "unsigned\0", "using\0", "vector\0",
+                "vectorcall\0", "void\0", "volatile\0", "while\0", "xor\0"];
+            while (i < 26)
+            {
+                if (SL[i][0] == '#' | lsp_is_keyword(SL[i])) { lsp_item(v, SL[i], SD[i], SI[i], "\0", CIK_KEYWORD, true); };
+                i++;
+            };
+            i = 0;
+            while (i < 95)
+            {
+                if (lsp_is_keyword(KW[i])) { lsp_item(v, KW[i], "\0", "\0", "\0", CIK_KEYWORD, false); };
+                i++;
+            };
+        };
+
+        // The text between the quotes or brackets of a line prefix is the typed part of a path; this finds the
+        // start of the #import context on a line
+        def lsp_line_prefix(LspResult* r, int line, int col) -> byte*
+        {
+            int n = r.doc.line_len(line);
+            if (col > n) { col = n; };
+            -> lsp_copy(r.doc.line_at(line), col);
+        };
+
+        def lsp_skip_ws(byte* s) -> byte*
+        {
+            while (s[0] == ' ' | s[0] == '\t') { s++; };
+            -> s;
+        };
+
+        def lsp_count(byte* s, byte c) -> int
+        {
+            int i, k;
+            while (s[i]!?) { if (s[i] == c) { k++; }; i++; };
+            -> k;
+        };
+
+        // Names of the .idk files in a directory
+        def lsp_dir_items(PtrVec* v, byte* dir, byte* detail) -> void
+        {
+            byte[512] name;
+            bool is_dir;
+            int n;
+            DirIter it(dir);
+            defer it.__exit();
+            if (!it.valid()) { -> void; };
+            while (it.next(@name[0], 512, @is_dir))
+            {
+                if (is_dir) { continue; };
+                n = strlen(@name[0]);
+                if (n > 4 & lsp_ends(@name[0], ".idk\0")) { lsp_item(v, @name[0], detail, "\0", "\0", CIK_FILE, false); };
+            };
+        };
+
+        // The namespaces of the program in "a::b" form
+        def lsp_namespace_paths(LspResult* r, PtrVec* v) -> void
+        {
+            int i;
+            LspSym* s;
+            byte* p;
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if (s.kind !== LSK_NAMESPACE) { continue; };
+                p = lsp_join_ns(s.ns, s.name);
+                lsp_item(v, p, "namespace\0", "\0", "\0", CIK_MODULE, false);
+                ffree(p);
+            };
+        };
+
+        // The symbols directly inside the namespace path "a::b": members and nested namespaces
+        def lsp_ns_members(LspResult* r, byte* path, PtrVec* v) -> void
+        {
+            int i;
+            LspSym* s;
+            byte* d, full;
+            Buf b;
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if (s.owner[0]!?) { continue; };
+                if (s.kind == LSK_LOCAL | s.kind == LSK_ENUM_MEMBER | s.kind == LSK_FIELD) { continue; };
+                if (!cstr_eq(s.ns, path)) { continue; };
+                d = s.type;
+                if (s.kind == LSK_FUNCTION)
+                {
+                    b.__init();
+                    b.put_str("-> \0");
+                    b.put_str(s.type);
+                    full = lsp_call_snippet(s, s.name);
+                    lsp_item(v, s.name, b.mem, full, lsp_kind_label(s.kind), CIK_FUNCTION, true);
+                    ffree(full);
+                    b.__exit();
+                }
+                else { lsp_item(v, s.name, d, "\0", lsp_kind_label(s.kind), lsp_item_kind(s.kind), false); };
+            };
+        };
+
+        // The fields of the type of the variable name
+        def lsp_member_items(LspResult* r, byte* var, int line, PtrVec* v) -> void
+        {
+            LspSym* s = lsp_local(r, var, line);
+            LspSym* m;
+            byte* tn;
+            int i, n;
+            Buf b;
+            if (s == (LspSym*)0) { s = lsp_resolve(r, var); };
+            if (s == (LspSym*)0) { -> void; };
+            if (s.type[0] == 0) { -> void; };
+            tn = lsp_dup(s.type);
+            n = strlen(tn);
+            while (n > 0 & (tn[n - 1] == '*' | tn[n - 1] == ']' | tn[n - 1] == '[')) { n--; tn[n] = (byte)0; };
+            // The owner of a field is the bare type name
+            while (n > 2 & ((tn[n - 1] == ':') !& (tn[n - 2] == ':')) & n > 0)
+            {
+                n--;
+            };
+            if (n > 2) { byte* bare = lsp_dup(tn + n); ffree(tn); tn = bare; };
+            b.__init();
+            b.put_str("member of \0");
+            b.put_str(tn);
+            while (i < r.syms.len)
+            {
+                m = (LspSym*)r.syms.items[i];
+                i++;
+                if (m.kind !== LSK_FIELD | !cstr_eq(m.owner, tn)) { continue; };
+                lsp_item(v, m.name, m.type, "\0", b.mem, CIK_FIELD, false);
+            };
+            b.__exit();
+            ffree(tn);
+        };
+
+        // The completion items for the position. trigger is the character that triggered it, 0 when typed.
+        def lsp_complete(LspResult* r, int line, int col, byte trigger) -> PtrVec*
+        {
+            PtrVec* v = pv_new();
+            byte* pre = lsp_line_prefix(r, line, col),
+                  st = lsp_skip_ws(pre);
+            byte* ns, var, dir, sd;
+            int i, n = strlen(pre), cut;
+            LspSym* s;
+            byte* snip;
+            Buf b;
+
+            // After "::"
+            if (n >= 2 & pre[n - 1] == ':' & pre[n - 2] == ':')
+            {
+                ns = r.doc.namespace_before_colons(line, col);
+                if (ns!?)
+                {
+                    byte* shown = lsp_unmangle(ns);
+                    lsp_ns_members(r, shown, v);
+                    ffree(shown);
+                    ffree(ns);
+                }
+                else
+                {
+                    // The top level namespaces
+                    while (i < r.syms.len)
+                    {
+                        s = (LspSym*)r.syms.items[i];
+                        i++;
+                        if (s.kind == LSK_NAMESPACE & s.ns[0] == 0) { lsp_item(v, s.name, "namespace\0", "\0", "\0", CIK_MODULE, false); };
+                    };
+                };
+                ffree(pre);
+                -> v;
+            };
+
+            // #import <> and #import ""
+            if (lsp_starts(st, "#import\0") & lsp_has(st, "<\0") & !lsp_has(st, ">\0"))
+            {
+                sd = lsp_srcdir();
+                b.__init();
+                if (PP_STDLIB_DIR!?) { b.put_str(PP_STDLIB_DIR); }
+                else
+                {
+                    if (sd!?) { b.put_str(sd); } else { b.put('.'); };
+                    b.put_str("/src/stdlib\0");
+                };
+                lsp_dir_items(v, b.mem, "stdlib\0");
+                b.__exit();
+                ffree(pre);
+                -> v;
+            };
+            if (lsp_starts(st, "#import\0") & lsp_has(st, "\"\0") & lsp_count(st, '"') % 2 == 1)
+            {
+                cut = strlen(r.path);
+                while (cut > 0 & r.path[cut - 1] !== '/' & r.path[cut - 1] !== '\\') { cut--; };
+                dir = lsp_copy(r.path, cut);
+                if (cut == 0) { ffree(dir); dir = lsp_dup(".\0"); };
+                lsp_dir_items(v, dir, "local file\0");
+                ffree(dir);
+                ffree(pre);
+                -> v;
+            };
+
+            lsp_keyword_items(v);
+
+            // using <namespace>
+            if (lsp_starts(st, "using \0") | cstr_eq(st, "using\0"))
+            {
+                lsp_items_free(v);
+                v = pv_new();
+                lsp_namespace_paths(r, v);
+                ffree(pre);
+                -> v;
+            };
+
+            // After a dot: the members of the variable's type
+            if (trigger == '.' | (n > 0 & pre[n - 1] == '.'))
+            {
+                var = r.doc.word_before_dot(line, col);
+                if (var[0]!?)
+                {
+                    PtrVec* mv = pv_new();
+                    lsp_member_items(r, var, line, mv);
+                    if (mv.len > 0)
+                    {
+                        lsp_items_free(v);
+                        ffree(var);
+                        ffree(pre);
+                        -> mv;
+                    };
+                    lsp_items_free(mv);
+                };
+                ffree(var);
+            };
+
+            // Symbols of the namespaces the file uses, then the global symbols
+            i = 0;
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if (s.owner[0]!?) { continue; };
+                if (s.kind == LSK_LOCAL | s.kind == LSK_ENUM_MEMBER | s.kind == LSK_FIELD) { continue; };
+                if (s.ns[0]!?) { if (!lsp_is_used(r, s.ns)) { continue; }; };
+                b.__init();
+                if (s.kind == LSK_FUNCTION)
+                {
+                    b.put_str("-> \0");
+                    b.put_str(s.type);
+                    snip = lsp_call_snippet(s, s.name);
+                    lsp_item(v, s.name, b.mem, snip, lsp_kind_label(s.kind), CIK_FUNCTION, true);
+                    ffree(snip);
+                }
+                else { lsp_item(v, s.name, s.type[0]!? ? s.type : lsp_kind_label(s.kind), "\0", lsp_kind_label(s.kind), lsp_item_kind(s.kind), false); };
+                b.__exit();
+            };
+            ffree(pre);
+            -> v;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Signature help
+        // ---------------------------------------------------------------------------------------
+
+        // The signature of the call the position is inside, heap string "name(params) -> ret", null when none.
+        // active receives the index of the parameter the cursor is on.
+        def lsp_signature_help(LspResult* r, int line, int col, int* active) -> byte*
+        {
+            byte* nm = r.doc.call_name_before(line, col);
+            LspSym* s;
+            Buf b;
+            byte* res;
+            if (nm[0] == 0) { ffree(nm); -> (byte*)0; };
+            s = lsp_resolve(r, nm);
+            ffree(nm);
+            if (s == (LspSym*)0) { -> (byte*)0; };
+            if (s.kind !== LSK_FUNCTION & s.kind !== LSK_METHOD) { -> (byte*)0; };
+            *active = r.doc.active_param(line, col);
+            b.__init();
+            lsp_signature(s, @b);
+            res = lsp_dup(b.mem);
+            b.__exit();
+            -> res;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // References and rename (text based, whole identifiers)
+        // ---------------------------------------------------------------------------------------
+
+        struct LspRange { int line, col, end; };
+
+        // Every whole word occurrence of word in the document. The ranges are heap, in a PtrVec of LspRange*.
+        def lsp_find_word(LspText* t, byte* word) -> PtrVec*
+        {
+            PtrVec* v = pv_new();
+            int ln, i, n, wl = strlen(word);
+            byte* l;
+            LspRange* g;
+            if (wl == 0) { -> v; };
+            while (ln < t.nl)
+            {
+                l = t.line_at(ln);
+                n = t.line_len(ln);
+                i = 0;
+                while (i + wl <= n)
+                {
+                    if (lsp_starts(l + i, word))
+                    {
+                        if ((i == 0 | !lsp_ident(l[i - 1])) & (i + wl >= n | !lsp_ident(l[i + wl])))
+                        {
+                            g = (LspRange*)fmalloc((u64)(sizeof(LspRange) / 8));
+                            g.line = ln;
+                            g.col = i;
+                            g.end = i + wl;
+                            pv_push(v, (void*)g);
+                        };
+                    };
+                    i++;
+                };
+                ln++;
+            };
+            -> v;
+        };
+
+        def lsp_ranges_free(PtrVec* v) -> void
+        {
+            int i;
+            if (v == (PtrVec*)0) { -> void; };
+            while (i < v.len) { ffree((byte*)v.items[i]); i++; };
+            pv_free(v);
+        };
+
+        // True when a local or parameter named name is in scope at the line
+        def lsp_shadowed(LspResult* r, byte* name, int line) -> bool
+        {
+            -> lsp_local(r, name, line)!?;
+        };
+
+        // The references to the name under the position within the analyzed document, ranges in a PtrVec of
+        // LspRange*. A local or parameter is searched only within the scope it lives in. Any other name is searched
+        // in the whole document, leaving out the places where a local of the same name hides it.
+        def lsp_references(LspResult* r, int line, int col) -> PtrVec*
+        {
+            byte* w = r.doc.word_at(line, col);
+            PtrVec* all;
+            PtrVec* out = pv_new();
+            LspSym* loc;
+            LspRange* g;
+            int i;
+            if (w[0] == 0) { ffree(w); -> out; };
+            all = lsp_find_word(r.doc, w);
+            loc = lsp_local(r, w, line);
+            while (i < all.len)
+            {
+                g = (LspRange*)all.items[i];
+                i++;
+                if (loc!?)
+                {
+                    if (g.line < loc.line | g.line > loc.end_line) { continue; };
+                    if (lsp_local(r, w, g.line) !== loc) { continue; };
+                }
+                elif (lsp_shadowed(r, w, g.line)) { continue; };
+                pv_push(out, (void*)g);
+                all.items[i - 1] = (void*)0;
+            };
+            i = 0;
+            while (i < all.len) { if (all.items[i]!?) { ffree((byte*)all.items[i]); }; i++; };
+            pv_free(all);
+            ffree(w);
+            -> out;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Symbol lists
+        // ---------------------------------------------------------------------------------------
+
+        // The symbols of the analyzed file for an outline: everything but locals. Borrowed pointers in a PtrVec.
+        def lsp_document_symbols(LspResult* r) -> PtrVec*
+        {
+            PtrVec* v = pv_new();
+            int i;
+            LspSym* s;
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if (s.in_doc & s.kind !== LSK_LOCAL & s.kind !== LSK_PARAM) { pv_push(v, (void*)s); };
+            };
+            -> v;
+        };
+
+        // The functions, types and namespaces of the file whose name contains query (any case). Borrowed.
+        def lsp_workspace_symbols(LspResult* r, byte* query) -> PtrVec*
+        {
+            PtrVec* v = pv_new();
+            int i;
+            LspSym* s;
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if (!s.in_doc | s.owner[0]!?) { continue; };
+                if (s.kind !== LSK_FUNCTION & s.kind !== LSK_STRUCT & s.kind !== LSK_OBJECT & s.kind !== LSK_ENUM &
+                    s.kind !== LSK_UNION) { continue; };
+                if (!lsp_has_nocase(s.name, query)) { continue; };
+                pv_push(v, (void*)s);
+            };
+            -> v;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Code actions
+        // ---------------------------------------------------------------------------------------
+
+        // The "using" statements that would make the name under the position visible: heap "a::b" strings in a PtrVec
+        def lsp_using_candidates(LspResult* r, int line, int col) -> PtrVec*
+        {
+            PtrVec* v = pv_new();
+            byte* w = r.doc.word_at(line, col);
+            int i, k;
+            LspSym* s;
+            byte* p;
+            bool dup;
+            if (w[0] == 0) { ffree(w); -> v; };
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if (s.ns[0] == 0 | s.owner[0]!? | !cstr_eq(s.name, w)) { continue; };
+                if (s.kind == LSK_LOCAL | s.kind == LSK_FIELD | s.kind == LSK_ENUM_MEMBER) { continue; };
+                if (lsp_is_used(r, s.ns)) { continue; };
+                dup = false;
+                k = 0;
+                while (k < v.len)
+                {
+                    if (cstr_eq((byte*)v.items[k], s.ns)) { dup = true; };
+                    k++;
+                };
+                if (!dup) { pv_push(v, (void*)lsp_dup(s.ns)); };
+            };
+            ffree(w);
+            p = (byte*)0;
+            -> v;
+        };
+
+        // The line a "using" statement is inserted at: after the last #import or using line, else the top
+        def lsp_using_line(LspResult* r) -> int
+        {
+            int i, at;
+            byte* l;
+            while (i < r.doc.nl)
+            {
+                l = r.doc.line_at(i);
+                if (lsp_starts(l, "#import\0") | lsp_starts(l, "using \0")) { at = i + 1; };
+                i++;
+            };
+            -> at;
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Inlay hints
+        // ---------------------------------------------------------------------------------------
+
+        struct LspHint { int line, col; byte* lbl; };
+
+        // The type hints of the variables declared between the two lines (inclusive)
+        def lsp_inlay_hints(LspResult* r, int first, int last) -> PtrVec*
+        {
+            PtrVec* v = pv_new();
+            int i, nc;
+            LspSym* s;
+            LspHint* h;
+            Buf b;
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if (!s.in_doc | (s.kind !== LSK_LOCAL & s.kind !== LSK_VARIABLE)) { continue; };
+                if (s.line < first | s.line > last | s.type[0] == 0) { continue; };
+                nc = lsp_name_col(r, s);
+                h = (LspHint*)fmalloc((u64)(sizeof(LspHint) / 8));
+                h.line = s.line;
+                h.col = nc + strlen(s.name);
+                b.__init();
+                b.put_str(": \0");
+                b.put_str(s.type);
+                h.lbl = lsp_dup(b.mem);
+                b.__exit();
+                pv_push(v, (void*)h);
+            };
+            -> v;
+        };
+
+        def lsp_hints_free(PtrVec* v) -> void
+        {
+            int i;
+            if (v == (PtrVec*)0) { -> void; };
+            while (i < v.len)
+            {
+                ffree(((LspHint*)v.items[i]).lbl);
+                ffree((byte*)v.items[i]);
+                i++;
+            };
+            pv_free(v);
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // Semantic tokens
+        // ---------------------------------------------------------------------------------------
+
+        // Token types, in the order of the legend: namespace type class enum struct parameter variable property
+        // enumMember function method macro keyword. Modifiers: declaration definition readonly static defaultLibrary.
+        def lsp_token_type(int k) -> int
+        {
+            switch (k)
+            {
+                case (LSK_NAMESPACE) { -> 0; }
+                case (LSK_TRAIT) { -> 1; }
+                case (LSK_INTERFACE) { -> 1; }
+                case (LSK_CONSTRAINT) { -> 1; }
+                case (LSK_OBJECT) { -> 2; }
+                case (LSK_ENUM) { -> 3; }
+                case (LSK_STRUCT) { -> 4; }
+                case (LSK_UNION) { -> 4; }
+                case (LSK_VARIABLE) { -> 6; }
+                case (LSK_FUNCTION) { -> 9; }
+                case (LSK_METHOD) { -> 10; }
+                case (LSK_FIELD) { -> 7; }
+                case (LSK_ENUM_MEMBER) { -> 8; }
+                case (LSK_PARAM) { -> 5; }
+                case (LSK_LOCAL) { -> 6; }
+                default { -> 0 - 1; };
+            };
+        };
+
+        // The tokens of the document as the delta encoded integers of the protocol, appended to out
+        def lsp_semantic_tokens(LspResult* r, IntVec* out) -> void
+        {
+            int ln, i, e, k, prev_line, prev_col, ty, mod;
+            byte* l, word;
+            LspSym* s, d;
+            int ll;
+            while (ln < r.doc.nl)
+            {
+                l = r.doc.line_at(ln);
+                ll = r.doc.line_len(ln);
+                i = 0;
+                while (i < ll)
+                {
+                    if (lsp_ident_start(l[i]))
+                    {
+                        e = i + 1;
+                        while (e < ll & lsp_ident(l[e])) { e++; };
+                        word = lsp_copy(l + i, e - i);
+                        ty = 0 - 1;
+                        mod = 0;
+                        // A declaration of the file at this spot is a definition
+                        d = (LspSym*)0;
+                        k = 0;
+                        while (k < r.syms.len)
+                        {
+                            s = (LspSym*)r.syms.items[k];
+                            k++;
+                            if (!s.in_doc | s.line !== ln) { continue; };
+                            if (!cstr_eq(s.name, word)) { continue; };
+                            if (lsp_name_col(r, s) == i) { d = s; break; };
+                        };
+                        if (d!?)
+                        {
+                            ty = lsp_token_type(d.kind);
+                            mod = 2;
+                        }
+                        else
+                        {
+                            if (i > 0 & l[i - 1] == '.')
+                            {
+                                // A member: the first field, method or enum member of that name
+                                k = 0;
+                                while (k < r.syms.len)
+                                {
+                                    s = (LspSym*)r.syms.items[k];
+                                    k++;
+                                    if (s.owner[0] == 0 | !cstr_eq(s.name, word)) { continue; };
+                                    if (s.kind !== LSK_FIELD & s.kind !== LSK_METHOD & s.kind !== LSK_ENUM_MEMBER) { continue; };
+                                    ty = lsp_token_type(s.kind);
+                                    break;
+                                };
+                            }
+                            elif (i > 1 & l[i - 1] == ':' & l[i - 2] == ':')
+                            {
+                                // A member of a namespace
+                                k = 0;
+                                while (k < r.syms.len)
+                                {
+                                    s = (LspSym*)r.syms.items[k];
+                                    k++;
+                                    if (s.ns[0] == 0 | s.owner[0]!? | !cstr_eq(s.name, word)) { continue; };
+                                    if (lsp_token_type(s.kind) < 0) { continue; };
+                                    ty = lsp_token_type(s.kind);
+                                    break;
+                                };
+                            }
+                            else
+                            {
+                                s = lsp_local(r, word, ln);
+                                if (s!?) { ty = lsp_token_type(s.kind); }
+                                else
+                                {
+                                    // A bare name of a global symbol, or of a namespace the file uses
+                                    k = 0;
+                                    while (k < r.syms.len)
+                                    {
+                                        s = (LspSym*)r.syms.items[k];
+                                        k++;
+                                        if (s.owner[0]!?) { continue; };
+                                        if (s.ns[0]!? & !lsp_is_used(r, s.ns)) { continue; };
+                                        if (!cstr_eq(s.name, word)) { continue; };
+                                        if (lsp_token_type(s.kind) < 0) { continue; };
+                                        ty = lsp_token_type(s.kind);
+                                        break;
+                                    };
+                                };
+                            };
+                        };
+                        if (ty >= 0)
+                        {
+                            out.push(ln - prev_line);
+                            if (ln == prev_line) { out.push(i - prev_col); } else { out.push(i); };
+                            out.push(e - i);
+                            out.push(ty);
+                            out.push(mod);
+                            prev_line = ln;
+                            prev_col = i;
+                        };
+                        ffree(word);
+                        i = e;
+                    }
+                    else { i++; };
+                };
+                ln++;
+            };
+        };
+
+        // ---------------------------------------------------------------------------------------
+        // The execution graph: where a call goes
+        // ---------------------------------------------------------------------------------------
+
+        // The name of the entry point function: the entrypoint key of config/IDEKA_config.cfg in the source directory, read the
+        // way the compiler reads it, FRTStartup when the key is not set. Heap string.
+        def lsp_entry_name() -> byte*
+        {
+            byte* dir = lsp_srcdir();
+            byte* t, v;
+            int n, i, ke, vs, ve;
+            i64 sz;
+            Buf pth;
+            if (dir == (byte*)0) { -> lsp_dup("FRTStartup\0"); };
+            pth.__init();
+            pth.put_str(dir);
+            pth.put_str("/config/IDEKA_config.cfg\0");
+            t = fs_read_all(pth.mem, @sz);
+            pth.__exit();
+            if (t == (byte*)0) { -> lsp_dup("FRTStartup\0"); };
+            n = (int)sz;
+            while (i < n)
+            {
+                while (i < n & (t[i] == ' ' | t[i] == 9)) { i++; };
+                if (i + 10 < n)
+                {
+                    ke = i + 10;
+                    if (lsp_starts(t + i, "entrypoint\0"))
+                    {
+                        while (ke < n & (t[ke] == ' ' | t[ke] == 9)) { ke++; };
+                        if (t[ke] == '=')
+                        {
+                            vs = ke + 1;
+                            while (vs < n & (t[vs] == ' ' | t[vs] == 9)) { vs++; };
+                            ve = vs;
+                            while (ve < n & t[ve] !== ';' & t[ve] !== 10 & t[ve] !== 13 & t[ve] !== ' ' & t[ve] !== 9) { ve++; };
+                            if (ve > vs)
+                            {
+                                v = lsp_copy(t + vs, ve - vs);
+                                ffree(t);
+                                -> v;
+                            };
+                        };
+                    };
+                };
+                while (i < n & t[i] !== 10) { i++; };
+                i++;
+            };
+            ffree(t);
+            -> lsp_dup("FRTStartup\0");
+        };
+
+        // The function named name that has a body, null when there is none
+        def lsp_entry(LspResult* r, byte* name) -> LspSym*
+        {
+            int i;
+            LspSym* s;
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if (s.kind !== LSK_FUNCTION | s.steps == (PtrVec*)0) { continue; };
+                if (cstr_eq(s.name, name)) { -> s; };
+            };
+            -> (LspSym*)0;
+        };
+
+        // True when the namespace ns of a function is the one the first lq bytes of q name, or ends in it
+        def lsp_ns_match(byte* ns, byte* q, int lq) -> bool
+        {
+            int ln = strlen(ns), i, o;
+            if (lq == 0) { -> true; };
+            if (lq > ln) { -> false; };
+            o = ln - lq;
+            while (i < lq)
+            {
+                if (ns[o + i] !== q[i]) { -> false; };
+                i++;
+            };
+            if (o == 0) { -> true; };
+            -> ns[o - 1] == ':';
+        };
+
+        // The function a call step of caller goes to, null when the program does not hold it. A call is matched by its name and
+        // the namespace it is written with, the number of arguments, and for a method the type of the object; a method whose
+        // object type is not known matches nothing. Of the functions that match, the one in the namespace of the caller wins,
+        // then the one at the top level, then one in another namespace, then the one that has a body; ties go to the first
+        // declared.
+        def lsp_resolve(LspResult* r, LspSym* caller, LspStep* st) -> LspSym*
+        {
+            int i, k, sc, best = -1, lq;
+            LspSym* s, pick;
+            k = strlen(st.callee);
+            while (k > 1)
+            {
+                if (st.callee[k - 1] == ':' & st.callee[k - 2] == ':') { break; };
+                k--;
+            };
+            if (k > 1) { lq = k - 2; } else { k = 0; };
+            while (i < r.syms.len)
+            {
+                s = (LspSym*)r.syms.items[i];
+                i++;
+                if (s.kind !== LSK_FUNCTION & s.kind !== LSK_METHOD) { continue; };
+                if (!cstr_eq(s.name, st.callee + k)) { continue; };
+                sc = 1;
+                if (st.rtype[0]!?)
+                {
+                    if (s.kind !== LSK_METHOD | !cstr_eq(s.owner, st.rtype)) { continue; };
+                }
+                else
+                {
+                    if (s.kind == LSK_METHOD) { continue; };
+                    if (!lsp_ns_match(s.ns, st.callee, lq)) { continue; };
+                    if (cstr_eq(s.ns, caller.ns)) { sc = sc + 8; }
+                    elif (s.ns[0] == 0) { sc = sc + 6; }
+                    else { sc = sc + 2; };
+                };
+                if (s.nparams == st.nargs | (s.flags `& NF_VARIADIC) !== 0) { sc = sc + 16; };
+                if (s.steps!?) { sc = sc + 1; };
+                if (sc > best) { best = sc; pick = s; };
+            };
+            -> pick;
+        };
+    };
+};
+
+#endif;

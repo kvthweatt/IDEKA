@@ -42,8 +42,13 @@ namespace standard
                 X_CREATE_WINDOW   = 1,
                 X_DESTROY_WINDOW  = 4,
                 X_MAP_WINDOW      = 8,
+                X_CONFIGURE_WINDOW = 12,
                 X_INTERN_ATOM     = 16,
                 X_CHANGE_PROPERTY = 18,
+                X_GET_PROPERTY    = 20,
+                X_SET_SEL_OWNER   = 22,
+                X_CONVERT_SEL     = 24,
+                X_SEND_EVENT      = 25,
                 X_CREATE_GC       = 55,
                 X_FREE_GC         = 60,
                 X_PUT_IMAGE       = 72
@@ -61,6 +66,9 @@ namespace standard
                 X_MOTION_NOTIFY    = 6,
                 X_EXPOSE           = 12,
                 X_CONFIGURE_NOTIFY = 22,
+                X_SEL_CLEAR        = 29,
+                X_SEL_REQUEST      = 30,
+                X_SEL_NOTIFY       = 31,
                 X_CLIENT_MESSAGE   = 33
             };
 
@@ -358,11 +366,24 @@ namespace standard
 
             // Keysym to the Win32 virtual key scheme: ASCII upper case for letters and
             // digits, 27 escape, 13 return, 8 backspace, 9 tab, 32 space, 37 to 40 arrows,
-            // 16 shift, 17 control, 18 alt, 112 to 123 function keys. 0 when unknown.
+            // 16 shift, 17 control, 18 alt, 112 to 123 function keys, 186 to 192 and 219 to 222 the punctuation keys. 0 when unknown.
             def x_key_code(u32 ks) -> int
             {
                 int k = (int)ks;
                 if (k >= 97 & k <= 122) { return k - 32; };
+                // punctuation keys get the Win32 OEM codes, since their ASCII values collide with the
+                // arrows (39 is both ' and Right) and with Delete and Insert (46 is . and 45 is -)
+                if (k == 59)  { return 186; };
+                if (k == 61)  { return 187; };
+                if (k == 44)  { return 188; };
+                if (k == 45)  { return 189; };
+                if (k == 46)  { return 190; };
+                if (k == 47)  { return 191; };
+                if (k == 96)  { return 192; };
+                if (k == 91)  { return 219; };
+                if (k == 92)  { return 220; };
+                if (k == 93)  { return 221; };
+                if (k == 39)  { return 222; };
                 if (k >= 32 & k <= 126) { return k; };
                 if (k >= 0xFFBE & k <= 0xFFC9) { return 112 + (k - 0xFFBE); };
                 if (k == 0xFF1B) { return 27; };
@@ -413,6 +434,8 @@ namespace standard
                         resized;
                 int     mouse_x,
                         mouse_y;
+                int     root_x,                 // the pointer on the screen at the last button or motion event
+                        root_y;
                 u32     mouse_buttons;
                 int     last_key,
                         last_button;
@@ -420,10 +443,18 @@ namespace standard
                 int     rlen;
                 u32     mouse_hit,
                         mouse_released;
+                int     wheel;                  // wheel notches since the last process_messages, positive scrolls up
                 int*    keymap;                 // keycode -> normalized key code, 0 when unmapped
                 byte[256] key_state;            // 1 while the key is held, by normalized key code
                 byte[256] key_hit;              // 1 when pressed since the last process_messages
                 byte[8192] rbuf;
+                u32     a_clipboard,            // atoms of the clipboard, 0 when the server did not answer
+                        a_utf8,
+                        a_targets,
+                        a_prop;
+                byte*   clip;                   // the text this window offers as the CLIPBOARD selection, heap
+                int     cliplen;
+                bool    clip_own;               // this window owns the CLIPBOARD selection
 
                 // ============================================================
                 // CONSTRUCTOR
@@ -449,13 +480,19 @@ namespace standard
                     this.rlen          = 0;
                     this.mouse_x       = 0;
                     this.mouse_y       = 0;
+                    this.root_x        = 0;
+                    this.root_y        = 0;
                     this.mouse_buttons = (u32)0;
                     this.last_key      = 0;
                     this.last_button   = 0;
                     this.key_down      = false;
                     this.mouse_hit     = (u32)0;
                     this.mouse_released = (u32)0;
+                    this.wheel         = 0;
                     this.keymap        = (int*)0;
+                    this.clip          = (byte*)0;
+                    this.cliplen       = 0;
+                    this.clip_own      = false;
                     memset((void*)this.key_state, 0, (size_t)256);
                     memset((void*)this.key_hit, 0, (size_t)256);
                     this.fd            = -1;
@@ -644,6 +681,11 @@ namespace standard
                         ffree((u64)req);
                     };
 
+                    this.a_clipboard = this.intern((byte*)"CLIPBOARD\0");
+                    this.a_utf8      = this.intern((byte*)"UTF8_STRING\0");
+                    this.a_targets   = this.intern((byte*)"TARGETS\0");
+                    this.a_prop      = this.intern((byte*)"IDEKA_CLIPBOARD\0");
+
                     req = x_alloc(8);
                     req[0] = (byte)X11Op.X_MAP_WINDOW;
                     x_put16(req, 2, (u32)2);
@@ -686,6 +728,11 @@ namespace standard
                     {
                         ffree((u64)this.keymap);
                         this.keymap = (int*)0;
+                    };
+                    if (this.clip !== (byte*)0)
+                    {
+                        ffree((u64)this.clip);
+                        this.clip = (byte*)0;
                     };
                     this.running = false;
                     return;
@@ -841,6 +888,67 @@ namespace standard
                     x_put32(req, 20, (u32)n);
                     for (i = 0; i < n; i++) { req[24 + i] = title[i]; };
                     x_write_all(this.fd, req, total);
+                    ffree((u64)req);
+                    return;
+                };
+
+                // Asks the window manager for a window without its frame: _MOTIF_WM_HINTS with the decorations off.
+                // The window manager reads it when it changes, a window manager that ignores the hint keeps its frame.
+                def set_frameless() -> void
+                {
+                    u32 hints = this.intern("_MOTIF_WM_HINTS\0");
+                    byte* req;
+                    if (hints == (u32)0) { return; };
+                    req = x_alloc(44);
+                    req[0] = (byte)X11Op.X_CHANGE_PROPERTY;
+                    x_put16(req, 2, (u32)11);
+                    x_put32(req, 4, this.win);
+                    x_put32(req, 8, hints);
+                    x_put32(req, 12, hints);
+                    req[16] = 32;
+                    x_put32(req, 20, (u32)5);
+                    x_put32(req, 24, (u32)2);       // flags: the decorations field is set
+                    x_put32(req, 28, (u32)0);       // functions
+                    x_put32(req, 32, (u32)0);       // decorations: none
+                    x_put32(req, 36, (u32)0);       // input mode
+                    x_put32(req, 40, (u32)0);       // status
+                    x_write_all(this.fd, req, 44);
+                    ffree((u64)req);
+                    return;
+                };
+
+                // Moves the window so that its top left corner is at x, y on the screen
+                def move_to(int x, int y) -> void
+                {
+                    byte* req = x_alloc(20);
+                    req[0] = (byte)X11Op.X_CONFIGURE_WINDOW;
+                    x_put16(req, 2, (u32)5);
+                    x_put32(req, 4, this.win);
+                    x_put16(req, 8, (u32)3);        // x and y
+                    x_put32(req, 12, (u32)x);
+                    x_put32(req, 16, (u32)y);
+                    x_write_all(this.fd, req, 20);
+                    ffree((u64)req);
+                    return;
+                };
+
+                // Asks the window manager to iconify the window (a WM_CHANGE_STATE message to the root window)
+                def minimize() -> void
+                {
+                    u32 st = this.intern("WM_CHANGE_STATE\0");
+                    byte* req;
+                    if (st == (u32)0) { return; };
+                    req = x_alloc(44);
+                    req[0] = (byte)X11Op.X_SEND_EVENT;
+                    x_put16(req, 2, (u32)11);
+                    x_put32(req, 4, this.root);
+                    x_put32(req, 8, (u32)0x180000);     // SubstructureRedirect and SubstructureNotify
+                    req[12] = 33;                       // ClientMessage
+                    req[13] = 32;
+                    x_put32(req, 16, this.win);
+                    x_put32(req, 20, st);
+                    x_put32(req, 24, (u32)3);           // IconicState
+                    x_write_all(this.fd, req, 44);
                     ffree((u64)req);
                     return;
                 };
@@ -1023,15 +1131,336 @@ namespace standard
                 // EVENTS - returns false once the window has been closed
                 // ============================================================
 
+                // ============================================================
+                // EVENTS
+                // ============================================================
+
+                // One 32 byte event of the server
+                def on_event(byte* ev) -> void
+                {
+                    u32 st, bit;
+                    int kn, code;
+                    int nw, nh;
+                    code = (int)(ev[0] `& (byte)0x7F);
+                    if (code == (int)X11Ev.X_KEY_PRESS | code == (int)X11Ev.X_KEY_RELEASE)
+                    {
+                        kn = 0;
+                        if (this.keymap !== (int*)0) { kn = this.keymap[(int)ev[1]]; };
+                        this.last_key = kn;
+                        this.key_down = code == (int)X11Ev.X_KEY_PRESS;
+                        if (kn > 0 & kn < 256)
+                        {
+                            if (this.key_down)
+                            {
+                                this.key_state[kn] = 1;
+                                this.key_hit[kn]   = 1;
+                            }
+                            else
+                            {
+                                this.key_state[kn] = 0;
+                            };
+                        };
+                        this.mouse_x  = (int)(i16)x_get16(ev, 24);
+                        this.mouse_y  = (int)(i16)x_get16(ev, 26);
+                    };
+                    if (code == (int)X11Ev.X_BUTTON_PRESS | code == (int)X11Ev.X_BUTTON_RELEASE)
+                    {
+                        this.last_button = (int)ev[1];
+                        this.mouse_x     = (int)(i16)x_get16(ev, 24);
+                        this.mouse_y     = (int)(i16)x_get16(ev, 26);
+                        this.root_x      = (int)(i16)x_get16(ev, 20);
+                        this.root_y      = (int)(i16)x_get16(ev, 22);
+                        st = x_get16(ev, 28);
+                        // buttons 4 and 5 are the wheel: one notch per press
+                        if (code == (int)X11Ev.X_BUTTON_PRESS & ev[1] == (byte)4) { this.wheel++; };
+                        if (code == (int)X11Ev.X_BUTTON_PRESS & ev[1] == (byte)5) { this.wheel--; };
+                        // State is the mask before this event, so apply the change for buttons 1 to 3
+                        if (ev[1] >= 1 & ev[1] <= 3)
+                        {
+                            bit = (u32)1 << (u32)(ev[1] - 1);
+                            if (code == (int)X11Ev.X_BUTTON_PRESS)
+                            {
+                                this.mouse_buttons = this.mouse_buttons `| bit;
+                                this.mouse_hit     = this.mouse_hit `| bit;
+                            }
+                            else
+                            {
+                                this.mouse_released = this.mouse_released `| bit;
+                                if ((this.mouse_buttons `& bit) !== (u32)0)
+                                {
+                                    this.mouse_buttons = this.mouse_buttons - bit;
+                                };
+                            };
+                        };
+                    };
+                    if (code == (int)X11Ev.X_MOTION_NOTIFY)
+                    {
+                        this.mouse_x = (int)(i16)x_get16(ev, 24);
+                        this.mouse_y = (int)(i16)x_get16(ev, 26);
+                        this.root_x  = (int)(i16)x_get16(ev, 20);
+                        this.root_y  = (int)(i16)x_get16(ev, 22);
+                    };
+                    if (code == (int)X11Ev.X_EXPOSE)
+                    {
+                        if (x_get16(ev, 16) == (u32)0)
+                        {
+                            this.exposed = true;
+                        };
+                    };
+                    if (code == (int)X11Ev.X_CONFIGURE_NOTIFY)
+                    {
+                        nw = (int)x_get16(ev, 20);
+                        nh = (int)x_get16(ev, 22);
+                        if (nw > 0 & nh > 0 & (nw !== this.width | nh !== this.height))
+                        {
+                            this.alloc_pixels(nw, nh);
+                            this.resized = true;
+                            this.exposed = true;
+                        };
+                    };
+                    if (code == (int)X11Ev.X_CLIENT_MESSAGE)
+                    {
+                        if (x_get32(ev, 8) == this.wm_protocols & x_get32(ev, 12) == this.wm_delete)
+                        {
+                            this.running = false;
+                        };
+                    };
+                    if (code == (int)X11Ev.X_SEL_CLEAR)
+                    {
+                        // another client took the clipboard: what this window offered is no longer asked for
+                        if (x_get32(ev, 12) == this.a_clipboard) { this.clip_own = false; };
+                    };
+                    if (code == (int)X11Ev.X_SEL_REQUEST)
+                    {
+                        this.answer_selection(ev);
+                    };
+                    return;
+                };
+
+                // ============================================================
+                // CLIPBOARD
+                // The CLIPBOARD selection: this window offers the text of clipboard_set until another client takes the selection,
+                // and clipboard_get asks the owner of the selection for UTF8_STRING. Both go through the requests and events
+                // of the connection, so they run from process_messages and from the waits below.
+                // ============================================================
+
+                // Takes n bytes of the stream of the server: first what process_messages left in the buffer, then the socket.
+                // Waits at most timeout_ms for each part of the socket, false when the bytes did not come.
+                def take(byte* out, int n, int timeout_ms) -> bool
+                {
+                    byte[8] pfd;
+                    int got = 0, k, i;
+                    i64 r;
+                    if (this.rlen > 0)
+                    {
+                        k = this.rlen < n ? this.rlen : n;
+                        for (i = 0; i < k; i++) { out[i] = this.rbuf[i]; };
+                        memmove((void*)this.rbuf, (void*)((byte*)this.rbuf + k), (size_t)(this.rlen - k));
+                        this.rlen = this.rlen - k;
+                        got = k;
+                    };
+                    while (got < n)
+                    {
+                        x_put32((byte*)pfd, 0, (u32)this.fd);
+                        x_put16((byte*)pfd, 4, (u32)1);      // POLLIN
+                        x_put16((byte*)pfd, 6, (u32)0);
+                        if (poll((void*)pfd, (u32)1, timeout_ms) <= 0) { return false; };
+                        r = read(this.fd, (void*)(out + got), (size_t)(n - got));
+                        if (r <= (i64)0)
+                        {
+                            this.running = false;
+                            return false;
+                        };
+                        got = got + (int)r;
+                    };
+                    return true;
+                };
+
+                // Offers text of n bytes as the clipboard of this window. It is copied.
+                def clipboard_set(byte* text, int n) -> bool
+                {
+                    byte* req;
+                    byte* c;
+                    int i;
+                    if (this.fd < 0 | this.a_clipboard == (u32)0) { return false; };
+                    c = x_alloc(n + 1);
+                    for (i = 0; i < n; i++) { c[i] = text[i]; };
+                    if (this.clip !== (byte*)0) { ffree((u64)this.clip); };
+                    this.clip    = c;
+                    this.cliplen = n;
+                    req = x_alloc(16);
+                    req[0] = (byte)X11Op.X_SET_SEL_OWNER;
+                    x_put16(req, 2, (u32)4);
+                    x_put32(req, 4, this.win);
+                    x_put32(req, 8, this.a_clipboard);
+                    x_put32(req, 12, (u32)0);            // CurrentTime
+                    x_write_all(this.fd, req, 16);
+                    ffree((u64)req);
+                    this.clip_own = true;
+                    return true;
+                };
+
+                // Answers the SelectionRequest ev: the targets it can have, or the text as UTF8_STRING or STRING
+                def answer_selection(byte* ev) -> void
+                {
+                    byte* req;
+                    byte* note;
+                    u32 requestor = x_get32(ev, 12),
+                        selection = x_get32(ev, 16),
+                        target    = x_get32(ev, 20),
+                        prop      = x_get32(ev, 24),
+                        reply     = (u32)0;
+                    int total, i, n;
+                    if (prop == (u32)0) { prop = target; };
+                    if (selection == this.a_clipboard & this.clip_own & this.clip !== (byte*)0)
+                    {
+                        if (target == this.a_targets)
+                        {
+                            req = x_alloc(36);
+                            req[0] = (byte)X11Op.X_CHANGE_PROPERTY;
+                            x_put16(req, 2, (u32)9);
+                            x_put32(req, 4, requestor);
+                            x_put32(req, 8, prop);
+                            x_put32(req, 12, (u32)X11Atom.XA_ATOM);
+                            req[16] = 32;
+                            x_put32(req, 20, (u32)3);
+                            x_put32(req, 24, this.a_targets);
+                            x_put32(req, 28, this.a_utf8);
+                            x_put32(req, 32, (u32)X11Atom.XA_STRING);
+                            x_write_all(this.fd, req, 36);
+                            ffree((u64)req);
+                            reply = prop;
+                        }
+                        elif (target == this.a_utf8 | target == (u32)X11Atom.XA_STRING)
+                        {
+                            n = this.cliplen;
+                            total = 24 + x_pad4(n);
+                            // what does not fit in one request is not offered, there is no INCR transfer
+                            if (total <= this.max_req_words * 4)
+                            {
+                                req = x_alloc(total);
+                                req[0] = (byte)X11Op.X_CHANGE_PROPERTY;
+                                x_put16(req, 2, (u32)(total / 4));
+                                x_put32(req, 4, requestor);
+                                x_put32(req, 8, prop);
+                                x_put32(req, 12, target);
+                                req[16] = 8;
+                                x_put32(req, 20, (u32)n);
+                                for (i = 0; i < n; i++) { req[24 + i] = this.clip[i]; };
+                                x_write_all(this.fd, req, total);
+                                ffree((u64)req);
+                                reply = prop;
+                            };
+                        };
+                    };
+                    // SelectionNotify to the requestor, with property 0 for what is refused
+                    req = x_alloc(44);
+                    req[0] = (byte)X11Op.X_SEND_EVENT;
+                    x_put16(req, 2, (u32)11);
+                    x_put32(req, 4, requestor);
+                    x_put32(req, 8, (u32)0);
+                    note = req + 12;
+                    note[0] = (byte)X11Ev.X_SEL_NOTIFY;
+                    x_put32(note, 4, x_get32(ev, 4));
+                    x_put32(note, 8, requestor);
+                    x_put32(note, 12, selection);
+                    x_put32(note, 16, target);
+                    x_put32(note, 20, reply);
+                    x_write_all(this.fd, req, 44);
+                    ffree((u64)req);
+                    return;
+                };
+
+                // The text of the clipboard, UTF-8 in a heap block that ends with a zero byte (the caller frees it), its length in
+                // outlen. This window's own text when it owns the selection, else what the owner of the selection gives. null when
+                // there is none or the owner does not answer within the wait.
+                def clipboard_get(int* outlen) -> byte*
+                {
+                    byte[32] pkt;
+                    byte* req;
+                    byte* res;
+                    int code, fmt, vlen, extra, i, tries;
+                    u32 ptype;
+                    outlen[0] = 0;
+                    if (this.fd < 0 | this.a_clipboard == (u32)0 | !this.running) { return (byte*)0; };
+                    if (this.clip_own & this.clip !== (byte*)0)
+                    {
+                        res = x_alloc(this.cliplen + 1);
+                        for (i = 0; i < this.cliplen; i++) { res[i] = this.clip[i]; };
+                        outlen[0] = this.cliplen;
+                        return res;
+                    };
+                    req = x_alloc(24);
+                    req[0] = (byte)X11Op.X_CONVERT_SEL;
+                    x_put16(req, 2, (u32)6);
+                    x_put32(req, 4, this.win);
+                    x_put32(req, 8, this.a_clipboard);
+                    x_put32(req, 12, this.a_utf8);
+                    x_put32(req, 16, this.a_prop);
+                    x_put32(req, 20, (u32)0);
+                    x_write_all(this.fd, req, 24);
+                    ffree((u64)req);
+                    // the answer is a SelectionNotify: events that come first are handled as usual
+                    while (true)
+                    {
+                        if (!this.take((byte*)pkt, 32, 500)) { return (byte*)0; };
+                        code = (int)(pkt[0] `& (byte)0x7F);
+                        if (code == (int)X11Ev.X_SEL_NOTIFY) { break; };
+                        if (code == 0) { return (byte*)0; };
+                        this.on_event((byte*)pkt);
+                    };
+                    if (x_get32((byte*)pkt, 20) == (u32)0) { return (byte*)0; };
+                    // read the property and delete it, up to a million bytes
+                    req = x_alloc(24);
+                    req[0] = (byte)X11Op.X_GET_PROPERTY;
+                    req[1] = 1;
+                    x_put16(req, 2, (u32)6);
+                    x_put32(req, 4, this.win);
+                    x_put32(req, 8, this.a_prop);
+                    x_put32(req, 12, (u32)0);
+                    x_put32(req, 16, (u32)0);
+                    x_put32(req, 20, (u32)262144);
+                    x_write_all(this.fd, req, 24);
+                    ffree((u64)req);
+                    while (true)
+                    {
+                        if (!this.take((byte*)pkt, 32, 500)) { return (byte*)0; };
+                        code = (int)(pkt[0] `& (byte)0x7F);
+                        if (code == 1) { break; };
+                        if (code == 0) { return (byte*)0; };
+                        this.on_event((byte*)pkt);
+                    };
+                    fmt   = (int)pkt[1];
+                    extra = (int)x_get32((byte*)pkt, 4) * 4;
+                    ptype = x_get32((byte*)pkt, 8);
+                    vlen  = (int)x_get32((byte*)pkt, 16);
+                    res   = (byte*)0;
+                    if (extra > 0)
+                    {
+                        res = x_alloc(extra + 1);
+                        if (!this.take(res, extra, 500))
+                        {
+                            ffree((u64)res);
+                            return (byte*)0;
+                        };
+                    };
+                    // only text: bytes (format 8), not the INCR transfer of something too big for one property
+                    if (fmt !== 8 | ptype == (u32)0 | vlen <= 0 | vlen > extra)
+                    {
+                        if (res !== (byte*)0) { ffree((u64)res); };
+                        return (byte*)0;
+                    };
+                    res[vlen] = (byte)0;
+                    outlen[0] = vlen;
+                    return res;
+                };
+
                 def process_messages() -> bool
                 {
                     byte[8] pfd;
-                    int got, off, code;
+                    int got, off;
                     i64 r;
                     byte* ev;
-                    u32 st, bit;
-                    int kn;
-                    int nw, nh;
 
                     if (this.fd < 0 | !this.running)
                     {
@@ -1040,6 +1469,7 @@ namespace standard
                     this.resized = false;
                     this.mouse_hit      = (u32)0;
                     this.mouse_released = (u32)0;
+                    this.wheel          = 0;
                     memset((void*)this.key_hit, 0, (size_t)256);
 
                     // Pump while the socket has data
@@ -1068,84 +1498,8 @@ namespace standard
                         while (off + 32 <= this.rlen)
                         {
                             ev   = (byte*)this.rbuf + off;
-                            code = (int)(ev[0] `& (byte)0x7F);
 
-                            if (code == (int)X11Ev.X_KEY_PRESS | code == (int)X11Ev.X_KEY_RELEASE)
-                            {
-                                kn = 0;
-                                if (this.keymap !== (int*)0) { kn = this.keymap[(int)ev[1]]; };
-                                this.last_key = kn;
-                                this.key_down = code == (int)X11Ev.X_KEY_PRESS;
-                                if (kn > 0 & kn < 256)
-                                {
-                                    if (this.key_down)
-                                    {
-                                        this.key_state[kn] = 1;
-                                        this.key_hit[kn]   = 1;
-                                    }
-                                    else
-                                    {
-                                        this.key_state[kn] = 0;
-                                    };
-                                };
-                                this.mouse_x  = (int)(i16)x_get16(ev, 24);
-                                this.mouse_y  = (int)(i16)x_get16(ev, 26);
-                            };
-                            if (code == (int)X11Ev.X_BUTTON_PRESS | code == (int)X11Ev.X_BUTTON_RELEASE)
-                            {
-                                this.last_button = (int)ev[1];
-                                this.mouse_x     = (int)(i16)x_get16(ev, 24);
-                                this.mouse_y     = (int)(i16)x_get16(ev, 26);
-                                st = x_get16(ev, 28);
-                                // State is the mask before this event, so apply the change for buttons 1 to 3
-                                if (ev[1] >= 1 & ev[1] <= 3)
-                                {
-                                    bit = (u32)1 << (u32)(ev[1] - 1);
-                                    if (code == (int)X11Ev.X_BUTTON_PRESS)
-                                    {
-                                        this.mouse_buttons = this.mouse_buttons `| bit;
-                                        this.mouse_hit     = this.mouse_hit `| bit;
-                                    }
-                                    else
-                                    {
-                                        this.mouse_released = this.mouse_released `| bit;
-                                        if ((this.mouse_buttons `& bit) !== (u32)0)
-                                        {
-                                            this.mouse_buttons = this.mouse_buttons - bit;
-                                        };
-                                    };
-                                };
-                            };
-                            if (code == (int)X11Ev.X_MOTION_NOTIFY)
-                            {
-                                this.mouse_x = (int)(i16)x_get16(ev, 24);
-                                this.mouse_y = (int)(i16)x_get16(ev, 26);
-                            };
-                            if (code == (int)X11Ev.X_EXPOSE)
-                            {
-                                if (x_get16(ev, 16) == (u32)0)
-                                {
-                                    this.exposed = true;
-                                };
-                            };
-                            if (code == (int)X11Ev.X_CONFIGURE_NOTIFY)
-                            {
-                                nw = (int)x_get16(ev, 20);
-                                nh = (int)x_get16(ev, 22);
-                                if (nw > 0 & nh > 0 & (nw !== this.width | nh !== this.height))
-                                {
-                                    this.alloc_pixels(nw, nh);
-                                    this.resized = true;
-                                    this.exposed = true;
-                                };
-                            };
-                            if (code == (int)X11Ev.X_CLIENT_MESSAGE)
-                            {
-                                if (x_get32(ev, 8) == this.wm_protocols & x_get32(ev, 12) == this.wm_delete)
-                                {
-                                    this.running = false;
-                                };
-                            };
+                            this.on_event(ev);
                             off = off + 32;
                         };
                         // Keep any partial packet at the front of the buffer

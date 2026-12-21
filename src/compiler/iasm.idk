@@ -368,6 +368,8 @@ namespace IDEKA
             int ev_b, ev_rc, d8n;
             bool ev_n16;
             Mn* ev_mn;
+            // 32 bit mode (i386): no REX, 32 bit address registers are the default size, no rip relative form
+            bool m32;
         };
 
         ia_hash(byte* s, int n) -> int
@@ -1794,9 +1796,11 @@ namespace IDEKA
             // stack and control flow
             ia_mn_add(cx, g"push\0", IA_K_PUSH, 0, 0, 0, 0);
             ia_mn_add(cx, g"pushq\0", IA_K_PUSH, 64, 0, 0, 0);
+            ia_mn_add(cx, g"pushl\0", IA_K_PUSH, 32, 0, 0, 0);
             ia_mn_add(cx, g"pushw\0", IA_K_PUSH, 16, 0, 0, 0);
             ia_mn_add(cx, g"pop\0", IA_K_POP, 0, 0, 0, 0);
             ia_mn_add(cx, g"popq\0", IA_K_POP, 64, 0, 0, 0);
+            ia_mn_add(cx, g"popl\0", IA_K_POP, 32, 0, 0, 0);
             ia_mn_add(cx, g"popw\0", IA_K_POP, 16, 0, 0, 0);
             ia_mn_add(cx, g"call\0", IA_K_CALL, 0, 0, 0, 0);
             ia_mn_add(cx, g"callq\0", IA_K_CALL, 64, 0, 0, 0);
@@ -2335,6 +2339,7 @@ namespace IDEKA
             cx.nreg = 0;
             cx.nmn = 0;
             cx.err = (byte*)0;
+            cx.m32 = false;
             i = 0;
             while (i < 512) { cx.reghash[i] = 0; i++; };
             i = 0;
@@ -2689,8 +2694,9 @@ namespace IDEKA
         };
 
         // True when the memory operand uses 32 bit address registers, which need the 67 prefix
-        ia_a32(Operand* rm) -> bool
+        ia_a32(IasmCtx* cx, Operand* rm) -> bool
         {
+            if (cx.m32) { -> false; };
             if (rm.kind !== IA_OP_MEM) { -> false; };
             if (rm.base >= 0) { if (ia_regcls(rm.base) == IA_RC_R32) { -> true; }; };
             if (rm.index >= 0) { if (ia_regcls(rm.index) == IA_RC_R32) { -> true; }; };
@@ -2715,6 +2721,7 @@ namespace IDEKA
             // rip relative
             if (rm.base >= 0 & ia_regcls(rm.base) == IA_RC_IP)
             {
+                if (cx.m32) { -> ia_fail(cx, "rip relative addressing does not exist in 32 bit mode\0"); };
                 ib_put(ib, 0x05 `| (rf << 3));
                 add = rm.val - (4 + immn);
                 if (rm.sym!?)
@@ -2735,6 +2742,18 @@ namespace IDEKA
             // absolute address, no base and no index
             if (rm.base < 0 & rm.index < 0)
             {
+                if (cx.m32)
+                {
+                    // mod 00, r/m 101: a bare disp32
+                    ib_put(ib, 0x05 `| (rf << 3));
+                    if (rm.sym!?)
+                    {
+                        ib_fix(ib, ib.n, IA_FX_ABS32, rm.val, rm.sym);
+                        ib_put32(ib, 0);
+                    }
+                    else { ib_put32(ib, rm.val); };
+                    -> true;
+                };
                 ib_put(ib, 0x04 `| (rf << 3));
                 ib_put(ib, 0x25);
                 if (rm.sym!?)
@@ -2818,7 +2837,7 @@ namespace IDEKA
                 sb = ia_seg_byte(rm.seg);
                 if (sb!?) { ib_put(ib, sb); };
             };
-            if (ia_a32(rm)) { ib_put(ib, 0x67); };
+            if (ia_a32(cx, rm)) { ib_put(ib, 0x67); };
             if (p66) { ib_put(ib, 0x66); };
             if (pf!?) { ib_put(ib, pf); };
             if (w) { rex = rex `| 8; };
@@ -3196,7 +3215,7 @@ namespace IDEKA
                 sb = ia_seg_byte(rm.seg);
                 if (sb!?) { ib_put(ib, sb); };
             };
-            if (ia_a32(rm)) { ib_put(ib, 0x67); };
+            if (ia_a32(cx, rm)) { ib_put(ib, 0x67); };
             if (cx.ev)
             {
                 w = ia_ev_w(cx, pp, w);
@@ -4215,7 +4234,11 @@ namespace IDEKA
             bool is_push = m.kind == IA_K_PUSH;
             if (a.kind == IA_OP_REG)
             {
-                if (ia_regcls(a.reg) !== IA_RC_R64 & ia_regcls(a.reg) !== IA_RC_R16) { -> ia_fail(cx, "bad push or pop register\0"); };
+                if (cx.m32)
+                {
+                    if (ia_regcls(a.reg) !== IA_RC_R32 & ia_regcls(a.reg) !== IA_RC_R16) { -> ia_fail(cx, "bad push or pop register\0"); };
+                }
+                elif (ia_regcls(a.reg) !== IA_RC_R64 & ia_regcls(a.reg) !== IA_RC_R16) { -> ia_fail(cx, "bad push or pop register\0"); };
                 if (is_push) { ia_emit_oreg(ib, ia_regcls(a.reg) == IA_RC_R16, false, 1, 0x50, a.reg); }
                 else { ia_emit_oreg(ib, ia_regcls(a.reg) == IA_RC_R16, false, 1, 0x58, a.reg); };
                 -> true;
@@ -4430,6 +4453,13 @@ namespace IDEKA
         // Encodes one instruction from its operands
         ia_encode_ops(IasmCtx* cx, Mn* m, Operand* a, Operand* b, Operand* c, Ib* ib) -> bool
         {
+            if (cx.m32 & m.kind !== IA_K_CALL & m.kind !== IA_K_JMP & m.kind !== IA_K_JCC)
+            {
+                // a bare symbol that is not a branch target is an absolute memory reference
+                if (a.kind == IA_OP_SYM) { a.kind = IA_OP_MEM; };
+                if (b.kind == IA_OP_SYM) { b.kind = IA_OP_MEM; };
+                if (c.kind == IA_OP_SYM) { c.kind = IA_OP_MEM; };
+            };
             switch (m.kind)
             {
                 case (IA_K_ALU) { -> ia_enc_alu(cx, m, a, b, ib); }

@@ -300,7 +300,7 @@ namespace IDEKA
                 case (true) { print(g",a\0"); print(t.alignment); }
                 default {};
             };
-            switch (t.endianness !== 1)
+            switch (t.endianness !== idk_default_endian)
             {
                 case (true) { print(g",e\0"); print(t.endianness); }
                 default {};
@@ -403,7 +403,7 @@ namespace IDEKA
                             {
                                 print(g" op=\0");
                                 print(datatype_text(n.op));
-                                switch (n.op !== DataType.FLOAT & n.op !== DataType.DOUBLE & n.op !== DataType.CHAR)
+                                switch (n.op !== DataType.FLOAT & n.op !== DataType.DOUBLE & n.op !== DataType.F80 & n.op !== DataType.CHAR)
                                 {
                                     case (true) {
                                     print(g" val=\0");
@@ -537,8 +537,8 @@ namespace IDEKA
         struct LblRec
         {
             byte* name;
-            int loop;               // label: id of the loop it is in, 0 for none
-            int n;                  // goto: how many loops enclose it
+            int loop,               // label: id of the loop it is in, 0 for none
+                n;                  // goto: how many loops enclose it
             int* loops;             // goto: their ids, outermost first
         };
 
@@ -546,16 +546,16 @@ namespace IDEKA
         struct TemplateEntry
         {
             int kind;               // 0 function, 1 struct, 2 object, 3 operator
-            PtrVec* params;         // byte* names in declaration order
-            PtrVec* cparam;         // allowed-type lists, flattened: parameter name,
-            PtrVec* cts;            //   TypeSpec* (owned) and
-            PtrVec* ctext;          //   source text, one triple per alternative
-            PtrVec* dparam;         // defaults: parameter name and
-            PtrVec* dts;            //   TypeSpec* (owned)
-            Node* node;             // the template node (owned)
-            Node* rels;             // holder: CONSTRA_RELATION nodes in l1
-            NameMap* no_default;    // parameters marked '!+'
-            NameMap* emitted;       // mangled names already instantiated
+            PtrVec* params,         // byte* names in declaration order
+                    cparam,         // allowed-type lists, flattened: parameter name,
+                    cts,            //   TypeSpec* (owned) and
+                    ctext,          //   source text, one triple per alternative
+                    dparam,         // defaults: parameter name and
+                    dts;            //   TypeSpec* (owned)
+            Node* node,             // the template node (owned)
+                  rels;             // holder: CONSTRA_RELATION nodes in l1
+            NameMap* no_default,    // parameters marked '!+'
+                     emitted;       // mangled names already instantiated
         };
 
         te_new() -> TemplateEntry*
@@ -622,7 +622,10 @@ namespace IDEKA
             bool diag_color;
             byte* err_msg;
             byte* eof_msg;          // text for EOF inside a statement list, null for the generic error
+            byte* fp_name;          // name written inside a function pointer type, '{}* cb(int) -> int', for the parameter that owns it
             int function_depth, loop_depth, in_comptime, in_trait, in_fn_stringify, async_errs;
+            TypeSpec* cur_ret;      // return type of the function body being parsed, null outside one
+            bool member_text;   // the text is the members emitted into an object, which is not complete on its own
             int assign_count;       // assignment nodes built so far (ternary condition check)
             int loop_serial, loop_n;    // loop ids handed out, loops enclosing the token being parsed
             int* loop_ids;              // ids of the enclosing loops, outermost first (first 256)
@@ -672,6 +675,7 @@ namespace IDEKA
             PtrVec* tmp_ts;         // TypeSpecs made while inferring, freed on exit
             Checker* chk; // template constraint checker (created on first use)
             NameMap* macros;        // names of the macros defined so far (the value is only a marker)
+            NodeVec* asm_nodes;     // expressions of the input operands of the inline asm being parsed
 
             __init(Lexer* lexer) -> this
             {
@@ -695,12 +699,15 @@ namespace IDEKA
                 this.lmapn = 0;
                 this.diag_color = IDEKA::errors::DIAG_COLOR_ON;
                 this.err_msg = (byte*)0;
+                this.fp_name = (byte*)0;
                 this.function_depth = 0;
+                this.cur_ret = (TypeSpec*)0;
                 this.loop_depth = 0;
                 this.in_for_init = false;
                 this.cond_depth = 0;
                 this.assign_count = 0;
                 this.in_comptime = 0;
+                this.member_text = false;
                 this.in_trait = 0;
                 this.in_fn_stringify = 0;
                 this.eof_msg = (byte*)0;
@@ -980,7 +987,7 @@ namespace IDEKA
             is_calling_conv(int t) -> bool -> t == TokenType.CDECL | t == TokenType.STDCALL | t == TokenType.FASTCALL | t == TokenType.THISCALL | t == TokenType.VECTORCALL;
 
             // Tokens that can start the base type of a declaration
-            is_base_type_token() -> bool -> this.expect4(TokenType.SINT, TokenType.UINT, TokenType.FLOAT_KW, TokenType.DOUBLE_KW) | this.expect4(TokenType.CHAR, TokenType.BOOL_KW, TokenType.BYTE, TokenType.DATA) | this.expect4(TokenType.VOID, TokenType.SLONG, TokenType.ULONG, TokenType.STRUCT) | this.expect3(TokenType.OBJECT, TokenType.IDENTIFIER, TokenType.DICT);
+            is_base_type_token() -> bool -> this.expect4(TokenType.SINT, TokenType.UINT, TokenType.FLOAT_KW, TokenType.DOUBLE_KW) | this.expect4(TokenType.CHAR, TokenType.BOOL_KW, TokenType.BYTE, TokenType.DATA) | this.expect4(TokenType.VOID, TokenType.SLONG, TokenType.ULONG, TokenType.STRUCT) | this.expect3(TokenType.OBJECT, TokenType.IDENTIFIER, TokenType.DICT) | this.expect(TokenType.F80_KW);
 
             // ===== ERRORS =====
 
@@ -1913,7 +1920,7 @@ namespace IDEKA
             };
 
             // Tokens that can start the receiver of a type function definition
-            is_type_func_receiver(int t) -> bool -> t == TokenType.BYTE | t == TokenType.SINT | t == TokenType.UINT | t == TokenType.SLONG | t == TokenType.ULONG | t == TokenType.FLOAT_KW | t == TokenType.DOUBLE_KW | t == TokenType.BOOL_KW | t == TokenType.TRUE | t == TokenType.FALSE | t == TokenType.SINT_LITERAL | t == TokenType.UINT_LITERAL | t == TokenType.SLONG_LITERAL | t == TokenType.ULONG_LITERAL | t == TokenType.FLOAT | t == TokenType.DOUBLE | t == TokenType.CHAR | t == TokenType.STRING_LITERAL | t == TokenType.F_STRING | t == TokenType.I_STRING;
+            is_type_func_receiver(int t) -> bool -> t == TokenType.BYTE | t == TokenType.SINT | t == TokenType.UINT | t == TokenType.SLONG | t == TokenType.ULONG | t == TokenType.FLOAT_KW | t == TokenType.DOUBLE_KW | t == TokenType.F80_KW | t == TokenType.BOOL_KW | t == TokenType.TRUE | t == TokenType.FALSE | t == TokenType.SINT_LITERAL | t == TokenType.UINT_LITERAL | t == TokenType.SLONG_LITERAL | t == TokenType.ULONG_LITERAL | t == TokenType.FLOAT | t == TokenType.DOUBLE | t == TokenType.F80_LIT | t == TokenType.RAW_NUM_LIT | t == TokenType.CHAR | t == TokenType.STRING_LITERAL | t == TokenType.F_STRING | t == TokenType.I_STRING;
 
             // RECEIVER.func_name([params]) -> return_type
             is_type_func_def() -> bool
@@ -4708,7 +4715,7 @@ namespace IDEKA
                             case (true) {
                             dt = arg.op;
                             switch (dt == DataType.SINT | dt == DataType.UINT | dt == DataType.SLONG | dt == DataType.ULONG |
-                                dt == DataType.FLOAT | dt == DataType.DOUBLE | dt == DataType.CHAR | dt == DataType.BOOL |
+                                dt == DataType.FLOAT | dt == DataType.DOUBLE | dt == DataType.F80 | dt == DataType.CHAR | dt == DataType.BOOL |
                                 dt == DataType.BYTE)
                             {
                                 case (true) {
@@ -5127,6 +5134,7 @@ namespace IDEKA
                     default {};
                 };
                 i = first;
+                int rdt;
                 while (i < node_count(decl, 0))
                 {
                     switch (i - first >= nargs)
@@ -5246,7 +5254,14 @@ namespace IDEKA
                                                                 case (true) { continue; }
                                                                 default
                                                                 {
-                                                                    t = this.infer_arg_type(arg);
+                                                                    // a raw numeric literal takes its type from the parameter's defaults and allowed types
+                                                                    rdt = this.raw_template_type(te, pt, arg);
+                                                                    if (rdt >= 0)
+                                                                    {
+                                                                        this.raw_retype(arg, rdt);
+                                                                        t = this.infer_arg_type(this.raw_leaf_any(arg));
+                                                                    }
+                                                                    else { t = this.infer_arg_type(arg); };
                                                                     switch (t!?)
                                                                     {
                                                                         case (true) { nm_put(out, pt, (void*)t); }
@@ -6784,6 +6799,8 @@ namespace IDEKA
                                                             case (true) { -> g"float\0"; }
                                                             default
                                                             {
+                                                                if (t == TokenType.F80_KW) { -> g"f80\0"; };
+                                                                if (t == TokenType.RAW_NUM_LIT) { -> this.raw_type_name(); };
                                                                 switch (t == TokenType.DOUBLE_KW | t == TokenType.DOUBLE)
                                                                 {
                                                                     case (true) { -> g"double\0"; }
@@ -6878,6 +6895,7 @@ namespace IDEKA
                                                                 {
                                                                     case (true) { base = DataType.FLOAT; }
                                                                     default {
+                                                                        if (cstr_eq(tn, g"f80\0")) { base = DataType.F80; };
                                                                         switch (cstr_eq(tn, g"double\0"))
                                                                         {
                                                                             case (true) { base = DataType.DOUBLE; }
@@ -7316,6 +7334,16 @@ namespace IDEKA
                 };
             };
 
+            // True when e is exactly compiler.idkvm
+            is_compiler_vm(Node* e) -> bool
+            {
+                if (e == (Node*)0) { -> false; };
+                if (e.kind !== NodeKind.MEMBER_ACCESS | e.text == (byte*)0 | e.a == (Node*)0) { -> false; };
+                if (!cstr_eq(e.text, g"idkvm\0")) { -> false; };
+                if (e.a.kind !== NodeKind.IDENTIFIER | e.a.text == (byte*)0) { -> false; };
+                -> cstr_eq(e.a.text, g"compiler\0");
+            };
+
             // Separator before an emitideka part: a space between parts, none after '~$'
             ef_begin(bool glue) -> void
             {
@@ -7477,13 +7505,74 @@ namespace IDEKA
 
             codify_unknown(byte* name) -> void -> this.error3(g"~$: '\0", name, g"' is not a compile-time-known byte* string literal. Only variables declared as 'byte* name = \"...\";' are supported.\0");
 
+            // Appends the compile-time text of one interpolated part to sb: a string literal, an
+            // identifier declared with a string literal, a stringified name ($x, $obj.member), or an
+            // f-string / i-string nested inside the part. strict reports an unrecorded identifier,
+            // otherwise it stands for itself.
+            codify_append(Node* p, bool strict) -> void
+            {
+                byte* val;
+                int k, cnt;
+                switch (p.kind)
+                {
+                    case (NodeKind.STRING_LITERAL) { this.sb.put_str(p.text); }
+                    case (NodeKind.IDENTIFIER)
+                    {
+                        val = (byte*)nm_get(this.cstrs, p.text);
+                        switch (val!?)
+                        {
+                            case (true) { this.sb.put_str(val); }
+                            default
+                            {
+                                switch (strict)
+                                {
+                                    case (true) { this.codify_unknown(p.text); }
+                                    default { this.sb.put_str(p.text); };
+                                };
+                            };
+                        };
+                    }
+                    case (NodeKind.LITERAL)
+                    {
+                        // an integer constant, such as the zero a zero cast stands for
+                        switch (p.op == DataType.FLOAT | p.op == DataType.DOUBLE | p.op == DataType.F80 | p.op == DataType.VOID | p.op == DataType.STRUCT | p.op == DataType.BOOL)
+                        {
+                            case (true) { this.error(g"~$: this interpolated expression has no compile-time text; use an identifier, string literal, f/i/g-string or $name\0"); }
+                            default { this.sb.put_str(this.own(this.int_str((int)p.ival))); };
+                        };
+                    }
+                    case (NodeKind.STRINGIFY)
+                    {
+                        this.sb.put_str(p.text);
+                        switch (p.text2!?)
+                        {
+                            case (true) { this.sb.put('.'); this.sb.put_str(p.text2); }
+                            default {};
+                        };
+                    }
+                    case (NodeKind.F_STRING_LITERAL)
+                    {
+                        cnt = node_count(p, 0);
+                        while (k < cnt & !this.failed)
+                        {
+                            this.codify_append(node_child(p, 0, k), strict);
+                            k++;
+                        };
+                    }
+                    default
+                    {
+                        this.error(g"~$: this interpolated expression has no compile-time text; use an identifier, string literal, f/i/g-string or $name\0");
+                    };
+                };
+                ->;
+            };
+
             // Text of the f-string or i-string token at the cursor with each {name} replaced by the
             // string recorded for name. strict reports an unrecorded name, otherwise it stands for
             // itself. Returns an owned string, or null with the error recorded.
             codify_text_of(bool strict) -> byte*
             {
-                Node* fl, p;
-                byte* val;
+                Node* fl;
                 int k, cnt;
                 switch (this.expect(TokenType.F_STRING))
                 {
@@ -7500,33 +7589,7 @@ namespace IDEKA
                         cnt = node_count(fl, 0);
                         while (k < cnt & !this.failed)
                         {
-                            p = node_child(fl, 0, k);
-                            switch (p.kind)
-                            {
-                                case (NodeKind.STRING_LITERAL)
-                                {
-                                    this.sb.put_str(p.text);
-                                }
-                                case (NodeKind.IDENTIFIER)
-                                {
-                                    val = (byte*)nm_get(this.cstrs, p.text);
-                                    switch (val!?)
-                                    {
-                                        case (true) { this.sb.put_str(val); }
-                                        default {
-                                            switch (strict)
-                                            {
-                                                case (true) { this.codify_unknown(p.text); }
-                                                default { this.sb.put_str(p.text); };
-                                            };
-                                        };
-                                    };
-                                }
-                                default
-                                {
-                                    this.error(g"~$: an interpolated expression must be an identifier\0");
-                                };
-                            };
+                            this.codify_append(node_child(fl, 0, k), strict);
                             k++;
                         };
                         node_free(fl);
@@ -7547,6 +7610,16 @@ namespace IDEKA
             consume_codify() -> byte*
             {
                 this.advance();
+                switch (this.expect2(TokenType.STRING_LITERAL, TokenType.G_STRING))
+                {
+                    case (true)
+                    {
+                        byte* lit = this.cur_value();
+                        this.advance();
+                        -> lit;
+                    }
+                    default {};
+                };
                 switch (this.expect2(TokenType.F_STRING, TokenType.I_STRING))
                 {
                     case (true) { -> this.codify_text_of(false); }
@@ -7706,7 +7779,7 @@ namespace IDEKA
             {
                 byte* src, name;
                 this.advance();
-                switch (this.expect(TokenType.STRING_LITERAL))
+                switch (this.expect2(TokenType.STRING_LITERAL, TokenType.G_STRING))
                 {
                     case (true) {
                     src = this.cur_value();
@@ -7732,7 +7805,7 @@ namespace IDEKA
                     };
                 }
                                     default {
-                    this.error_exp(g"~$: expected identifier, string literal, f-string, or i-string after codify operator\0", TokenType.IDENTIFIER);
+                    this.error_exp(g"~$: expected identifier, string literal, f-string, i-string or g-string after codify operator\0", TokenType.IDENTIFIER);
                 };
                                 };
                             };
@@ -8806,7 +8879,7 @@ namespace IDEKA
             // ===== TYPES =====
 
             // Token that starts a builtin or named type
-            is_type_keyword() -> bool -> this.expect4(TokenType.SINT, TokenType.UINT, TokenType.FLOAT_KW, TokenType.DOUBLE_KW) | this.expect4(TokenType.SLONG, TokenType.ULONG, TokenType.CHAR, TokenType.BOOL_KW) | this.expect4(TokenType.BYTE, TokenType.DATA, TokenType.VOID, TokenType.THIS) | this.expect4(TokenType.STRUCT, TokenType.OBJECT, TokenType.DICT, TokenType.IDENTIFIER);
+            is_type_keyword() -> bool -> this.expect4(TokenType.SINT, TokenType.UINT, TokenType.FLOAT_KW, TokenType.DOUBLE_KW) | this.expect4(TokenType.SLONG, TokenType.ULONG, TokenType.CHAR, TokenType.BOOL_KW) | this.expect4(TokenType.BYTE, TokenType.DATA, TokenType.VOID, TokenType.THIS) | this.expect4(TokenType.STRUCT, TokenType.OBJECT, TokenType.DICT, TokenType.IDENTIFIER) | this.expect(TokenType.F80_KW);
 
             // base_type -> builtin | dict{K:V} | '' | IDENTIFIER ('::' IDENTIFIER)* | codify
             // Fills t.base_type (and custom_typename or dict_key/dict_value).
@@ -8830,6 +8903,7 @@ namespace IDEKA
                                     case (true) { t.base_type = DataType.FLOAT; this.advance(); -> 1; }
                                     default
                                     {
+                                        if (c == TokenType.F80_KW) { t.base_type = DataType.F80; this.advance(); -> 1; };
                                         switch (c == TokenType.DOUBLE_KW)
                                         {
                                             case (true) { t.base_type = DataType.DOUBLE; this.advance(); -> 1; }
@@ -9051,6 +9125,7 @@ namespace IDEKA
                                                             case (true) { -> DataType.FLOAT; }
                                                             default
                                                             {
+                                                                if (cstr_eq(s, g"f80\0")) { -> DataType.F80; };
                                                                 switch (cstr_eq(s, g"double\0"))
                                                                 {
                                                                     case (true) { -> DataType.DOUBLE; }
@@ -9114,7 +9189,34 @@ namespace IDEKA
             // Returns null with the error recorded on failure.
             type_spec() -> TypeSpec*
             {
-                TypeSpec* ts = this.type_spec_impl();
+                // A function pointer as a type: '{}*', 'def{}*' or '<convention>{}*', then an optional name and '(' types ')' '->' type
+                int fm = this.mark();
+                byte* fconv, fnm;
+                bool isfp;
+                TypeSpec* ts;
+                this.fp_name = (byte*)0;
+                if (this.expect(TokenType.DEF) | this.is_calling_conv(this.cur()))
+                {
+                    byte* cv;
+                    if (!this.expect(TokenType.DEF)) { cv = this.cc_text(this.cur()); };
+                    this.advance();
+                    if (this.expect(TokenType.FUNCTION_POINTER)) { isfp = true; fconv = cv; }
+                    else { this.reset(fm); };
+                }
+                elif (this.expect(TokenType.FUNCTION_POINTER)) { isfp = true; };
+                if (isfp)
+                {
+                    this.advance();
+                    if (this.expect(TokenType.IDENTIFIER))
+                    {
+                        fnm = this.cur_value();
+                        this.advance();
+                    };
+                    ts = this.function_pointer_type(fconv);
+                    this.fp_name = fnm;
+                    -> ts;
+                };
+                ts = this.type_spec_impl();
                 switch (this.failed) { case (true) { -> ts; } default {}; };
                 switch (this.expect(TokenType.BITSTAR))
                 {
@@ -9719,7 +9821,7 @@ namespace IDEKA
             // ===== EXPRESSIONS =====
 
             // Token types that can start an operand. Used to detect a missing operator.
-            starts_operand() -> bool -> this.expect4(TokenType.IDENTIFIER, TokenType.SINT_LITERAL, TokenType.UINT_LITERAL, TokenType.SLONG_LITERAL) | this.expect4(TokenType.ULONG_LITERAL, TokenType.FLOAT, TokenType.DOUBLE, TokenType.CHAR) | this.expect4(TokenType.STRING_LITERAL, TokenType.F_STRING, TokenType.G_STRING, TokenType.I_STRING) | this.expect(TokenType.STD_STRING) | this.expect4(TokenType.TRUE, TokenType.FALSE, TokenType.VOID, TokenType.THIS) | this.expect4(TokenType.NO_INIT, TokenType.LEFT_PAREN, TokenType.LEFT_BRACKET, TokenType.ELLIPSIS);
+            starts_operand() -> bool -> this.expect4(TokenType.IDENTIFIER, TokenType.SINT_LITERAL, TokenType.UINT_LITERAL, TokenType.SLONG_LITERAL) | this.expect4(TokenType.ULONG_LITERAL, TokenType.FLOAT, TokenType.DOUBLE, TokenType.CHAR) | this.expect2(TokenType.F80_LIT, TokenType.RAW_NUM_LIT) | this.expect4(TokenType.STRING_LITERAL, TokenType.F_STRING, TokenType.G_STRING, TokenType.I_STRING) | this.expect(TokenType.STD_STRING) | this.expect4(TokenType.TRUE, TokenType.FALSE, TokenType.VOID, TokenType.THIS) | this.expect4(TokenType.NO_INIT, TokenType.LEFT_PAREN, TokenType.LEFT_BRACKET, TokenType.ELLIPSIS);
 
             error_missing_operator() -> void -> this.error(this.cat2(this.cat2(g"Unexpected '\0", this.cur_value()), g"' in expression - missing operator before this token?\0"));
 
@@ -9838,6 +9940,7 @@ namespace IDEKA
                             };
                             n.a = expr;
                             n.b = value;
+                            this.raw_retype(value, this.expr_fp(expr));
                             -> n;
                         }
                             default
@@ -9862,6 +9965,7 @@ namespace IDEKA
                                     n.op = optok;
                                     n.a = expr;
                                     n.b = value;
+                                    this.raw_retype(value, this.expr_fp(expr));
                                     -> n;
                                 }
                                     default
@@ -10320,6 +10424,7 @@ namespace IDEKA
                                             n.op = op;
                                             n.a = expr;
                                             n.b = right;
+                                            this.raw_pair(n);
                                             expr = n;
                                             this.try_template_op(n);
                                             switch (this.failed)
@@ -10464,6 +10569,7 @@ namespace IDEKA
                                                                 };
                                                                 n.a = expr;
                                                                 n.b = r;
+                                                                this.raw_pair(n);
                                                                 expr = n;
                                                                 this.try_template_op(n);
                                                                 switch (this.failed)
@@ -10582,6 +10688,50 @@ namespace IDEKA
                     line = this.cur_line(),
                     col = this.cur_col();
                 this.advance();
+                // (0)x and (false)x: a zero cast. Its value is the constant zero, so the operand
+                // is parsed and dropped, never evaluated.
+                bool zok;
+                switch (this.expect(TokenType.FALSE) | (this.expect(TokenType.SINT_LITERAL) & this.parse_int(this.cur_value(), @zok) == 0 & zok))
+                {
+                    case (true)
+                    {
+                        this.advance();
+                        switch (this.expect(TokenType.RIGHT_PAREN))
+                        {
+                            case (true)
+                            {
+                                this.advance();
+                                // only a zero cast when an operand follows: (0) - 1 and (0) + x stay plain arithmetic
+                                switch (this.starts_operand() !| this.expect(TokenType.STRINGIFY))
+                                {
+                                    case (true)
+                                    {
+                                        this.reset(m);
+                                        -> (Node*)0;
+                                    }
+                                    default {};
+                                };
+                                Node* zin = this.cast_expression();
+                                switch (!this.failed)
+                                {
+                                    case (true)
+                                    {
+                                        node_free(zin);
+                                        -> this.lit(DataType.SINT, 0, line, col);
+                                    }
+                                    default {};
+                                };
+                                this.clear_error();
+                                this.reset(m);
+                                -> (Node*)0;
+                            }
+                            default {};
+                        };
+                        this.reset(m);
+                        this.advance();
+                    }
+                    default {};
+                };
                 TypeSpec* ts = this.type_spec();
                 switch (!this.failed & this.expect(TokenType.RIGHT_PAREN))
                 {
@@ -10888,6 +11038,38 @@ namespace IDEKA
                 -> node_free(holder);
             };
 
+            // `~e.a.b` ties the member, ~(e.a.b). The tie is parsed onto the primary first, because
+            // `~x.method()` ties the receiver. When the chain after the primary is member accesses only,
+            // the tie moves from the primary to the whole chain.
+            tie_hoist(Node* top) -> Node*
+            {
+                Node* cur = top;
+                Node* parent;
+                while (cur!? & cur.kind == NodeKind.MEMBER_ACCESS)
+                {
+                    parent = cur;
+                    cur = cur.a;
+                };
+                switch (cur!? & parent!?)
+                {
+                    case (true)
+                    {
+                        switch (cur.kind == NodeKind.TIE_EXPRESSION)
+                        {
+                            case (true)
+                            {
+                                parent.a = cur.a;
+                                cur.a = top;
+                                -> cur;
+                            }
+                            default {};
+                        };
+                    }
+                    default {};
+                };
+                -> top;
+            };
+
             // postfix_expression -> '~'? primary (index | call | '.' name | '++' | '--' | '!!' | as | from | if)*
             postfix_expression() -> Node*
             {
@@ -10934,7 +11116,7 @@ namespace IDEKA
                             case (true) { -> expr; }
                             default
                             {
-                                -> this.postfix_from(expr);
+                                -> this.tie_hoist(this.postfix_from(expr));
                             };
                         };
                     };
@@ -11324,7 +11506,8 @@ namespace IDEKA
                             member = g"#\0";
                         }
                                             default {
-                            switch (!this.expect(TokenType.IDENTIFIER))
+                            // the two keywords stack and heap are member names right after compiler.idkvm, nowhere else
+                            switch (!this.expect(TokenType.IDENTIFIER) & (this.expect2(TokenType.STACK, TokenType.HEAP) !& this.is_compiler_vm(expr)))
                             {
                                 case (true) {
                                 this.fail_expected(TokenType.IDENTIFIER);
@@ -11679,7 +11862,7 @@ namespace IDEKA
                 };
             };
 
-            is_type_start_kw() -> bool -> this.expect4(TokenType.SINT, TokenType.FLOAT_KW, TokenType.DOUBLE_KW, TokenType.CHAR) | this.expect4(TokenType.BOOL_KW, TokenType.DATA, TokenType.VOID, TokenType.SLONG) | this.expect4(TokenType.ULONG, TokenType.CONST, TokenType.VOLATILE, TokenType.SIGNED) | this.expect(TokenType.UNSIGNED);
+            is_type_start_kw() -> bool -> this.expect4(TokenType.SINT, TokenType.FLOAT_KW, TokenType.DOUBLE_KW, TokenType.CHAR) | this.expect4(TokenType.BOOL_KW, TokenType.DATA, TokenType.VOID, TokenType.SLONG) | this.expect4(TokenType.ULONG, TokenType.CONST, TokenType.VOLATILE, TokenType.SIGNED) | this.expect(TokenType.UNSIGNED) | this.expect(TokenType.F80_KW);
 
             // '(' already consumed. Parses a type then ')', or an expression then ')'.
             // want_type_first picks which form is tried first; the other is the fallback.
@@ -11769,6 +11952,26 @@ namespace IDEKA
                 int line = this.cur_line(),
                     col = this.cur_col();
                 this.advance(); switch (kind == NodeKind.ENDIAN_OF) { case (true) { this.consume_msg(TokenType.LEFT_PAREN, g"Expected '(' after endianof\0"); } default { this.consume(TokenType.LEFT_PAREN); }; }; switch (this.failed) { case (true) { -> (Node*)0; } default { bool type_first;
+                        // sizeof(...) is the number of arguments passed to the variadic function
+                        switch (kind == NodeKind.SIZE_OF & this.expect(TokenType.ELLIPSIS))
+                        {
+                            case (true) {
+                            this.advance();
+                            Node* vc = this.mk(NodeKind.VARIADIC_COUNT, line, col);
+                            switch (this.failed)
+                            {
+                                case (true) { -> vc; }
+                                default {};
+                            };
+                            switch (!this.consume(TokenType.RIGHT_PAREN))
+                            {
+                                case (true) { -> vc; }
+                                default {};
+                            };
+                            -> vc;
+                        }
+                            default {};
+                        };
                         switch (kind)
                         {
                             case (NodeKind.ALIGN_OF) { type_first = true; }
@@ -12145,7 +12348,7 @@ namespace IDEKA
                 };
                 bool valid = nx == TokenType.IDENTIFIER | nx == TokenType.CODIFY | nx == TokenType.DOT | nx == TokenType.TAG |
                              nx == TokenType.SINT | nx == TokenType.UINT | nx == TokenType.SLONG | nx == TokenType.ULONG |
-                             nx == TokenType.FLOAT_KW | nx == TokenType.DOUBLE_KW | nx == TokenType.BOOL_KW | nx == TokenType.BYTE;
+                             nx == TokenType.FLOAT_KW | nx == TokenType.DOUBLE_KW | nx == TokenType.F80_KW | nx == TokenType.BOOL_KW | nx == TokenType.BYTE;
                 switch (!valid) { case (true) { this.advance(); switch (this.in_fn_stringify!?) { case (true) { this.error_exp(g"Expected identifier after '$' in function name\0", TokenType.IDENTIFIER); } default { this.error_exp(g"Expected identifier after '$'\0", TokenType.IDENTIFIER); }; }; -> (Node*)0; }
                     default
                     {
@@ -12183,6 +12386,7 @@ namespace IDEKA
                                     case (TokenType.ULONG) { kw = g"ulong\0"; }
                                     case (TokenType.FLOAT_KW) { kw = g"float\0"; }
                                     case (TokenType.DOUBLE_KW) { kw = g"double\0"; }
+                                    case (TokenType.F80_KW) { kw = g"f80\0"; }
                                     case (TokenType.BOOL_KW) { kw = g"bool\0"; }
                                     case (TokenType.BYTE) { kw = g"byte\0"; }
                                     default {};
@@ -12401,7 +12605,7 @@ namespace IDEKA
                                                             case (true) { -> this.int_literal(DataType.BYTE); }
                                                             default
                                                             {
-                                                                switch (c == TokenType.FLOAT | c == TokenType.DOUBLE)
+                                                                switch (c == TokenType.FLOAT | c == TokenType.DOUBLE | c == TokenType.F80_LIT | c == TokenType.RAW_NUM_LIT)
                                                                 {
                                                                     case (true) {
                                                                     n = this.mk(NodeKind.LITERAL, line, col);
@@ -12413,6 +12617,13 @@ namespace IDEKA
                                                                     switch (c)
                                                                     {
                                                                         case (TokenType.FLOAT) { n.op = DataType.FLOAT; }
+                                                                        case (TokenType.F80_LIT) { n.op = DataType.F80; }
+                                                                        case (TokenType.RAW_NUM_LIT)
+                                                                        {
+                                                                            // typed by its context when one is known (declaration, return, assignment, the other operand), else by its digits
+                                                                            n.op = this.raw_digit_type();
+                                                                            n.flags = n.flags `| NF_RAWNUM;
+                                                                        }
                                                                         default { n.op = DataType.DOUBLE; };
                                                                     };
                                                                     n.fval = this.parse_double(this.cur_value());
@@ -13380,6 +13591,204 @@ namespace IDEKA
                 -> first;
             };
 
+            // ===== UNSUFFIXED DECIMAL LITERALS =====
+
+            // The type a raw numeric literal at the cursor gets when its context does not decide it:
+            // a scientific literal is a float for an exponent of at most 5, else a double; a plain
+            // one is a float up to 5 decimal places, a double up to 17, else an f80
+            raw_digit_type() -> int
+            {
+                byte* v = this.cur_value();
+                int sc = this.toks[this.pos].sci;
+                int i, dc;
+                bool dot;
+                if (sc > 0)
+                {
+                    if (sc - 1 <= 5) { -> DataType.FLOAT; };
+                    -> DataType.DOUBLE;
+                };
+                while (v[i]!?)
+                {
+                    if (dot) { dc++; };
+                    if (v[i] == '.') { dot = true; };
+                    i++;
+                };
+                if (dc > 17) { -> DataType.F80; };
+                if (dc > 5) { -> DataType.DOUBLE; };
+                -> DataType.FLOAT;
+            };
+
+            raw_type_name() -> byte*
+            {
+                int dt = this.raw_digit_type();
+                if (dt == DataType.F80) { -> g"f80\0"; };
+                if (dt == DataType.DOUBLE) { -> g"double\0"; };
+                -> g"float\0";
+            };
+
+            is_fp_dt(int dt) -> bool -> dt == DataType.FLOAT | dt == DataType.DOUBLE | dt == DataType.F80;
+
+            // The floating type a declared type names, or -1 (pointers do not count; an array gives its element type)
+            spec_fp(TypeSpec* ts) -> int
+            {
+                if (ts == (TypeSpec*)0) { -> -1; };
+                if (ts.pointer_depth!?) { -> -1; };
+                if (this.is_fp_dt(ts.base_type)) { -> ts.base_type; };
+                -> -1;
+            };
+
+            // The floating type an expression is known to have at parse time, or -1
+            expr_fp(Node* e) -> int
+            {
+                int a, b;
+                if (e == (Node*)0) { -> -1; };
+                switch (e.kind)
+                {
+                    case (NodeKind.LITERAL)
+                    {
+                        if ((e.flags `& NF_RAWNUM) !== 0) { -> -1; };
+                        if (this.is_fp_dt(e.op)) { -> e.op; };
+                        -> -1;
+                    }
+                    case (NodeKind.IDENTIFIER)
+                    {
+                        if (this.st == (IDKC_SYMTABLE*)0) { -> -1; };
+                        -> this.spec_fp(st_get_type_spec(this.st, e.text));
+                    }
+                    case (NodeKind.UNARY_OP)
+                    {
+                        if (e.op == Operator.SUB | e.op == Operator.ADD) { -> this.expr_fp(e.a); };
+                        -> -1;
+                    }
+                    case (NodeKind.BINARY_OP)
+                    {
+                        if (e.op == Operator.ADD | e.op == Operator.SUB | e.op == Operator.MUL | e.op == Operator.DIV | e.op == Operator.MOD | e.op == Operator.POWER)
+                        {
+                            a = this.expr_fp(e.a);
+                            b = this.expr_fp(e.b);
+                            if (a == DataType.F80 | b == DataType.F80) { -> DataType.F80; };
+                            if (a == DataType.DOUBLE | b == DataType.DOUBLE) { -> DataType.DOUBLE; };
+                            if (a == DataType.FLOAT | b == DataType.FLOAT) { -> DataType.FLOAT; };
+                        };
+                        -> -1;
+                    }
+                    default { -> -1; };
+                };
+            };
+
+            // Types the raw numeric literals of e as dt: the literal itself, under a sign, in arithmetic, in an array literal
+            raw_retype(Node* e, int dt) -> void
+            {
+                int i;
+                if (e == (Node*)0 | dt < 0) { ->; };
+                switch (e.kind)
+                {
+                    case (NodeKind.LITERAL)
+                    {
+                        if ((e.flags `& NF_RAWNUM) !== 0)
+                        {
+                            e.op = dt;
+                            e.flags = e.flags `& (`!NF_RAWNUM);
+                        };
+                    }
+                    case (NodeKind.UNARY_OP)
+                    {
+                        if (e.op == Operator.SUB | e.op == Operator.ADD) { this.raw_retype(e.a, dt); };
+                    }
+                    case (NodeKind.BINARY_OP)
+                    {
+                        if (e.op == Operator.ADD | e.op == Operator.SUB | e.op == Operator.MUL | e.op == Operator.DIV | e.op == Operator.MOD | e.op == Operator.POWER)
+                        {
+                            this.raw_retype(e.a, dt);
+                            this.raw_retype(e.b, dt);
+                        };
+                    }
+                    case (NodeKind.ARRAY_LITERAL)
+                    {
+                        if (e.l0 == (NodeVec*)0) { ->; };
+                        while (i < e.l0.len)
+                        {
+                            this.raw_retype(e.l0.items[i], dt);
+                            i++;
+                        };
+                    }
+                    default {};
+                };
+            };
+
+            // A raw literal beside an operand of known floating type takes that type
+            raw_pair(Node* n) -> void
+            {
+                this.raw_retype(n.b, this.expr_fp(n.a));
+                this.raw_retype(n.a, this.expr_fp(n.b));
+            };
+
+            // The raw numeric literal an argument is, under signs, or null
+            raw_leaf(Node* e) -> Node*
+            {
+                if (e == (Node*)0) { -> (Node*)0; };
+                if (e.kind == NodeKind.LITERAL)
+                {
+                    if ((e.flags `& NF_RAWNUM) !== 0) { -> e; };
+                    -> (Node*)0;
+                };
+                if (e.kind == NodeKind.UNARY_OP & (e.op == Operator.SUB | e.op == Operator.ADD)) { -> this.raw_leaf(e.a); };
+                -> (Node*)0;
+            };
+
+            // The literal under signs, resolved or not, or the expression itself
+            raw_leaf_any(Node* e) -> Node*
+            {
+                if (e.kind == NodeKind.UNARY_OP & (e.op == Operator.SUB | e.op == Operator.ADD) & e.a!?) { -> this.raw_leaf_any(e.a); };
+                -> e;
+            };
+
+            // Rank of a floating DataType: float 1, double 2, f80 3
+            fp_rank(int dt) -> int
+            {
+                if (dt == DataType.F80) { -> 3; };
+                if (dt == DataType.DOUBLE) { -> 2; };
+                if (dt == DataType.FLOAT) { -> 1; };
+                -> 0;
+            };
+
+            // The floating type a raw numeric literal argument gives the template parameter pt: the default
+            // type marked with '+', else the smallest allowed floating type that holds the literal by its
+            // digits (the largest allowed when none does). -1 when the parameter allows no floating type
+            // and has no floating default, so the literal keeps its digit based type
+            raw_template_type(TemplateEntry* te, byte* pt, Node* arg) -> int
+            {
+                Node* lit = this.raw_leaf(arg);
+                int i, dt, best = -1, big = -1, need;
+                if (lit == (Node*)0) { -> -1; };
+                while (i < te.dparam.len)
+                {
+                    if (cstr_eq((byte*)te.dparam.items[i], pt))
+                    {
+                        dt = this.spec_fp((TypeSpec*)te.dts.items[i]);
+                        if (dt >= 0) { -> dt; };
+                    };
+                    i++;
+                };
+                need = this.fp_rank(lit.op);
+                i = 0;
+                while (i < te.cparam.len)
+                {
+                    if (cstr_eq((byte*)te.cparam.items[i], pt))
+                    {
+                        dt = this.spec_fp((TypeSpec*)te.cts.items[i]);
+                        if (dt >= 0)
+                        {
+                            if (this.fp_rank(dt) > this.fp_rank(big)) { big = dt; };
+                            if (this.fp_rank(dt) >= need & (best < 0 | this.fp_rank(dt) < this.fp_rank(best))) { best = dt; };
+                        };
+                    };
+                    i++;
+                };
+                if (best >= 0) { -> best; };
+                -> big;
+            };
+
             // VARIABLE_DECLARATION. The first declaration of a group owns ts, later ones a copy.
             var_decl_node(byte* name, TypeSpec* ts, Node* init, int line, int col, bool first) -> Node*
             {
@@ -13447,6 +13856,7 @@ namespace IDEKA
                             default { d.ts = typespec_copy(ts); };
                         };
                         d.a = init;
+                        this.raw_retype(init, this.spec_fp(ts));
                         switch (ts.storage_class == StorageClass.GLOBAL)
                         {
                             case (true) { d.flags = NF_GLOBAL; }
@@ -13644,13 +14054,22 @@ namespace IDEKA
             {
                 int m = this.mark();
                 bool r;
+                byte* nm;
                 this.advance();
                 r = true;
                 switch (this.expect(TokenType.IDENTIFIER))
                 {
                     case (true) {
+                        nm = this.cur_value();
                         this.advance();
                         r = !this.expect2(TokenType.ASSIGN, TokenType.ADDRESS_ASSIGN);
+                        // A bare name that is not a known symbol cannot be a value: it is a new declarator
+                        // (int a, b = 1, c;  declares c, default initialized).
+                        switch (r & this.st!?)
+                        {
+                            case (true) { r = st_lookup_any(this.st, nm, (byte*)0)!?; }
+                            default {};
+                        };
                     }
                     default {};
                 };
@@ -13967,7 +14386,7 @@ namespace IDEKA
                                                             }
                                                                 default {};
                                                             };
-                                                            switch (this.ctor_sugar(raw, rhs))
+                                                            switch (ts.pointer_depth == 0 & this.ctor_sugar(raw, rhs))
                                                             {
                                                                 case (true) {
                                                                 call = this.mk(NodeKind.FUNCTION_CALL, line, col);
@@ -16172,7 +16591,7 @@ namespace IDEKA
                         this.consume(tok);
                         switch (!this.failed & !this.expect(TokenType.SEMICOLON))
                         {
-                            case (true) { n.a = this.expression(); }
+                            case (true) { n.a = this.expression(); this.raw_retype(n.a, this.spec_fp(this.cur_ret)); }
                             default {};
                         };
                         switch (!this.failed)
@@ -16665,11 +17084,12 @@ namespace IDEKA
             // ===== INLINE ASSEMBLY =====
 
             // Operand list: "constraint"(tokens) joined by ','. Ends before ':' or ';'.
-            asm_operands() -> byte*
+            asm_operands(bool inputs) -> byte*
             {
                 this.sb.len = 0;
                 this.sb.mem[0] = 0;
-                int count, depth, start;
+                int count, depth, start, om;
+                Node* on;
                 while (!this.expect2(TokenType.COLON, TokenType.SEMICOLON))
                 {
                     switch (this.expect(TokenType.EOF))
@@ -16697,6 +17117,22 @@ namespace IDEKA
                                 {
                                     case (true) {
                                     this.advance();
+                                    // an input operand is any expression, parsed here and kept in order; the text below is only its spelling
+                                    switch (inputs)
+                                    {
+                                        case (true) {
+                                        om = this.mark();
+                                        on = this.expression();
+                                        switch (this.failed)
+                                        {
+                                            case (true) { -> (byte*)0; }
+                                            default {};
+                                        };
+                                        nv_push(this.asm_nodes, on);
+                                        this.reset(om);
+                                    }
+                                        default {};
+                                    };
                                     this.sb.put('(');
                                     depth = 1;
                                     while (depth > 0 & !this.expect(TokenType.EOF))
@@ -16845,7 +17281,7 @@ namespace IDEKA
                                                     {
                                                         case (true) {
                                                         this.advance();
-                                                        outs = this.asm_operands();
+                                                        outs = this.asm_operands(false);
                                                     }
                                                         default {};
                                                     };
@@ -16853,7 +17289,10 @@ namespace IDEKA
                                                     {
                                                         case (true) {
                                                         this.advance();
-                                                        ins = this.asm_operands();
+                                                        this.asm_nodes = nv_new();
+                                                        ins = this.asm_operands(true);
+                                                        a.l0 = this.asm_nodes;
+                                                        this.asm_nodes = (NodeVec*)0;
                                                     }
                                                         default {};
                                                     };
@@ -18017,6 +18456,46 @@ namespace IDEKA
                                     case (true) { ->; }
                                     default
                                     {
+                                        // a function pointer parameter written '{}* name(types) -> type' carries its name inside the type
+                                        if (p.ts.base_type == DataType.FUNC_PTR & p.ts.pointer_depth == 0 & !(this.fp_name!?))
+                                        {
+                                            this.error(g"A function pointer parameter needs a name: '{}* name(types) -> type'\0");
+                                            ->;
+                                        };
+                                        if (this.fp_name!?)
+                                        {
+                                            p.text = this.fp_name;
+                                            this.fp_name = (byte*)0;
+                                            if (this.expect(TokenType.ASSIGN))
+                                            {
+                                                this.advance();
+                                                p.a = this.expression();
+                                            };
+                                            ->;
+                                        };
+                                        // a function pointer parameter has to carry its name: only a return type may leave it out
+                                        if (p.ts.base_type == DataType.FUNC_PTR & p.ts.pointer_depth == 0)
+                                        {
+                                            this.error(g"A function pointer parameter needs a name, '{}* name(types) -> type': without one it cannot be used inside the function\0");
+                                            ->;
+                                        };
+                                        // 'T ^| E ok, err': the single dual parameter of a '<~' function
+                                        if (this.expect(TokenType.XOR_OP))
+                                        {
+                                            this.advance();
+                                            p.ts2 = this.type_spec();
+                                            if (this.failed) { ->; };
+                                            if (this.expect(TokenType.IDENTIFIER))
+                                            {
+                                                p.text = this.cur_value();
+                                                this.advance();
+                                                if (this.consume_msg(TokenType.COMMA, g"Expected ',' between the success and error names of a dual parameter\0"))
+                                                {
+                                                    p.text2 = this.ident_msg(g"Expected the error name of a dual parameter\0");
+                                                };
+                                            };
+                                            ->;
+                                        };
                                         switch (this.expect(TokenType.IDENTIFIER))
                                         {
                                             case (true) {
@@ -18101,6 +18580,16 @@ namespace IDEKA
 
             // ----- function pointers -----
 
+            // A function pointer in a parameter list carries a name; only a return type goes without one
+            fp_param_named(TypeSpec* p) -> void
+            {
+                if (this.failed) { ->; };
+                if (p.base_type == DataType.FUNC_PTR & p.pointer_depth == 0 & !(this.fp_name!?))
+                {
+                    this.error(g"A function pointer parameter needs a name: '{}* name(types) -> type'\0");
+                };
+            };
+
             // '(' type_spec (',' type_spec)* ')' '->' type_spec
             function_pointer_type(byte* conv) -> TypeSpec*
             {
@@ -18126,11 +18615,13 @@ namespace IDEKA
                                 case (true) {
                                 p = this.type_spec();
                                 pv_push(tmp, (void*)p);
+                                this.fp_param_named(p);
                                 while (!this.failed & this.expect(TokenType.COMMA))
                                 {
                                     this.advance();
                                     p = this.type_spec();
                                     pv_push(tmp, (void*)p);
+                                    this.fp_param_named(p);
                                 };
                             }
                                 default {};
@@ -18391,7 +18882,7 @@ namespace IDEKA
                             }
                             default {};
                         };
-                        switch (e.op == DataType.FLOAT | e.op == DataType.DOUBLE)
+                        switch (e.op == DataType.FLOAT | e.op == DataType.DOUBLE | e.op == DataType.F80)
                         {
                             case (true)
                             {
@@ -18735,12 +19226,14 @@ namespace IDEKA
                         switch (this.st!?)
                         {
                             case (true) {
+                            this.cur_ret = f.ts;
                             st_enter_scope(this.st);
                             i = 0;
                             while (i < this.param_count(f))
                             {
                                 p = f.l0.items[i];
                                 this.define_var(p.text, p.ts);
+                                if (p.ts2!? & p.text2!?) { this.define_var(p.text2, p.ts2); };
                                 i++;
                             };
                         }
@@ -18753,6 +19246,7 @@ namespace IDEKA
 
             end_body() -> void
             {
+                this.cur_ret = (TypeSpec*)0;
                 switch (this.st!?)
                 {
                     case (true) { st_exit_scope(this.st); }
@@ -19100,6 +19594,15 @@ namespace IDEKA
                                                                                 case (true) { -> this.done(f); }
                                                                                 default
                                                                                 {
+                                                                                    // Tags before the body are only for a prototype (';') or a comma list. A body takes them after '}'.
+                                                                                    switch (!this.expect2(TokenType.COMMA, TokenType.SEMICOLON))
+                                                                                    {
+                                                                                        case (true) {
+                                                                                            this.error(g"A function with a body takes its tags after the closing brace: '} # effect { .. };'. Tags before the body are only for a prototype ending in ';'\0");
+                                                                                            -> this.done(f);
+                                                                                        }
+                                                                                        default {};
+                                                                                    };
                                                                                     switch (this.expect(TokenType.COMMA))
                                                                                     {
                                                                                         case (true) {
@@ -19175,6 +19678,25 @@ namespace IDEKA
 
                                                                         this.strip_variadic(f);
 
+                                                                        // a dual parameter 'T ^| E ok, err' belongs to a '<~' function
+                                                                        switch ((f.flags `& NF_RECURSIVE) == 0 & this.param_count(f) > 0)
+                                                                        {
+                                                                            case (true) {
+                                                                            int dpi;
+                                                                            while (dpi < this.param_count(f))
+                                                                            {
+                                                                                if (f.l0.items[dpi].ts2!?)
+                                                                                {
+                                                                                    this.error(this.cat2(this.cat2(g"Function '\0", this.fn_label(f)), g"': a dual parameter 'T ^| E ok, err' is only allowed as the single parameter of a '<~' function\0"));
+                                                                                    node_free(pre);
+                                                                                    -> this.done(f);
+                                                                                };
+                                                                                dpi++;
+                                                                            };
+                                                                        }
+                                                                            default {};
+                                                                        };
+
                                                                         switch ((f.flags `& NF_RECURSIVE) !== 0)
                                                                         {
                                                                             case (true) {
@@ -19182,7 +19704,13 @@ namespace IDEKA
                                                                             bool single_form;
                                                                             switch (this.param_count(f) == 1)
                                                                             {
-                                                                                case (true) { single_form = typespec_equal(f.l0.items[0].ts, f.ts); }
+                                                                                case (true) {
+                                                                                    single_form = typespec_equal(f.l0.items[0].ts, f.ts);
+                                                                                    // the success and error halves of a dual parameter are those of the dual return type
+                                                                                    if (single_form & f.l0.items[0].ts2!? & !(f.ts2!?)) { single_form = false; };
+                                                                                    if (single_form & !(f.l0.items[0].ts2!?) & f.ts2!?) { single_form = false; };
+                                                                                    if (single_form & f.l0.items[0].ts2!? & f.ts2!?) { single_form = typespec_equal(f.l0.items[0].ts2, f.ts2); };
+                                                                                }
                                                                                 default {};
                                                                             };
                                                                             switch (!void_form & !single_form)
@@ -20773,7 +21301,7 @@ namespace IDEKA
                                 };
                             }
                                 default {
-                                    switch (c == TokenType.ENUM | this.type_at(1) == TokenType.ENUM)
+                                    switch (c == TokenType.ENUM | this.type_at(1) == TokenType.ENUM | (c == TokenType.MINUS & this.type_at(1) == TokenType.ENUM))
                                     {
                                         case (true) {
                                 x = this.enum_def();
@@ -21059,6 +21587,14 @@ namespace IDEKA
                             {
                                 s.a = d;
 
+                                // '-enum' counts down: the first item is 0, the next -1, and so on
+                                bool nen = false;
+                                if (this.expect(TokenType.MINUS) & this.type_at(1) == TokenType.ENUM)
+                                {
+                                    nen = true;
+                                    this.advance();
+                                };
+
                                 switch (!this.expect(TokenType.ENUM))
                                 {
                                     case (true) { d.ts = this.type_spec(); }
@@ -21132,7 +21668,7 @@ namespace IDEKA
                                                                             default
                                                                             {
                                                                                 i64 current;
-                                                                                bool ok;
+                                                                                bool ok, vneg;
                                                                                 Node* item;
                                                                                 while (!this.failed & !this.expect(TokenType.RIGHT_BRACE))
                                                                                 {
@@ -21161,6 +21697,8 @@ namespace IDEKA
                                                                                                             {
                                                                                                                 case (true) {
                                                                                                                 this.advance();
+                                                                                                                vneg = this.expect(TokenType.MINUS);
+                                                                                                                if (vneg) { this.advance(); };
                                                                                                                 switch (!this.expect(TokenType.SINT_LITERAL))
                                                                                                                 {
                                                                                                                     case (true) {
@@ -21171,6 +21709,7 @@ namespace IDEKA
                                                                                                                     {
                                                                                                                         ok = true;
                                                                                                                         current = this.parse_int(this.cur_value(), @ok);
+                                                                                                                        if (vneg) { current = 0 - current; };
                                                                                                                         this.advance();
                                                                                                                     };
                                                                                                                 };
@@ -21178,7 +21717,7 @@ namespace IDEKA
                                                                                                                 default {};
                                                                                                             };
                                                                                                             item.ival = current;
-                                                                                                            current++;
+                                                                                                            if (nen) { current--; } else { current++; };
                                                                                                             switch (this.expect(TokenType.COMMA))
                                                                                                             {
                                                                                                                 case (true) { this.advance(); }
@@ -21233,6 +21772,15 @@ namespace IDEKA
             {
                 int line = this.cur_line(),
                     col = this.cur_col();
+                // a comptime block in the body: kept in l5 with the member index it sits at
+                if (this.expect(TokenType.COMPTIME))
+                {
+                    Node* ucb = this.comptime_block();
+                    if (this.failed) { ->; };
+                    if (d.l0!?) { ucb.ival = d.l0.len; };
+                    node_push(d, 5, ucb);
+                    ->;
+                };
                 TypeSpec* ts = this.type_spec();
                 switch (this.failed)
                 {
@@ -21677,6 +22225,14 @@ namespace IDEKA
             // method (with '+' override or '!+' no-override marker), nested object, nested struct or field
             object_member(Node* o, bool is_private, byte* friend_name) -> void
             {
+                // a comptime block in the body stays in the member list, where the codegen expands it
+                if (this.expect(TokenType.COMPTIME))
+                {
+                    Node* ocb = this.comptime_block();
+                    if (this.failed) { ->; };
+                    node_push(o, 0, ocb);
+                    ->;
+                };
                 // An assignment block at the object root ('this { .x = 1; };' or 's { .a = 1; };' for a
                 // member s) means what it means anywhere else: it is 'this.x = 1;' or 'this.s.a = 1;'.
                 // The assignments are kept and run first in every __init of the object.
@@ -22017,6 +22573,7 @@ namespace IDEKA
             // __init, __exit and __expr are mandatory and have fixed signatures
             check_object_methods(Node* o) -> void
             {
+                if (this.member_text) { ->; };
                 Node* m = this.find_method(o, g"__init\0");
                 switch (m == (Node*)0)
                 {
@@ -23457,7 +24014,7 @@ namespace IDEKA
                     case (TokenType.BITNAND_OP)    { -> g"`!&\0"; }
                     case (TokenType.BITNOR_OP)     { -> g"`!|\0"; }
                     case (TokenType.BITXNAND)      { -> g"`^|!&\0"; }
-                    case (TokenType.BITXNOR)       { -> g"`^|!|\0"; }
+                    case (TokenType.BITXNOR)       { -> g"`^!|\0"; }
                     case (TokenType.LEFT_PAREN)    { -> g"(\0"; }
                     case (TokenType.RIGHT_PAREN)   { -> g")\0"; }
                     case (TokenType.LEFT_BRACE)    { -> g"{\0"; }
@@ -26821,7 +27378,7 @@ namespace IDEKA
                                 {
                                     case (true) { -> this.function_def(); }
                                     default {
-                                        switch (c == TokenType.ENUM)
+                                        switch (c == TokenType.ENUM | (c == TokenType.MINUS & this.type_at(1) == TokenType.ENUM))
                                         {
                                             case (true) { -> this.enum_def(); }
                                             default {
@@ -26914,7 +27471,7 @@ namespace IDEKA
                                                         default
                                                         {
                                                             switch (this.expect4(TokenType.SINT, TokenType.UINT, TokenType.DATA, TokenType.CHAR)
-                                                                | this.expect4(TokenType.BYTE, TokenType.FLOAT_KW, TokenType.DOUBLE_KW, TokenType.BOOL_KW)
+                                                                | this.expect4(TokenType.BYTE, TokenType.FLOAT_KW, TokenType.DOUBLE_KW, TokenType.BOOL_KW) | this.expect(TokenType.F80_KW)
                                                                 | this.expect4(TokenType.VOID, TokenType.SLONG, TokenType.ULONG, TokenType.DICT))
                                                             {
                                                                 case (true) {

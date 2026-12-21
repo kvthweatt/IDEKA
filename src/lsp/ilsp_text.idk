@@ -1,0 +1,379 @@
+// Author: Karac V. Thweatt
+//
+// ilsp_text.idk - text helpers of the IDEKA language server library (port of the helpers of scripts/ilsp.py)
+//
+// A document is held as one string. LspText indexes its lines so the position helpers work on (line, column)
+// pairs, both zero based as in the language server protocol. Nothing here knows the compiler.
+
+#ifndef IDEKA_LSP_TEXT
+#def IDEKA_LSP_TEXT 1;
+
+#ifndef IDEKA_STANDARD
+#import <standard.idk>;
+#endif;
+
+#import "../compiler/ipreprocess.idk";
+
+using IDEKA::preprocessor;
+
+namespace IDEKA
+{
+    namespace lsp
+    {
+        def lsp_ident(byte c) -> bool
+        {
+            -> (c >= 'a' & c <= 'z') | (c >= 'A' & c <= 'Z') | (c >= '0' & c <= '9') | c == '_';
+        };
+
+        def lsp_ident_start(byte c) -> bool
+        {
+            -> (c >= 'a' & c <= 'z') | (c >= 'A' & c <= 'Z') | c == '_';
+        };
+
+        // A heap copy of n bytes of s as a string
+        def lsp_copy(byte* s, int n) -> byte*
+        {
+            byte* r = (byte*)fmalloc((u64)(n + 1));
+            int i;
+            while (i < n)
+            {
+                r[i] = s[i];
+                i++;
+            };
+            r[n] = (byte)0;
+            -> r;
+        };
+
+        def lsp_dup(byte* s) -> byte*
+        {
+            if (s == (byte*)0) { -> lsp_copy("\0", 0); };
+            -> lsp_copy(s, strlen(s));
+        };
+
+        def lsp_starts(byte* s, byte* p) -> bool
+        {
+            int i;
+            while (p[i]!?)
+            {
+                if (s[i] !== p[i]) { -> false; };
+                i++;
+            };
+            -> true;
+        };
+
+        def lsp_ends(byte* s, byte* p) -> bool
+        {
+            int ls = strlen(s), lp = strlen(p);
+            if (lp > ls) { -> false; };
+            -> lsp_starts(s + (ls - lp), p);
+        };
+
+        // True when sub occurs in s
+        def lsp_has(byte* s, byte* sub) -> bool
+        {
+            int i, n = strlen(s), m = strlen(sub);
+            if (m == 0) { -> true; };
+            while (i + m <= n)
+            {
+                if (lsp_starts(s + i, sub)) { -> true; };
+                i++;
+            };
+            -> false;
+        };
+
+        // True when sub occurs in s, ignoring the case of letters
+        def lsp_has_nocase(byte* s, byte* sub) -> bool
+        {
+            int i, j, n = strlen(s), m = strlen(sub);
+            byte a, b;
+            if (m == 0) { -> true; };
+            while (i + m <= n)
+            {
+                j = 0;
+                while (j < m)
+                {
+                    a = s[i + j];
+                    b = sub[j];
+                    if (a >= 'A' & a <= 'Z') { a = a + 32; };
+                    if (b >= 'A' & b <= 'Z') { b = b + 32; };
+                    if (a !== b) { break; };
+                    j++;
+                };
+                if (j == m) { -> true; };
+                i++;
+            };
+            -> false;
+        };
+
+        // "a::b::c" to "a__b__c", the form the symbol table keys use
+        def lsp_mangle(byte* s) -> byte*
+        {
+            int i, k, n = strlen(s);
+            byte* r = (byte*)fmalloc((u64)(n + 1));
+            while (i < n)
+            {
+                if (s[i] == ':' & s[i + 1] == ':') { r[k] = '_'; r[k + 1] = '_'; k = k + 2; i = i + 2; }
+                else { r[k] = s[i]; k++; i++; };
+            };
+            r[k] = (byte)0;
+            -> r;
+        };
+
+        // "a__b__c" to "a::b::c"
+        def lsp_unmangle(byte* s) -> byte*
+        {
+            int i, k, n = strlen(s);
+            byte* r = (byte*)fmalloc((u64)(n * 2 + 1));
+            while (i < n)
+            {
+                if (s[i] == '_' & s[i + 1] == '_') { r[k] = ':'; r[k + 1] = ':'; k = k + 2; i = i + 2; }
+                else { r[k] = s[i]; k++; i++; };
+            };
+            r[k] = (byte)0;
+            -> r;
+        };
+
+        // A document: the text and where each of its lines starts. Lines end at LF, a CR before it is part of no line.
+        object LspText
+        {
+            byte* s;
+            int len, nl;
+            int* ls;
+
+            __init(byte* text) -> this
+            {
+                int i, k = 1;
+                this.len = strlen(text);
+                this.s = lsp_copy(text, this.len);
+                while (i < this.len)
+                {
+                    if (this.s[i] == '\n') { k++; };
+                    i++;
+                };
+                this.nl = k;
+                this.ls = (int*)fmalloc((u64)(k + 1) * (u64)(sizeof(int) / 8));
+                this.ls[0] = 0;
+                k = 1;
+                i = 0;
+                while (i < this.len)
+                {
+                    if (this.s[i] == '\n') { this.ls[k] = i + 1; k++; };
+                    i++;
+                };
+                this.ls[this.nl] = this.len + 1;
+                -> this;
+            };
+
+            __expr() -> int -> this.nl;
+
+            __exit() -> void
+            {
+                ffree(this.s);
+                ffree((byte*)this.ls);
+            };
+
+            // Number of bytes of line i without its line end
+            line_len(int i) -> int
+            {
+                int n;
+                if (i < 0 | i >= this.nl) { -> 0; };
+                n = this.ls[i + 1] - this.ls[i] - 1;
+                if (i == this.nl - 1) { n = this.len - this.ls[i]; };
+                if (n > 0 & this.s[this.ls[i] + n - 1] == '\r') { n--; };
+                if (n < 0) { n = 0; };
+                -> n;
+            };
+
+            // Start of line i inside the text
+            line_at(int i) -> byte*
+            {
+                if (i < 0 | i >= this.nl) { -> this.s + this.len; };
+                -> this.s + this.ls[i];
+            };
+
+            // A heap copy of line i
+            line_copy(int i) -> byte* -> lsp_copy(this.line_at(i), this.line_len(i));
+
+            // The identifier under (or touching) the position: start and end columns, false when there is none
+            word_span(int line, int col, int* a, int* b) -> bool
+            {
+                byte* l = this.line_at(line);
+                int n = this.line_len(line), st, en;
+                if (line < 0 | line >= this.nl) { -> false; };
+                if (col > n) { col = n; };
+                st = col;
+                while (st > 0 & lsp_ident(l[st - 1])) { st--; };
+                en = col;
+                while (en < n & lsp_ident(l[en])) { en++; };
+                *a = st;
+                *b = en;
+                -> en > st;
+            };
+
+            // The identifier under the position, heap string, empty when none
+            word_at(int line, int col) -> byte*
+            {
+                int a, b;
+                if (!this.word_span(line, col, @a, @b)) { -> lsp_copy("\0", 0); };
+                -> lsp_copy(this.line_at(line) + a, b - a);
+            };
+
+            // The qualified name under the position, spanning :: separators ("standard::io::console::print"), and the
+            // columns it covers
+            qualified_span(int line, int col, int* a, int* b) -> bool
+            {
+                byte* l = this.line_at(line);
+                int n = this.line_len(line), st, en, pos, se;
+                if (line < 0 | line >= this.nl) { -> false; };
+                if (col > n) { col = n; };
+                en = col;
+                while (en < n & lsp_ident(l[en])) { en++; };
+                st = col;
+                while (st > 0 & lsp_ident(l[st - 1])) { st--; };
+                while (st >= 2 & l[st - 2] == ':' & l[st - 1] == ':')
+                {
+                    st = st - 2;
+                    while (st > 0 & lsp_ident(l[st - 1])) { st--; };
+                };
+                pos = en;
+                while (pos + 2 <= n & l[pos] == ':' & l[pos + 1] == ':')
+                {
+                    pos = pos + 2;
+                    se = pos;
+                    while (se < n & lsp_ident(l[se])) { se++; };
+                    if (se == pos) { break; };
+                    en = se;
+                    pos = en;
+                };
+                *a = st;
+                *b = en;
+                -> en > st;
+            };
+
+            qualified_at(int line, int col) -> byte*
+            {
+                int a, b;
+                if (!this.qualified_span(line, col, @a, @b)) { -> lsp_copy("\0", 0); };
+                -> lsp_copy(this.line_at(line) + a, b - a);
+            };
+
+            // The namespace path before a "::" that ends just before col, in the mangled form "a__b"; null when the
+            // position does not follow "::"
+            namespace_before_colons(int line, int col) -> byte*
+            {
+                byte* l = this.line_at(line);
+                int i, e, k, n = this.line_len(line), cnt;
+                byte* r;
+                int[16] sa, sb;
+                if (line < 0 | line >= this.nl) { -> (byte*)0; };
+                if (col < 2 | col > n | l[col - 2] !== ':' | l[col - 1] !== ':') { -> (byte*)0; };
+                i = col - 3;
+                while (i >= 0 & cnt < 16)
+                {
+                    e = i + 1;
+                    while (i >= 0 & lsp_ident(l[i])) { i--; };
+                    if (e == i + 1) { break; };
+                    sa[cnt] = i + 1;
+                    sb[cnt] = e;
+                    cnt++;
+                    if (i >= 1 & l[i - 1] == ':' & l[i] == ':') { i = i - 2; } else { break; };
+                };
+                if (cnt == 0) { -> (byte*)0; };
+                r = (byte*)fmalloc((u64)(col + 8));
+                k = 0;
+                i = cnt - 1;
+                while (i >= 0)
+                {
+                    e = sa[i];
+                    while (e < sb[i]) { r[k] = l[e]; k++; e++; };
+                    if (i > 0) { r[k] = '_'; r[k + 1] = '_'; k = k + 2; };
+                    i--;
+                };
+                r[k] = (byte)0;
+                -> r;
+            };
+
+            // The identifier before the dot that precedes col ("p" in "p.x|"), empty when none
+            word_before_dot(int line, int col) -> byte*
+            {
+                byte* l = this.line_at(line);
+                int n = this.line_len(line), c = col - 1, e;
+                if (line < 0 | line >= this.nl) { -> lsp_copy("\0", 0); };
+                if (c > n - 1) { c = n - 1; };
+                while (c >= 0 & (l[c] == ' ' | l[c] == '\t' | l[c] == '.')) { c--; };
+                e = c + 1;
+                while (c > 0 & lsp_ident(l[c - 1])) { c--; };
+                if (e <= c | c < 0) { -> lsp_copy("\0", 0); };
+                -> lsp_copy(l + c, e - c);
+            };
+
+            // The flat offset of (line, col)
+            offset_of(int line, int col) -> int
+            {
+                int n;
+                if (line < 0) { -> 0; };
+                if (line >= this.nl) { -> this.len; };
+                n = this.line_len(line);
+                if (col > n) { col = n; };
+                -> this.ls[line] + col;
+            };
+
+            // The qualified name of the call whose argument list the position is inside, scanning back over balanced
+            // parentheses from the cursor; empty when there is none. The cursor's offset ends the scan.
+            call_name_before(int line, int col) -> byte*
+            {
+                int i = this.offset_of(line, col) - 1, depth, j, e, st;
+                byte c;
+                while (i >= 0)
+                {
+                    c = this.s[i];
+                    if (c == ')') { depth++; }
+                    else if (c == '(')
+                    {
+                        if (depth == 0)
+                        {
+                            j = i - 1;
+                            while (j >= 0 & (this.s[j] == ' ' | this.s[j] == '\t')) { j--; };
+                            e = j + 1;
+                            while (j >= 0 & lsp_ident(this.s[j])) { j--; };
+                            st = j + 1;
+                            while (j >= 1 & this.s[j - 1] == ':' & this.s[j] == ':')
+                            {
+                                j = j - 2;
+                                while (j >= 0 & lsp_ident(this.s[j])) { j--; };
+                                st = j + 1;
+                            };
+                            if (e <= st) { -> lsp_copy("\0", 0); };
+                            -> lsp_copy(this.s + st, e - st);
+                        };
+                        depth--;
+                    };
+                    i--;
+                };
+                -> lsp_copy("\0", 0);
+            };
+
+            // The commas at the call depth of the cursor: the index of the active parameter
+            active_param(int line, int col) -> int
+            {
+                int i = this.offset_of(line, col) - 1, depth, commas;
+                byte c;
+                while (i >= 0)
+                {
+                    c = this.s[i];
+                    if (c == ')') { depth++; }
+                    else if (c == '(')
+                    {
+                        if (depth == 0) { break; };
+                        depth--;
+                    }
+                    else if (c == ',' & depth == 0) { commas++; };
+                    i--;
+                };
+                -> commas;
+            };
+        };
+    };
+};
+
+#endif;

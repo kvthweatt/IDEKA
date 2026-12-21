@@ -33,9 +33,15 @@
 #ifdef __WINDOWS__
 extern
 {
+#ifdef __ARCH_X86__
+    stdcall !!
+        VirtualAlloc(ulong, size_t, u32, u32) -> ulong,
+        VirtualFree(ulong, size_t, u32)       -> bool;
+#else
     def !!
         VirtualAlloc(u64, size_t, u32, u32) -> u64,
         VirtualFree(u64, size_t, u32)       -> bool;
+#endif;
 };
 #endif;
 
@@ -71,8 +77,25 @@ extern
         mov $0, x0
     } : "=r"(result) : "r"(bytes) : "x0", "x1", "x2", "x3", "x4", "x5", "x8", "memory";
 #endif;
+#ifdef __ARCH_X86__
+    // mmap2(0, bytes, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0): int 0x80 number 192. ebp holds the 6th argument, so it is saved around the call.
+    u32 addr;
+    volatile asm
+    {
+        pushl %ebp
+        xorl %ebx, %ebx
+        movl $$3, %edx
+        movl $$0x22, %esi
+        movl $$-1, %edi
+        xorl %ebp, %ebp
+        movl $$192, %eax
+        int $$0x80
+        popl %ebp
+    } : "={eax}"(addr) : "{ecx}"(bytes) : "ebx", "edx", "esi", "edi", "memory";
+    result = addr;
+#endif;
     return result;
-} # effect {*Alloc.Virtual & *Unsafe.ASM};
+} # effect {*Mem.Virtual.Allocator & *Unsafe.ASM};
 
 !!heap_munmap(u64 ptr, size_t bytes) -> void
 {
@@ -94,7 +117,16 @@ extern
         svc #0
     } : : "r"(ptr), "r"(bytes) : "x0", "x1", "x8", "memory";
 #endif;
-} # effect {*Alloc.Virtual & *Unsafe.ASM};
+#ifdef __ARCH_X86__
+    // munmap(ptr, bytes): int 0x80 number 91
+    u32 addr = (u32)ptr;
+    volatile asm
+    {
+        movl $$91, %eax
+        int $$0x80
+    } : : "{ebx}"(addr), "{ecx}"(bytes) : "eax", "memory";
+#endif;
+} # effect {*Mem.Virtual.Deallocator & *Unsafe.ASM};
 #endif;
 
 #ifdef __MACOS__
@@ -192,12 +224,22 @@ namespace standard
                 // Segregated free list bins (indices 0-8)
                 FreeNode*[9] g_bins;
 
+                // Serializes every access to the heap state above. The public heap functions hold it for the
+                // whole call, so the heap is safe from any number of threads. An uncontended acquire is one
+                // atomic exchange and one store, so every call stays O(1). Nothing that holds it may call
+                // fmalloc, ffree or frealloc, and every return of a function that takes it lets go first.
+                i32 g_heap_lock = 0;
+
                 // OS helpers
 
                 def heap_os_alloc(size_t bytes) -> u64
                 {
                     #ifdef __WINDOWS__
+                    #ifdef __ARCH_X86__
+                    return (u64)VirtualAlloc((ulong)0, bytes, 0x3000, 0x04);
+                    #else
                     return VirtualAlloc(0, bytes, 0x3000, 0x04);
+                    #endif;
                     #endif;
                     #ifdef __LINUX__
                     u64 p = heap_mmap(bytes);
@@ -209,12 +251,16 @@ namespace standard
                     switch ((size_t)p == (size_t)U64MAXVAL) { case (1) { return (u64)0; } default {}; };
                     return (u64)p;
                     #endif;
-                } # effect {*Alloc.Virtual};
+                } # effect {*Mem.Virtual.Allocator};
 
                 def heap_os_free(u64 ptr, size_t bytes) -> void
                 {
                     #ifdef __WINDOWS__
+                    #ifdef __ARCH_X86__
+                    VirtualFree((ulong)ptr, 0, (u32)0x8000);
+                    #else
                     VirtualFree(ptr, 0, (u32)0x8000);
+                    #endif;
                     #endif;
                     #ifdef __LINUX__
                     heap_munmap(ptr, bytes);
@@ -222,7 +268,7 @@ namespace standard
                     #ifdef __MACOS__
                     munmap(ptr, bytes);
                     #endif;
-                } # effect {*Alloc.Virtual};
+                } # effect {*Mem.Virtual.Deallocator};
 
                 // Index of the highest set bit of x, x must not be zero
                 inline def bit_scan_rev(size_t x) -> size_t
@@ -241,6 +287,12 @@ namespace standard
                         mov $0, #63
                         sub $0, $0, x16
                     } : "=r"(r) : "r"(x) : "x16";
+                    #endif;
+                    #ifdef __ARCH_X86__
+                    asm
+                    {
+                        bsrl $1, $0
+                    } : "=r"(r) : "r"(x) : "cc";
                     #endif;
                     return r;
                 } # effect {Pure};
@@ -287,8 +339,15 @@ namespace standard
                     // Shift them out first, then mix with a 64-bit Fibonacci multiplier
                     // for strong avalanche in 3 ops instead of 5.
                     size_t h = (size_t)ptr >> (size_t)4;
+                    #ifdef __ARCH_X86__
+                    // size_t is 32 bits here: the 32 bit Fibonacci multiplier, and the fold is by 16.
+                    // A fold by 32 is a shift by 0 on a 32 bit register, h ^ h is 0, and every key would hash to slot 0.
+                    h = h * 0x9E3779B9;
+                    h = h `^| (h >> (size_t)16);
+                    #else
                     h = h * 0x9E3779B97F4A7C15;
                     h = h `^| (h >> (size_t)32);
+                    #endif;
                     return h `& (cap - (size_t)1);
                 } # effect {Pure};
 
@@ -459,7 +518,7 @@ namespace standard
                     g_table_count++;
 
                     return true;
-                } # effect {*Alloc.Virtual};
+                } # effect {*Mem.Virtual.Allocator & *Mem.Virtual.Deallocator};
 
                 // Initialise the table on first use
                 def table_init() -> bool
@@ -498,7 +557,7 @@ namespace standard
                     g_table_count++;
 
                     return true;
-                } # effect {*Alloc.Virtual};
+                } # effect {*Mem.Virtual.Allocator};
 
                 def table_insert(u64 key, size_t size, u64 kind, u64 slab) -> bool
                 {
@@ -516,7 +575,7 @@ namespace standard
                     table_raw_insert(g_table, g_table_cap, key, size, kind, slab);
                     g_table_count++;
                     return true;
-                } # effect {*Alloc.Virtual};
+                } # effect {*Mem.Virtual.Allocator & *Mem.Virtual.Deallocator};
 
                 inline def table_find(u64 key) -> BlockEntry*
                 {
@@ -679,7 +738,7 @@ namespace standard
                     g_next_slab_size = next;
 
                     return slab;
-                } # effect {*Alloc.Virtual};
+                } # effect {*Mem.Virtual.Allocator};
 
                 inline def bump_alloc(size_t bytes) -> u64
                 {
@@ -721,12 +780,22 @@ namespace standard
 
                     g_large_used++;
                     return raw;
-                } # effect {*Alloc.Heap.Allocator};
+                } # effect {*Mem.Heap.Allocator};
 
                 def fmalloc(size_t size) -> u64
                 {
                     switch (size is void) { case (1) { return size; } default {}; };
-                    switch (size > 4096) { case (1) { return fmalloc_large(size); } default {}; };
+                    standard::atomic::spin_lock(@g_heap_lock);
+                    switch (size > 4096)
+                    {
+                        case (1)
+                        {
+                            u64 big = fmalloc_large(size);
+                            standard::atomic::spin_unlock(@g_heap_lock);
+                            return big;
+                        }
+                        default {};
+                    };
 
                     // The size class is the position of the highest set bit of (size - 1), at least 4,
                     // minus 3: one bit scan finds it for every size from 1 to 4096.
@@ -739,6 +808,10 @@ namespace standard
                         case (1)
                         {
                             g_bins[cls] = node.next;
+                            // The block is in use again: its table entry was left BINNED by ffree
+                            BlockEntry* reused = table_find((u64)node);
+                            switch (reused!?) { case (1) { reused.kind = 0; } default {}; };
+                            standard::atomic::spin_unlock(@g_heap_lock);
                             return (u64)node;
                         }
                         default {};
@@ -751,34 +824,36 @@ namespace standard
                     {
                         case (1)
                         {
-                            switch (heap_new_slab(block) == NP_SLAB) { case (1) { return 0; } default {}; };
+                            switch (heap_new_slab(block) == NP_SLAB) { case (1) { standard::atomic::spin_unlock(@g_heap_lock); return 0; } default {}; };
                             ptr = bump_alloc(block);
-                            switch (ptr is void) { case (1) { return 0; } default {}; };
+                            switch (ptr is void) { case (1) { standard::atomic::spin_unlock(@g_heap_lock); return 0; } default {}; };
                         }
                         default {};
                     };
 
                     switch (!table_insert(ptr, cls, 0, (u64)g_slab_head))
                     {
-                        case (1) { return 0; }
+                        case (1) { standard::atomic::spin_unlock(@g_heap_lock); return 0; }
                         default  {};
                     };
 
                     g_slab_head.used++;
+                    standard::atomic::spin_unlock(@g_heap_lock);
                     return ptr;
-                } # effect {*Alloc.Heap.Allocator};
+                } # effect {*Mem.Heap.Allocator};
 
                 def fmalloc(ulong size) -> u64
                 {
                     return fmalloc((size_t)size);
-                } # effect {*Alloc.Heap.Allocator};
+                } # effect {*Mem.Heap.Allocator};
 
                 def ffree(u64 ptr) -> void
                 {
                     switch (ptr is void) { case (1) { return; } default {}; };
+                    standard::atomic::spin_lock(@g_heap_lock);
 
                     BlockEntry* entry = table_find(ptr);
-                    switch (entry == NP_BLOCKENTRY) { case (1) { return; } default {}; };
+                    switch (entry == NP_BLOCKENTRY) { case (1) { standard::atomic::spin_unlock(@g_heap_lock); return; } default {}; };
 
                     u64    kind = entry.kind;
                     size_t size = entry.size;
@@ -792,6 +867,7 @@ namespace standard
                             table_remove(ptr);
                             g_large_used--;
                             heap_os_free(ptr, (size_t)slab);
+                            standard::atomic::spin_unlock(@g_heap_lock);
                             return;
                         }
                         default {};
@@ -801,20 +877,28 @@ namespace standard
                     // Table entry stays alive so coalesce_heap can find the owning slab.
                     entry.kind = (u64)3;
                     bin_push(size, (FreeNode*)ptr);
-                } # effect {*Alloc.Heap.Free};
+                    standard::atomic::spin_unlock(@g_heap_lock);
+                } # effect {*Mem.Heap.Deallocator};
 
                 def ffree(byte* ptr) -> void
                 {
                     ffree((u64)ptr);
-                } # effect {*Alloc.Heap.Free};
+                } # effect {*Mem.Heap.Deallocator};
 
                 def frealloc(u64 ptr, size_t new_size) -> u64
                 {
                     switch (ptr is void) { case (1) { return fmalloc(new_size); } default {}; };
                     switch (new_size == 0) { case (1) { ffree(ptr); return 0; } default {}; };
 
+                    // Held from here to every return. The paths that move the block let go of it first,
+                    // because they call fmalloc and ffree, and the old block is only the caller's to touch.
+                    standard::atomic::spin_lock(@g_heap_lock);
                     BlockEntry* entry = table_find(ptr);
-                    switch (entry == NP_BLOCKENTRY) { case (1) { return 0; } default {}; };
+                    switch (entry == NP_BLOCKENTRY)
+                    {
+                        case (1) { standard::atomic::spin_unlock(@g_heap_lock); return 0; }
+                        default {};
+                    };
 
                     u64    kind    = entry.kind,
                            new_ptr;
@@ -837,7 +921,7 @@ namespace standard
                             same = old_size == new_size;
                             switch (same)
                             {
-                                case (1) { return ptr; }
+                                case (1) { standard::atomic::spin_unlock(@g_heap_lock); return ptr; }
                                 default  {};
                             };
                             // Shrinking or growing: fall through to move path below.
@@ -850,11 +934,11 @@ namespace standard
 
                             // Same class: fits as-is, no move
                             same = new_cls == old_cls;
-                            switch (same) { case (1) { return ptr; } default {}; };
+                            switch (same) { case (1) { standard::atomic::spin_unlock(@g_heap_lock); return ptr; } default {}; };
 
                             // Shrinking to a smaller class: data fits in current block, no move needed
                             shrink = new_cls < old_cls;
-                            switch (shrink) { case (1) { return ptr; } default {}; };
+                            switch (shrink) { case (1) { standard::atomic::spin_unlock(@g_heap_lock); return ptr; } default {}; };
 
                             // Growing: check if the target bin has a free block before bumping
                             copy_size = class_block_size(old_cls);
@@ -896,12 +980,14 @@ namespace standard
                                         default  {};
                                     };
                                     bin_push(old_cls, (FreeNode*)ptr);
+                                    standard::atomic::spin_unlock(@g_heap_lock);
                                     return new_ptr;
                                 }
                                 default {};
                             };
 
                             // No free block in bin, bump allocate, copy, free old
+                            standard::atomic::spin_unlock(@g_heap_lock);
                             new_ptr = fmalloc(new_size);
                             switch (new_ptr is void) { case (1) { return 0; } default {}; };
                             src = (byte*)ptr;
@@ -914,6 +1000,7 @@ namespace standard
                     };
 
                     // Large block growing or shrinking to small: must move
+                    standard::atomic::spin_unlock(@g_heap_lock);
                     new_ptr = fmalloc(new_size);
                     switch (new_ptr is void) { case (1) { return 0; } default {}; };
                     src = (byte*)ptr;
@@ -924,7 +1011,7 @@ namespace standard
                     while (i < copy_size) { dst[i] = src[i]; i++; };
                     ffree(ptr);
                     return new_ptr;
-                } # effect {*Alloc.Heap.Allocator & *Alloc.Heap.Free};
+                } # effect {*Mem.Heap.Allocator & *Mem.Heap.Deallocator};
 
                 // Walk all small-block slabs and release any whose used counter
                 // has reached zero back to the OS.  Free-list nodes belonging to
@@ -932,6 +1019,7 @@ namespace standard
                 // freed so dangling pointers are never left in the bins.
                 def coalesce_heap() -> void
                 {
+                    standard::atomic::spin_lock(@g_heap_lock);
                     size_t bin_idx;
 
                     u64 addr;
@@ -1019,7 +1107,8 @@ namespace standard
 
                         slab = next;
                     };
-                } # effect {*Alloc.Virtual};
+                    standard::atomic::spin_unlock(@g_heap_lock);
+                } # effect {*Mem.Virtual.Deallocator};
 
                 // Returns a fragmentation estimate in the range [0.0, 1.0].
                 // The value is the ratio of free (binned) small-block bytes plus
@@ -1095,13 +1184,8 @@ namespace standard
                 } # effect {Pure};
             };
 
-            // Thread safe front end for the standard heap.
-            //
-            // The standard heap (stdheap) keeps its bins, bump pointer, slab list and block table in
-            // plain globals and takes no locks. These functions serialize access to it with one
-            // spinlock. The heap is only safe when every thread that allocates concurrently goes
-            // through tfmalloc, tffree, tfrealloc and tfcalloc. Mixing them with fmalloc or ffree
-            // on other threads at the same time is still a race.
+            // Names for the heap calls that predate the lock inside stdheap. The standard heap now
+            // serializes every call itself with one spinlock, so these simply call it.
             //
             //   tfmalloc(size)          like fmalloc
             //   tffree(ptr)             like ffree
@@ -1109,42 +1193,30 @@ namespace standard
             //   tfcalloc(count, size)   zeroed block of count * size bytes, 0 on overflow
             namespace threaded
             {
-                i32 g_tf_lock = 0;
-
                 def tfmalloc(size_t size) -> u64
                 {
-                    u64 p;
-                    standard::atomic::spin_lock(@g_tf_lock);
-                    p = standard::memory::allocators::stdheap::fmalloc(size);
-                    standard::atomic::spin_unlock(@g_tf_lock);
-                    return p;
-                } # effect {*Alloc.Heap.Allocator};
+                    return standard::memory::allocators::stdheap::fmalloc(size);
+                } # effect {*Mem.Heap.Allocator};
 
                 def tfmalloc(ulong size) -> u64
                 {
                     return tfmalloc((size_t)size);
-                } # effect {*Alloc.Heap.Allocator};
+                } # effect {*Mem.Heap.Allocator};
 
                 def tffree(u64 ptr) -> void
                 {
-                    standard::atomic::spin_lock(@g_tf_lock);
                     standard::memory::allocators::stdheap::ffree(ptr);
-                    standard::atomic::spin_unlock(@g_tf_lock);
-                } # effect {*Alloc.Heap.Free};
+                } # effect {*Mem.Heap.Deallocator};
 
                 def tffree(byte* ptr) -> void
                 {
                     tffree((u64)ptr);
-                } # effect {*Alloc.Heap.Free};
+                } # effect {*Mem.Heap.Deallocator};
 
                 def tfrealloc(u64 ptr, size_t new_size) -> u64
                 {
-                    u64 p;
-                    standard::atomic::spin_lock(@g_tf_lock);
-                    p = standard::memory::allocators::stdheap::frealloc(ptr, new_size);
-                    standard::atomic::spin_unlock(@g_tf_lock);
-                    return p;
-                } # effect {*Alloc.Heap.Allocator & *Alloc.Heap.Free};
+                    return standard::memory::allocators::stdheap::frealloc(ptr, new_size);
+                } # effect {*Mem.Heap.Allocator & *Mem.Heap.Deallocator};
 
                 def tfcalloc(size_t count, size_t size) -> u64
                 {
@@ -1159,7 +1231,7 @@ namespace standard
                     b = (byte*)p;
                     for (i = 0; i < total; i++) { b[i] = (byte)0; };
                     return p;
-                } # effect {*Alloc.Heap.Allocator};
+                } # effect {*Mem.Heap.Allocator};
             };
 
             namespace stdstack
@@ -1170,7 +1242,7 @@ namespace standard
                     byte* buffer;
                     size_t capacity, offset;
                     
-                    def __init(size_t size) -> this # effect {*Alloc.Stack};
+                    def __init(size_t size) -> this # effect {*Mem.Stack & *Mem.Heap.Allocator};
                     def __init(size_t size) -> this
                     {
                         this
@@ -1183,7 +1255,7 @@ namespace standard
                         return this;
                     };
                     
-                    def __exit() -> void # effect {*Alloc.Stack};
+                    def __exit() -> void # effect {*Mem.Stack & *Mem.Heap.Deallocator};
                     def __exit() -> void
                     {
                         switch (this.buffer !== 0)
@@ -1202,7 +1274,7 @@ namespace standard
                         return (u64)@this.buffer;
                     };
                     
-                    def allocate(size_t size) -> void_ptr # effect {*Alloc.Stack};
+                    def allocate(size_t size) -> void_ptr # effect {*Mem.Stack & *Mem.Heap.Allocator};
                     def allocate(size_t size) -> void_ptr
                     {
                         bool b = (this.offset + size) > this.capacity;
@@ -1266,7 +1338,7 @@ namespace standard
                     size_t    block_size, block_count;
                     FreeNode* free_head;
 
-                    def __init(size_t bsize, size_t bcount) -> this # effect {*Alloc.Pool & *Alloc.Heap.Allocator};
+                    def __init(size_t bsize, size_t bcount) -> this # effect {*Mem.Pool & *Mem.Heap.Allocator};
                     def __init(size_t bsize, size_t bcount) -> this
                     {
                         // Enforce a minimum block size large enough to hold a
@@ -1307,7 +1379,7 @@ namespace standard
                         return this;
                     };
 
-                    def __exit() -> void # effect {*Alloc.Pool & *Alloc.Heap.Free};
+                    def __exit() -> void # effect {*Mem.Pool & *Mem.Heap.Deallocator};
                     def __exit() -> void
                     {
                         switch (this.buffer !== (byte*)0)
@@ -1328,7 +1400,7 @@ namespace standard
 
                     // Returns a pointer to a free block, or null if the pool is
                     // exhausted.
-                    def allocate() -> void_ptr # effect {*Alloc.Pool & *Alloc.Heap.Allocator};
+                    def allocate() -> void_ptr # effect {*Mem.Pool & *Mem.Heap.Allocator};
                     def allocate() -> void_ptr
                     {
                         switch (this.free_head == NP_FREENODE)
@@ -1345,7 +1417,7 @@ namespace standard
                     // Return a previously allocated block back to the pool.
                     // Passing a pointer not belonging to this pool is undefined
                     // behaviour.
-                    def deallocate(void_ptr ptr) -> void # effect {*Alloc.Pool & *Alloc.Heap.Free};
+                    def deallocate(void_ptr ptr) -> void # effect {*Mem.Pool & *Mem.Heap.Deallocator};
                     def deallocate(void_ptr ptr) -> void
                     {
                         switch (ptr is void)
@@ -1447,7 +1519,7 @@ namespace standard
 
                 // Allocate a new chunk of at least min_bytes usable space.
                 // Cold path only -- called when the current chunk is full.
-                def _new_chunk(Arena* a, size_t min_bytes) -> bool # effect {*Alloc.Pool & *Alloc.Heap.Allocator};
+                def _new_chunk(Arena* a, size_t min_bytes) -> bool # effect {*Mem.Pool & *Mem.Heap.Allocator};
                 def _new_chunk(Arena* a, size_t min_bytes) -> bool
                 {
                     size_t      need, sz;
@@ -1496,7 +1568,7 @@ namespace standard
                 // Allocate sz bytes. Always 8-byte aligned. Returns null on OOM.
                 // _align8 inlined. No tracking write.
                 // Outer switch guards null head; inner switch is the bounds check.
-                def alloc(Arena* a, size_t sz) -> void* # effect {*Alloc.Pool & *Alloc.Heap.Allocator};
+                def alloc(Arena* a, size_t sz) -> void* # effect {*Mem.Pool & *Mem.Heap.Allocator};
                 def alloc(Arena* a, size_t sz) -> void*
                 {
                     size_t      aligned, new_offset;
@@ -1530,7 +1602,7 @@ namespace standard
                 };
 
                 // Allocate sz bytes, zero before returning.
-                def alloc_zero(Arena* a, size_t sz) -> void* # effect {*Alloc.Pool & *Alloc.Heap.Allocator};
+                def alloc_zero(Arena* a, size_t sz) -> void* # effect {*Mem.Pool & *Mem.Heap.Allocator};
                 def alloc_zero(Arena* a, size_t sz) -> void*
                 {
                     void*  p;
@@ -1544,7 +1616,7 @@ namespace standard
                 };
 
                 // Copy sz bytes from src into arena memory.
-                def alloc_copy(Arena* a, void* src, size_t sz) -> void* # effect {*Alloc.Pool & *Alloc.Heap.Allocator};
+                def alloc_copy(Arena* a, void* src, size_t sz) -> void* # effect {*Mem.Pool & *Mem.Heap.Allocator};
                 def alloc_copy(Arena* a, void* src, size_t sz) -> void*
                 {
                     void*  p;
@@ -1559,7 +1631,7 @@ namespace standard
                 };
 
                 // Copy a null-terminated string into the arena (including the null).
-                def alloc_str(Arena* a, byte* src) -> byte* # effect {*Alloc.Pool & *Alloc.Heap.Allocator};
+                def alloc_str(Arena* a, byte* src) -> byte* # effect {*Mem.Pool & *Mem.Heap.Allocator};
                 def alloc_str(Arena* a, byte* src) -> byte*
                 {
                     size_t n;
@@ -1591,7 +1663,7 @@ namespace standard
                 };
 
                 // Rewind to a saved mark. Frees any chunks allocated after it.
-                def arena_rewind(Arena* a, ArenaMark* m) -> void # effect {*Alloc.Pool & *Alloc.Heap.Free};
+                def arena_rewind(Arena* a, ArenaMark* m) -> void # effect {*Mem.Pool & *Mem.Heap.Deallocator};
                 def arena_rewind(Arena* a, ArenaMark* m) -> void
                 {
                     ArenaChunk* c, target, next;
@@ -1621,7 +1693,7 @@ namespace standard
                 };
 
                 // Release all chunks back to stdheap. Arena is empty after this.
-                def arena_destroy(Arena* a) -> void # effect {*Alloc.Pool & *Alloc.Heap.Free};
+                def arena_destroy(Arena* a) -> void # effect {*Mem.Pool & *Mem.Heap.Deallocator};
                 def arena_destroy(Arena* a) -> void
                 {
                     ArenaChunk* c, next;
@@ -1695,7 +1767,7 @@ namespace standard
                     size_t           capacity, write_pos;
                     RingAllocResult* rallocresult;
 
-                    def __init(size_t size) -> this # effect {*Alloc.Heap.Allocator};
+                    def __init(size_t size) -> this # effect {*Mem.Heap.Allocator};
                     def __init(size_t size) -> this
                     {
                         this
@@ -1708,7 +1780,7 @@ namespace standard
                         return this;
                     };
 
-                    def __exit() -> void # effect {*Alloc.Heap.Free};
+                    def __exit() -> void # effect {*Mem.Heap.Deallocator};
                     def __exit() -> void
                     {
                         switch (this.buffer !== (byte*)0)
@@ -1740,7 +1812,7 @@ namespace standard
                     // describing the outcome.  The result is valid until the
                     // next call to allocate().
                     // Returns null if size > capacity (can never fit).
-                    def allocate(size_t size) -> RingAllocResult* # effect {*Alloc.Heap.Allocator};
+                    def allocate(size_t size) -> RingAllocResult* # effect {*Mem.Heap.Allocator};
                     def allocate(size_t size) -> RingAllocResult*
                     {
                         // Request can never fit in the buffer at all.

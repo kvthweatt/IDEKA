@@ -260,7 +260,7 @@ namespace standard
             // RGB color helper - packs R,G,B into a COLORREF (0x00BBGGRR)
             def RGB(byte r, byte g, byte b) -> DWORD
             {
-                return (DWORD)r | ((DWORD)g << 8) | ((DWORD)b << 16);
+                return (DWORD)r `| ((DWORD)g << 8) `| ((DWORD)b << 16);
             };
 
             // ============================================================================
@@ -396,6 +396,9 @@ namespace standard
                     GlobalLock(HWND) -> void*,
                     GlobalUnlock(HWND) -> bool,
                     GlobalSize(HWND) -> size_t,
+                    GlobalFree(HWND) -> HWND,
+                    MultiByteToWideChar(UINT, DWORD, LPCSTR, int, void*, int) -> int,
+                    WideCharToMultiByte(UINT, DWORD, void*, int, void*, int, LPCSTR, void*) -> int,
                     CreateCompatibleDC(HDC) -> HDC,
                     CreateCompatibleBitmap(HDC, int, int) -> HDC,
                     BitBlt(HDC, int, int, int, int, HDC, int, int, DWORD) -> bool,
@@ -530,6 +533,7 @@ namespace standard
                     x_pos,
                     y_pos;
                 bool is_visible;
+                int wheel;                      // wheel notches since the last process_messages, positive scrolls up
                 byte[256] class_name;
                 
                 // Constructor - creates and shows window
@@ -540,6 +544,7 @@ namespace standard
                     this.x_pos = x;
                     this.y_pos = y;
                     this.is_visible = false;
+                    this.wheel = 0;
                     
                     // Get instance handle
                     this.instance = GetModuleHandleA((LPCSTR)0);
@@ -551,7 +556,7 @@ namespace standard
                     // Set up window class
                     WNDCLASSEXA wc;
                     wc.cbSize        = (UINT)(sizeof(WNDCLASSEXA) / 8); // sizeof returns bits, cbSize needs bytes
-                    wc.style         = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
+                    wc.style         = CS_HREDRAW `| CS_VREDRAW `| CS_OWNDC;
                     wc.lpfnWndProc   = (WNDPROC)@DefWindowProcA;
                     wc.cbClsExtra    = 0;
                     wc.cbWndExtra    = 0;
@@ -570,7 +575,7 @@ namespace standard
                     this.handle = CreateWindowExA(WS_EX_APPWINDOW,
                                                   (LPCSTR)this.class_name,
                                                   (LPCSTR)title,
-                                                  WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                                  WS_OVERLAPPEDWINDOW `| WS_VISIBLE,
                                                   x, y, w, h,
                                                   (HWND)0,
                                                   (HMENU)0,
@@ -629,16 +634,104 @@ namespace standard
                     return;
                 };
                 
+                // Puts the text of n bytes on the clipboard: UTF-8 in, lines end with \n (a \r\n already there is kept), and the
+                // clipboard gets UTF-16 text with \r\n lines, CF_UNICODETEXT. The clipboard owns the memory it was given.
+                def clipboard_set(byte* text, int n) -> bool
+                {
+                    byte* crlf;
+                    HWND mem;
+                    void* p;
+                    WORD* wp;
+                    int i, m = 0, w;
+                    bool ok = false;
+                    crlf = (byte*)fmalloc((size_t)(n * 2 + 1));
+                    for (i = 0; i < n; i++)
+                    {
+                        if (text[i] == '\n' & (i == 0 | text[i - 1] !== '\r'))
+                        {
+                            crlf[m] = (byte)13;
+                            m++;
+                        };
+                        crlf[m] = text[i];
+                        m++;
+                    };
+                    w   = MultiByteToWideChar((UINT)65001, (DWORD)0, (LPCSTR)crlf, m, (void*)0, 0);
+                    mem = GlobalAlloc((UINT)2, (size_t)((w + 1) * 2));          // GMEM_MOVEABLE
+                    if (mem !== (HWND)0)
+                    {
+                        p = GlobalLock(mem);
+                        wp = (WORD*)p;
+                        MultiByteToWideChar((UINT)65001, (DWORD)0, (LPCSTR)crlf, m, p, w);
+                        wp[w] = (WORD)0;
+                        GlobalUnlock(mem);
+                        if (OpenClipboard(this.handle))
+                        {
+                            EmptyClipboard();
+                            if (SetClipboardData((UINT)13, mem) !== (HWND)0) { ok = true; };      // CF_UNICODETEXT
+                            CloseClipboard();
+                        };
+                        // a clipboard that did not take the memory leaves it to us
+                        if (!ok) { GlobalFree(mem); };
+                    };
+                    ffree((u64)crlf);
+                    return ok;
+                };
+
+                // The text on the clipboard as UTF-8 in a heap block that ends with a zero byte (the caller frees it), its length
+                // in outlen. Lines still end with \r\n. null when there is no text.
+                def clipboard_get(int* outlen) -> byte*
+                {
+                    HWND h;
+                    void* p;
+                    byte* res = (byte*)0;
+                    int n;
+                    outlen[0] = 0;
+                    if (!OpenClipboard(this.handle)) { return (byte*)0; };
+                    h = GetClipboardData((UINT)13);
+                    if (h !== (HWND)0)
+                    {
+                        p = GlobalLock(h);
+                        if (p !== (void*)0)
+                        {
+                            // the text is zero terminated, so the count with -1 holds the terminator
+                            n = WideCharToMultiByte((UINT)65001, (DWORD)0, p, -1, (void*)0, 0, (LPCSTR)0, (void*)0);
+                            if (n > 1)
+                            {
+                                res = (byte*)fmalloc((size_t)n);
+                                WideCharToMultiByte((UINT)65001, (DWORD)0, p, -1, (void*)res, n, (LPCSTR)0, (void*)0);
+                                outlen[0] = n - 1;
+                            };
+                            GlobalUnlock(h);
+                        };
+                    };
+                    CloseClipboard();
+                    return res;
+                };
+
                 // Process messages (non-blocking)
                 def process_messages() -> bool
                 {
                     MSG msg;
+                    this.wheel = 0;
                     
                     while (PeekMessageA(@msg, (HWND)0, 0, 0, PM_REMOVE))
                     {
                         if (msg.message == WM_QUIT)
                         {
                             return false;
+                        };
+                        // WM_MOUSEWHEEL: the high word of wParam is the signed delta, 120 per notch
+                        if (msg.message == (UINT)0x020A)
+                        {
+                            this.wheel = this.wheel + (int)(i16)((msg.wParam >> (WPARAM)16) `& (WPARAM)0xFFFF) / 120;
+                        };
+                        
+                        // A bare Alt tap (WM_SYSKEYUP of VK_MENU) would make DefWindowProc enter the keyboard
+                        // system menu mode, which then swallows the next keystrokes. Alt+key combinations
+                        // arrive as WM_SYSKEYDOWN and are unaffected.
+                        if (msg.message == (UINT)0x0105 & msg.wParam == (WPARAM)0x12)
+                        {
+                            continue;
                         };
                         
                         TranslateMessage(@msg);
