@@ -243,6 +243,8 @@ object A64Module
             bool hasal;
             bool pac;          // functions with a frame sign the saved link register (paciasp and autiasp)
             bool ssreg;        // x28 belongs to the shadow stack runtime and is never allocated
+            int abi;           // 1 for the Windows ABI (COFF objects, x18 is the thread block, stack probes), else 0
+            int npro;          // stack probe loops written, they name their labels
             Buf eo;            // text of the function being written
             Buf jb;            // jump tables of the function
             int ad_b, ad_i, ad_sc, ad_fo, ad_ma;   // address under construction
@@ -290,6 +292,8 @@ object A64Module
                 this.eo.__init();
                 this.jb.__init();
                 this.nlab = 0;
+                this.abi = 0;
+                this.npro = 0;
                 this.fcc2 = 0 - 1;
                 -> this;
             };
@@ -312,7 +316,7 @@ object A64Module
             // Target interface, see the list in ix86_64.idk
             // ----------------------------------------------------------
 
-            a_win() -> bool -> false;
+            a_win() -> bool -> this.abi == 1;
 
             // Registers the allocator may hand out: x0..x7, x9..x15, x19..x28 and v0..v30 (x8 carries the hidden
             // result pointer, x16 and x17 are scratch, x18 is reserved, v31 is scratch)
@@ -590,9 +594,9 @@ object A64Module
                     out.put_str(g"\t.p2align 4\n.LZERO:\n\0");
                     this.a_zero(out, this.zmax);
                 };
-                ss_emit_lext(out, this.lext_recs, false);
+                ss_emit_lext(out, this.lext_recs, this.a_win());
                 this.lext_recs = (PtrVec*)0;
-                out.put_str(g"\t.section .note.GNU-stack,\"\",@progbits\n\0");
+                if (!this.a_win()) { out.put_str(g"\t.section .note.GNU-stack,\"\",@progbits\n\0"); };
                 ->;
             };
 
@@ -2482,9 +2486,9 @@ object A64Module
                 IRValue* a;
                 int* src, loc, off;
                 byte* sym;
-                int i, r, sz, d, ints, fps, stk, rfo, nm;
+                int i, r, sz, d, ints, fps, stk, rfo, nm, imag;
                 i64 mask;
-                bool direct, fp, vsl;
+                bool direct, fp, vsl, winva;
                 AI* m;
                 AM* am;
                 sym = (byte*)0;
@@ -2523,6 +2527,7 @@ object A64Module
                 fps = 0;
                 stk = 0;
                 rfo = 0;
+                winva = fty.vararg & this.a_win();
                 if (this.s_isagg(rt)) { rfo = this.s_newfo(this.a_size(rt), this.a_align(rt)); };
                 // operands first: they may need instructions of their own
                 i = 0;
@@ -2530,6 +2535,32 @@ object A64Module
                 {
                     a = this.s_res(x.args[i]);
                     vsl = fty.vararg & i >= nm;
+                    if (winva)
+                    {
+                        // the whole list is one array of 8 byte slots: the first 8 slots travel in x0..x7, floats too, the rest on the stack
+                        if (this.s_isagg(a.ty))
+                        {
+                            if (imag < 64) { this.s_fail(g"aggregate argument in the register part of a variadic call\0"); ->; };
+                            src[i] = 0 - 1;
+                            loc[i] = 0 - 1;
+                            off[i] = imag - 64;
+                            imag = imag + (this.a_size(a.ty) + 7) / 8 * 8;
+                        }
+                        else
+                        {
+                            fp = this.s_isfp(a.ty);
+                            src[i] = this.s_vr0(a);
+                            if (fp & src[i] == AR_ZR) { src[i] = this.s_fconst(a); };
+                            loc[i] = 0 - 1;
+                            if (imag < 64) { loc[i] = imag / 8; }
+                            else { off[i] = imag - 64; };
+                            imag = imag + 8;
+                        };
+                        stk = 0;
+                        if (imag > 64) { stk = imag - 64; };
+                        i++;
+                        continue;
+                    };
                     if (this.s_isagg(a.ty))
                     {
                         src[i] = 0 - 1;
@@ -2590,7 +2621,14 @@ object A64Module
                         a = this.s_res(x.args[i]);
                         sz = 8;
                         if (this.s_isfp(a.ty)) { sz = this.s_vsz(a.ty); };
-                        this.s_mov(loc[i], src[i], sz);
+                        if (winva & this.s_isfp(a.ty))
+                        {
+                            // a float argument of a variadic call travels in a general register
+                            m = this.s_mi(A_FMOVX, sz);
+                            m.d = loc[i];
+                            m.a = src[i];
+                        }
+                        else { this.s_mov(loc[i], src[i], sz); };
                         mask = mask `| ((i64)1 << (i64)loc[i]);
                     };
                     i++;
@@ -2658,6 +2696,19 @@ object A64Module
                 -> n;
             };
 
+            // A vector register for a float operand that names none: v16 to v31, not in used (register n is bit 32 + n)
+            a_pickv(i64 used) -> int
+            {
+                int r = 48;
+                while (r < 64)
+                {
+                    if ((used `& ((i64)1 << (i64)r)) == (i64)0) { -> r; };
+                    r++;
+                };
+                this.s_fail(g"inline asm registers\0");
+                -> 48;
+            };
+
             // A register for an operand that names none: x9 to x15, then x0 to x7, not in used
             a_pick(i64 used) -> int
             {
@@ -2702,6 +2753,7 @@ object A64Module
                 int[24] opkind = noinit;
                 int[24] opty = noinit;
                 int[24] opsrc = noinit;
+                int[24] opfp = noinit;
                 len = 0;
                 while (t[len]!?) { len++; };
                 while (len > 0 & t[len - 1] !== 34) { len--; };
@@ -2795,10 +2847,14 @@ object A64Module
                 };
                 if (no > 1) { this.s_fail(g"inline asm outputs\0"); ->; };
                 if (x.n !== ni) { this.s_fail(g"inline asm operands\0"); ->; };
+                // a float or double operand lives in a vector register, everything else in a general one
+                i = 0;
+                while (i < 24) { opfp[i] = 0; i++; };
                 if (no == 1)
                 {
-                    if (!this.s_isarg(rt) | this.s_isfp(rt)) { this.s_fail(g"inline asm result\0"); ->; };
+                    if (!this.s_isarg(rt)) { this.s_fail(g"inline asm result\0"); ->; };
                     opty[0] = this.s_vsz(rt);
+                    if (this.s_isfp(rt)) { opfp[0] = 1; };
                 };
                 i = 0;
                 while (i < ni)
@@ -2806,7 +2862,8 @@ object A64Module
                     a = this.s_res(x.args[i]);
                     if (opkind[no + i] !== 5)
                     {
-                        if (!this.s_isarg(a.ty) | this.s_isfp(a.ty)) { this.s_fail(g"inline asm operand type\0"); ->; };
+                        if (!this.s_isarg(a.ty)) { this.s_fail(g"inline asm operand type\0"); ->; };
+                        if (this.s_isfp(a.ty)) { opfp[no + i] = 1; };
                     };
                     opty[no + i] = this.s_vsz(a.ty);
                     i++;
@@ -2817,7 +2874,7 @@ object A64Module
                 {
                     if (opreg[i] < 0)
                     {
-                        r = this.a_pick(used);
+                        if (opfp[i] == 1) { r = this.a_pickv(used); } else { r = this.a_pick(used); };
                         opreg[i] = r;
                         used = used `| ((i64)1 << (i64)r);
                     };
@@ -2830,11 +2887,12 @@ object A64Module
                     {
                         k = opreg[i];
                         if (k >= no) { this.s_fail(g"inline asm tied operand\0"); ->; };
+                        if (opfp[i] !== opfp[k]) { this.s_fail(g"inline asm tied operand class\0"); ->; };
                         opreg[i] = opreg[k];
                     }
                     elif (opkind[i] == 2 & opreg[i] < 0)
                     {
-                        r = this.a_pick(used);
+                        if (opfp[i] == 1) { r = this.a_pickv(used); } else { r = this.a_pick(used); };
                         opreg[i] = r;
                         used = used `| ((i64)1 << (i64)r);
                     };
@@ -2854,7 +2912,7 @@ object A64Module
                     else
                     {
                         r = this.s_vr(a);
-                        if (opty[no + i] < 4) { r = this.s_ext(r, opty[no + i] * 8, false, 4); };
+                        if (opty[no + i] < 4 & opfp[no + i] == 0) { r = this.s_ext(r, opty[no + i] * 8, false, 4); };
                         opsrc[no + i] = r;
                     };
                     i++;
@@ -2867,6 +2925,7 @@ object A64Module
                     if (opkind[i] !== 5)
                     {
                         sz = 8;
+                        if (opfp[i] == 1) { sz = opty[i]; };
                         this.s_mov(opreg[i], opsrc[i], sz);
                         imask = imask `| ((i64)1 << (i64)opreg[i]);
                     };
@@ -2929,7 +2988,7 @@ object A64Module
                 if (no == 1)
                 {
                     sz = opty[0];
-                    d = this.s_def(x.res, 0);
+                    d = this.s_def(x.res, opfp[0]);
                     this.s_mov(d, opreg[0], sz);
                 };
                 ->;
@@ -3016,6 +3075,7 @@ object A64Module
                 IRType* t;
                 IRValue* a;
                 int i, d, sz, ints, fps, stk, fo;
+                bool winva;
                 AM* am;
                 AGF* tg = (AGF*)g.tg;
                 AFO* o;
@@ -3023,6 +3083,7 @@ object A64Module
                 fps = 0;
                 stk = 0;
                 if (f.ftype.vararg) { tg.vararg = true; };
+                winva = f.ftype.vararg & this.a_win();
                 if (this.s_isagg(f.ftype.elem))
                 {
                     tg.sretv = this.s_nv(0);
@@ -3039,6 +3100,7 @@ object A64Module
                         o = (AFO*)tg.fobj.items[fo - 1];
                         o.fix = 1;
                         o.off = stk;
+                        if (winva) { o.off = stk - 64; };
                         a.fo = fo;
                         stk = stk + (this.a_size(t) + 7) / 8 * 8;
                         i++;
@@ -3047,6 +3109,18 @@ object A64Module
                     if (!this.s_isarg(t)) { this.s_fail(g"parameter type\0"); ->; };
                     sz = this.s_vsz(t);
                     if (sz < 4 & !this.s_isfp(t)) { sz = 4; };
+                    if (winva)
+                    {
+                        // every argument is read from the array the callers and the prologue make: x0..x7 homed below the stack arguments
+                        d = this.s_def(a, this.s_cls(t));
+                        am = this.s_am();
+                        am.ma = 1;
+                        am.imm = (i64)(stk - 64);
+                        this.s_memop(A_LD, d, sz, am);
+                        stk = stk + 8;
+                        i++;
+                        continue;
+                    };
                     if (this.s_isfp(t))
                     {
                         d = this.s_def(a, 1);
@@ -3084,6 +3158,7 @@ object A64Module
                     i++;
                 };
                 tg.vastk = stk;
+                if (winva) { tg.vastk = stk - 64; };
                 ->;
             };
 
@@ -5033,6 +5108,18 @@ object A64Module
                     o.put_str(g", lsl #12\n\0");
                     ->;
                 };
+                // x17 is the scratch register, x16 when the result goes to x17
+                if (dst == 17)
+                {
+                    this.x16ok = false;
+                    this.e_movi(o, 16, a, 8);
+                    if (sub) { o.put_str(g"\tsub \0"); } else { o.put_str(g"\tadd \0"); };
+                    this.e_b(o, dst);
+                    o.put_str(g", \0");
+                    this.e_b(o, base);
+                    o.put_str(g", x16\n\0");
+                    ->;
+                };
                 this.e_movi(o, 17, a, 8);
                 if (sub) { o.put_str(g"\tsub \0"); } else { o.put_str(g"\tadd \0"); };
                 this.e_b(o, dst);
@@ -5080,8 +5167,10 @@ object A64Module
                     };
                     i++;
                 };
+                // a Windows variadic function homes x0..x7 in 64 bytes at the top of its frame, directly below the stack arguments
+                if (t.vararg & this.a_win()) { off = (off + 15) / 16 * 16 + 64; };
                 t.frame = (off + 15) / 16 * 16 + out16;
-                if (t.leaf & n == 0 & nfo == 0 & t.outmax == 0 & !t.dyn) { t.frame = 0; };
+                if (t.leaf & n == 0 & nfo == 0 & t.outmax == 0 & !t.dyn & !(t.vararg & this.a_win())) { t.frame = 0; };
                 ->;
             };
 
@@ -5119,6 +5208,19 @@ object A64Module
                 int out16 = this.e_out16();
                 if (t.frame == 0) { ->; };
                 if (this.pac) { o.put_str(g"\tpaciasp\n\0"); };
+                if (this.a_win() & t.frame >= 4096)
+                {
+                    // Windows grows the stack one guard page at a time: __chkstk touches every page of the frame
+                    // before sp moves. In: x15 = frame / 16. It clobbers x16, x17 and the link register, which is
+                    // kept on the stack around the call.
+                    int q = t.frame / 16;
+                    int qlo = q `& 65535;
+                    int qhi = (q >> 16) `& 65535;
+                    o.put_str(g"\tstr x30, [sp, #-16]!\n\0");
+                    o.put_str(f"\tmovz x15, #{qlo}\n\0");
+                    if (qhi !== 0) { o.put_str(f"\tmovk x15, #{qhi}, lsl #16\n\0"); };
+                    o.put_str(g"\tbl __chkstk\n\tldr x30, [sp], #16\n\0");
+                };
                 if (out16 == 0 & t.frame <= 504)
                 {
                     // the frame record is at the bottom: one pre indexed store makes the frame
@@ -5140,6 +5242,20 @@ object A64Module
                     };
                 };
                 this.e_saves(o, g"str\0", g"stp\0");
+                if (t.vararg & this.a_win())
+                {
+                    // x0..x7 go to the 64 bytes just below the stack arguments, so the arguments of the call are one contiguous array
+                    int hb = 29;
+                    i64 ho = (i64)(t.frame - out16 - 64);
+                    if (ho + (i64)48 > (i64)504)
+                    {
+                        this.e_addimm(o, 16, 29, ho);
+                        hb = 16;
+                        ho = (i64)0;
+                    };
+                    o.put_str(f"\tstp x0, x1, [x{hb}, #{(int)ho}]\n\tstp x2, x3, [x{hb}, #{(int)ho + 16}]\n\0");
+                    o.put_str(f"\tstp x4, x5, [x{hb}, #{(int)ho + 32}]\n\tstp x6, x7, [x{hb}, #{(int)ho + 48}]\n\0");
+                };
                 ->;
             };
 
@@ -5248,15 +5364,17 @@ object A64Module
                 this.tb.clear();
                 if (m.sym!?)
                 {
+                    // A COFF relocation of a page or page offset carries no addend: on Windows the offset is added after
                     o.put_str(g"\tadrp x17, \0");
                     o.put_str(m.sym);
-                    if (off > (i64)0) { o.put(43); put_i64(o, off); };
-                    if (off < (i64)0) { put_i64(o, off); };
+                    if (off > (i64)0 & !this.a_win()) { o.put(43); put_i64(o, off); };
+                    if (off < (i64)0 & !this.a_win()) { put_i64(o, off); };
                     o.put_str(g"\n\tadd x17, x17, :lo12:\0");
                     o.put_str(m.sym);
-                    if (off > (i64)0) { o.put(43); put_i64(o, off); };
-                    if (off < (i64)0) { put_i64(o, off); };
+                    if (off > (i64)0 & !this.a_win()) { o.put(43); put_i64(o, off); };
+                    if (off < (i64)0 & !this.a_win()) { put_i64(o, off); };
                     o.put(10);
+                    if (this.a_win() & off !== (i64)0) { this.e_addimm(o, 17, 17, off); };
                     b = 17;
                     off = (i64)0;
                 }
@@ -5972,21 +6090,23 @@ object A64Module
                 if (op == A_ADR)
                 {
                     d = this.s_phys(m.d);
+                    // see A_LDSYM: a COFF relocation carries no addend, so on Windows the offset is added after
                     o.put_str(g"\tadrp \0");
                     this.e_r(o, d, 8);
                     o.put_str(g", \0");
                     o.put_str(m.sym);
-                    if (m.imm > (i64)0) { o.put(43); put_i64(o, m.imm); };
-                    if (m.imm < (i64)0) { put_i64(o, m.imm); };
+                    if (m.imm > (i64)0 & !this.a_win()) { o.put(43); put_i64(o, m.imm); };
+                    if (m.imm < (i64)0 & !this.a_win()) { put_i64(o, m.imm); };
                     o.put_str(g"\n\tadd \0");
                     this.e_r(o, d, 8);
                     o.put_str(g", \0");
                     this.e_r(o, d, 8);
                     o.put_str(g", :lo12:\0");
                     o.put_str(m.sym);
-                    if (m.imm > (i64)0) { o.put(43); put_i64(o, m.imm); };
-                    if (m.imm < (i64)0) { put_i64(o, m.imm); };
+                    if (m.imm > (i64)0 & !this.a_win()) { o.put(43); put_i64(o, m.imm); };
+                    if (m.imm < (i64)0 & !this.a_win()) { put_i64(o, m.imm); };
                     o.put(10);
+                    if (this.a_win() & m.imm !== (i64)0) { this.e_addimm(o, d, d, m.imm); };
                     -> 0;
                 };
                 if (op == A_ADDFO)
@@ -6233,7 +6353,15 @@ object A64Module
                     a = this.s_phys(m.a);
                     o.put_str(g"\tadd x17, \0");
                     this.e_r(o, a, 8);
-                    o.put_str(g", #15\n\tand x17, x17, #-16\n\tsub sp, sp, x17\n\0");
+                    o.put_str(g", #15\n\tand x17, x17, #-16\n\0");
+                    if (this.a_win())
+                    {
+                        // touch every page between sp and the new sp, see e_prologue
+                        this.npro++;
+                        o.put_str(g"\tsub x16, sp, x17\n\tmov x17, sp\n\0");
+                        o.put_str(f".Lprobe{this.npro}:\n\tsub x17, x17, #1, lsl #12\n\tldr xzr, [x17]\n\tcmp x17, x16\n\tb.hi .Lprobe{this.npro}\n\tmov sp, x16\n\0");
+                    }
+                    else { o.put_str(g"\tsub sp, sp, x17\n\0"); };
                     this.e_addimm(o, this.s_phys(m.d), 31, (i64)((t.outmax + 15) / 16 * 16));
                     -> 0;
                 };

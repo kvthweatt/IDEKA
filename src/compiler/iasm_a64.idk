@@ -3015,6 +3015,470 @@ namespace IDEKA
             if (wrote !== o.len) { a6_fail(a, "short write\0"); -> false; };
             -> true;
         };
+
+        // ===== COFF writer (Windows ARM64) =====
+
+        // IMAGE_REL_ARM64_* type of an ELF relocation, -1 when COFF has none
+        a6_coff_rtype(int t) -> int
+        {
+            if (t == A6R_ABS64) { -> 14; };
+            if (t == A6R_ABS32) { -> 1; };
+            if (t == A6R_PREL32) { -> 17; };
+            if (t == A6R_LD_LO19 | t == A6R_CONDBR19) { -> 15; };
+            if (t == A6R_ADR_LO21) { -> 5; };
+            if (t == A6R_ADR_PG21) { -> 4; };
+            if (t == A6R_ADD_LO12) { -> 6; };
+            if (t == A6R_LDST8 | t == A6R_LDST16 | t == A6R_LDST32 | t == A6R_LDST64 | t == A6R_LDST128) { -> 7; };
+            if (t == A6R_TSTBR14) { -> 16; };
+            if (t == A6R_JUMP26 | t == A6R_CALL26) { -> 3; };
+            -> 0 - 1;
+        };
+
+        // Relocations whose addend is stored in the data they patch
+        a6_coff_indata(int t) -> bool
+        {
+            -> t == A6R_ABS64 | t == A6R_ABS32 | t == A6R_PREL32;
+        };
+
+        a6_pfx(byte* s, byte* p) -> bool
+        {
+            int i;
+            while (p[i] !== 0)
+            {
+                if (s[i] !== p[i]) { -> false; };
+                i++;
+            };
+            -> true;
+        };
+
+        // Section characteristics of a section of the assembler
+        a6_coff_chars(A6Sec* s) -> i64
+        {
+            i64 c;
+            int al, lg;
+            if (a6_pfx(s.name, ".text\0")) { c = 1610612768; }
+            elif (s.nobits | a6_pfx(s.name, ".bss\0")) { c = 3221225600; }
+            elif (a6_pfx(s.name, ".data\0")) { c = 3221225536; }
+            elif (a6_pfx(s.name, ".lext\0")) { c = 1107296320; }
+            elif (a6_pfx(s.name, ".rdata\0") | a6_pfx(s.name, ".rodata\0") | a6_pfx(s.name, ".xdata\0") | a6_pfx(s.name, ".pdata\0")) { c = 1073741888; }
+            elif ((s.flags `& 4) !== 0) { c = 1610612768; }
+            elif ((s.flags `& 1) !== 0) { c = 3221225536; }
+            else { c = 1073741888; };
+            al = s.align;
+            if (al < 1) { al = 1; };
+            lg = 0;
+            while (((int)1 << lg) < al & lg < 13) { lg++; };
+            c = c `| ((i64)(lg + 1) << 20);
+            -> c;
+        };
+
+        // The decimal text of v in buf (at least 24 bytes), which is returned
+        a6_itoa_tmp(byte* buf, i64 v) -> byte*
+        {
+            byte[24] t;
+            int n, k;
+            i64 u = v;
+            if (u == 0) { buf[0] = '0'; buf[1] = 0; -> buf; };
+            while (u > 0) { t[n] = (byte)('0' + (int)(u % 10)); u = u / 10; n++; };
+            while (k < n) { buf[k] = t[n - 1 - k]; k++; };
+            buf[n] = 0;
+            -> buf;
+        };
+
+        // A symbol table record: the name inline up to 8 bytes, else in the string table
+        a6_cf_sym(ElfBuf* sy, ElfBuf* st, byte* name, i64 val, int secnum, int type, int cls, int naux) -> void
+        {
+            int n = ia_strlen(name);
+            int i;
+            if (n <= 8)
+            {
+                while (i < 8)
+                {
+                    if (i < n) { eb_put8(sy, name[i]); } else { eb_put8(sy, 0); };
+                    i++;
+                };
+            }
+            else
+            {
+                eb_put32(sy, 0);
+                eb_put32(sy, st.len);
+                eb_put_n(st, name, n);
+                eb_put8(st, 0);
+            };
+            eb_put32(sy, val);
+            eb_put16(sy, secnum);
+            eb_put16(sy, type);
+            eb_put8(sy, cls);
+            eb_put8(sy, naux);
+        };
+
+        // Does a relocation against a section symbol with an addend need a symbol of its own? The page and
+        // branch relocations of COFF carry no addend, so the target gets a static symbol at the exact address.
+        a6_cf_needsym(int t) -> bool
+        {
+            if (a6_coff_indata(t)) { -> false; };
+            -> true;
+        };
+
+        a6_coff_image(A6* a, ElfBuf* o) -> bool
+        {
+            ElfBuf st, sy;
+            int i, k, n, nsec, idx, nsyn, hcap, h, ct, symi, sn;
+            int* secsym;
+            int* syn_sec;
+            i64* syn_val;
+            int* syn_idx;
+            int* hash;
+            i64 v;
+            i64 key;
+            A6Sym* y;
+            A6Rel* r;
+            bool ovfl;
+            byte[48] nb;
+            if (!a6_finish(a)) { -> false; };
+            nsec = a.nsec;
+            if (nsec > 60000) { -> a6_fail(a, "too many sections\0"); };
+            eb_init(@st);
+            eb_init(@sy);
+            defer (void)st;
+            defer (void)sy;
+            eb_put32(@st, 0);
+            secsym = (int*)fmalloc(4 * (nsec + 2));
+            // the relocations that need a symbol of their own: count them first
+            n = 0;
+            i = 0;
+            while (i < nsec)
+            {
+                r = a.secs[i].rel;
+                k = 0;
+                while (k < a.secs[i].nrel)
+                {
+                    ct = a6_coff_rtype(r[k].type);
+                    if (ct < 0)
+                    {
+                        a6_fail(a, "relocation not supported in a COFF object\0");
+                        -> false;
+                    };
+                    if (r[k].sym < 0 & r[k].add !== 0 & a6_cf_needsym(r[k].type)) { n++; };
+                    k++;
+                };
+                i++;
+            };
+            hcap = 16;
+            while (hcap < 2 * n + 2) { hcap = hcap * 2; };
+            hash = (int*)fmalloc(4 * hcap);
+            i = 0;
+            while (i < hcap) { hash[i] = 0 - 1; i++; };
+            syn_sec = (int*)fmalloc(4 * (n + 1));
+            syn_val = (i64*)fmalloc(8 * (n + 1));
+            syn_idx = (int*)fmalloc(4 * (n + 1));
+            nsyn = 0;
+            // symbol indices: a section symbol with its aux record for every section, then the symbols
+            idx = 0;
+            i = 0;
+            while (i < nsec)
+            {
+                secsym[i] = idx;
+                idx = idx + 2;
+                i++;
+            };
+            i = 0;
+            while (i < a.nsyms)
+            {
+                y = @a.syms[i];
+                y.eidx = 0 - 1;
+                if (a6_sym_listed(y))
+                {
+                    y.eidx = idx;
+                    idx++;
+                    if (y.bind == 2 & !y.comm) { idx = idx + 2; };
+                };
+                i++;
+            };
+            // the synthesized symbols get their indices as the relocations are met
+            i = 0;
+            while (i < nsec)
+            {
+                r = a.secs[i].rel;
+                k = 0;
+                while (k < a.secs[i].nrel)
+                {
+                    if (r[k].sym < 0 & r[k].add !== 0 & a6_cf_needsym(r[k].type))
+                    {
+                        sn = 0 - r[k].sym - 1;
+                        key = ((i64)sn << 40) `| (r[k].add `& 1099511627775);
+                        h = (int)((key ^| (key >> 17)) `& (hcap - 1));
+                        symi = 0 - 1;
+                        while (hash[h] >= 0)
+                        {
+                            if (syn_sec[hash[h]] == sn & syn_val[hash[h]] == r[k].add) { symi = hash[h]; break; };
+                            h = (h + 1) `& (hcap - 1);
+                        };
+                        if (symi < 0)
+                        {
+                            syn_sec[nsyn] = sn;
+                            syn_val[nsyn] = r[k].add;
+                            syn_idx[nsyn] = idx;
+                            idx++;
+                            hash[h] = nsyn;
+                            nsyn++;
+                        };
+                    };
+                    k++;
+                };
+                i++;
+            };
+            // data relocations keep their addend in the data
+            i = 0;
+            while (i < nsec)
+            {
+                r = a.secs[i].rel;
+                k = 0;
+                while (k < a.secs[i].nrel)
+                {
+                    if (a6_coff_indata(r[k].type) & r[k].add !== 0)
+                    {
+                        if (a.secs[i].nobits) { a6_fail(a, "relocation in a section without data\0"); -> false; };
+                        v = r[k].add;
+                        if (r[k].type == A6R_PREL32) { v = v + 4; };
+                        if (r[k].type == A6R_ABS64) { a6_set_le_at(a, i, r[k].off, v, 8); }
+                        else { a6_set_le_at(a, i, r[k].off, v, 4); };
+                    }
+                    elif (r[k].sym >= 0 & r[k].add !== 0)
+                    {
+                        a6_fail(a, "an addend on a global symbol is not supported in a COFF object\0");
+                        -> false;
+                    }
+                    elif (a6_coff_indata(r[k].type) & r[k].type == A6R_PREL32)
+                    {
+                        a6_set_le_at(a, i, r[k].off, 4, 4);
+                    };
+                    k++;
+                };
+                i++;
+            };
+            // symbol table
+            i = 0;
+            while (i < nsec)
+            {
+                // the section symbol: the name, then length, relocation count, line numbers, checksum, number, selection
+                ct = a.secs[i].nrel;
+                a6_cf_sym(@sy, @st, a.secs[i].name, 0, i + 1, 0, 3, 1);
+                eb_put32(@sy, a.secs[i].len);
+                eb_put16(@sy, ct);
+                eb_put16(@sy, 0);
+                eb_put32(@sy, 0);
+                eb_put16(@sy, 0);
+                eb_put8(@sy, 0);
+                eb_put8(@sy, 0);
+                eb_put8(@sy, 0);
+                eb_put8(@sy, 0);
+                i++;
+            };
+            i = 0;
+            while (i < a.nsyms)
+            {
+                y = @a.syms[i];
+                if (y.eidx >= 0)
+                {
+                    int secnum = 0;
+                    int cls = 3;
+                    int ty = 0;
+                    i64 val = 0;
+                    if (y.type == 2) { ty = 32; };
+                    if (y.comm)
+                    {
+                        secnum = 0;
+                        val = y.size;
+                        cls = 2;
+                        a6_cf_sym(@sy, @st, y.name, val, secnum, ty, cls, 0);
+                    }
+                    elif (y.bind == 2)
+                    {
+                        // a weak external follows an alias that holds the definition
+                        a6_cf_sym(@sy, @st, y.name, 0, 0, ty, 105, 1);
+                        eb_put32(@sy, y.eidx + 2);
+                        eb_put32(@sy, 3);
+                        k = 0;
+                        while (k < 10) { eb_put8(@sy, 0); k++; };
+                        ~byte* an = ia_cat2(".weak.\0", y.name);
+                        ~byte* an2 = ia_cat2((byte*)an, ".default\0");
+                        ffree(~an);
+                        if (y.isdef) { a6_cf_sym(@sy, @st, (byte*)an2, y.val, y.sec + 1, ty, 2, 0); }
+                        else { a6_cf_sym(@sy, @st, (byte*)an2, 0, 65535, ty, 2, 0); };
+                        ffree(~an2);
+                    }
+                    else
+                    {
+                        if (y.isdef)
+                        {
+                            secnum = y.sec + 1;
+                            val = y.val;
+                            if (y.bind !== 0) { cls = 2; };
+                        }
+                        else { cls = 2; };
+                        a6_cf_sym(@sy, @st, y.name, val, secnum, ty, cls, 0);
+                    };
+                };
+                i++;
+            };
+            i = 0;
+            while (i < nsyn)
+            {
+                ~byte* ds = ia_cat2(".Lx\0", a6_itoa_tmp(@nb[0], syn_sec[i]));
+                ~byte* ds2 = ia_cat2((byte*)ds, "_\0");
+                ffree(~ds);
+                ~byte* ds3 = ia_cat2((byte*)ds2, a6_itoa_tmp(@nb[0], (int)syn_val[i]));
+                ffree(~ds2);
+                a6_cf_sym(@sy, @st, (byte*)ds3, syn_val[i], syn_sec[i] + 1, 0, 3, 0);
+                ffree(~ds3);
+                i++;
+            };
+            // file header
+            i64 dataoff = 20 + 40 * nsec;
+            i64 off = dataoff;
+            i64* rawp = (i64*)fmalloc(8 * (nsec + 1));
+            i64* relp = (i64*)fmalloc(8 * (nsec + 1));
+            i = 0;
+            while (i < nsec)
+            {
+                rawp[i] = 0;
+                if (!a.secs[i].nobits & a.secs[i].d.len > 0) { rawp[i] = off; off = off + a.secs[i].d.len; };
+                relp[i] = 0;
+                if (a.secs[i].nrel > 0)
+                {
+                    relp[i] = off;
+                    off = off + 10 * (i64)a.secs[i].nrel;
+                    if (a.secs[i].nrel > 65534) { off = off + 10; };
+                };
+                i++;
+            };
+            eb_init(o);
+            eb_put16(o, 43620);
+            eb_put16(o, nsec);
+            eb_put32(o, 0);
+            eb_put32(o, off);
+            eb_put32(o, sy.len / 18);
+            eb_put16(o, 0);
+            eb_put16(o, 0);
+            // section headers
+            i = 0;
+            while (i < nsec)
+            {
+                byte* nm = a.secs[i].name;
+                if (ia_strlen(nm) <= 8)
+                {
+                    k = 0;
+                    while (k < 8)
+                    {
+                        if (k < ia_strlen(nm)) { eb_put8(o, nm[k]); } else { eb_put8(o, 0); };
+                        k++;
+                    };
+                }
+                else
+                {
+                    // a name of more than 8 bytes is "/" and its offset in the string table
+                    int so = st.len;
+                    eb_put_n(@st, nm, ia_strlen(nm));
+                    eb_put8(@st, 0);
+                    byte* dn = a6_itoa_tmp(@nb[0], so);
+                    eb_put8(o, '/');
+                    k = 0;
+                    while (k < 7)
+                    {
+                        if (k < ia_strlen(dn)) { eb_put8(o, dn[k]); } else { eb_put8(o, 0); };
+                        k++;
+                    };
+                };
+                i64 chars = a6_coff_chars(@a.secs[i]);
+                ovfl = a.secs[i].nrel > 65534;
+                if (ovfl) { chars = chars `| 16777216; };
+                eb_put32(o, 0);
+                eb_put32(o, 0);
+                if (a.secs[i].nobits) { eb_put32(o, a.secs[i].len); } else { eb_put32(o, a.secs[i].d.len); };
+                eb_put32(o, rawp[i]);
+                eb_put32(o, relp[i]);
+                eb_put32(o, 0);
+                if (ovfl) { eb_put16(o, 65535); } else { eb_put16(o, a.secs[i].nrel); };
+                eb_put16(o, 0);
+                eb_put32(o, chars);
+                i++;
+            };
+            // section data and relocations
+            i = 0;
+            while (i < nsec)
+            {
+                if (rawp[i] > 0) { eb_put_n(o, a.secs[i].d.m, a.secs[i].d.len); };
+                if (a.secs[i].nrel > 0)
+                {
+                    r = a.secs[i].rel;
+                    if (a.secs[i].nrel > 65534)
+                    {
+                        eb_put32(o, a.secs[i].nrel + 1);
+                        eb_put32(o, 0);
+                        eb_put16(o, 0);
+                    };
+                    k = 0;
+                    while (k < a.secs[i].nrel)
+                    {
+                        ct = a6_coff_rtype(r[k].type);
+                        if (r[k].sym >= 0) { symi = a.syms[r[k].sym].eidx; }
+                        else
+                        {
+                            sn = 0 - r[k].sym - 1;
+                            symi = secsym[sn];
+                            if (r[k].add !== 0 & a6_cf_needsym(r[k].type))
+                            {
+                                key = ((i64)sn << 40) `| (r[k].add `& 1099511627775);
+                                h = (int)((key ^| (key >> 17)) `& (hcap - 1));
+                                while (hash[h] >= 0)
+                                {
+                                    if (syn_sec[hash[h]] == sn & syn_val[hash[h]] == r[k].add) { symi = syn_idx[hash[h]]; break; };
+                                    h = (h + 1) `& (hcap - 1);
+                                };
+                            };
+                        };
+                        eb_put32(o, r[k].off);
+                        eb_put32(o, symi);
+                        eb_put16(o, ct);
+                        k++;
+                    };
+                };
+                i++;
+            };
+            // symbol table and string table
+            eb_put_n(o, sy.m, sy.len);
+            v = st.len;
+            st.m[0] = (byte)(v `& 255);
+            st.m[1] = (byte)((v >> 8) `& 255);
+            st.m[2] = (byte)((v >> 16) `& 255);
+            st.m[3] = (byte)((v >> 24) `& 255);
+            eb_put_n(o, st.m, st.len);
+            ffree((byte*)secsym);
+            ffree((byte*)hash);
+            ffree((byte*)syn_sec);
+            ffree((byte*)syn_val);
+            ffree((byte*)syn_idx);
+            ffree((byte*)rawp);
+            ffree((byte*)relp);
+            -> true;
+        };
+
+        a6_write_coff(A6* a, byte* path) -> bool
+        {
+            ElfBuf o;
+            eb_init(@o);
+            defer (void)o;
+            void* f;
+            int wrote;
+            if (!a6_coff_image(a, @o)) { if (a.ok) { a6_fail(a, "cannot build the object\0"); }; -> false; };
+            f = fopen(path, g"wb\0");
+            if (f == (void*)0) { a6_fail(a, "cannot open the output file\0"); -> false; };
+            wrote = fwrite(o.m, 1, o.len, f);
+            fclose(f);
+            if (wrote !== o.len) { a6_fail(a, "short write\0"); -> false; };
+            -> true;
+        };
     };
 };
 

@@ -36,6 +36,8 @@ namespace IDEKA
         struct PeLink
         {
             byte* err;
+            // 1 when the objects are for AArch64 (machine 0xAA64), else x86-64
+            int arm64;
             // objects, including archive members pulled in
             int nobj, ocap;
             byte** o_img;
@@ -180,11 +182,11 @@ namespace IDEKA
             -> p;
         };
 
-        // Does the image start with a COFF object header for x86-64
+        // Does the image start with a COFF object header for x86-64 or AArch64
         pe_is_coff(byte* m, int n) -> bool
         {
             if (n < 20) { -> false; };
-            -> lk_r16(m, 0) == 34404;
+            -> lk_r16(m, 0) == 34404 | lk_r16(m, 0) == 43620;
         };
 
         // Adds a symbol the libraries provide
@@ -290,7 +292,8 @@ namespace IDEKA
             if (n < 64 | lk_r16(m, 0) !== 23117) { -> pe_fail(L, "library is not a PE file\0"); };
             pe = (int)lk_r32(m, 60);
             if (pe + 24 > n | lk_r32(m, pe) !== 17744) { -> pe_fail(L, "library is not a PE file\0"); };
-            if (lk_r16(m, pe + 4) !== 34404) { -> pe_fail(L, "library is not an x86-64 PE file\0"); };
+            // the export names of an x86-64 DLL are the same names an ARM64 program imports
+            if (lk_r16(m, pe + 4) !== 34404 & lk_r16(m, pe + 4) !== 43620) { -> pe_fail(L, "library is not an x86-64 or ARM64 PE file\0"); };
             nsec = lk_r16(m, pe + 6);
             optsz = lk_r16(m, pe + 20);
             if (lk_r16(m, pe + 24) !== 523) { -> pe_fail(L, "library is not a PE32+ file\0"); };
@@ -618,6 +621,8 @@ namespace IDEKA
             int i, gs, sh, off, aux, cls, gy, tag, lnm, ch;
             byte* nm;
             if (symoff == 0) { stroff = 0; };
+            if (lk_r16(m, 0) == 43620 & L.arm64 !== 1) { -> pe_fail(L, "objects for different machines in one link\0"); };
+            if (lk_r16(m, 0) !== 43620 & L.arm64 == 1) { -> pe_fail(L, "objects for different machines in one link\0"); };
             i = 0;
             while (i < nsec)
             {
@@ -915,6 +920,102 @@ namespace IDEKA
             -> L.s_rva[gs] + L.y_val[e];
         };
 
+        // Applies one AArch64 COFF relocation at b[off]. S is the RVA of the target, P the RVA of the place.
+        // The addend is in the instruction or the data, as IMAGE_REL_ARM64_* defines it
+        pe_apply_a64(PeLink* L, byte* b, int off, int ty, i64 S, i64 P, i64 base) -> bool
+        {
+            i64 ins, A, val, t;
+            int sz;
+            if (ty == 0) { -> true; };
+            if (ty == 14)
+            {
+                A = lk_r64(b, off);
+                lk_w64(b, off, A + base + S);
+                pe_add_br(L, (int)P);
+                -> true;
+            };
+            if (ty == 1) { -> pe_fail(L, "32 bit absolute relocation needs an image base below 4GB\0"); };
+            if (ty == 2)
+            {
+                A = lk_r32s(b, off);
+                lk_w32(b, off, A + S);
+                -> true;
+            };
+            if (ty == 17)
+            {
+                A = lk_r32s(b, off);
+                val = A + S - (P + 4);
+                if (val < -2147483648 | val > 2147483647) { -> pe_fail(L, "relocation out of range\0"); };
+                lk_w32(b, off, val);
+                -> true;
+            };
+            ins = lk_r32(b, off);
+            if (ty == 3)
+            {
+                A = ins `& 0x3FFFFFF;
+                if (A >= 0x2000000) { A = A - 0x4000000; };
+                val = S + A * 4 - P;
+                if (val < -134217728 | val > 134217724 | (val `& 3) !== 0) { -> pe_fail(L, "branch relocation out of range\0"); };
+                lk_w32(b, off, (ins `& 0xFC000000) `| ((val >> 2) `& 0x3FFFFFF));
+                -> true;
+            };
+            if (ty == 15)
+            {
+                A = (ins >> 5) `& 0x7FFFF;
+                if (A >= 0x40000) { A = A - 0x80000; };
+                val = S + A * 4 - P;
+                if (val < -1048576 | val > 1048572 | (val `& 3) !== 0) { -> pe_fail(L, "conditional branch relocation out of range\0"); };
+                lk_w32(b, off, (ins `& 0xFF00001F) `| (((val >> 2) `& 0x7FFFF) << 5));
+                -> true;
+            };
+            if (ty == 16)
+            {
+                A = (ins >> 5) `& 0x3FFF;
+                if (A >= 0x2000) { A = A - 0x4000; };
+                val = S + A * 4 - P;
+                if (val < -32768 | val > 32764 | (val `& 3) !== 0) { -> pe_fail(L, "test and branch relocation out of range\0"); };
+                lk_w32(b, off, (ins `& 0xFFF8001F) `| (((val >> 2) `& 0x3FFF) << 5));
+                -> true;
+            };
+            if (ty == 4 | ty == 5)
+            {
+                // adrp and adr: immlo in bits 29-30, immhi in bits 5-23
+                A = (((ins >> 29) `& 3) `| (((ins >> 5) `& 0x7FFFF) << 2));
+                if (A >= 0x100000) { A = A - 0x200000; };
+                if (ty == 4)
+                {
+                    t = (S + A * 4096) `& (0 - 4096);
+                    val = (t - (P `& (0 - 4096))) / 4096;
+                    if (val < -1048576 | val > 1048575) { -> pe_fail(L, "adrp relocation out of range\0"); };
+                }
+                else
+                {
+                    val = S + A - P;
+                    if (val < -1048576 | val > 1048575) { -> pe_fail(L, "adr relocation out of range\0"); };
+                };
+                lk_w32(b, off, (ins `& 0x9F00001F) `| ((val `& 3) << 29) `| (((val >> 2) `& 0x7FFFF) << 5));
+                -> true;
+            };
+            if (ty == 6)
+            {
+                A = (ins >> 10) `& 0xFFF;
+                val = (S + A) `& 0xFFF;
+                lk_w32(b, off, (ins `& 0xFFC003FF) `| (val << 10));
+                -> true;
+            };
+            if (ty == 7)
+            {
+                sz = (int)((ins >> 30) `& 3);
+                if ((ins `& 0x04800000) == 0x04800000) { sz = 4; };
+                A = ((ins >> 10) `& 0xFFF) << sz;
+                val = (S + A) `& 0xFFF;
+                if ((val `& (((i64)1 << sz) - 1)) !== 0) { -> pe_fail(L, "load or store offset is not aligned\0"); };
+                lk_w32(b, off, (ins `& 0xFFC003FF) `| ((val >> sz) << 10));
+                -> true;
+            };
+            -> pe_fail(L, "unsupported relocation type\0");
+        };
+
         pe_link_all(PeLink* L, byte* entry, int subsystem, i64 stack_reserve, byte* out) -> bool
         {
             LkBuf o, rl;
@@ -931,7 +1032,7 @@ namespace IDEKA
             int[8] g_present;
             int[8] g_secno;
             int gs, grp, i, j, k, n, d, e, g, ty, ro, nrel, off, mapgrp, nsecs, hdr, cur, fcur, ndll, idata_size, iat_total;
-            int text_end, thunk_base, iat_off, idt_size, p, e_entry;
+            int text_end, thunk_base, iat_off, idt_size, p, e_entry, thunk_size;
             i64 S, P, A, val;
             byte* m;
             ~int* dll_first;
@@ -978,8 +1079,10 @@ namespace IDEKA
                 };
                 g++;
             };
-            // thunks go at the end of .text, 8 bytes each
-            text_end = (int)lk_align_up(g_size[0], 8);
+            // thunks go at the end of .text, 8 bytes each (16 for AArch64)
+            thunk_size = 8;
+            if (L.arm64 == 1) { thunk_size = 16; };
+            text_end = (int)lk_align_up(g_size[0], thunk_size);
             thunk_base = text_end;
             i = 0;
             while (i < L.nimp)
@@ -987,7 +1090,7 @@ namespace IDEKA
                 if (L.i_thunk[i]!?)
                 {
                     L.i_thunkrva[i] = thunk_base;
-                    thunk_base = thunk_base + 8;
+                    thunk_base = thunk_base + thunk_size;
                 };
                 i++;
             };
@@ -1050,6 +1153,7 @@ namespace IDEKA
             {
                 idt_size = 20 * (ndll + 1);
                 off = idt_size;
+                if (L.arm64 == 1) { off = (off + 7) / 8 * 8; };
                 d = 0;
                 while (d < ndll)
                 {
@@ -1216,6 +1320,12 @@ namespace IDEKA
                                 else { S = L.i_thunkrva[L.y_imp[g]]; };
                             }
                             else if (L.y_imp[g] == -3) { S = 0; };
+                            if (L.arm64 == 1)
+                            {
+                                if (!pe_apply_a64(L, o.m, off, ty, S, P, base)) { -> false; };
+                                j++;
+                                continue;
+                            };
                             switch (ty)
                             {
                                 case (1)
@@ -1257,11 +1367,23 @@ namespace IDEKA
                 if (L.i_thunk[i]!?)
                 {
                     off = g_foff[0] + (int)(L.i_thunkrva[i] - g_rva[0]);
+                    if (L.arm64 == 1)
+                    {
+                        // adrp x16, slot ; ldr x16, [x16, #slot & 0xfff] ; br x16 ; brk #0
+                        val = ((L.i_iat[i] `& (0 - 4096)) - (L.i_thunkrva[i] `& (0 - 4096))) / 4096;
+                        lk_w32(o.m, off, 0x90000010 `| ((val `& 3) << 29) `| (((val >> 2) `& 0x7FFFF) << 5));
+                        lk_w32(o.m, off + 4, 0xF9400210 `| (((L.i_iat[i] `& 0xFFF) >> 3) << 10));
+                        lk_w32(o.m, off + 8, 0xD61F0200);
+                        lk_w32(o.m, off + 12, 0xD4200000);
+                    }
+                    else
+                    {
                     o.m[off] = 255;
                     o.m[off + 1] = 37;
                     lk_w32(o.m, off + 2, L.i_iat[i] - (L.i_thunkrva[i] + 6));
                     o.m[off + 6] = 204;
                     o.m[off + 7] = 204;
+                    };
                 };
                 i++;
             };
@@ -1355,7 +1477,7 @@ namespace IDEKA
             o.m[off + 14 + k] = 13; o.m[off + 15 + k] = 13; o.m[off + 16 + k] = 10; o.m[off + 17 + k] = 36;
             off = 128;
             o.m[off] = 80; o.m[off + 1] = 69;
-            lk_w16(o.m, off + 4, 34404);
+            if (L.arm64 == 1) { lk_w16(o.m, off + 4, 43620); } else { lk_w16(o.m, off + 4, 34404); };
             lk_w16(o.m, off + 6, nsecs);
             lk_w32(o.m, off + 8, 0);
             lk_w16(o.m, off + 20, 240);
@@ -1437,6 +1559,7 @@ namespace IDEKA
             bool ok = true;
             byte* img;
             L.err = (byte*)0;
+            L.arm64 = 0;
             L.nobj = 0;
             L.ocap = nobjs + 64;
             L.nlib = 0;
@@ -1466,8 +1589,12 @@ namespace IDEKA
                 sz = 0;
                 img = lk_read_file(objs[k], @sz);
                 if (img == (byte*)0) { ok = pe_fail(@L, "cannot read an input object\0"); }
-                else if (!pe_is_coff(img, sz)) { ok = pe_fail(@L, "input is not an x86-64 COFF object\0"); }
-                else { pe_add_obj(@L, img, sz); };
+                else if (!pe_is_coff(img, sz)) { ok = pe_fail(@L, "input is not an x86-64 or ARM64 COFF object\0"); }
+                else
+                {
+                    if (k == 0 & lk_r16(img, 0) == 43620) { L.arm64 = 1; };
+                    pe_add_obj(@L, img, sz);
+                };
                 k++;
             };
             i = 0;

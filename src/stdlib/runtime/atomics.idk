@@ -2,7 +2,7 @@
 
 // redatomics.idk - Atomic Operations Library
 // Provides lock-free atomic primitives for safe multi-threaded access.
-// Uses inline assembly for x86/x64 and ARM64 hardware atomics.
+// Uses inline assembly for x86, x64, ARM32 and ARM64 hardware atomics.
 //
 // Memory ordering constants mirror the C11/C++11 model:
 //   RELAXED  - No ordering guarantees (fastest)
@@ -10,6 +10,9 @@
 //   RELEASE  - Stores are ordered after prior reads/writes
 //   ACQ_REL  - Both acquire and release (for read-modify-write)
 //   SEQ_CST  - Full sequential consistency (strongest, default)
+//
+// ARM32: 64-bit operations use ldrexd/strexd, which require the 8 byte value to be 8 byte aligned.
+// A member of a packed struct is not; use a cstruct, a standalone variable or an array element.
 
 #ifndef IDEKA_STANDARD
 #def IDEKA_STANDARD 1;
@@ -54,6 +57,18 @@ namespace standard
                 dmb ish
             } : : : "memory";
             #endif;
+            #ifdef __ARCH_X86__
+            volatile asm
+            {
+                lock orl $$0, (%esp)
+            } : : : "memory", "cc";
+            #endif;
+            #ifdef __ARCH_ARM__
+            volatile asm
+            {
+                dmb ish
+            } : : : "memory";
+            #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
         // Compiler-only barrier - no hardware fence instruction.
@@ -79,6 +94,17 @@ namespace standard
                 dmb ishld
             } : : : "memory";
             #endif;
+            #ifdef __ARCH_X86__
+            volatile asm
+            {
+            } : : : "memory";
+            #endif;
+            #ifdef __ARCH_ARM__
+            volatile asm
+            {
+                dmb ish
+            } : : : "memory";
+            #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
         // Store fence.
@@ -91,6 +117,17 @@ namespace standard
             } : : : "memory";
             #endif;
             #ifdef __ARCH_ARM64__
+            volatile asm
+            {
+                dmb ishst
+            } : : : "memory";
+            #endif;
+            #ifdef __ARCH_X86__
+            volatile asm
+            {
+            } : : : "memory";
+            #endif;
+            #ifdef __ARCH_ARM__
             volatile asm
             {
                 dmb ishst
@@ -123,6 +160,21 @@ namespace standard
                 str  w0, [$1]
             } : : "r"(ptr), "r"(out) : "w0", "memory";
             #endif;
+            #ifdef __ARCH_X86__
+            volatile asm
+            {
+                movl (%esi), %eax
+                movl %eax, (%edi)
+            } : : "{esi}"(ptr), "{edi}"(out) : "eax", "memory";
+            #endif;
+            #ifdef __ARCH_ARM__
+            volatile asm
+            {
+                ldr r2, [r0]
+                dmb ish
+                str r2, [r1]
+            } : : "{r0}"(ptr), "{r1}"(out) : "r2", "memory";
+            #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
         def _load64(i64* ptr, i64* out) -> void
@@ -142,6 +194,29 @@ namespace standard
                 ldar x0, [$0]
                 str  x0, [$1]
             } : : "r"(ptr), "r"(out) : "x0", "memory";
+            #endif;
+            #ifdef __ARCH_X86__
+            // LOCK CMPXCHG8B with everything zero: a match stores the zero that is already there, a miss loads the value
+            volatile asm
+            {
+                xorl %eax, %eax
+                xorl %edx, %edx
+                xorl %ebx, %ebx
+                xorl %ecx, %ecx
+                lock cmpxchg8b (%esi)
+                movl %eax, (%edi)
+                movl %edx, 4(%edi)
+            } : : "{esi}"(ptr), "{edi}"(out) : "eax", "ebx", "ecx", "edx", "memory", "cc";
+            #endif;
+            #ifdef __ARCH_ARM__
+            volatile asm
+            {
+                ldrexd r2, r3, [r0]
+                clrex
+                dmb ish
+                str r2, [r1]
+                str r3, [r1, #4]
+            } : : "{r0}"(ptr), "{r1}"(out) : "r2", "r3", "memory";
             #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
@@ -182,6 +257,20 @@ namespace standard
                 stlr w1, [$0]
             } : : "r"(ptr), "r"(value) : "memory";
             #endif;
+            #ifdef __ARCH_X86__
+            volatile asm
+            {
+                xchgl %eax, (%esi)
+            } : : "{esi}"(ptr), "{eax}"(value) : "memory";
+            #endif;
+            #ifdef __ARCH_ARM__
+            volatile asm
+            {
+                dmb ish
+                str r1, [r0]
+                dmb ish
+            } : : "{r0}"(ptr), "{r1}"(value) : "memory";
+            #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
         def store64(i64* ptr, i64 value) -> void
@@ -199,6 +288,37 @@ namespace standard
             {
                 stlr x1, [$0]
             } : : "r"(ptr), "r"(value) : "memory";
+            #endif;
+            #ifdef __ARCH_X86__
+            // the value goes through memory, an asm operand is one 32 bit register
+            i64[1] blk;
+            blk[0] = value;
+            volatile asm
+            {
+                movl (%edi), %ebx
+                movl 4(%edi), %ecx
+                movl (%esi), %eax
+                movl 4(%esi), %edx
+            .retry_store64:
+                lock cmpxchg8b (%esi)
+                jne .retry_store64
+            } : : "{esi}"(ptr), "{edi}"(@blk[0]) : "eax", "ebx", "ecx", "edx", "memory", "cc";
+            #endif;
+            #ifdef __ARCH_ARM__
+            i64[1] blk;
+            blk[0] = value;
+            volatile asm
+            {
+                dmb ish
+                ldr r4, [r1]
+                ldr r5, [r1, #4]
+            .retry_store64:
+                ldrexd r2, r3, [r0]
+                strexd r6, r4, r5, [r0]
+                cmp r6, #0
+                bne .retry_store64
+                dmb ish
+            } : : "{r0}"(ptr), "{r1}"(@blk[0]) : "r2", "r3", "r4", "r5", "r6", "memory", "cc";
             #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
@@ -229,6 +349,26 @@ namespace standard
                 str   w0, [$2]
             } : : "r"(ptr), "r"(value), "r"(out) : "w0", "w3", "memory";
             #endif;
+            #ifdef __ARCH_X86__
+            volatile asm
+            {
+                xchgl %eax, (%esi)
+                movl %eax, (%edi)
+            } : : "{esi}"(ptr), "{eax}"(value), "{edi}"(out) : "memory";
+            #endif;
+            #ifdef __ARCH_ARM__
+            volatile asm
+            {
+                dmb ish
+            .retry_xchg32:
+                ldrex r3, [r0]
+                strex r4, r1, [r0]
+                cmp r4, #0
+                bne .retry_xchg32
+                dmb ish
+                str r3, [r2]
+            } : : "{r0}"(ptr), "{r1}"(value), "{r2}"(out) : "r3", "r4", "memory", "cc";
+            #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
         def _exchange64(i64* ptr, i64 value, i64* out) -> void
@@ -252,6 +392,42 @@ namespace standard
                 cbnz  w3, .retry_xchg64
                 str   x0, [$2]
             } : : "r"(ptr), "r"(value), "r"(out) : "x0", "w3", "memory";
+            #endif;
+            #ifdef __ARCH_X86__
+            i64[2] blk;
+            blk[0] = value;
+            volatile asm
+            {
+                movl (%edi), %ebx
+                movl 4(%edi), %ecx
+                movl (%esi), %eax
+                movl 4(%esi), %edx
+            .retry_xchg64:
+                lock cmpxchg8b (%esi)
+                jne .retry_xchg64
+                movl %eax, 8(%edi)
+                movl %edx, 12(%edi)
+            } : : "{esi}"(ptr), "{edi}"(@blk[0]) : "eax", "ebx", "ecx", "edx", "memory", "cc";
+            *out = blk[1];
+            #endif;
+            #ifdef __ARCH_ARM__
+            i64[2] blk;
+            blk[0] = value;
+            volatile asm
+            {
+                dmb ish
+                ldr r4, [r1]
+                ldr r5, [r1, #4]
+            .retry_xchg64:
+                ldrexd r2, r3, [r0]
+                strexd r6, r4, r5, [r0]
+                cmp r6, #0
+                bne .retry_xchg64
+                dmb ish
+                str r2, [r1, #8]
+                str r3, [r1, #12]
+            } : : "{r0}"(ptr), "{r1}"(@blk[0]) : "r2", "r3", "r4", "r5", "r6", "memory", "cc";
+            *out = blk[1];
             #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
@@ -306,6 +482,35 @@ namespace standard
                 strb  w0, [$3]
             } : : "r"(ptr), "r"(expected), "r"(desired), "r"(out) : "w0", "w4", "memory";
             #endif;
+            #ifdef __ARCH_X86__
+            volatile asm
+            {
+                lock cmpxchgl %ecx, (%esi)
+                sete %al
+                movb %al, (%edi)
+            } : : "{esi}"(ptr), "{eax}"(expected), "{ecx}"(desired), "{edi}"(out) : "memory", "cc";
+            #endif;
+            #ifdef __ARCH_ARM__
+            volatile asm
+            {
+                dmb ish
+            .retry_cas32:
+                ldrex r4, [r0]
+                cmp r4, r1
+                bne .cas32_fail
+                strex r4, r2, [r0]
+                cmp r4, #0
+                bne .retry_cas32
+                mov r4, #1
+                b .cas32_done
+            .cas32_fail:
+                clrex
+                mov r4, #0
+            .cas32_done:
+                strb r4, [r3]
+                dmb ish
+            } : : "{r0}"(ptr), "{r1}"(expected), "{r2}"(desired), "{r3}"(out) : "r4", "memory", "cc";
+            #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
         def _cas64(i64* ptr, i64 expected, i64 desired, bool* out) -> void
@@ -339,6 +544,56 @@ namespace standard
             .cas64_done:
                 strb  w0, [$3]
             } : : "r"(ptr), "r"(expected), "r"(desired), "r"(out) : "x0", "x4", "memory";
+            #endif;
+            #ifdef __ARCH_X86__
+            // blk: the expected value, the desired value, then the result byte
+            i64[3] blk;
+            blk[0] = expected;
+            blk[1] = desired;
+            volatile asm
+            {
+                movl (%edi), %eax
+                movl 4(%edi), %edx
+                movl 8(%edi), %ebx
+                movl 12(%edi), %ecx
+                lock cmpxchg8b (%esi)
+                sete %al
+                movb %al, 16(%edi)
+            } : : "{esi}"(ptr), "{edi}"(@blk[0]) : "eax", "ebx", "ecx", "edx", "memory", "cc";
+            byte* rb = (byte*)@blk[2];
+            if (*rb !== 0) { *out = true; } else { *out = false; };
+            #endif;
+            #ifdef __ARCH_ARM__
+            i64[3] blk;
+            blk[0] = expected;
+            blk[1] = desired;
+            volatile asm
+            {
+                dmb ish
+            .retry_cas64:
+                ldrexd r2, r3, [r0]
+                ldr r12, [r1]
+                cmp r2, r12
+                bne .cas64_fail
+                ldr r12, [r1, #4]
+                cmp r3, r12
+                bne .cas64_fail
+                ldr r4, [r1, #8]
+                ldr r5, [r1, #12]
+                strexd r6, r4, r5, [r0]
+                cmp r6, #0
+                bne .retry_cas64
+                mov r12, #1
+                b .cas64_done
+            .cas64_fail:
+                clrex
+                mov r12, #0
+            .cas64_done:
+                strb r12, [r1, #16]
+                dmb ish
+            } : : "{r0}"(ptr), "{r1}"(@blk[0]) : "r2", "r3", "r4", "r5", "r6", "r12", "memory", "cc";
+            byte* rb = (byte*)@blk[2];
+            if (*rb !== 0) { *out = true; } else { *out = false; };
             #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
@@ -386,6 +641,27 @@ namespace standard
                 str   w0, [$2]
             } : : "r"(ptr), "r"(delta), "r"(out) : "w0", "w3", "w4", "memory";
             #endif;
+            #ifdef __ARCH_X86__
+            volatile asm
+            {
+                lock xaddl %eax, (%esi)
+                movl %eax, (%edi)
+            } : : "{esi}"(ptr), "{eax}"(delta), "{edi}"(out) : "memory", "cc";
+            #endif;
+            #ifdef __ARCH_ARM__
+            volatile asm
+            {
+                dmb ish
+            .retry_fadd32:
+                ldrex r3, [r0]
+                add r4, r3, r1
+                strex r5, r4, [r0]
+                cmp r5, #0
+                bne .retry_fadd32
+                dmb ish
+                str r3, [r2]
+            } : : "{r0}"(ptr), "{r1}"(delta), "{r2}"(out) : "r3", "r4", "r5", "memory", "cc";
+            #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
         def _fetch_add64(i64* ptr, i64 delta, i64* out) -> void
@@ -410,6 +686,46 @@ namespace standard
                 cbnz  w4, .retry_fadd64
                 str   x0, [$2]
             } : : "r"(ptr), "r"(delta), "r"(out) : "x0", "x3", "w4", "memory";
+            #endif;
+            #ifdef __ARCH_X86__
+            i64[2] blk;
+            blk[0] = delta;
+            volatile asm
+            {
+                movl (%esi), %eax
+                movl 4(%esi), %edx
+            .retry_fadd64:
+                movl %eax, %ebx
+                movl %edx, %ecx
+                addl (%edi), %ebx
+                adcl 4(%edi), %ecx
+                lock cmpxchg8b (%esi)
+                jne .retry_fadd64
+                movl %eax, 8(%edi)
+                movl %edx, 12(%edi)
+            } : : "{esi}"(ptr), "{edi}"(@blk[0]) : "eax", "ebx", "ecx", "edx", "memory", "cc";
+            *out = blk[1];
+            #endif;
+            #ifdef __ARCH_ARM__
+            i64[2] blk;
+            blk[0] = delta;
+            volatile asm
+            {
+                dmb ish
+                ldr r8, [r1]
+                ldr r9, [r1, #4]
+            .retry_fadd64:
+                ldrexd r2, r3, [r0]
+                adds r4, r2, r8
+                adc r5, r3, r9
+                strexd r6, r4, r5, [r0]
+                cmp r6, #0
+                bne .retry_fadd64
+                dmb ish
+                str r2, [r1, #8]
+                str r3, [r1, #12]
+            } : : "{r0}"(ptr), "{r1}"(@blk[0]) : "r2", "r3", "r4", "r5", "r6", "r8", "r9", "memory", "cc";
+            *out = blk[1];
             #endif;
         } # effect {*Sync.Atomic & *Unsafe.ASM};
 
@@ -563,6 +879,18 @@ namespace standard
                 } : : : "memory";
                 #endif;
                 #ifdef __ARCH_ARM64__
+                volatile asm
+                {
+                    yield
+                } : : : "memory";
+                #endif;
+                #ifdef __ARCH_X86__
+                volatile asm
+                {
+                    pause
+                } : : : "memory";
+                #endif;
+                #ifdef __ARCH_ARM__
                 volatile asm
                 {
                     yield

@@ -39,6 +39,7 @@ module IDEKA_MEP
     #import "src/compiler/iasm_elf.idk";
     #import "src/compiler/iasm_coff.idk";
     #import "src/compiler/iasm_a64.idk";
+    #import "src/compiler/iasm_a32.idk";
     #import "src/compiler/ilink_elf.idk";
     #import "src/compiler/ilink_elf32.idk";
     #import "src/compiler/ilink_pe32.idk";
@@ -89,7 +90,7 @@ module IDEKA_MEP
         println("  --warn-as-error   Treat all warnings as errors\0");
         println("  --asm-only        Emit only the AT&T assembly (llc -filetype=asm) instead of an object file\0");
         println("  --backend <name>  Code generator backend: x64 (native x86_64 assembly, iasm and ilink, the default) llvm (LLVM IR, llc and a system linker) or a64 (AArch64 assembly, system as and ld)\0");
-        println("  --arch <name>     Target processor: x86_64 or arm64, default is the host. Another processor than the host's also implies the portable baseline instruction set\0");
+        println("  --arch <name>     Target processor: x86_64, arm64, x86_32 or arm32 (A32, Linux EABI), default is the host. Another processor than the host's also implies the portable baseline instruction set\0");
         println("  --portable        Restrict the generated code to the baseline instruction set of the target instead of what this processor has\0");
         println("  --abi <name>      calling convention and executable format: sysv (ELF), win64 (PE32+) or win32 (PE32, with --arch x86_32), default is the host\0");
         print();
@@ -598,6 +599,7 @@ module IDEKA_MEP
     bool X64_TARGET;       // --arch x86_64: preprocess for an x86_64 target even when the host is another processor
     bool X32_BACKEND;      // --arch x86_32: i386 assembly assembled with iasm in 32 bit mode and linked with ilink_elf32
     bool A64_BACKEND;      // --backend a64: AArch64 assembly (GNU syntax) assembled with iasm and linked with ilink
+    bool A32_BACKEND;      // --arch arm32: ARM (A32) assembly assembled with iasm_a32 and linked with ilink_elf32, Linux EABI only
 
     // The debug block idkc.py prints before compiling
     print_debug_block(int argc, byte** argv) -> void
@@ -615,7 +617,12 @@ module IDEKA_MEP
         println("\0");
         println("========================================\0");
         println("START DEBUG\0");
-        if (X32_BACKEND)
+        if (A32_BACKEND)
+        {
+            println("Target platform: Linux\0");
+            println("Module triple: armv7-unknown-linux-gnueabi\0");
+        }
+        elif (X32_BACKEND)
         {
             // the i386 backend: the target system is the --abi one, not the host
             if (X64_ABI == 1)
@@ -968,6 +975,28 @@ module IDEKA_MEP
         -> true;
     };
 
+    // Assembles the ARM (A32) text the a32 backend emitted into an ELF32 object with iasm_a32
+    iasm_object_a32(byte* text, int len, byte* dst) -> bool
+    {
+        ~A3* a = a3_new();
+        defer ffree((byte*)~a);
+        if (!a3_assemble(a, text, len))
+        {
+            print("iasm: line \0");
+            print(a.line);
+            print(": \0");
+            println(a.err);
+            -> false;
+        };
+        if (!a3_write_elf(a, dst))
+        {
+            print("iasm: \0");
+            println(a.err);
+            -> false;
+        };
+        -> true;
+    };
+
     // Assembles the AArch64 text the a64 backend emitted into an ELF object with iasm
     iasm_object_a64(byte* text, int len, byte* dst) -> bool
     {
@@ -985,7 +1014,9 @@ module IDEKA_MEP
         #ifdef __MACOS__
         wrote64 = a6_write_macho(a, dst);
         #else
-        wrote64 = a6_write_elf(a, dst);
+        // Windows ARM64 objects are COFF
+        if (X64_ABI == 1) { wrote64 = a6_write_coff(a, dst); }
+        else { wrote64 = a6_write_elf(a, dst); };
         #endif;
         if (!wrote64)
         {
@@ -1221,6 +1252,46 @@ module IDEKA_MEP
     // The start code of a Windows i386 program that has no runtime: main(0, 0), then ExitProcess with its result
     x32_crt0_win() -> byte* -> g"\t.text\n\t.globl _start\n_start:\n\txorl %ebp, %ebp\n\tpushl $0\n\tpushl $0\n\tcall main\n\taddl $8, %esp\n\tpushl %eax\n\tcall ExitProcess\n\0";
 
+    // The start code of a Linux ARM program that has no runtime: main(argc, argv), then exit with its result
+    a32_crt0() -> byte* -> g"\t.text\n\t.globl _start\n_start:\n\tmov r11, #0\n\tldr r0, [sp]\n\tadd r1, sp, #4\n\tbic sp, sp, #7\n\tbl main\n\tmov r7, #1\n\tsvc #0\n\0";
+
+    native_link_elf_a32(byte* obj, byte* exe, byte* errpath, int* rc) -> void
+    {
+        byte** objs = (byte**)fmalloc(8 * 3);
+        byte* lkerr, ct;
+        Buf crt;
+        int cl, no;
+        crt.__init();
+        defer crt.__exit();
+        objs[0] = obj;
+        no = 1;
+        if (!x32_has_start(obj))
+        {
+            crt.put_str(exe);
+            crt.put_str(".crt0.o\0");
+            ct = a32_crt0();
+            while (ct[cl]!?) { cl++; };
+            if (!iasm_object_a32(ct, cl, crt.mem))
+            {
+                *rc = 1;
+                ffree((byte*)objs);
+                ->;
+            };
+            objs[1] = crt.mem;
+            no = 2;
+        };
+        lkerr = lk_elf32_link(objs, no, g"_start\0", exe);
+        if (lkerr == (byte*)0) { *rc = 0; }
+        else
+        {
+            *rc = 1;
+            print("ilink: \0");
+            println(lkerr);
+        };
+        ffree((byte*)objs);
+        ->;
+    };
+
     native_link_elf32(byte* obj, byte* exe, byte* errpath, int* rc) -> void
     {
         byte** objs = (byte**)fmalloc(8 * 3);
@@ -1407,7 +1478,7 @@ module IDEKA_MEP
         obj.put_str(f"build/{bd_s}/{stem}.o\0");
         exe.put_str(f"build/{ed_s}/\0");
         exe.put_str(ostem);
-        if (X32_BACKEND & X64_ABI == 1) { exe.put_str(".exe\0"); };
+        if ((X32_BACKEND | A64_BACKEND) & X64_ABI == 1) { exe.put_str(".exe\0"); };
         errp.put_str(f"build/{ed_s}/{ostem}.link.err\0");
         cmd.put_str("mkdir -p build/\0");
         cmd.put_str(bd_s);
@@ -1461,6 +1532,11 @@ module IDEKA_MEP
             {
                 log_step("assembler\0", "Assembling with iasm (i386)\0");
                 if (!iasm_object32(ir_text, len, obj.mem)) { ffree(stem); -> false; };
+            }
+            elif (A32_BACKEND)
+            {
+                log_step("assembler\0", "Assembling with iasm (ARM)\0");
+                if (!iasm_object_a32(ir_text, len, obj.mem)) { ffree(stem); -> false; };
             }
             elif (A64_BACKEND)
             {
@@ -1607,12 +1683,23 @@ module IDEKA_MEP
         log_step("linker\0", msg.mem);
         cmd.clear();
         #ifdef __WINDOWS__
-        if (X32_BACKEND)
+        if (A32_BACKEND)
+        {
+            // native linker: static ARM Linux executable
+            native_link_elf_a32(obj.mem, exe.mem, errp.mem, @rc);
+        }
+        elif (X32_BACKEND)
         {
             native_link_pe32(obj.mem, exe.mem, @rc);
         }
+        elif (A64_BACKEND & X64_ABI !== 1)
+        {
+            // native linker: static ARM64 Linux executable
+            native_link_elf_a64(obj.mem, exe.mem, errp.mem, @rc);
+        }
         elif (X64_BACKEND)
         {
+            // an ARM64 COFF object is recognized by its machine field
             native_link_pe(obj.mem, exe.mem, @rc);
         }
         else
@@ -1684,7 +1771,12 @@ module IDEKA_MEP
         };
         };
         #else
-        if (X32_BACKEND)
+        if (A32_BACKEND)
+        {
+            // native linker: static ARM Linux executable
+            native_link_elf_a32(obj.mem, exe.mem, errp.mem, @rc);
+        }
+        elif (X32_BACKEND)
         {
             if (X64_ABI == 1)
             {
@@ -1699,8 +1791,16 @@ module IDEKA_MEP
         }
         elif (A64_BACKEND)
         {
-            // native linker: the object iasm wrote becomes an executable with no system linker
-            native_link_elf_a64(obj.mem, exe.mem, errp.mem, @rc);
+            if (X64_ABI == 1)
+            {
+                // Windows target: PE32+ for ARM64
+                native_link_pe(obj.mem, exe.mem, @rc);
+            }
+            else
+            {
+                // native linker: the object iasm wrote becomes an executable with no system linker
+                native_link_elf_a64(obj.mem, exe.mem, errp.mem, @rc);
+            };
         }
         elif (X64_BACKEND)
         {
@@ -2174,7 +2274,7 @@ module IDEKA_MEP
         #endif;
         bool lex_mode, pp_mode, parse_mode, check_mode, dump_mode, verbose, show_count, emit_mode, full_mode, borrow_mode, borrow_warn, warn_as_error, pedantic_mode, rwx_mode, egraph_mode;
         int rwx_limit;
-        bool want_x64, want_a64, host_x64;
+        bool want_x64, want_a64, host_x64, abi_win_set;
         byte* entry_name = (byte*)0,
               module_sel = (byte*)0,
               path = (byte*)0,
@@ -2188,8 +2288,8 @@ module IDEKA_MEP
             {
                 i++;
                 if (i >= argc) { println("--backend needs a name: llvm or x64\0"); usage(); -> 1; };
-                if (arg_eq(argv[i], "x64", 3)) { X64_BACKEND = true; A64_BACKEND = false; i++; continue; };
-                if (arg_eq(argv[i], "llvm", 4)) { X64_BACKEND = false; A64_BACKEND = false; i++; continue; };
+                if (arg_eq(argv[i], "x64", 3)) { X64_BACKEND = true; A64_BACKEND = false; A32_BACKEND = false; i++; continue; };
+                if (arg_eq(argv[i], "llvm", 4)) { X64_BACKEND = false; A64_BACKEND = false; A32_BACKEND = false; i++; continue; };
                 if (arg_eq(argv[i], "a64", 3))
                 {
                     #ifdef IDEKA_NO_A64
@@ -2198,6 +2298,7 @@ module IDEKA_MEP
                     #endif;
                     X64_BACKEND = true;
                     A64_BACKEND = true;
+                    A32_BACKEND = false;
                     i++;
                     continue;
                 };
@@ -2227,8 +2328,29 @@ module IDEKA_MEP
                     #endif;
                     X64_BACKEND = true;
                     A64_BACKEND = false;
+                    A32_BACKEND = false;
                     X64_TARGET = false;
                     X32_BACKEND = true;
+                    i++;
+                    continue;
+                };
+                if (arg_eq(argv[i], "arm32", 5) | arg_eq(argv[i], "arm", 3) | arg_eq(argv[i], "armv7", 5) | arg_eq(argv[i], "armv7a", 6) | arg_eq(argv[i], "a32", 3))
+                {
+                    #ifdef IDEKA_NO_A32
+                    println("This compiler was built without the arm32 backend\0");
+                    -> 1;
+                    #endif;
+                    if (abi_win_set)
+                    {
+                        println("--arch arm32 makes Linux EABI programs only: --abi win64 and --abi win32 are not supported for it\0");
+                        -> 1;
+                    };
+                    X64_BACKEND = true;
+                    A64_BACKEND = false;
+                    X32_BACKEND = false;
+                    A32_BACKEND = true;
+                    X64_TARGET = false;
+                    X64_ABI = 0;
                     i++;
                     continue;
                 };
@@ -2253,6 +2375,7 @@ module IDEKA_MEP
                     #endif;
                     X64_BACKEND = true;
                     A64_BACKEND = true;
+                    A32_BACKEND = false;
                     X64_TARGET = false;
                 }
                 else
@@ -2263,6 +2386,7 @@ module IDEKA_MEP
                     #endif;
                     X64_BACKEND = true;
                     A64_BACKEND = false;
+                    A32_BACKEND = false;
                     X64_TARGET = true;
                 };
                 // a processor other than the one the compiler runs on cannot be asked what it has: baseline only
@@ -2281,7 +2405,18 @@ module IDEKA_MEP
                 i++;
                 if (i >= argc) { println("--abi needs a name: sysv, win64 or win32\0"); usage(); -> 1; };
                 if (arg_eq(argv[i], "sysv", 4)) { X64_ABI = 0; i++; continue; };
-                if (arg_eq(argv[i], "win64", 5) | arg_eq(argv[i], "win32", 5)) { X64_ABI = 1; i++; continue; };
+                if (arg_eq(argv[i], "win64", 5) | arg_eq(argv[i], "win32", 5))
+                {
+                    if (A32_BACKEND)
+                    {
+                        println("--arch arm32 makes Linux EABI programs only: --abi win64 and --abi win32 are not supported for it\0");
+                        -> 1;
+                    };
+                    abi_win_set = true;
+                    X64_ABI = 1;
+                    i++;
+                    continue;
+                };
                 print("Unknown abi: \0");
                 println(argv[i]);
                 usage();
@@ -2479,7 +2614,8 @@ module IDEKA_MEP
         if (PP_STDLIB_DIR!?) { pp.set_stdlib_dir(PP_STDLIB_DIR); };
         if (PP_LIB_PATHS!?) { pp.add_lib_paths(PP_LIB_PATHS); };
         if (pp_mode | parse_mode) { pp.add_default_macros(); };
-        if (A64_BACKEND) { pp.set_arch_arm64(); };
+        if (A64_BACKEND) { pp.set_arch_arm64(); if (X64_ABI == 1) { pp.set_os_windows(); }; };
+        if (A32_BACKEND) { pp.set_arch_arm32(); pp.set_os_linux(); };
         if (X64_TARGET) { pp.set_arch_x86_64(); };
         if (X32_BACKEND)
         {
@@ -2643,7 +2779,8 @@ module IDEKA_MEP
                         pc.put_str((byte*)munit.programs.items[pk]);
                         prc = run_cmd(pc.mem);
                         pc.__exit();
-                        if (prc!?) { -> prc; };
+                        // system() gives a wait status on Linux (the exit code is in bits 8 to 15), which as an exit code of this process would be 0
+                        if (prc!?) { -> 1; };
                         pk++;
                     };
                     if (egraph_mode) { -> 0; };
@@ -2688,18 +2825,18 @@ module IDEKA_MEP
                 if (BUILD_BIN_MODE == 0)
                 {
                     BUILD_BIN_MODE = 64;
-                    if (X32_BACKEND) { BUILD_BIN_MODE = 32; };
+                    if (X32_BACKEND | A32_BACKEND) { BUILD_BIN_MODE = 32; };
                 };
                 #ifndef IDEKA_NO_X32
-                if (BUILD_BIN_MODE == 32 & !X32_BACKEND)
+                if (BUILD_BIN_MODE == 32 & !X32_BACKEND & !A32_BACKEND)
                 {
-                    log_error3("modules\0", "Module error: '#[bin_mode] = 32' needs the i386 backend, pass --arch x86_32: \0",
+                    log_error3("modules\0", "Module error: '#[bin_mode] = 32' needs a 32 bit backend, pass --arch x86_32 or --arch arm32: \0",
                                munit.entry.name, "\0");
                     -> 1;
                 };
-                if (BUILD_BIN_MODE == 64 & X32_BACKEND)
+                if (BUILD_BIN_MODE == 64 & (X32_BACKEND | A32_BACKEND))
                 {
-                    log_error3("modules\0", "Module error: '#[bin_mode] = 64' does not match --arch x86_32: \0",
+                    log_error3("modules\0", "Module error: '#[bin_mode] = 64' does not match --arch x86_32 or --arch arm32: \0",
                                munit.entry.name, "\0");
                     -> 1;
                 };
@@ -3107,7 +3244,8 @@ module IDEKA_MEP
             };
             if (emit_mode)
             {
-                if (X32_BACKEND) { log_step("codegen\0", "i386 assembly generation\0"); }
+                if (A32_BACKEND) { log_step("codegen\0", "ARM assembly generation\0"); }
+                elif (X32_BACKEND) { log_step("codegen\0", "i386 assembly generation\0"); }
                 elif (A64_BACKEND) { log_step("codegen\0", "AArch64 assembly generation\0"); }
                 elif (X64_BACKEND) { log_step("codegen\0", "x86_64 assembly generation\0"); }
                 else { log_step("codegen\0", "LLVM IR code generation\0"); };
@@ -3121,6 +3259,9 @@ module IDEKA_MEP
                 #endif;
                 #ifndef IDEKA_NO_X32
                 if (X32_BACKEND) { set_target(BK.X32); set_bin_bits(32); };
+                #endif;
+                #ifndef IDEKA_NO_A32
+                if (A32_BACKEND) { set_target(BK.A32); set_bin_bits(32); };
                 #endif;
                 CodeGen cg(est);
                 defer cg.__exit();
