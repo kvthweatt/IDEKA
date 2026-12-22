@@ -1640,8 +1640,10 @@ class InstallPage(tk.Frame):
                 self._log_msg("  No vcvars64.bat found, building without the MSVC environment.")
             prefix = f'call "{vcvars}" >nul && ' if vcvars else ""
             env = dict(os.environ, IDEKA_SRCDIR=srcdir, PYTHONDONTWRITEBYTECODE="1")
-            stage1_cmd = ["cmd", "/c", prefix + "python idkc.py idkc.idk"]
-            stage_n_cmd = ["cmd", "/c", prefix + ".\\" + placed_idkc.name + " idkc.idk"]
+            # One raw string, so the quotes around the vcvars64.bat path reach cmd as they are. A list would be
+            # escaped by subprocess to \" which cmd does not understand. /s strips just the outer pair of quotes.
+            stage1_cmd = 'cmd /s /c "' + prefix + 'python idkc.py idkc.idk"'
+            stage_n_cmd = 'cmd /s /c "' + prefix + '.\\' + placed_idkc.name + ' idkc.idk"'
             shown1 = "python idkc.py idkc.idk"
         else:
             py = compiler_python(srcdir)

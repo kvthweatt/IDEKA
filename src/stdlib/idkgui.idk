@@ -66,6 +66,9 @@ extern
 #endif;
 #endif;
 
+#import <string_utilities.idk>;
+#import <idkgui_font.idk>;
+
 #ifndef __IDKGUI__
 #def __IDKGUI__ 1;
 
@@ -282,6 +285,1747 @@ namespace standard
             };
 
             // ============================================================
+            // TEXT, over a 0x00RRGGBB buffer
+            // ============================================================
+            // Glyphs come from the antialiased atlas in idkgui_font.idk (ASCII 32 to 126). A glyph is drawn in a
+            // w x h cell: the hinted atlas of that size when there is one (w is 6 7 8 9 10 12 or 14 and h is 2 x w),
+            // otherwise the 32 x 64 master averaged down to the cell.
+
+            // Which atlas cell a glyph is read from. Each drawing call keeps its own, so several threads can draw at once.
+            struct GuiGlyph
+            {
+                int mode, base, sw, w, h;
+            };
+
+            // Mixes col into pixel i of px by coverage a (0 to 255). 250 and above is taken as full coverage.
+            def gui_blend_at(u32* px, int i, u32 col, int a) -> void
+            {
+                u32 bg;
+                int r, gr, b;
+                if (a >= 250) { px[i] = col; ->; };
+                bg = px[i];
+                r = ((int)((col >> 16) `& 255) * a + (int)((bg >> 16) `& 255) * (255 - a)) / 255;
+                gr = ((int)((col >> 8) `& 255) * a + (int)((bg >> 8) `& 255) * (255 - a)) / 255;
+                b = ((int)(col `& 255) * a + (int)(bg `& 255) * (255 - a)) / 255;
+                px[i] = (u32)((r << 16) `| (gr << 8) `| b);
+            };
+
+            // Chooses the atlas for glyph c in a w x h cell. False when there is no glyph for c.
+            def gui_glyph_prep(GuiGlyph* g, int c, int w, int h) -> bool
+            {
+                int k;
+                if (c < 32 | c > 126 | w < 1 | h < 1) { -> false; };
+                g.w = w;
+                g.h = h;
+                for (k = 0; k < GUI_AA_N; k++)
+                {
+                    if (GUI_AA_W[k] == w & h == 2 * w)
+                    {
+                        g.mode = 1;
+                        g.base = GUI_AA_OFF[k] + (c - 32) * w * h;
+                        -> true;
+                    };
+                };
+                g.mode = 2;
+                g.sw = 32;
+                g.base = GUI_AA_MASTER + (c - 32) * 32 * 64;
+                -> true;
+            };
+
+            // Coverage 0 to 255 of pixel dx, dy of the glyph. Other sizes average the master pixels the pixel covers.
+            def gui_glyph_a(GuiGlyph* g, int dx, int dy) -> int
+            {
+                int sx0, sx1, sy0, sy1, x, y, sum;
+                if (g.mode == 1) { -> (int)GUI_AA[g.base + dy * g.w + dx]; };
+                sx0 = dx * 32 / g.w;
+                sx1 = (dx + 1) * 32 / g.w;
+                sy0 = dy * 64 / g.h;
+                sy1 = (dy + 1) * 64 / g.h;
+                if (sx1 <= sx0) { sx1 = sx0 + 1; };
+                if (sy1 <= sy0) { sy1 = sy0 + 1; };
+                for (y = sy0; y < sy1; y++)
+                {
+                    for (x = sx0; x < sx1; x++) { sum += (int)GUI_AA[g.base + y * 32 + x]; };
+                };
+                -> sum / ((sx1 - sx0) * (sy1 - sy0));
+            };
+
+            // Draws character c in a w x h cell, clipped to the pw x ph buffer
+            def gui_draw_glyph(u32* px, int pw, int ph, int x, int y, int c, u32 col, int w, int h) -> void
+            {
+                GuiGlyph gs;
+                int dy, dx, a, x0, x1 = w, y0, y1 = h;
+                if (x + w < 0 | x >= pw | y + h < 0 | y >= ph) { ->; };
+                if (!gui_glyph_prep(@gs, c, w, h)) { ->; };
+                if (x < 0) { x0 = 0 - x; };
+                if (y < 0) { y0 = 0 - y; };
+                if (x + w > pw) { x1 = pw - x; };
+                if (y + h > ph) { y1 = ph - y; };
+                for (dy = y0; dy < y1; dy++)
+                {
+                    for (dx = x0; dx < x1; dx++)
+                    {
+                        a = gui_glyph_a(@gs, dx, dy);
+                        if (a > 0) { gui_blend_at(px, (y + dy) * pw + x + dx, col, a); };
+                    };
+                };
+            };
+
+            // Draws at most n bytes of s, stopping at a null byte, one w x h cell per character, adv pixels apart
+            def gui_draw_text_n(u32* px, int pw, int ph, int x, int y, byte* s, int n, u32 col, int w, int h, int adv) -> void
+            {
+                int i;
+                while (i < n & s[i]!?)
+                {
+                    gui_draw_glyph(px, pw, ph, x + i * adv, y, (int)s[i], col, w, h);
+                    i++;
+                };
+            };
+
+            // Width in pixels of s drawn with an advance of adv
+            def gui_text_width(byte* s, int adv) -> int
+            {
+                int i;
+                while (s[i]!?) { i++; };
+                -> i * adv;
+            };
+
+            // True when point px, py lies in the rectangle at x, y of size w by h
+            def gui_in_rect(int px, int py, int x, int y, int w, int h) -> bool
+            {
+                -> px >= x & py >= y & px < x + w & py < y + h;
+            };
+
+            // ============================================================
+            // TYPED CHARACTERS
+            // ============================================================
+
+            // The character a shifted digit key types (US layout)
+            def gui_shifted_digit(int k) -> int
+            {
+                switch (k)
+                {
+                    case (48) { -> ')'; }
+                    case (49) { -> '!'; }
+                    case (50) { -> '@'; }
+                    case (51) { -> '#'; }
+                    case (52) { -> '$'; }
+                    case (53) { -> '%'; }
+                    case (54) { -> '^'; }
+                    case (55) { -> '&'; }
+                    case (56) { -> '*'; }
+                    default {};
+                };
+                -> '(';
+            };
+
+            // Maps a polled key code to the character it types, 0 when it types nothing (US layout). Key codes are the
+            // Win32 virtual key scheme on both backends: the x11 backend reports its punctuation keys as 186 to 192 and 219 to 222.
+            def gui_char_for(int k, bool shift) -> int
+            {
+                if (k >= 65 & k <= 90) { -> shift ? k : k + 32; };
+                if (k >= 48 & k <= 57) { -> shift ? gui_shifted_digit(k) : k; };
+                if (k == 32) { -> 32; };
+                if (k == 186) { -> shift ? (int)':' : (int)';'; };
+                if (k == 187) { -> shift ? (int)'+' : (int)'='; };
+                if (k == 188) { -> shift ? (int)'<' : (int)','; };
+                if (k == 189) { -> shift ? (int)'_' : (int)'-'; };
+                if (k == 190) { -> shift ? (int)'>' : (int)'.'; };
+                if (k == 191) { -> shift ? (int)'?' : (int)'/'; };
+                if (k == 192) { -> shift ? (int)'~' : (int)'`'; };
+                if (k == 219) { -> shift ? (int)'{' : (int)'['; };
+                if (k == 220) { -> shift ? (int)'|' : (int)'\\'; };
+                if (k == 221) { -> shift ? (int)'}' : (int)']'; };
+                if (k == 222) { -> shift ? (int)'"' : (int)'\''; };
+                -> 0;
+            };
+
+            // ============================================================
+            // TEXT BUFFER AND EDITING DOCUMENT
+            // ============================================================
+            // StrBuf is a growing byte string. Doc is a document of lines with a cursor, a selection, extra carets, undo and
+            // redo, and the editing commands a text widget needs (typing, deleting, moving, selecting). There is no drawing in
+            // them: the program draws the lines it shows with the GuiWindow text methods.
+
+            // ================================================================
+            // BYTE STRING HELPERS
+            // ================================================================
+
+            // Zeroed heap buffer of n + 1 bytes
+            def gui_alloc(int n) -> byte*
+            {
+                byte* p = (byte*)fmalloc((size_t)(n + 1));
+                memset(p, 0, (size_t)(n + 1));
+                return p;
+            };
+
+            // ================================================================
+            // STRING BUILDER
+            // ================================================================
+
+            object StrBuf
+            {
+                def __expr() -> StrBuf*
+                {
+                    return this;
+                };
+
+                byte* buf;
+                int   len,
+                      cap;
+
+                def __init() -> this
+                {
+                    this.cap  = 64;
+                    this.len  = 0;
+                    this.buf = gui_alloc(64);
+                    return this;
+                };
+
+                def __exit() -> void
+                {
+                    if (this.buf!?) { ffree((u64)this.buf); };
+                    this.buf = (byte*)0;
+                };
+
+                def reserve(int extra) -> void
+                {
+                    int need = this.len + extra + 1, i, ncap;
+                    byte* nd;
+                    if (need <= this.cap) { return; };
+                    ncap = this.cap;
+                    while (ncap < need) { ncap = ncap * 2; };
+                    nd = gui_alloc(ncap);
+                    while (i < this.len) { nd[i] = this.buf[i]; i++; };
+                    ffree((u64)this.buf);
+                    this.buf = nd;
+                    this.cap  = ncap;
+                };
+
+                def clear() -> void
+                {
+                    this.len = 0;
+                    this.buf[0] = 0;
+                };
+
+                def put_byte(byte c) -> void
+                {
+                    this.reserve(1);
+                    this.buf[this.len] = c;
+                    this.len++;
+                    this.buf[this.len] = 0;
+                };
+
+                def put_n(byte* s, int n) -> void
+                {
+                    int i;
+                    this.reserve(n);
+                    while (i < n) { this.buf[this.len + i] = s[i]; i++; };
+                    this.len = this.len + n;
+                    this.buf[this.len] = 0;
+                };
+
+                def put(byte* s) -> void
+                {
+                    this.put_n(s, strlen(s));
+                };
+
+                def put_int(int v) -> void
+                {
+                    byte[16] tmp;
+                    i32str(v, @tmp[0]);
+                    this.put(@tmp[0]);
+                };
+            };
+
+            // ================================================================
+            // DOCUMENT
+            // ================================================================
+
+            struct GuiSnap
+            {
+                ~byte* text;
+                int   len,
+                      cy,
+                      cx;
+            };
+
+            #def GUI_UNDO_MAX 200;
+            #def GUI_MC_MAX 512;
+
+            object Doc
+            {
+                def __expr() -> Doc*
+                {
+                    return this;
+                };
+
+                byte** lines;
+                int* lens, caps;
+                int    nlines,
+                       lcap;
+
+                int    cy,                  // cursor line
+                       cx,                  // cursor column
+                       ay,                  // selection anchor line
+                       ax;                  // selection anchor column
+                bool   has_sel;
+                int    want_x;              // column the cursor tries to return to on up and down
+
+                byte*  path;                // absolute path, null for an untitled document
+                bool   modified;
+                int    top,                 // first visible line
+                       left;                // first visible column
+                int    untitled_no;
+                int    pane;                // the editor pane whose tabs hold this document
+
+                GuiSnap* undo, redo;
+                int nundo, nredo;
+                int      last_edit;         // 0 none, 1 typing, 2 other: typing coalesces into one undo step
+
+                // Block comment state at the start of each line, filled in by the highlighter as lines are drawn.
+                // hl_ml[q] is trustworthy for every q <= hl_valid; an edit on line y lowers hl_valid to y at most.
+                int* hl_ml;
+                int hl_cap, hl_valid;
+
+                // Extra carets besides (cy, cx). They hold no selection. Every edit command runs at all of them.
+                int* mcy;
+                int* mcx;
+                int  nmc;
+                byte  mc_c;                 // character of the type command in progress
+                byte* mc_s;                 // text of the insert command in progress (not owned)
+                int   mc_n;
+                int   edit_seq;             // counts the undo snapshots taken
+                bool mc_busy;               // true while one command runs at several carets: it is a single undo step
+
+                def __init() -> this
+                {
+                    this.lcap    = 16;
+                    this.lines   = (byte**)fmalloc((size_t)(16 * 8));
+                    this.lens    = (int*)fmalloc((size_t)(16 * 4));
+                    this.caps    = (int*)fmalloc((size_t)(16 * 4));
+                    this.nlines  = 0;
+                    this.cy      = 0;
+                    this.cx      = 0;
+                    this.ay      = 0;
+                    this.ax      = 0;
+                    this.has_sel = false;
+                    this.want_x  = 0;
+                    this.path    = (byte*)0;
+                    this.modified = false;
+                    this.top     = 0;
+                    this.left    = 0;
+                    this.untitled_no = 0;
+                    this.undo    = (GuiSnap*)fmalloc((size_t)(GUI_UNDO_MAX * 24));
+                    this.redo    = (GuiSnap*)fmalloc((size_t)(GUI_UNDO_MAX * 24));
+                    this.nundo   = 0;
+                    this.nredo   = 0;
+                    this.last_edit = 0;
+                    this.hl_cap = 16;
+                    this.hl_ml = (int*)fmalloc((size_t)(16 * 4));
+                    this.hl_ml[0] = 0;
+                    this.hl_valid = 0;
+                    this.mcy = (int*)fmalloc((size_t)(GUI_MC_MAX * 4));
+                    this.mcx = (int*)fmalloc((size_t)(GUI_MC_MAX * 4));
+                    this.nmc = 0;
+                    this.mc_busy = false;
+                    this.edit_seq = 0;
+                    this.mc_s = (byte*)0;
+                    this.mc_c = (byte)0;
+                    this.mc_n = 0;
+                    this.add_line_at(0);
+                    return this;
+                };
+
+                def __exit() -> void
+                {
+                    int i;
+                    while (i < this.nlines) { ffree((u64)this.lines[i]); i++; };
+                    this.drop_snaps(this.undo, this.nundo);
+                    this.drop_snaps(this.redo, this.nredo);
+                    ffree((u64)this.undo);
+                    ffree((u64)this.redo);
+                    ffree((u64)this.lines);
+                    ffree((u64)this.lens);
+                    ffree((u64)this.caps);
+                    ffree((u64)this.hl_ml);
+                    ffree((u64)this.mcy);
+                    ffree((u64)this.mcx);
+                    if (this.path!?) { ffree((u64)this.path); };
+                };
+
+                // Frees the text of snapshots 0..n-1. Written as recursion so each snapshot is released by a
+                // single straight-line move (a loop over the same parameter is read as one allocation freed twice).
+                def drop_snaps(GuiSnap* s, int n) -> void
+                {
+                    GuiSnap* e;
+                    if (n <= 0) { return; };
+                    e = @s[n - 1];
+                    ffree((byte*)~e.text);
+                    this.drop_snaps(s, n - 1);
+                };
+
+                // ------------------------------------------------------------
+                // line storage
+                // ------------------------------------------------------------
+
+                // Inserts an empty line at index y
+                def add_line_at(int y) -> void
+                {
+                    int i;
+                    if (y < this.hl_valid) { this.hl_valid = y; };
+                    byte** nl;
+                    int* nn,
+                         nc;
+                    if (this.nlines + 1 > this.lcap)
+                    {
+                        nl = (byte**)fmalloc((size_t)(this.lcap * 2 * 8));
+                        nn = (int*)fmalloc((size_t)(this.lcap * 2 * 4));
+                        nc = (int*)fmalloc((size_t)(this.lcap * 2 * 4));
+                        i = 0;
+                        while (i < this.nlines)
+                        {
+                            nl[i] = this.lines[i];
+                            nn[i] = this.lens[i];
+                            nc[i] = this.caps[i];
+                            i++;
+                        };
+                        ffree((u64)this.lines);
+                        ffree((u64)this.lens);
+                        ffree((u64)this.caps);
+                        this.lines = nl;
+                        this.lens  = nn;
+                        this.caps  = nc;
+                        this.lcap  = this.lcap * 2;
+                    };
+                    i = this.nlines;
+                    while (i > y)
+                    {
+                        this.lines[i] = this.lines[i - 1];
+                        this.lens[i]  = this.lens[i - 1];
+                        this.caps[i]  = this.caps[i - 1];
+                        i--;
+                    };
+                    this.lines[y] = gui_alloc(32);
+                    this.lens[y]  = 0;
+                    this.caps[y]  = 32;
+                    this.nlines++;
+                };
+
+                def remove_line_at(int y) -> void
+                {
+                    int i = y;
+                    if (y < this.hl_valid) { this.hl_valid = y; };
+                    ffree((u64)this.lines[y]);
+                    while (i < this.nlines - 1)
+                    {
+                        this.lines[i] = this.lines[i + 1];
+                        this.lens[i]  = this.lens[i + 1];
+                        this.caps[i]  = this.caps[i + 1];
+                        i++;
+                    };
+                    this.nlines--;
+                };
+
+                def line_reserve(int y, int extra) -> void
+                {
+                    int need = this.lens[y] + extra + 1, ncap, i;
+                    byte* nb;
+                    if (need <= this.caps[y]) { return; };
+                    ncap = this.caps[y];
+                    while (ncap < need) { ncap = ncap * 2; };
+                    nb = gui_alloc(ncap);
+                    while (i < this.lens[y]) { nb[i] = this.lines[y][i]; i++; };
+                    ffree((u64)this.lines[y]);
+                    this.lines[y] = nb;
+                    this.caps[y]  = ncap;
+                };
+
+                // Inserts n bytes of s at (y, x) on a single line
+                def line_insert(int y, int x, byte* s, int n) -> void
+                {
+                    int i;
+                    if (y < this.hl_valid) { this.hl_valid = y; };
+                    this.line_reserve(y, n);
+                    i = this.lens[y] - 1;
+                    while (i >= x)
+                    {
+                        this.lines[y][i + n] = this.lines[y][i];
+                        i--;
+                    };
+                    i = 0;
+                    while (i < n) { this.lines[y][x + i] = s[i]; i++; };
+                    this.lens[y] = this.lens[y] + n;
+                    this.lines[y][this.lens[y]] = 0;
+                };
+
+                // Removes columns [x1, x2) of line y
+                def line_cut(int y, int x1, int x2) -> void
+                {
+                    int i = x1, d = x2 - x1;
+                    if (y < this.hl_valid) { this.hl_valid = y; };
+                    while (i + d < this.lens[y])
+                    {
+                        this.lines[y][i] = this.lines[y][i + d];
+                        i++;
+                    };
+                    this.lens[y] = this.lens[y] - d;
+                    this.lines[y][this.lens[y]] = 0;
+                };
+
+                // Makes room for the block comment state of lines 0..n
+                def hl_reserve(int n) -> void
+                {
+                    int ncap = this.hl_cap, i;
+                    int* nb;
+                    if (n + 1 <= this.hl_cap) { return; };
+                    while (ncap < n + 1) { ncap = ncap * 2; };
+                    nb = (int*)fmalloc((size_t)(ncap * 4));
+                    while (i <= this.hl_valid) { nb[i] = this.hl_ml[i]; i++; };
+                    ffree((u64)this.hl_ml);
+                    this.hl_ml = nb;
+                    this.hl_cap = ncap;
+                };
+
+                def clamp() -> void
+                {
+                    if (this.cy < 0) { this.cy = 0; };
+                    if (this.cy > this.nlines - 1) { this.cy = this.nlines - 1; };
+                    if (this.cx < 0) { this.cx = 0; };
+                    if (this.cx > this.lens[this.cy]) { this.cx = this.lens[this.cy]; };
+                    if (this.ay > this.nlines - 1) { this.ay = this.nlines - 1; };
+                    if (this.ay < 0) { this.ay = 0; };
+                    if (this.ax > this.lens[this.ay]) { this.ax = this.lens[this.ay]; };
+                    if (this.ax < 0) { this.ax = 0; };
+                };
+
+                // ------------------------------------------------------------
+                // whole text in and out
+                // ------------------------------------------------------------
+
+                // Replaces the document with s. Does not touch the modified flag or the undo stacks.
+                def set_text(byte* s, int n) -> void
+                {
+                    int i, y;
+                    this.nmc = 0;
+                    while (this.nlines > 0) { this.remove_line_at(this.nlines - 1); };
+                    this.add_line_at(0);
+                    y = 0;
+                    while (i < n)
+                    {
+                        if (s[i] == '\n')
+                        {
+                            y++;
+                            this.add_line_at(y);
+                        };
+                        if (s[i] !== '\n' & s[i] !== '\r')
+                        {
+                            this.line_insert(y, this.lens[y], @s[i], 1);
+                        };
+                        i++;
+                    };
+                    this.cy = 0;
+                    this.cx = 0;
+                    this.has_sel = false;
+                    this.top  = 0;
+                    this.left = 0;
+                };
+
+                def get_text(StrBuf* out) -> void
+                {
+                    int y;
+                    while (y < this.nlines)
+                    {
+                        out.put_n(this.lines[y], this.lens[y]);
+                        if (y < this.nlines - 1) { out.put_byte('\n'); };
+                        y++;
+                    };
+                };
+
+                // ------------------------------------------------------------
+                // undo and redo (whole-text snapshots)
+                // ------------------------------------------------------------
+
+                def snap_now(GuiSnap* dst) -> void
+                {
+                    StrBuf sb;
+                    int i;
+                    sb.__init();
+                    this.get_text(@sb);
+                    dst.text = gui_alloc(sb.len);
+                    while (i < sb.len) { dst.text[i] = sb.buf[i]; i++; };
+                    dst.len = sb.len;
+                    dst.cy  = this.cy;
+                    dst.cx  = this.cx;
+                    sb.__exit();
+                };
+
+                // Call before every edit. Consecutive typing is one undo step.
+                def begin_edit(int kind) -> void
+                {
+                    int i;
+                    if (this.mc_busy) { return; };
+                    if (kind == 1 & this.last_edit == 1) { return; };
+                    if (this.nundo >= GUI_UNDO_MAX)
+                    {
+                        ffree((u64)this.undo[0].text);
+                        i = 1;
+                        while (i < this.nundo) { this.undo[i - 1] = this.undo[i]; i++; };
+                        this.nundo--;
+                    };
+                    this.snap_now(@this.undo[this.nundo]);
+                    this.edit_seq++;
+                    this.nundo++;
+                    this.drop_snaps(this.redo, this.nredo);
+                    this.nredo = 0;
+                    this.last_edit = kind;
+                    this.modified  = true;
+                };
+
+                def restore(GuiSnap* s) -> void
+                {
+                    this.set_text(s.text, s.len);
+                    this.cy = s.cy;
+                    this.cx = s.cx;
+                    this.has_sel = false;
+                    this.nmc = 0;
+                    this.clamp();
+                    this.modified = true;
+                    this.last_edit = 0;
+                };
+
+                def undo_step() -> bool
+                {
+                    if (this.nundo == 0) { return false; };
+                    this.snap_now(@this.redo[this.nredo]);
+                    this.nredo++;
+                    this.nundo--;
+                    this.restore(@this.undo[this.nundo]);
+                    ffree((u64)this.undo[this.nundo].text);
+                    return true;
+                };
+
+                def redo_step() -> bool
+                {
+                    if (this.nredo == 0) { return false; };
+                    this.snap_now(@this.undo[this.nundo]);
+                    this.nundo++;
+                    this.nredo--;
+                    this.restore(@this.redo[this.nredo]);
+                    ffree((u64)this.redo[this.nredo].text);
+                    return true;
+                };
+
+                // ------------------------------------------------------------
+                // selection
+                // ------------------------------------------------------------
+
+                // Orders the selection into (y1,x1) <= (y2,x2)
+                def sel_range(int* y1, int* x1, int* y2, int* x2) -> void
+                {
+                    if (this.ay < this.cy | (this.ay == this.cy & this.ax <= this.cx))
+                    {
+                        *y1 = this.ay; *x1 = this.ax; *y2 = this.cy; *x2 = this.cx;
+                    }
+                    else
+                    {
+                        *y1 = this.cy; *x1 = this.cx; *y2 = this.ay; *x2 = this.ax;
+                    };
+                };
+
+                def has_selection() -> bool
+                {
+                    if (!this.has_sel) { return false; };
+                    if (this.ay == this.cy & this.ax == this.cx) { return false; };
+                    return true;
+                };
+
+                def start_sel() -> void
+                {
+                    if (!this.has_sel)
+                    {
+                        this.ay = this.cy;
+                        this.ax = this.cx;
+                        this.has_sel = true;
+                    };
+                };
+
+                def select_all() -> void
+                {
+                    this.ay = 0;
+                    this.ax = 0;
+                    this.cy = this.nlines - 1;
+                    this.cx = this.lens[this.cy];
+                    this.has_sel = true;
+                };
+
+                def selected_text(StrBuf* out) -> void
+                {
+                    int y1, x1, y2, x2, y;
+                    if (!this.has_selection()) { return; };
+                    this.sel_range(@y1, @x1, @y2, @x2);
+                    if (y1 == y2)
+                    {
+                        out.put_n(this.lines[y1] + x1, x2 - x1);
+                        return;
+                    };
+                    out.put_n(this.lines[y1] + x1, this.lens[y1] - x1);
+                    out.put_byte('\n');
+                    y = y1 + 1;
+                    while (y < y2)
+                    {
+                        out.put_n(this.lines[y], this.lens[y]);
+                        out.put_byte('\n');
+                        y++;
+                    };
+                    out.put_n(this.lines[y2], x2);
+                };
+
+                // Deletes the selection and puts the cursor at its start. No undo bookkeeping.
+                def kill_selection() -> void
+                {
+                    int y1, x1, y2, x2;
+                    if (!this.has_selection())
+                    {
+                        this.has_sel = false;
+                        return;
+                    };
+                    this.sel_range(@y1, @x1, @y2, @x2);
+                    if (y1 == y2)
+                    {
+                        this.line_cut(y1, x1, x2);
+                    }
+                    else
+                    {
+                        this.line_cut(y1, x1, this.lens[y1]);
+                        this.line_insert(y1, x1, this.lines[y2] + x2, this.lens[y2] - x2);
+                        while (y2 > y1)
+                        {
+                            this.remove_line_at(y2);
+                            y2--;
+                        };
+                    };
+                    this.cy = y1;
+                    this.cx = x1;
+                    this.has_sel = false;
+                    this.want_x = this.cx;
+                };
+
+                // ------------------------------------------------------------
+                // editing
+                // ------------------------------------------------------------
+
+                def insert_byte(byte c) -> void
+                {
+                    this.begin_edit(1);
+                    this.kill_selection();
+                    this.line_insert(this.cy, this.cx, @c, 1);
+                    this.cx++;
+                    this.want_x = this.cx;
+                };
+
+                // Splits the line at the cursor. Copies the indentation of the line being split.
+                def newline() -> void
+                {
+                    int y, x, k, extra, ind;
+                    this.begin_edit(2);
+                    this.kill_selection();
+                    y = this.cy;
+                    x = this.cx;
+                    while (ind < this.lens[y] & ind < x & (this.lines[y][ind] == ' ' | this.lines[y][ind] == '\t')) { ind++; };
+                    // a block open ({ as the last thing before the cursor) indents the new line one level deeper
+                    k = x;
+                    while (k > 0 & (this.lines[y][k - 1] == ' ' | this.lines[y][k - 1] == '\t')) { k--; };
+                    if (k > 0 & this.lines[y][k - 1] == '{') { extra = 4; };
+                    this.add_line_at(y + 1);
+                    this.line_insert(y + 1, 0, this.lines[y], ind);
+                    if (extra > 0) { this.line_insert(y + 1, ind, "    \0", extra); };
+                    this.line_insert(y + 1, ind + extra, this.lines[y] + x, this.lens[y] - x);
+                    this.line_cut(y, x, this.lens[y]);
+                    this.cy = y + 1;
+                    this.cx = ind + extra;
+                    this.want_x = this.cx;
+                };
+
+                // Typing one character. A } on a line that holds only indentation steps back one level,
+                // then writes }; and leaves the cursor between the } and the ;. Typing ; right before a
+                // ; that follows a } just steps over it.
+                def type_char(byte c) -> void
+                {
+                    int y, x, k, cut;
+                    bool only_ws;
+                    this.begin_edit(2);
+                    this.kill_selection();
+                    y = this.cy;
+                    x = this.cx;
+                    if (c == ';' & x > 0 & x < this.lens[y] & this.lines[y][x] == ';' & this.lines[y][x - 1] == '}')
+                    {
+                        this.cx++;
+                        this.want_x = this.cx;
+                        return;
+                    };
+                    if (c == '}')
+                    {
+                        only_ws = true;
+                        for (k = 0; k < x; k++) { if (this.lines[y][k] !== ' ' & this.lines[y][k] !== '\t') { only_ws = false; break; }; };
+                        if (only_ws & x > 0)
+                        {
+                            if (this.lines[y][x - 1] == '\t') { cut = 1; }
+                            else
+                            {
+                                cut = 0;
+                                while (cut < 4 & cut < x & this.lines[y][x - 1 - cut] == ' ') { cut++; };
+                            };
+                            this.line_cut(y, x - cut, x);
+                            x = x - cut;
+                        };
+                        this.line_insert(y, x, @c, 1);
+                        x++;
+                        if (x >= this.lens[y] | this.lines[y][x] !== ';')
+                        {
+                            this.line_insert(y, x, ";\0", 1);
+                        };
+                        this.cx = x;
+                        this.want_x = this.cx;
+                        return;
+                    };
+                    this.line_insert(y, x, @c, 1);
+                    this.cx = x + 1;
+                    this.want_x = this.cx;
+                };
+
+                // Inserts raw text (paste). Newlines split lines, carriage returns are dropped.
+                def insert_text(byte* s, int n) -> void
+                {
+                    int i, y, x;
+                    this.begin_edit(2);
+                    this.kill_selection();
+                    while (i < n)
+                    {
+                        if (s[i] == '\n')
+                        {
+                            y = this.cy;
+                            x = this.cx;
+                            this.add_line_at(y + 1);
+                            this.line_insert(y + 1, 0, this.lines[y] + x, this.lens[y] - x);
+                            this.line_cut(y, x, this.lens[y]);
+                            this.cy = y + 1;
+                            this.cx = 0;
+                        };
+                        if (s[i] !== '\n' & s[i] !== '\r')
+                        {
+                            this.line_insert(this.cy, this.cx, @s[i], 1);
+                            this.cx++;
+                        };
+                        i++;
+                    };
+                    this.want_x = this.cx;
+                };
+
+                def backspace() -> void
+                {
+                    int y;
+                    if (this.has_selection())
+                    {
+                        this.begin_edit(2);
+                        this.kill_selection();
+                        return;
+                    };
+                    if (this.cx == 0 & this.cy == 0) { return; };
+                    this.begin_edit(this.last_edit == 1 ? 1 : 2);
+                    this.has_sel = false;
+                    if (this.cx > 0)
+                    {
+                        this.line_cut(this.cy, this.cx - 1, this.cx);
+                        this.cx--;
+                    }
+                    else
+                    {
+                        y = this.cy;
+                        this.cx = this.lens[y - 1];
+                        this.line_insert(y - 1, this.lens[y - 1], this.lines[y], this.lens[y]);
+                        this.remove_line_at(y);
+                        this.cy = y - 1;
+                    };
+                    this.want_x = this.cx;
+                };
+
+                // Ctrl+Backspace: removes the whitespace left of the cursor, then one run of the same kind
+                // (a word, or a run of delimiters). It never reaches past a word into the delimiters before it, or the reverse.
+                def backspace_word() -> void
+                {
+                    int tx;
+                    byte c;
+                    if (this.has_selection())
+                    {
+                        this.begin_edit(2);
+                        this.kill_selection();
+                        return;
+                    };
+                    if (this.cx == 0) { this.backspace(); return; };
+                    tx = this.cx;
+                    while (tx > 0 & (this.lines[this.cy][tx - 1] == ' ' | this.lines[this.cy][tx - 1] == '\t')) { tx--; };
+                    if (tx > 0)
+                    {
+                        c = this.lines[this.cy][tx - 1];
+                        if (this.is_word(c)) { while (tx > 0 & this.is_word(this.lines[this.cy][tx - 1])) { tx--; }; }
+                        else
+                        {
+                            // a run of delimiters goes together: anything that is neither a word character nor blank
+                            while (tx > 0 & !this.is_word(this.lines[this.cy][tx - 1]) & this.lines[this.cy][tx - 1] !== ' ' & this.lines[this.cy][tx - 1] !== '\t') { tx--; };
+                        };
+                    };
+                    this.begin_edit(2);
+                    this.has_sel = false;
+                    this.line_cut(this.cy, tx, this.cx);
+                    this.cx = tx;
+                    this.want_x = this.cx;
+                };
+
+                def delete_fwd() -> void
+                {
+                    int y = this.cy;
+                    if (this.has_selection())
+                    {
+                        this.begin_edit(2);
+                        this.kill_selection();
+                        return;
+                    };
+                    if (this.cx == this.lens[y] & y == this.nlines - 1) { return; };
+                    this.begin_edit(2);
+                    this.has_sel = false;
+                    if (this.cx < this.lens[y])
+                    {
+                        this.line_cut(y, this.cx, this.cx + 1);
+                    }
+                    else
+                    {
+                        this.line_insert(y, this.lens[y], this.lines[y + 1], this.lens[y + 1]);
+                        this.remove_line_at(y + 1);
+                    };
+                };
+
+                // ------------------------------------------------------------
+                // several carets
+                // ------------------------------------------------------------
+
+                // Runs one edit command. op: 1 type_char(c), 2 newline, 3 backspace, 4 backspace_word, 5 delete_fwd, 6 insert_text(s, n)
+                def mc_one(int op) -> void
+                {
+                    if (op == 1) { this.type_char(this.mc_c); }
+                    else if (op == 2) { this.newline(); }
+                    else if (op == 3) { this.backspace(); }
+                    else if (op == 4) { this.backspace_word(); }
+                    else if (op == 5) { this.delete_fwd(); }
+                    else { this.insert_text(this.mc_s, this.mc_n); };
+                };
+
+                def mc_type(byte c) -> void
+                {
+                    this.mc_c = c;
+                    this.mc_run(1);
+                };
+
+                // Paste and other inserts: hands the text to mc_run(6, ...) and runs it
+                def mc_insert(byte* s, int n) -> void
+                {
+                    this.mc_s = s;
+                    this.mc_n = n;
+                    this.mc_run(6);
+                };
+
+                // Keeps a caret inside the text
+                def mc_fit(int* y, int* x) -> void
+                {
+                    if (*y >= this.nlines) { *y = this.nlines - 1; };
+                    if (*y < 0) { *y = 0; };
+                    if (*x > this.lens[*y]) { *x = this.lens[*y]; };
+                    if (*x < 0) { *x = 0; };
+                };
+
+                // Edits caret i (positions sorted last first), shifts the carets already edited, then goes on to caret i + 1.
+                // Written as recursion, like drop_snaps, so each edit is a single straight-line call.
+                def mc_step(int i, int tot, int op, int* ys, int* xs, int seq0) -> void
+                {
+                    int j, ey, ex;
+                    if (i >= tot) { return; };
+                    this.cy = ys[i];
+                    this.cx = xs[i];
+                    this.has_sel = false;
+                    ey = this.cy;
+                    ex = this.cx;
+                    if (op == 5)
+                    {
+                        if (this.cx < this.lens[ey]) { ex = this.cx + 1; }
+                        else if (ey < this.nlines - 1) { ey = ey + 1; ex = 0; };
+                    };
+                    this.mc_one(op);
+                    // the first command that took an undo snapshot covers the rest of this run
+                    if (!this.mc_busy & this.edit_seq !== seq0) { this.mc_busy = true; };
+                    ys[i] = this.cy;
+                    xs[i] = this.cx;
+                    // carets 0..i-1 lie at or after the old position: shift them like the text that followed the edit
+                    for (j = 0; j < i; j++)
+                    {
+                        if (ys[j] == ey) { xs[j] = this.cx + xs[j] - ex; ys[j] = this.cy; }
+                        else { ys[j] = ys[j] + this.cy - ey; };
+                    };
+                    this.mc_step(i + 1, tot, op, ys, xs, seq0);
+                };
+
+                // Runs an edit command at every caret, last one in the text first, so the carets still to be
+                // edited are never moved by an edit. The carets already edited are shifted by what the edit did
+                // to the text that followed it. The whole command is one undo step.
+                def mc_run(int op) -> void
+                {
+                    int[GUI_MC_MAX + 1] ys, xs, pf;
+                    int tot, i, j, k, pi, ty, tx;
+                    if (this.nmc == 0) { this.mc_one(op); return; };
+                    this.has_sel = false;
+                    tot = this.nmc + 1;
+                    for (i = 0; i < this.nmc; i++) { ys[i] = this.mcy[i]; xs[i] = this.mcx[i]; };
+                    ys[this.nmc] = this.cy;
+                    xs[this.nmc] = this.cx;
+                    for (i = 0; i < tot; i++) { this.mc_fit(@ys[i], @xs[i]); };
+                    // sort descending by position; pf marks the primary caret and moves with its entry
+                    for (i = 0; i < tot; i++) { pf[i] = 0; };
+                    pf[this.nmc] = 1;
+                    for (i = 1; i < tot; i++)
+                    {
+                        ty = ys[i];
+                        tx = xs[i];
+                        k = pf[i];
+                        j = i - 1;
+                        while (j >= 0 & (ys[j] < ty | (ys[j] == ty & xs[j] < tx)))
+                        {
+                            ys[j + 1] = ys[j];
+                            xs[j + 1] = xs[j];
+                            pf[j + 1] = pf[j];
+                            j--;
+                        };
+                        ys[j + 1] = ty;
+                        xs[j + 1] = tx;
+                        pf[j + 1] = k;
+                    };
+                    pi = 0;
+                    for (i = 0; i < tot; i++) { if (pf[i] == 1) { pi = i; }; };
+                    this.mc_step(0, tot, op, ys, xs, this.edit_seq);
+                    this.mc_busy = false;
+                    // back to the stored form: the primary caret and the others, without duplicates
+                    this.cy = ys[pi];
+                    this.cx = xs[pi];
+                    this.want_x = this.cx;
+                    this.nmc = 0;
+                    for (i = 0; i < tot; i++)
+                    {
+                        if (i == pi) { continue; };
+                        if (ys[i] == this.cy & xs[i] == this.cx) { continue; };
+                        k = 0;
+                        for (j = 0; j < this.nmc; j++) { if (this.mcy[j] == ys[i] & this.mcx[j] == xs[i]) { k = 1; break; }; };
+                        if (k == 1) { continue; };
+                        this.mcy[this.nmc] = ys[i];
+                        this.mcx[this.nmc] = xs[i];
+                        this.nmc++;
+                    };
+                    this.last_edit = 2;
+                    this.modified = true;
+                };
+
+                // Moves the primary caret by one movement command (no selection)
+                def mc_move_one(int kind) -> void
+                {
+                    if (kind == 1) { this.move_left(false); }
+                    else if (kind == 2) { this.move_right(false); }
+                    else if (kind == 3) { this.move_vert(-1, false); }
+                    else if (kind == 4) { this.move_vert(1, false); }
+                    else if (kind == 5) { this.move_word_left(false); }
+                    else { this.move_word_right(false); };
+                };
+
+                // Moves every caret together. kind: 1 left, 2 right, 3 up, 4 down, 5 word left, 6 word right.
+                def mc_move(int kind) -> void
+                {
+                    int n = this.nmc, i, j, k, py, px, pw;
+                    py = this.cy;
+                    px = this.cx;
+                    pw = this.want_x;
+                    for (i = 0; i < n; i++)
+                    {
+                        this.cy = this.mcy[i];
+                        this.cx = this.mcx[i];
+                        this.want_x = this.cx;
+                        this.mc_move_one(kind);
+                        this.mcy[i] = this.cy;
+                        this.mcx[i] = this.cx;
+                    };
+                    this.cy = py;
+                    this.cx = px;
+                    this.want_x = pw;
+                    this.mc_move_one(kind);
+                    this.nmc = 0;
+                    for (i = 0; i < n; i++)
+                    {
+                        if (this.mcy[i] == this.cy & this.mcx[i] == this.cx) { continue; };
+                        k = 0;
+                        for (j = 0; j < this.nmc; j++) { if (this.mcy[j] == this.mcy[i] & this.mcx[j] == this.mcx[i]) { k = 1; break; }; };
+                        if (k == 1) { continue; };
+                        this.mcy[this.nmc] = this.mcy[i];
+                        this.mcx[this.nmc] = this.mcx[i];
+                        this.nmc++;
+                    };
+                };
+
+                // True when (y, x) holds a caret, the primary one included. Sets idx to its place in the extra list (-1 for the primary).
+                def mc_find(int y, int x, int* idx) -> bool
+                {
+                    int i;
+                    if (y == this.cy & x == this.cx) { *idx = -1; return true; };
+                    for (i = 0; i < this.nmc; i++) { if (this.mcy[i] == y & this.mcx[i] == x) { *idx = i; return true; }; };
+                    return false;
+                };
+
+                // Makes (y, x) the primary caret and keeps the old one as an extra caret. A caret already there is taken off instead.
+                def mc_add(int y, int x) -> void
+                {
+                    int idx;
+                    this.has_sel = false;
+                    this.last_edit = 0;
+                    if (this.mc_find(y, x, @idx))
+                    {
+                        if (idx == -1)
+                        {
+                            if (this.nmc == 0) { return; };
+                            this.nmc--;
+                            this.cy = this.mcy[this.nmc];
+                            this.cx = this.mcx[this.nmc];
+                        }
+                        else
+                        {
+                            this.mcy[idx] = this.mcy[this.nmc - 1];
+                            this.mcx[idx] = this.mcx[this.nmc - 1];
+                            this.nmc--;
+                        };
+                        this.want_x = this.cx;
+                        return;
+                    };
+                    if (this.nmc >= GUI_MC_MAX) { return; };
+                    this.mcy[this.nmc] = this.cy;
+                    this.mcx[this.nmc] = this.cx;
+                    this.nmc++;
+                    this.cy = y;
+                    this.cx = x;
+                    this.want_x = this.cx;
+                };
+
+                // Ctrl+Alt+Up / Down: a new caret on the line above the top-most caret (d = -1) or below the bottom-most (d = 1)
+                def mc_add_vert(int d) -> void
+                {
+                    int ey = this.cy, i, ny, nx;
+                    for (i = 0; i < this.nmc; i++)
+                    {
+                        if (d < 0 & this.mcy[i] < ey) { ey = this.mcy[i]; };
+                        if (d > 0 & this.mcy[i] > ey) { ey = this.mcy[i]; };
+                    };
+                    ny = ey + d;
+                    if (ny < 0 | ny > this.nlines - 1) { return; };
+                    nx = this.want_x;
+                    if (nx > this.lens[ny]) { nx = this.lens[ny]; };
+                    if (this.nmc >= GUI_MC_MAX) { return; };
+                    this.has_sel = false;
+                    this.last_edit = 0;
+                    this.mcy[this.nmc] = this.cy;
+                    this.mcx[this.nmc] = this.cx;
+                    this.nmc++;
+                    this.cy = ny;
+                    this.cx = nx;
+                };
+
+                // ------------------------------------------------------------
+                // movement. extend true keeps or starts a selection.
+                // ------------------------------------------------------------
+
+                def pre_move(bool extend) -> void
+                {
+                    this.nmc = 0;
+                    if (extend) { this.start_sel(); } else { this.has_sel = false; };
+                    this.last_edit = 0;
+                };
+
+                def move_left(bool extend) -> void
+                {
+                    int y1, x1, y2, x2;
+                    if (!extend & this.has_selection())
+                    {
+                        this.sel_range(@y1, @x1, @y2, @x2);
+                        this.cy = y1;
+                        this.cx = x1;
+                        this.has_sel = false;
+                        this.want_x = this.cx;
+                        return;
+                    };
+                    this.pre_move(extend);
+                    if (this.cx > 0) { this.cx--; }
+                    else if (this.cy > 0) { this.cy--; this.cx = this.lens[this.cy]; };
+                    this.want_x = this.cx;
+                };
+
+                def move_right(bool extend) -> void
+                {
+                    int y1, x1, y2, x2;
+                    if (!extend & this.has_selection())
+                    {
+                        this.sel_range(@y1, @x1, @y2, @x2);
+                        this.cy = y2;
+                        this.cx = x2;
+                        this.has_sel = false;
+                        this.want_x = this.cx;
+                        return;
+                    };
+                    this.pre_move(extend);
+                    if (this.cx < this.lens[this.cy]) { this.cx++; }
+                    else if (this.cy < this.nlines - 1) { this.cy++; this.cx = 0; };
+                    this.want_x = this.cx;
+                };
+
+                def move_vert(int d, bool extend) -> void
+                {
+                    this.pre_move(extend);
+                    this.cy = this.cy + d;
+                    if (this.cy < 0) { this.cy = 0; this.cx = 0; this.want_x = 0; };
+                    if (this.cy > this.nlines - 1) { this.cy = this.nlines - 1; this.cx = this.lens[this.cy]; this.want_x = this.cx; };
+                    this.cx = this.want_x;
+                    if (this.cx > this.lens[this.cy]) { this.cx = this.lens[this.cy]; };
+                };
+
+                def move_home(bool extend) -> void
+                {
+                    int i;
+                    this.pre_move(extend);
+                    while (i < this.lens[this.cy] & (this.lines[this.cy][i] == ' ' | this.lines[this.cy][i] == '\t')) { i++; };
+                    if (this.cx == i) { this.cx = 0; } else { this.cx = i; };
+                    this.want_x = this.cx;
+                };
+
+                def move_end(bool extend) -> void
+                {
+                    this.pre_move(extend);
+                    this.cx = this.lens[this.cy];
+                    this.want_x = this.cx;
+                };
+
+                def move_doc_start(bool extend) -> void
+                {
+                    this.pre_move(extend);
+                    this.cy = 0;
+                    this.cx = 0;
+                    this.want_x = 0;
+                };
+
+                def move_doc_end(bool extend) -> void
+                {
+                    this.pre_move(extend);
+                    this.cy = this.nlines - 1;
+                    this.cx = this.lens[this.cy];
+                    this.want_x = this.cx;
+                };
+
+                def is_word(byte c) -> bool
+                {
+                    if (c >= 'a' & c <= 'z') { return true; };
+                    if (c >= 'A' & c <= 'Z') { return true; };
+                    if (c >= '0' & c <= '9') { return true; };
+                    return c == '_';
+                };
+
+                def move_word_left(bool extend) -> void
+                {
+                    this.pre_move(extend);
+                    if (this.cx == 0)
+                    {
+                        if (this.cy > 0) { this.cy--; this.cx = this.lens[this.cy]; };
+                        this.want_x = this.cx;
+                        return;
+                    };
+                    while (this.cx > 0 & !this.is_word(this.lines[this.cy][this.cx - 1])) { this.cx--; };
+                    while (this.cx > 0 & this.is_word(this.lines[this.cy][this.cx - 1])) { this.cx--; };
+                    this.want_x = this.cx;
+                };
+
+                def move_word_right(bool extend) -> void
+                {
+                    this.pre_move(extend);
+                    if (this.cx >= this.lens[this.cy])
+                    {
+                        if (this.cy < this.nlines - 1) { this.cy++; this.cx = 0; };
+                        this.want_x = this.cx;
+                        return;
+                    };
+                    while (this.cx < this.lens[this.cy] & !this.is_word(this.lines[this.cy][this.cx])) { this.cx++; };
+                    while (this.cx < this.lens[this.cy] & this.is_word(this.lines[this.cy][this.cx])) { this.cx++; };
+                    this.want_x = this.cx;
+                };
+
+                // Places the cursor, used by mouse clicks and go to line
+                def set_cursor(int y, int x, bool extend) -> void
+                {
+                    this.pre_move(extend);
+                    this.cy = y;
+                    this.cx = x;
+                    this.clamp();
+                    this.want_x = this.cx;
+                };
+            };
+
+
+            #def GUI_WILD_MAX 8;
+
+            // Searching and replacing in a Doc. query is the text searched for, repl the replacement, wild the wildcard names
+            // separated by commas. The three StrBufs belong to the caller. Matching ignores case unless match_case is set. With
+            // use_wild a wildcard is a name from the wild list standing alone in the query (a whole identifier): it matches the shortest
+            // run of one or more characters that lets the rest match, with no ; and balanced ( ), { } and [ ]. A name used twice must
+            // match the same text each time, and a name written in the replacement is swapped for what it matched.
+            object DocFinder
+            {
+                def __expr() -> DocFinder*
+                {
+                    return this;
+                };
+
+                StrBuf* query,
+                        repl,
+                        wild;
+                bool match_case,
+                     use_wild;
+                int  wild_n;                // wildcard names in use for this search
+                int[8] ws, wl;              // where each wildcard name starts in wild, and its length
+                int[8] cap_s, cap_l;        // what each wildcard matched in the current match: start column and length (-1 none)
+                byte* cap_ln;               // the line of the current match
+                int* pat_k;                 // compiled pattern: 0 literal character, 1 wildcard
+                int* pat_v;                 // the character, or the wildcard number
+                int  pat_n, pat_cap;
+
+                def __init(StrBuf* q, StrBuf* r, StrBuf* w) -> this
+                {
+                    this.query = q;
+                    this.repl = r;
+                    this.wild = w;
+                    this.match_case = false;
+                    this.use_wild = false;
+                    this.wild_n = 0;
+                    this.pat_n = 0;
+                    this.pat_cap = 0;
+                    this.cap_ln = (byte*)0;
+                    return this;
+                };
+
+                def __exit() -> void
+                {
+                    if (this.pat_cap > 0) { ffree((u64)this.pat_k); ffree((u64)this.pat_v); };
+                    this.pat_cap = 0;
+                };
+
+                // Characters equal under the current case setting
+                def ceq(byte a, byte b) -> bool
+                {
+                    if (this.match_case) { return a == b; };
+                    return to_lower(a) == to_lower(b);
+                };
+
+                // True when q of qn characters matches line y of d at column x
+                def at(Doc* d, int y, int x, byte* q, int qn) -> bool
+                {
+                    int i;
+                    if (x + qn > d.lens[y]) { return false; };
+                    for (i = 0; i < qn; i++)
+                    {
+                        if (!this.ceq(d.lines[y][x + i], q[i])) { return false; };
+                    };
+                    return true;
+                };
+
+                // The wildcard whose name is the n characters at s, or -1
+                def wild_index(byte* s, int n) -> int
+                {
+                    StrBuf* WB = this.wild;
+                    int k, i;
+                    bool same;
+                    for (k = 0; k < this.wild_n; k++)
+                    {
+                        if (this.wl[k] !== n) { continue; };
+                        same = true;
+                        for (i = 0; i < n; i++)
+                        {
+                            if (WB.buf[this.ws[k] + i] !== s[i]) { same = false; };
+                        };
+                        if (same) { return k; };
+                    };
+                    return -1;
+                };
+
+                // True when the wildcard patterns are in use: use_wild with at least one wildcard named
+                def adv_on() -> bool
+                {
+                    return this.use_wild & this.wild_n > 0;
+                };
+
+                // Reads the wildcard names and, when they are in use, compiles the pattern. Call before matching.
+                def prepare() -> void
+                {
+                    StrBuf* F = this.query;
+                    StrBuf* WB = this.wild;
+                    int i, j, k, t, n = WB.len;
+                    this.wild_n = 0;
+                    if (!this.use_wild) { return; };
+                    i = 0;
+                    while (i <= n & this.wild_n < GUI_WILD_MAX)
+                    {
+                        j = i;
+                        while (j < n & WB.buf[j] !== ',') { j++; };
+                        k = i;
+                        t = j;
+                        while (k < t & (WB.buf[k] == ' ' | WB.buf[k] == '\t')) { k++; };
+                        while (t > k & (WB.buf[t - 1] == ' ' | WB.buf[t - 1] == '\t')) { t--; };
+                        if (t > k) { this.ws[this.wild_n] = k; this.wl[this.wild_n] = t - k; this.wild_n++; };
+                        i = j + 1;
+                    };
+                    if (this.wild_n == 0) { return; };
+                    if (this.pat_cap < F.len + 1)
+                    {
+                        if (this.pat_cap > 0) { ffree((u64)this.pat_k); ffree((u64)this.pat_v); };
+                        this.pat_cap = F.len + 64;
+                        this.pat_k = (int*)fmalloc((size_t)(this.pat_cap * 4 + 8));
+                        this.pat_v = (int*)fmalloc((size_t)(this.pat_cap * 4 + 8));
+                    };
+                    this.pat_n = 0;
+                    i = 0;
+                    while (i < F.len)
+                    {
+                        if (is_identifier_char(F.buf[i]))
+                        {
+                            j = i;
+                            while (j < F.len & is_identifier_char(F.buf[j])) { j++; };
+                            k = this.wild_index(F.buf + i, j - i);
+                            if (k >= 0)
+                            {
+                                this.pat_k[this.pat_n] = 1;
+                                this.pat_v[this.pat_n] = k;
+                                this.pat_n++;
+                            }
+                            else
+                            {
+                                for (t = i; t < j; t++) { this.pat_k[this.pat_n] = 0; this.pat_v[this.pat_n] = (int)F.buf[t]; this.pat_n++; };
+                            };
+                            i = j;
+                        }
+                        else
+                        {
+                            this.pat_k[this.pat_n] = 0;
+                            this.pat_v[this.pat_n] = (int)F.buf[i];
+                            this.pat_n++;
+                            i++;
+                        };
+                    };
+                };
+
+                // Matches pattern element pi onwards against the line from column x. Gives the column the match ends at, or -1.
+                // A wildcard that ends the pattern takes the longest run of identifier characters.
+                def pat_try(byte* ln, int len, int x, int pi) -> int
+                {
+                    int k, L, e, j, dp, db, dk;
+                    byte c;
+                    if (pi == this.pat_n) { return x; };
+                    if (this.pat_k[pi] == 0)
+                    {
+                        if (x >= len) { return -1; };
+                        if (!this.ceq(ln[x], (byte)this.pat_v[pi])) { return -1; };
+                        return this.pat_try(ln, len, x + 1, pi + 1);
+                    };
+                    k = this.pat_v[pi];
+                    if (this.cap_l[k] >= 0)
+                    {
+                        L = this.cap_l[k];
+                        if (x + L > len) { return -1; };
+                        for (j = 0; j < L; j++)
+                        {
+                            if (!this.ceq(ln[x + j], ln[this.cap_s[k] + j])) { return -1; };
+                        };
+                        return this.pat_try(ln, len, x + L, pi + 1);
+                    };
+                    this.cap_s[k] = x;
+                    if (pi + 1 == this.pat_n)
+                    {
+                        L = 0;
+                        while (x + L < len & is_identifier_char(ln[x + L])) { L++; };
+                        if (L == 0) { return -1; };
+                        this.cap_l[k] = L;
+                        return x + L;
+                    };
+                    // growing the capture one character at a time: it ends at a ; and never closes a bracket it did not open,
+                    // and only a capture whose ( ), { } and [ ] are all balanced is tried
+                    for (L = 1; x + L <= len; L++)
+                    {
+                        c = ln[x + L - 1];
+                        if (c == ';') { break; };
+                        if (c == '(') { dp++; } else if (c == ')') { dp--; };
+                        if (c == '{') { db++; } else if (c == '}') { db--; };
+                        if (c == '[') { dk++; } else if (c == ']') { dk--; };
+                        if (dp < 0 | db < 0 | dk < 0) { break; };
+                        if (dp > 0 | db > 0 | dk > 0) { continue; };
+                        this.cap_l[k] = L;
+                        e = this.pat_try(ln, len, x + L, pi + 1);
+                        if (e >= 0) { return e; };
+                    };
+                    this.cap_l[k] = -1;
+                    return -1;
+                };
+
+                // Length of the match of the query at column x of line y, or -1. Wildcard matches leave what they took in cap_s / cap_l.
+                def match_at(Doc* d, int y, int x) -> int
+                {
+                    StrBuf* F = this.query;
+                    int e, k;
+                    if (this.adv_on())
+                    {
+                        for (k = 0; k < GUI_WILD_MAX; k++) { this.cap_l[k] = -1; };
+                        this.cap_ln = d.lines[y];
+                        e = this.pat_try(d.lines[y], d.lens[y], x, 0);
+                        if (e < 0) { return -1; };
+                        return e - x;
+                    };
+                    if (this.at(d, y, x, F.buf, F.len)) { return F.len; };
+                    return -1;
+                };
+
+                // Finds the first match at or after (y, x) going down, or the last one before it going up, wrapping once.
+                // Gives its line, column and length. False when there is none (or the query is empty). Call prepare() first.
+                def locate(Doc* d, int y, int x, bool fwd, int* ry, int* rx, int* rm) -> bool
+                {
+                    int n, step, yy, xx, m;
+                    if (this.query.len == 0) { return false; };
+                    n = d.nlines;
+                    for (step = 0; step <= n; step++)
+                    {
+                        if (fwd)
+                        {
+                            yy = (y + step) % n;
+                            xx = step == 0 ? x : 0;
+                            while (xx < d.lens[yy])
+                            {
+                                m = this.match_at(d, yy, xx);
+                                if (m > 0) { *ry = yy; *rx = xx; *rm = m; return true; };
+                                xx++;
+                            };
+                        }
+                        else
+                        {
+                            yy = ((y - step) % n + n) % n;
+                            xx = step == 0 ? x - 1 : d.lens[yy] - 1;
+                            while (xx >= 0)
+                            {
+                                m = this.match_at(d, yy, xx);
+                                if (m > 0) { *ry = yy; *rx = xx; *rm = m; return true; };
+                                xx--;
+                            };
+                        };
+                    };
+                    return false;
+                };
+
+                // The replacement text with each wildcard name swapped for what that wildcard matched
+                def expand(StrBuf* out) -> void
+                {
+                    StrBuf* R = this.repl;
+                    int i, j, k, n = R.len;
+                    out.clear();
+                    while (i < n)
+                    {
+                        if (this.adv_on() & is_identifier_char(R.buf[i]))
+                        {
+                            j = i;
+                            while (j < n & is_identifier_char(R.buf[j])) { j++; };
+                            k = this.wild_index(R.buf + i, j - i);
+                            if (k >= 0 & this.cap_l[k] >= 0) { out.put_n(this.cap_ln + this.cap_s[k], this.cap_l[k]); }
+                            else { out.put_n(R.buf + i, j - i); };
+                            i = j;
+                        }
+                        else
+                        {
+                            out.put_byte(R.buf[i]);
+                            i++;
+                        };
+                    };
+                };
+
+                // When the selection of d is exactly one match, replaces it as an undo step and leaves the cursor after the replacement.
+                // Gives that position. False when the selection is not a match. Call prepare() first.
+                def replace_selected(Doc* d, int* ry, int* rx) -> bool
+                {
+                    StrBuf E;
+                    int y1, x1, y2, x2, m;
+                    if (!d.has_selection()) { return false; };
+                    d.sel_range(@y1, @x1, @y2, @x2);
+                    m = y1 == y2 ? this.match_at(d, y1, x1) : -1;
+                    if (m > 0 & x1 + m == x2)
+                    {
+                        E.__init();
+                        this.expand(@E);
+                        d.begin_edit(2);
+                        d.line_cut(y1, x1, x2);
+                        if (E.len > 0) { d.line_insert(y1, x1, E.buf, E.len); };
+                        x2 = x1 + E.len;
+                        E.__exit();
+                        d.set_cursor(y1, x2, false);
+                        *ry = y1;
+                        *rx = x2;
+                        return true;
+                    };
+                    return false;
+                };
+
+                // Replaces every match in d as one undo step. Gives the number replaced and the position after the last one, where the
+                // cursor is left. Call prepare() first.
+                def replace_all(Doc* d, int* ry, int* rx) -> int
+                {
+                    StrBuf E;
+                    int y, x, ly, lx, m, cnt;
+                    if (this.query.len == 0) { return 0; };
+                    E.__init();
+                    for (y = 0; y < d.nlines; y++)
+                    {
+                        x = 0;
+                        while (x < d.lens[y])
+                        {
+                            m = this.match_at(d, y, x);
+                            if (m > 0)
+                            {
+                                this.expand(@E);
+                                if (cnt == 0) { d.begin_edit(2); };
+                                d.line_cut(y, x, x + m);
+                                if (E.len > 0) { d.line_insert(y, x, E.buf, E.len); };
+                                x += E.len;
+                                cnt++;
+                                ly = y;
+                                lx = x;
+                            }
+                            else { x++; };
+                        };
+                    };
+                    E.__exit();
+                    if (cnt == 0) { return 0; };
+                    d.set_cursor(ly, lx, false);
+                    *ry = ly;
+                    *rx = lx;
+                    return cnt;
+                };
+            };
+
+
+            // ============================================================
+            // COLOR MATH AND SMALL WIDGETS (colors are always passed in)
+            // ============================================================
+
+            // h 0..359, s and v 0..255 -> 0x00RRGGBB
+            def gui_hsv(int h, int s, int v) -> int
+            {
+                int reg = h / 60, f = (h % 60) * 255 / 60, p, q, t, r, g, b;
+                p = v * (255 - s) / 255;
+                q = v * (255 - s * f / 255) / 255;
+                t = v * (255 - s * (255 - f) / 255) / 255;
+                if (reg == 0) { r = v; g = t; b = p; };
+                if (reg == 1) { r = q; g = v; b = p; };
+                if (reg == 2) { r = p; g = v; b = t; };
+                if (reg == 3) { r = p; g = q; b = v; };
+                if (reg == 4) { r = t; g = p; b = v; };
+                if (reg >= 5) { r = v; g = p; b = q; };
+                -> (r << 16) `| (g << 8) `| b;
+            };
+
+            def gui_rgb_to_hsv(int rgb, int* ph, int* ps, int* pv) -> void
+            {
+                int r = (rgb >> 16) `& 255, g = (rgb >> 8) `& 255, b = rgb `& 255, mx = r, mn = r, d, h, s;
+                if (g > mx) { mx = g; };
+                if (b > mx) { mx = b; };
+                if (g < mn) { mn = g; };
+                if (b < mn) { mn = b; };
+                d = mx - mn;
+                *pv = mx;
+                s = 0;
+                if (mx > 0) { s = d * 255 / mx; };
+                *ps = s;
+                h = 0;
+                if (d > 0)
+                {
+                    if (mx == r) { h = 60 * (g - b) / d; }
+                    else if (mx == g) { h = 120 + 60 * (b - r) / d; }
+                    else { h = 240 + 60 * (r - g) / d; };
+                };
+                if (h < 0) { h = h + 360; };
+                if (h > 359) { h = 359; };
+                *ph = h;
+            };
+
+            def gui_hexch(int n) -> int
+            {
+                if (n < 10) { -> '0' + n; };
+                -> 'A' + n - 10;
+            };
+
+            def gui_unhex(int c) -> int
+            {
+                if (c >= '0' & c <= '9') { -> c - '0'; };
+                if (c >= 'A' & c <= 'F') { -> c - 'A' + 10; };
+                if (c >= 'a' & c <= 'f') { -> c - 'a' + 10; };
+                -> -1;
+            };
+
+            // Scroll thumb for `total` lines with `rows` visible, first visible line `top`, in a track `track` tall
+            def gui_scroll_thumb(int total, int rows, int top, int track, int* thy, int* thh) -> void
+            {
+                int sbr, sbt;
+                *thh = track;
+                *thy = 0;
+                if (total > rows)
+                {
+                    *thh = track * rows / total;
+                    if (*thh < 20) { *thh = 20; };
+                    sbr = total - rows;
+                    sbt = top;
+                    if (sbt > sbr) { sbt = sbr; };
+                    *thy = (track - *thh) * sbt / sbr;
+                };
+            };
+
+            def gui_checkbox(GuiWindow* W, int x, int y, byte* lbl, bool on, u32 dim, u32 accent, u32 fg) -> void
+            {
+                W.frame_rect(x, y + 1, 14, 14, dim);
+                if (on) { W.fillr(x + 3, y + 4, 8, 8, accent); };
+                W.text(x + 20, y, lbl, fg, 8, 16, 8);
+            };
+
+            // Single-line labelled input box, 30 tall; caret drawn when `caret` is true
+            def gui_text_field(GuiWindow* W, int x, int y, int w, StrBuf* B, bool focus, bool caret, byte* name, byte* hint,
+                               u32 bg, u32 border, u32 accent, u32 dim, u32 fg) -> void
+            {
+                int lw = strlen(name) * 8, n = B.len, skip, cols = (w - 16 - lw) / 8;
+                W.fillr(x, y, w, 30, bg);
+                W.frame_rect(x, y, w, 30, focus ? accent : border);
+                if (n > cols - 1) { skip = n - (cols - 1); n = cols - 1; };
+                W.text(x + 8, y + 7, name, dim, 8, 16, 8);
+                if (B.len == 0 & hint[0]!?) { W.text(x + 8 + lw, y + 7, hint, dim, 8, 16, 8); };
+                W.text_n(x + 8 + lw, y + 7, B.buf + skip, n, fg, 8, 16, 8);
+                if (focus & caret) { W.fillr(x + 8 + lw + n * 8, y + 7, 2, 16, fg); };
+            };
+
+            // Text button: fill, optional frame, centered label
+            def gui_button(GuiWindow* W, int x, int y, int w, int h, byte* lbl, u32 fill, u32 border, bool framed, u32 fg) -> void
+            {
+                W.fillr(x, y, w, h, fill);
+                if (framed) { W.frame_rect(x, y, w, h, border); };
+                W.text(x + (w - strlen(lbl) * 8) / 2, y + (h - 16) / 2, lbl, fg, 8, 16, 8);
+            };
+
+
+            // ============================================================
             // GUI WINDOW
             // ============================================================
 
@@ -312,6 +2056,7 @@ namespace standard
                 void* gl_rc;           // GL rendering context (Windows)
                 byte[256] key_state;
                 byte[256] key_hit;
+                i64[256] key_hold;         // when each key repeats next, see key_repeat
 
                 // ============================================================
                 // LIFETIME
@@ -338,6 +2083,7 @@ namespace standard
                     this.running        = false;
                     memset((void*)this.key_state, 0, (size_t)256);
                     memset((void*)this.key_hit, 0, (size_t)256);
+                    memset((void*)this.key_hold, 0, (size_t)2048);
 
                     #ifdef __LINUX__
                     standard::system::x11::Window* b = @this.backend;
@@ -687,6 +2433,27 @@ namespace standard
                     return this.key_hit[code] !== 0;
                 };
 
+                // Holds the repeat of key code back until until (the unit of key_repeat), for a key whose press was handled elsewhere
+                def key_arm(int code, i64 until) -> void
+                {
+                    if (code < 0 | code > 255) { return; };
+                    this.key_hold[code] = until;
+                    return;
+                };
+
+                // True when key code fires: on the frame it goes down, then again every rate after a first delay while it stays
+                // down. now, delay and rate share one unit chosen by the caller (milliseconds, frames), now never goes backward.
+                def key_repeat(int code, i64 now, i64 delay, i64 rate) -> bool
+                {
+                    if (code < 0 | code > 255) { return false; };
+                    if (this.key_pressed(code)) { this.key_hold[code] = now + delay; return true; };
+                    if (this.key_held(code))
+                    {
+                        if (now >= this.key_hold[code]) { this.key_hold[code] = now + rate; return true; };
+                    };
+                    return false;
+                };
+
                 def button_held(u32 mask) -> bool
                 {
                     return (this.mouse_buttons `& mask) !== (u32)0;
@@ -759,6 +2526,44 @@ namespace standard
                 def fill_circle(int cx, int cy, int r, u32 color) -> void
                 {
                     gui_fill_circle(this.pixels, this.width, this.height, cx, cy, r, color);
+                    return;
+                };
+
+                // Filled rectangle at x, y of size w by h
+                def fillr(int x, int y, int w, int h, u32 color) -> void
+                {
+                    gui_fill_rect(this.pixels, this.width, this.height, x, y, x + w, y + h, color);
+                    return;
+                };
+
+                // One pixel wide outline of the rectangle at x, y of size w by h
+                def frame_rect(int x, int y, int w, int h, u32 color) -> void
+                {
+                    this.fillr(x, y, w, 1, color);
+                    this.fillr(x, y + h - 1, w, 1, color);
+                    this.fillr(x, y, 1, h, color);
+                    this.fillr(x + w - 1, y, 1, h, color);
+                    return;
+                };
+
+                // Character c in a w x h cell, see the TEXT section
+                def glyph(int x, int y, int c, u32 color, int w, int h) -> void
+                {
+                    gui_draw_glyph(this.pixels, this.width, this.height, x, y, c, color, w, h);
+                    return;
+                };
+
+                // At most n bytes of s in w x h cells, adv pixels from one character to the next
+                def text_n(int x, int y, byte* s, int n, u32 color, int w, int h, int adv) -> void
+                {
+                    gui_draw_text_n(this.pixels, this.width, this.height, x, y, s, n, color, w, h, adv);
+                    return;
+                };
+
+                // A null terminated string in w x h cells, adv pixels from one character to the next
+                def text(int x, int y, byte* s, u32 color, int w, int h, int adv) -> void
+                {
+                    gui_draw_text_n(this.pixels, this.width, this.height, x, y, s, 100000, color, w, h, adv);
                     return;
                 };
 

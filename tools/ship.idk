@@ -1,8 +1,11 @@
 // ship.idk - builds the compiler package of one processor and writes it as a single .idkpkg file
 //
-//   ship [--arch x86_64|arm64|all] [--src DIR] [--idkc PATH] [--out DIR] [--no-build]
+//   ship [--arch x86_64|x86_32|arm64|all] [--os linux|windows] [--src DIR] [--idkc PATH] [--out DIR] [--no-build]
 //
-//   --arch      processor to ship, default the one this runs on. all ships x86_64 and arm64.
+//   --arch      processor to ship, default the one this runs on. x86_32 is the 32 bit x86 (i386, PE32 on Windows).
+//               all ships every target this can name: linux and windows for x86_64, x86_32 and arm64. A target that does not
+//               build is reported and skipped, the others are still shipped, and ship ends with an error if any was skipped.
+//   --os        operating system of the package, default the one this runs on. With --arch all it limits the targets to that system.
 //   --src       the compiler source directory, default IDEKA_SRCDIR
 //   --idkc      the compiler that builds the package, default <src>/idkc
 //   --out       where the package goes, default <src>/dist
@@ -23,7 +26,8 @@
 // password and the bug report webhook with the input hidden and writes them into default.php only.
 // The page links <os>-<arch>/idkc_install.exe or idkc_install.elf relative to itself, so the installers of --out belong beside it.
 //
-// Builds run on the operating system this runs on. Ship on Windows to get the Windows packages and on Linux to get the Linux ones.
+// Every build passes --arch and --abi (sysv for Linux, win64 or win32 for Windows) to the compiler, so the package is for the
+// target named, not for the system ship runs on. Whether a given target can be built from the system ship runs on depends on the compiler.
 
 #import <standard.idk>;
 #import <filesystem.idk>;
@@ -76,6 +80,37 @@ def ship_cat(byte* out, int cap, byte* a, byte* b) -> bool
     while (b[j]!?) { if (i + 1 >= cap) { -> false; }; out[i] = b[j]; i++; j++; };
     out[i] = (byte)0;
     -> true;
+};
+
+// 0 Linux, 1 Windows: the system ship runs on
+def ship_host_os() -> int
+{
+    #ifdef __WINDOWS__
+    -> 1;
+    #else
+    -> 0;
+    #endif;
+};
+
+def ship_os_name(int os) -> byte*
+{
+    if (os == 1) { -> g"windows\0"; };
+    -> g"linux\0";
+};
+
+// The directory name the compiler puts a module build under: Linux or Windows
+def ship_os_dir(int os) -> byte*
+{
+    if (os == 1) { -> g"Windows\0"; };
+    -> g"Linux\0";
+};
+
+// The --abi of the target: sysv for ELF, win32 for a 32 bit Windows program, win64 for the others
+def ship_abi(int os, byte* arch) -> byte*
+{
+    if (os == 0) { -> g"sysv\0"; };
+    if (ship_eq(arch, "x86_32\0")) { -> g"win32\0"; };
+    -> g"win64\0";
 };
 
 // out = dir + "/" + name
@@ -161,8 +196,8 @@ def ship_add_config(PkgBuf* pb, byte* src) -> bool
     -> ok;
 };
 
-// Runs the compiler on one source file for the processor
-def ship_build(byte* idkc, byte* file, byte* arch) -> bool
+// Runs the compiler on one source file for the processor and the operating system
+def ship_build(byte* idkc, byte* file, byte* arch, int os) -> bool
 {
     byte*[8] args;
     int rc;
@@ -170,11 +205,15 @@ def ship_build(byte* idkc, byte* file, byte* arch) -> bool
     args[1] = file;
     args[2] = "--arch\0";
     args[3] = arch;
-    args[4] = "--portable\0";
-    args[5] = (byte*)0;
+    args[4] = "--abi\0";
+    args[5] = ship_abi(os, arch);
+    args[6] = "--portable\0";
+    args[7] = (byte*)0;
     print("ship: building \0");
     print(file);
     print(" for \0");
+    print(ship_os_name(os));
+    print("-\0");
     println(arch);
     rc = proc_run((byte**)@args[0]);
     if (rc!?)
@@ -187,52 +226,56 @@ def ship_build(byte* idkc, byte* file, byte* arch) -> bool
     -> true;
 };
 
-// Fills path with the first of the candidates that is a file
-def ship_find(byte* path, int cap, byte* src, byte* a, byte* b, byte* c) -> bool
+// Fills path with the first of the n candidates (names relative to src) that is a file
+def ship_find(byte* path, int cap, byte* src, byte** cands, int n) -> bool
 {
     byte[1024] t;
-    ship_join(@t[0], 1024, src, a);
-    if (fs_is_file(@t[0])) { -> ship_cat(path, cap, @t[0], "\0"); };
-    ship_join(@t[0], 1024, src, b);
-    if (fs_is_file(@t[0])) { -> ship_cat(path, cap, @t[0], "\0"); };
-    ship_join(@t[0], 1024, src, c);
-    if (fs_is_file(@t[0])) { -> ship_cat(path, cap, @t[0], "\0"); };
+    int i;
+    while (i < n)
+    {
+        ship_join(@t[0], 1024, src, cands[i]);
+        if (fs_is_file(@t[0])) { -> ship_cat(path, cap, @t[0], "\0"); };
+        i++;
+    };
     -> false;
 };
 
 // <out>/<os>-<arch>/idkc_install.exe or idkc_install.elf: the built installer, the package, the length of the package (8 bytes, little endian), "IDKINST1"
-def ship_installer(byte* src, byte* outdir, byte* arch, byte* pkgfile) -> bool
+def ship_installer(byte* src, byte* outdir, byte* arch, int os, byte* pkgfile) -> bool
 {
     byte[1024] inst;
     byte[1024] dname;
     byte[1024] ddir;
     byte[1024] target;
-    byte* ib, pb, all;
+    byte[256] pa, pb2, pc, pd;
+    byte*[6] cands;
+    byte* ib, pb, all, ex;
     i64 inn, pn;
     int i;
     bool ok;
-    #ifdef __WINDOWS__
-    ship_find(@inst[0], 1024, src, "build/idkc_install/idkc_install.exe\0", "build/idkc_install/Windows/Release/idkc_install.exe\0", "idkc_install.exe\0");
-    #else
-    ship_find(@inst[0], 1024, src, "build/idkc_install/idkc_install\0", "build/idkc_install/Linux/Release/idkc_install\0", "idkc_install\0");
-    #endif;
+    // the installer built for the target: the module directory of the target system, of this system, then the flat names
+    if (os == 1) { ex = g".exe\0"; } else { ex = g"\0"; };
+    ship_cat(@pa[0], 256, "build/idkc_install/idkc_install\0", ex);
+    ship_cat(@pb2[0], 256, "build/idkc_install/\0", ship_os_dir(os));
+    ship_cat(@pb2[0], 256, @pb2[0], "/Release/idkc_install\0");
+    ship_cat(@pb2[0], 256, @pb2[0], ex);
+    ship_cat(@pc[0], 256, "build/idkc_install/\0", ship_os_dir(ship_host_os()));
+    ship_cat(@pc[0], 256, @pc[0], "/Release/idkc_install\0");
+    ship_cat(@pc[0], 256, @pc[0], ex);
+    ship_cat(@pd[0], 256, "idkc_install\0", ex);
+    cands[0] = @pb2[0]; cands[1] = @pc[0]; cands[2] = @pa[0]; cands[3] = @pd[0];
+    ship_find(@inst[0], 1024, src, @cands[0], 4);
     if (!fs_is_file(@inst[0]))
     {
         println("ship: the installer is not built, no installer written\0");
         -> true;
     };
-    #ifdef __WINDOWS__
-    ship_cat(@dname[0], 1024, "windows-\0", arch);
-    #else
-    ship_cat(@dname[0], 1024, "linux-\0", arch);
-    #endif;
+    ship_cat(@dname[0], 1024, ship_os_name(os), "-\0");
+    ship_cat(@dname[0], 1024, @dname[0], arch);
     ship_join(@ddir[0], 1024, outdir, @dname[0]);
     fs_mkdir_all(@ddir[0]);
-    #ifdef __WINDOWS__
-    ship_join(@target[0], 1024, @ddir[0], "idkc_install.exe\0");
-    #else
-    ship_join(@target[0], 1024, @ddir[0], "idkc_install.elf\0");
-    #endif;
+    if (os == 1) { ship_join(@target[0], 1024, @ddir[0], "idkc_install.exe\0"); }
+    else { ship_join(@target[0], 1024, @ddir[0], "idkc_install.elf\0"); };
     ib = fs_read_all(@inst[0], @inn);
     pb = fs_read_all(pkgfile, @pn);
     if (ib == (byte*)0 | pb == (byte*)0) { println("ship: cannot read the installer or the package\0"); -> false; };
@@ -249,6 +292,7 @@ def ship_installer(byte* src, byte* outdir, byte* arch, byte* pkgfile) -> bool
     ffree(all); ffree(ib); ffree(pb);
     if (!ok) { println("ship: cannot write the installer\0"); -> false; };
     #ifndef __WINDOWS__
+    // the mode of a file written on Linux, a Windows program does not need it
     chmod(@target[0], (u32)0x1ED);
     #endif;
     print("ship: \0");
@@ -257,28 +301,29 @@ def ship_installer(byte* src, byte* outdir, byte* arch, byte* pkgfile) -> bool
 };
 
 // Adds the binary built from the module called name (build/<name>/<os>/Release/<name>) as <asname>[.exe]
-def ship_add_bin_as(PkgBuf* pb, byte* src, byte* name, byte* asname) -> bool
+def ship_add_bin_as(PkgBuf* pb, byte* src, byte* name, byte* asname, int os) -> bool
 {
-    byte[1024] p, q, r;
+    byte[1024] p, q, h, r;
     byte[128] ex, pex;
-    #ifdef __WINDOWS__
-    ship_cat(@ex[0], 128, name, ".exe\0");
-    ship_cat(@pex[0], 128, asname, ".exe\0");
-    #else
-    ship_cat(@ex[0], 128, name, "\0");
-    ship_cat(@pex[0], 128, asname, "\0");
-    #endif;
+    byte*[4] cands;
+    byte* sfx;
+    if (os == 1) { sfx = g".exe\0"; } else { sfx = g"\0"; };
+    ship_cat(@ex[0], 128, name, sfx);
+    ship_cat(@pex[0], 128, asname, sfx);
+    // the module directory of the target system, the one of this system, then the flat name
     ship_cat(@p[0], 1024, "build/\0", name);
-    #ifdef __WINDOWS__
-    ship_cat(@p[0], 1024, @p[0], "/Windows/Release/\0");
-    #else
-    ship_cat(@p[0], 1024, @p[0], "/Linux/Release/\0");
-    #endif;
+    ship_cat(@p[0], 1024, @p[0], "/\0");
+    ship_cat(@h[0], 1024, @p[0], ship_os_dir(ship_host_os()));
+    ship_cat(@h[0], 1024, @h[0], "/Release/\0");
+    ship_cat(@h[0], 1024, @h[0], @ex[0]);
+    ship_cat(@p[0], 1024, @p[0], ship_os_dir(os));
+    ship_cat(@p[0], 1024, @p[0], "/Release/\0");
     ship_cat(@p[0], 1024, @p[0], @ex[0]);
     ship_cat(@q[0], 1024, "build/\0", name);
     ship_cat(@q[0], 1024, @q[0], "/\0");
     ship_cat(@q[0], 1024, @q[0], @ex[0]);
-    if (!ship_find(@r[0], 1024, src, @p[0], @q[0], @ex[0]))
+    cands[0] = @p[0]; cands[1] = @h[0]; cands[2] = @q[0]; cands[3] = @ex[0];
+    if (!ship_find(@r[0], 1024, src, @cands[0], 4))
     {
         print("ship: \0");
         print(@ex[0]);
@@ -289,9 +334,9 @@ def ship_add_bin_as(PkgBuf* pb, byte* src, byte* name, byte* asname) -> bool
 };
 
 // Adds the binary built from the module called name as <name>[.exe]
-def ship_add_bin(PkgBuf* pb, byte* src, byte* name) -> bool -> ship_add_bin_as(pb, src, name, name);
+def ship_add_bin(PkgBuf* pb, byte* src, byte* name, int os) -> bool -> ship_add_bin_as(pb, src, name, name, os);
 
-def ship_one(byte* src, byte* idkc, byte* outdir, byte* arch, bool build) -> bool
+def ship_one(byte* src, byte* idkc, byte* outdir, byte* arch, int os, bool build) -> bool
 {
     PkgBuf pb;
     defer (void)pb;
@@ -307,22 +352,22 @@ def ship_one(byte* src, byte* idkc, byte* outdir, byte* arch, bool build) -> boo
 
     if (build)
     {
-        if (!ship_build(idkc, "idkc.idk\0", arch)) { -> false; };
-        if (!ship_build(idkc, "src/ide/praetor.idk\0", arch)) { -> false; };
-        if (!ship_build(idkc, "irepl.idk\0", arch)) { -> false; };
-        if (!ship_build(idkc, "iasm_main.idk\0", arch)) { -> false; };
-        if (!ship_build(idkc, "ilink_main.idk\0", arch)) { -> false; };
-        if (!ship_build(idkc, "tools/idkc_install.idk\0", arch)) { -> false; };
+        if (!ship_build(idkc, "idkc.idk\0", arch, os)) { -> false; };
+        if (!ship_build(idkc, "src/ide/praetor.idk\0", arch, os)) { -> false; };
+        if (!ship_build(idkc, "irepl.idk\0", arch, os)) { -> false; };
+        if (!ship_build(idkc, "iasm_main.idk\0", arch, os)) { -> false; };
+        if (!ship_build(idkc, "ilink_main.idk\0", arch, os)) { -> false; };
+        if (!ship_build(idkc, "tools/idkc_install.idk\0", arch, os)) { -> false; };
     };
 
     if (!pkg_begin(@pb)) { -> false; };
 
-    ok = ship_add_bin(@pb, src, "idkc\0");
-    if (ok) { ok = ship_add_bin(@pb, src, "idkvm\0"); };
-    if (ok) { ok = ship_add_bin(@pb, src, "irepl\0"); };
-    if (ok) { ok = ship_add_bin_as(@pb, src, "Praetor\0", "praetor\0"); };
-    if (ok) { ok = ship_add_bin(@pb, src, "iasm\0"); };
-    if (ok) { ok = ship_add_bin(@pb, src, "ilink\0"); };
+    ok = ship_add_bin(@pb, src, "idkc\0", os);
+    if (ok) { ok = ship_add_bin(@pb, src, "idkvm\0", os); };
+    if (ok) { ok = ship_add_bin(@pb, src, "irepl\0", os); };
+    if (ok) { ok = ship_add_bin(@pb, src, "praetor\0", os); };
+    if (ok) { ok = ship_add_bin(@pb, src, "iasm\0", os); };
+    if (ok) { ok = ship_add_bin(@pb, src, "ilink\0", os); };
     if (!ok) { -> false; };
 
     ship_join(@stdl[0], 1024, src, "src/stdlib\0");
@@ -348,11 +393,9 @@ def ship_one(byte* src, byte* idkc, byte* outdir, byte* arch, bool build) -> boo
     defer ffree((byte*)~mem);
     if (!ok) { -> false; };
 
-    #ifdef __WINDOWS__
-    ship_cat(@fname[0], 256, "ideka-windows-\0", arch);
-    #else
-    ship_cat(@fname[0], 256, "ideka-linux-\0", arch);
-    #endif;
+    ship_cat(@fname[0], 256, "ideka-\0", ship_os_name(os));
+    ship_cat(@fname[0], 256, @fname[0], "-\0");
+    ship_cat(@fname[0], 256, @fname[0], arch);
     ship_cat(@p[0], 1024, @fname[0], ".idkpkg\0");
     fs_mkdir_all(outdir);
     ship_join(@outf[0], 1024, outdir, @p[0]);
@@ -366,7 +409,7 @@ def ship_one(byte* src, byte* idkc, byte* outdir, byte* arch, bool build) -> boo
     print("ship: \0");
     print(@outf[0]);
     println(i" ({} files, {} bytes)" : {files; (int)len;});
-    -> ship_installer(src, outdir, arch, @outf[0]);
+    -> ship_installer(src, outdir, arch, os, @outf[0]);
 };
 
 // True when text holds the string lit at position i
@@ -578,33 +621,75 @@ def ship_site(byte* src) -> bool
     -> ship_ide(src);
 };
 
+// True when arch is one ship knows
+def ship_known_arch(byte* arch) -> bool
+{
+    -> ship_eq(arch, "x86_64\0") | ship_eq(arch, "x86_32\0") | ship_eq(arch, "arm64\0");
+};
+
+def ship_usage() -> void
+{
+    println("usage: ship [--arch x86_64|x86_32|arm64|all] [--os linux|windows] [--src DIR] [--idkc PATH] [--out DIR] [--no-build]\0");
+};
+
 def main(int argc, byte** argv) -> int
 {
     ~byte* env_src = env_get("IDEKA_SRCDIR\0");
     defer ffree((byte*)~env_src);
     byte* src = env_src;
-    byte* idkc, outdir, arch;
+    byte* idkc, outdir, arch, osname;
     byte[1024] idkc_buf;
     byte[1024] out_buf;
     byte[1024] src_buf;
     byte[1024] cwd;
+    byte*[3] archs;
     bool build = true;
-    bool custom_idkc, custom_out, both;
+    bool custom_idkc, custom_out, all, os_given;
     int i = 1;
+    int os = ship_host_os();
+    int o, a, ok_count, fail_count;
+    archs[0] = "x86_64\0";
+    archs[1] = "x86_32\0";
+    archs[2] = "arm64\0";
     arch = "x86_64\0";
     #ifdef __ARCH_ARM64__
     arch = "arm64\0";
     #endif;
+    #ifdef __ARCH_X86__
+    arch = "x86_32\0";
+    #endif;
     while (i < argc)
     {
         if (ship_eq(argv[i], "--arch\0") & i + 1 < argc) { arch = argv[i + 1]; i = i + 2; continue; };
+        if (ship_eq(argv[i], "--os\0") & i + 1 < argc)
+        {
+            osname = argv[i + 1];
+            if (ship_eq(osname, "linux\0")) { os = 0; }
+            elif (ship_eq(osname, "windows\0")) { os = 1; }
+            else
+            {
+                print("ship: unknown os \0");
+                println(osname);
+                -> 1;
+            };
+            os_given = true;
+            i = i + 2;
+            continue;
+        };
         if (ship_eq(argv[i], "--src\0") & i + 1 < argc) { src = argv[i + 1]; i = i + 2; continue; };
         if (ship_eq(argv[i], "--idkc\0") & i + 1 < argc) { idkc = argv[i + 1]; custom_idkc = true; i = i + 2; continue; };
         if (ship_eq(argv[i], "--out\0") & i + 1 < argc) { outdir = argv[i + 1]; custom_out = true; i = i + 2; continue; };
         if (ship_eq(argv[i], "--no-build\0")) { build = false; i++; continue; };
         print("ship: unknown or incomplete option \0");
         println(argv[i]);
-        println("usage: ship [--arch x86_64|arm64|all] [--src DIR] [--idkc PATH] [--out DIR] [--no-build]\0");
+        ship_usage();
+        -> 1;
+    };
+    all = ship_eq(arch, "all\0");
+    if (!all & !ship_known_arch(arch))
+    {
+        print("ship: unknown arch \0");
+        println(arch);
         -> 1;
     };
     if (src == (byte*)0)
@@ -632,21 +717,39 @@ def main(int argc, byte** argv) -> int
     // the compiler is run from the source directory, as its sources are named relative to it
     if (build) { if (!fs_chdir(src)) { println("ship: cannot enter the source directory\0"); -> 1; }; };
 
-    if (ship_eq(arch, "all\0"))
+    if (!all)
     {
-        both = ship_one(src, idkc, outdir, "x86_64\0", build);
-        if (!both) { -> 1; };
-        if (!ship_one(src, idkc, outdir, "arm64\0", build)) { -> 1; };
+        if (!ship_one(src, idkc, outdir, arch, os, build)) { -> 1; };
         if (!ship_site(src)) { -> 1; };
         -> 0;
     };
-    if (!ship_eq(arch, "x86_64\0") & !ship_eq(arch, "arm64\0"))
+
+    // every target: Linux and Windows for each processor, or only the system named by --os
+    o = 0;
+    while (o < 2)
     {
-        print("ship: unknown arch \0");
-        println(arch);
-        -> 1;
+        if (os_given & o !== os) { o++; continue; };
+        a = 0;
+        while (a < 3)
+        {
+            if (ship_one(src, idkc, outdir, archs[a], o, build))
+            {
+                ok_count++;
+            }
+            else
+            {
+                print("ship: no package for \0");
+                print(ship_os_name(o));
+                print("-\0");
+                println(archs[a]);
+                fail_count++;
+            };
+            a++;
+        };
+        o++;
     };
-    if (!ship_one(src, idkc, outdir, arch, build)) { -> 1; };
-    if (!ship_site(src)) { -> 1; };
+    println(i"ship: {} packages built, {} targets without one" : {ok_count; fail_count;});
+    if (ok_count > 0) { if (!ship_site(src)) { -> 1; }; };
+    if (fail_count > 0) { -> 1; };
     -> 0;
 };

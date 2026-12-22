@@ -470,7 +470,8 @@ class FXPreprocessor:
         seg_key = abs_path
         if selector is not None:
             seg_key = abs_path + '\0' + ','.join(sorted(f"{op}{name or ''}" for op, name in selector))
-        if seg_key in self.processed_files:
+        # A segment import expands every time it is written, a whole file import only once
+        if selector is None and seg_key in self.processed_files:
             return
         
         self.processed_files.add(seg_key)

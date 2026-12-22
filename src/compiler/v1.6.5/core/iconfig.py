@@ -38,7 +38,7 @@ _DEFAULTS = {
 
 
 def load_config():
-    """Load config from IDEKA_config.cfg"""
+    """Load config from IDEKA_config.py.cfg (the Python compiler's own config, separate from the native compiler's IDEKA_config.cfg)"""
     # Find config file relative to compiler root (IDEKA_SRCDIR env var set by idkc.py)
     # Falls back to two levels up from this file (src/compiler -> root) if env not set
     srcdir = os.environ.get('IDEKA_SRCDIR')
@@ -46,7 +46,7 @@ def load_config():
         current_dir = Path(srcdir)
     else:
         current_dir = Path(__file__).parent.parent.parent  # src/compiler -> root
-    config_file = current_dir / "config" / "IDEKA_config.cfg"
+    config_file = current_dir / "config" / "IDEKA_config.py.cfg"
 
     # Start with defaults so bare config['key'] accesses never KeyError
     config = dict(_DEFAULTS)

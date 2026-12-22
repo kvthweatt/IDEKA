@@ -125,7 +125,7 @@ def resolve_llvm_tool(tool_name: str) -> str:
 
     raise FileNotFoundError(
         f"Cannot find '{exe}'. "
-        f"Set 'llvm_path' in IDEKA_config.cfg to your LLVM bin directory "
+        f"Set 'llvm_path' in IDEKA_config.py.cfg to your LLVM bin directory "
         f"(e.g. llvm_path = D:\\LLVM\\bin), or add LLVM to your PATH."
     )
 
@@ -604,7 +604,7 @@ class IDEKACompiler:
             # Check for default configuration
             compiler = config.get('compiler')
             if compiler == "none":
-                raise RuntimeError("Compiler not set! Please set your compiler in config\\IDEKA_config.cfg")
+                raise RuntimeError("Compiler not set! Please set your compiler in config\\IDEKA_config.py.cfg")
 
             if self.platform == "Darwin":  # macOS
                 obj_file = temp_dir / f"{base_name}.o"

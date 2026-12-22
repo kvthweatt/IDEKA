@@ -506,6 +506,10 @@ module IDEKA_MEP
         -> v;
     };
 
+    // '#[subsystem]' of the module being built: console or windows. Null leaves the config's subsystem.
+    byte* BUILD_SUBSYSTEM;
+    int X64_ABI;           // 0 System V and ELF, 1 Win64 and COFF
+
     // The subsystem of the output: the module's '#[subsystem]' when it has one, else the config's
     build_subsystem() -> byte*
     {
@@ -886,14 +890,11 @@ module IDEKA_MEP
     // Source -> build/<stem>/<stem>.ll -> (opt) -> llc -> object -> linked executable, as ic.py does
     // Set once a module's '#[test] = { #[expect_build_fail] }' is known: a failing build is then the expected result
     bool BUILD_EXPECT_FAIL;
-    // '#[subsystem]' of the module being built: console or windows. Null leaves the config's subsystem.
-    byte* BUILD_SUBSYSTEM;
     // '#[bin_mode]' of the module being built: the bit width of the data model, 64 by default
     int BUILD_BIN_MODE = 64;
     // --asm-only: llc writes AT&T assembly to the output path and the chain stops before linking
     bool ASM_ONLY;
     bool SHARED_OUT;    // --shared: the output is a shared library, every global symbol is exported and nothing is dead code
-    int X64_ABI;           // 0 System V and ELF, 1 Win64 and COFF
     bool X64_BACKEND;      // --backend x64: x86_64 assembly through iasm instead of LLVM IR through llc
 
     // Assembles the x86_64 text the x64 backend emitted into an ELF or COFF object with iasm
@@ -1162,8 +1163,60 @@ module IDEKA_MEP
         -> found;
     };
 
+    // A little endian 32 bit word of an ELF32 file
+    x32_rd32(byte* m, int at) -> int
+    {
+        -> (int)m[at] `| ((int)m[at + 1] << 8) `| ((int)m[at + 2] << 16) `| ((int)m[at + 3] << 24);
+    };
+
+    // True when the ELF32 object defines a symbol called nm (nm is zero terminated). The symbol table is read, not the
+    // string table: string tables share their tails, so the text of a name can be inside a longer name.
+    x32_defines(byte* obj, byte* nm) -> bool
+    {
+        int size, k, j, shoff, shnum, shent, sh, off, len, link, strsh, stroff, i, nsym, nameoff, sym;
+        byte* m = lk_read_file(obj, @size);
+        bool found, same;
+        if (m == (byte*)0) { -> false; };
+        shoff = x32_rd32(m, 32);
+        shent = (int)m[46] `| ((int)m[47] << 8);
+        shnum = (int)m[48] `| ((int)m[49] << 8);
+        k = 0;
+        while (k < shnum & !found)
+        {
+            sh = shoff + k * shent;
+            // SHT_SYMTAB
+            if (x32_rd32(m, sh + 4) == 2)
+            {
+                off = x32_rd32(m, sh + 16);
+                len = x32_rd32(m, sh + 20);
+                link = x32_rd32(m, sh + 24);
+                strsh = shoff + link * shent;
+                stroff = x32_rd32(m, strsh + 16);
+                nsym = len / 16;
+                i = 0;
+                while (i < nsym & !found)
+                {
+                    sym = off + i * 16;
+                    // st_shndx is not SHN_UNDEF: the object defines it
+                    if (((int)m[sym + 14] `| ((int)m[sym + 15] << 8)) !== 0)
+                    {
+                        nameoff = stroff + x32_rd32(m, sym);
+                        j = 0;
+                        while (nm[j]!? & m[nameoff + j] == nm[j]) { j++; };
+                        same = nm[j] == (byte)0 & m[nameoff + j] == (byte)0;
+                        if (same) { found = true; };
+                    };
+                    i++;
+                };
+            };
+            k++;
+        };
+        ffree(m);
+        -> found;
+    };
+
     // The runtime brought its own start code
-    x32_has_start(byte* obj) -> bool -> x32_has_name(obj, g"\0_start\0", 8);
+    x32_has_start(byte* obj) -> bool -> x32_defines(obj, g"_start\0");
 
     // The start code of a Windows i386 program that has no runtime: main(0, 0), then ExitProcess with its result
     x32_crt0_win() -> byte* -> g"\t.text\n\t.globl _start\n_start:\n\txorl %ebp, %ebp\n\tpushl $0\n\tpushl $0\n\tcall main\n\taddl $8, %esp\n\tpushl %eax\n\tcall ExitProcess\n\0";
@@ -2111,11 +2164,13 @@ module IDEKA_MEP
         #ifdef __WINDOWS__
         X64_ABI = 1;
         #endif;
-        // a compiler built for the i386 target makes 32 bit code unless told otherwise
+        // a compiler running on a 32 bit x86 host makes 32 bit code unless told otherwise
+        #ifdef __ARCH_X86__
         #ifndef IDEKA_NO_X32
         X64_BACKEND = true;
         A64_BACKEND = false;
         X32_BACKEND = true;
+        #endif;
         #endif;
         bool lex_mode, pp_mode, parse_mode, check_mode, dump_mode, verbose, show_count, emit_mode, full_mode, borrow_mode, borrow_warn, warn_as_error, pedantic_mode, rwx_mode, egraph_mode;
         int rwx_limit;
@@ -2926,7 +2981,7 @@ module IDEKA_MEP
             lcg.__init();
             defer lcg.__exit();
             LifeChecker lcl;
-            LifeChecker* life_done = (LifeChecker*)0;
+            LifeChecker* life_done;
             IDKC_SYMTABLE* pst = st_new();
             defer st_free(pst);
             Checker pck(pst);

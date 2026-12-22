@@ -1,0 +1,953 @@
+// Author: Karac V. Thweatt
+
+// libc32.idk - the C library functions the toolchain itself calls, for 32 bit Linux (i386)
+//
+// The i386 ELF linker (ilink_elf32.idk) makes a static executable: there is no libc, no dynamic loader and no
+// shared library. A program that calls fopen, getenv, system and friends has nothing to link against, so this
+// file defines them, on top of Linux system calls (int 0x80) and the runtime allocator.
+//
+// What is here: stdio file streams (fopen fclose fread fwrite fgets getline fflush fseek ftell rewind feof
+// ferror), process and file system calls (system access chmod unlink remove rename getcwd realpath isatty
+// clock_gettime), the environment (environ getenv setenv), strtok, strtok_r and strtod, plus dlopen and
+// dlsym. Streams: reads are buffered (4096 bytes), writes go straight to the kernel, so fflush has nothing
+// to do and nothing is lost if a stream is never closed.
+//
+// Differences from a real libc, by design:
+//   - dlopen and dlsym always return null. A static executable has no dynamic loader to ask.
+//   - strtod parses decimal and inf/nan. Hexadecimal floating point is not parsed. The result is correctly
+//     rounded when the digits fit 19 digits and the decimal exponent is within 22, else it can be off by
+//     one unit in the last place.
+//   - There is no errno.
+
+#ifndef IDEKA_LIBC32
+#def IDEKA_LIBC32 1;
+
+#ifdef __LINUX__
+#ifdef __ARCH_X86__
+
+#def LC_BUFSZ 4096;
+
+struct LCFile
+{
+    int fd, eof, err, rd, wr, rpos, rlen;
+    byte* rbuf;
+};
+
+// The environment: the kernel leaves it after the argv pointers
+global byte** environ;
+global byte** lc_env_own;       // the array setenv allocated, null while environ is still the kernel's
+global byte* lc_tok_save;       // strtok state
+
+// ---------------------------------------------------------------- system calls
+
+// int 0x80 with up to three arguments: number in eax, arguments in ebx, ecx and edx. The result is eax,
+// a negative value (-errno) when the call failed.
+def lc_sys(int n, int a, int b, int c) -> int
+{
+    int r;
+    volatile asm
+    {
+        movl $2, %ebx
+        int $$0x80
+    } : "={eax}"(r) : "{eax}"(n), "r"(a), "{ecx}"(b), "{edx}"(c) : "ebx", "memory";
+    return r;
+};
+
+// wait4(pid, status, options, rusage): the fourth argument is esi
+def lc_sys_wait4(int pid, int status, int options) -> int
+{
+    int r;
+    volatile asm
+    {
+        movl $2, %ebx
+        xorl %esi, %esi
+        int $$0x80
+    } : "={eax}"(r) : "{eax}"(114), "r"(pid), "{ecx}"(status), "{edx}"(options) : "ebx", "esi", "memory";
+    return r;
+};
+
+def lc_addr(void* p) -> int
+{
+    return (int)p;
+};
+
+// ---------------------------------------------------------------- small string helpers
+
+def lc_strlen(byte* s) -> int
+{
+    int n = 0;
+    while (s[n]!?) { n++; };
+    return n;
+};
+
+def lc_isspace(int c) -> bool
+{
+    return c == 32 | c == 9 | c == 10 | c == 11 | c == 12 | c == 13;
+};
+
+def lc_isdigit(int c) -> bool
+{
+    return c >= 48 & c <= 57;
+};
+
+def lc_lower(int c) -> int
+{
+    if (c >= 65 & c <= 90) { return c + 32; };
+    return c;
+};
+
+// name is the first n bytes of the NAME=VALUE string e
+def lc_env_match(byte* e, byte* name, int n) -> bool
+{
+    int i = 0;
+    while (i < n)
+    {
+        if (e[i] !== name[i]) { return false; };
+        i++;
+    };
+    return e[n] == '=';
+};
+
+// ---------------------------------------------------------------- environment
+
+def lc_init_environ(int argc, byte** argv) -> void
+{
+    // envp follows the argv pointers and their null terminator
+    environ = (byte**)((int)argv + (argc + 1) * 4);
+};
+
+def !!getenv(byte* name) -> byte*
+{
+    int n;
+    int i = 0;
+    if (environ == void) { return (byte*)0; };
+    n = lc_strlen(name);
+    while (environ[i]!?)
+    {
+        if (lc_env_match(environ[i], name, n)) { return (byte*)((int)environ[i] + n + 1); };
+        i++;
+    };
+    return (byte*)0;
+};
+
+def !!setenv(byte* name, byte* value, int overwrite) -> int
+{
+    int n = lc_strlen(name);
+    int v = lc_strlen(value);
+    int cnt = 0;
+    int at = -1;
+    int i;
+    byte* ent;
+    byte** arr;
+
+    if (n == 0) { return -1; };
+    i = 0;
+    while (i < n)
+    {
+        if (name[i] == '=') { return -1; };
+        i++;
+    };
+
+    if (environ!?)
+    {
+        while (environ[cnt]!?)
+        {
+            if (at < 0 & lc_env_match(environ[cnt], name, n)) { at = cnt; };
+            cnt++;
+        };
+    };
+    if (at >= 0 & overwrite == 0) { return 0; };
+
+    ent = (byte*)fmalloc((size_t)(n + v + 2));
+    if (ent == void) { return -1; };
+    i = 0;
+    while (i < n) { ent[i] = name[i]; i++; };
+    ent[n] = '=';
+    i = 0;
+    while (i < v) { ent[n + 1 + i] = value[i]; i++; };
+    ent[n + 1 + v] = 0;
+
+    if (at >= 0)
+    {
+        environ[at] = ent;
+        return 0;
+    };
+
+    // a new variable: copy the table into a bigger one
+    arr = (byte**)fmalloc((size_t)((cnt + 2) * 4));
+    if (arr == void)
+    {
+        ffree(ent);
+        return -1;
+    };
+    i = 0;
+    while (i < cnt) { arr[i] = environ[i]; i++; };
+    arr[cnt] = ent;
+    arr[cnt + 1] = (byte*)0;
+    if (lc_env_own!? & environ == lc_env_own) { ffree((byte*)lc_env_own); };
+    lc_env_own = arr;
+    environ = arr;
+    return 0;
+};
+
+// ---------------------------------------------------------------- streams
+
+def lc_fill(LCFile* f) -> int
+{
+    int n;
+    if (!f.rd) { f.err = 1; return -1; };
+    n = lc_sys(3, f.fd, lc_addr((void*)f.rbuf), LC_BUFSZ);
+    f.rpos = 0;
+    f.rlen = 0;
+    if (n < 0) { f.err = 1; return -1; };
+    if (n == 0) { f.eof = 1; return 0; };
+    f.rlen = n;
+    return n;
+};
+
+// Gives the kernel file position back what the read buffer still holds, then empties the buffer
+def lc_unread(LCFile* f) -> void
+{
+    int back = f.rlen - f.rpos;
+    if (back > 0) { lc_sys(19, f.fd, 0 - back, 1); };
+    f.rpos = 0;
+    f.rlen = 0;
+};
+
+def lc_getc(LCFile* f) -> int
+{
+    int c;
+    if (f.rpos >= f.rlen)
+    {
+        if (lc_fill(f) <= 0) { return -1; };
+    };
+    c = (int)f.rbuf[f.rpos];
+    f.rpos++;
+    return c;
+};
+
+def !!fopen(byte* path, byte* mode) -> void*
+{
+    int flags;
+    int plus = 0;
+    int i = 1;
+    int fd;
+    int kind = (int)mode[0];
+    LCFile* f;
+
+    while (mode[i]!?)
+    {
+        if (mode[i] == '+') { plus = 1; };
+        i++;
+    };
+
+    if (kind == 'r')
+    {
+        flags = 0;
+        if (plus) { flags = 2; };
+    }
+    elif (kind == 'w')
+    {
+        flags = 1 + 64 + 512;
+        if (plus) { flags = 2 + 64 + 512; };
+    }
+    elif (kind == 'a')
+    {
+        flags = 1 + 64 + 1024;
+        if (plus) { flags = 2 + 64 + 1024; };
+    }
+    else
+    {
+        return (void*)0;
+    };
+
+    fd = lc_sys(5, lc_addr((void*)path), flags, 438);
+    if (fd < 0) { return (void*)0; };
+
+    f = (LCFile*)fmalloc((size_t)sizeof(LCFile) / 8);
+    if (f == void)
+    {
+        lc_sys(6, fd, 0, 0);
+        return (void*)0;
+    };
+    f.rbuf = (byte*)fmalloc((size_t)LC_BUFSZ);
+    if (f.rbuf == void)
+    {
+        ffree((byte*)f);
+        lc_sys(6, fd, 0, 0);
+        return (void*)0;
+    };
+    f.fd = fd;
+    f.eof = 0;
+    f.err = 0;
+    f.rpos = 0;
+    f.rlen = 0;
+    f.rd = 0;
+    f.wr = 0;
+    if (kind == 'r' | plus) { f.rd = 1; };
+    if (kind !== 'r' | plus) { f.wr = 1; };
+    return (void*)f;
+};
+
+def !!fclose(void* stream) -> int
+{
+    LCFile* f = (LCFile*)stream;
+    int r;
+    if (f == void) { return -1; };
+    r = lc_sys(6, f.fd, 0, 0);
+    ffree(f.rbuf);
+    ffree((byte*)f);
+    if (r < 0) { return -1; };
+    return 0;
+};
+
+def !!fflush(void* stream) -> int
+{
+    // writes are not buffered
+    return 0;
+};
+
+def !!feof(void* stream) -> int
+{
+    LCFile* f = (LCFile*)stream;
+    return f.eof;
+};
+
+def !!ferror(void* stream) -> int
+{
+    LCFile* f = (LCFile*)stream;
+    return f.err;
+};
+
+def !!fread(void* ptr, ulong size, ulong count, void* stream) -> ulong
+{
+    LCFile* f = (LCFile*)stream;
+    byte* dst = (byte*)ptr;
+    int total = (int)size * (int)count;
+    int got = 0;
+    int avail;
+    int n;
+    int i;
+
+    if (total == 0) { return (ulong)0; };
+    if (!f.rd) { f.err = 1; return (ulong)0; };
+
+    while (got < total)
+    {
+        avail = f.rlen - f.rpos;
+        if (avail > 0)
+        {
+            n = total - got;
+            if (n > avail) { n = avail; };
+            i = 0;
+            while (i < n)
+            {
+                dst[got + i] = f.rbuf[f.rpos + i];
+                i++;
+            };
+            f.rpos = f.rpos + n;
+            got = got + n;
+        }
+        elif (total - got >= LC_BUFSZ)
+        {
+            // big enough to skip the buffer
+            n = lc_sys(3, f.fd, lc_addr((void*)dst) + got, total - got);
+            if (n < 0) { f.err = 1; break; };
+            if (n == 0) { f.eof = 1; break; };
+            got = got + n;
+        }
+        else
+        {
+            if (lc_fill(f) <= 0) { break; };
+        };
+    };
+    return (ulong)(got / (int)size);
+};
+
+def !!fwrite(void* ptr, ulong size, ulong count, void* stream) -> ulong
+{
+    LCFile* f = (LCFile*)stream;
+    int total = (int)size * (int)count;
+    int done = 0;
+    int n;
+
+    if (total == 0) { return (ulong)0; };
+    if (!f.wr) { f.err = 1; return (ulong)0; };
+    lc_unread(f);
+
+    while (done < total)
+    {
+        n = lc_sys(4, f.fd, lc_addr(ptr) + done, total - done);
+        if (n < 0) { f.err = 1; break; };
+        if (n == 0) { f.err = 1; break; };
+        done = done + n;
+    };
+    return (ulong)(done / (int)size);
+};
+
+def !!fgets(byte* s, int n, void* stream) -> byte*
+{
+    LCFile* f = (LCFile*)stream;
+    int i = 0;
+    int c;
+
+    if (n < 1) { return (byte*)0; };
+    while (i < n - 1)
+    {
+        c = lc_getc(f);
+        if (c < 0) { break; };
+        s[i] = (byte)c;
+        i++;
+        if (c == 10) { break; };
+    };
+    if (i == 0) { return (byte*)0; };
+    s[i] = 0;
+    return s;
+};
+
+def !!getline(byte** lineptr, u64* n, void* stream) -> i64
+{
+    LCFile* f = (LCFile*)stream;
+    int len = 0;
+    int cap = (int)*n;
+    int c;
+    int i;
+    byte* nb;
+
+    if ((*lineptr) == void | cap < 2)
+    {
+        cap = 120;
+        nb = (byte*)fmalloc((size_t)cap);
+        if (nb == void) { return (i64)-1; };
+        if ((*lineptr)!?) { ffree(*lineptr); };
+        *lineptr = nb;
+        *n = (u64)cap;
+    };
+
+    while (true)
+    {
+        c = lc_getc(f);
+        if (c < 0) { break; };
+        if (len + 2 > cap)
+        {
+            cap = cap * 2;
+            nb = (byte*)fmalloc((size_t)cap);
+            if (nb == void) { return (i64)-1; };
+            i = 0;
+            while (i < len) { nb[i] = (*lineptr)[i]; i++; };
+            ffree(*lineptr);
+            *lineptr = nb;
+            *n = (u64)cap;
+        };
+        (*lineptr)[len] = (byte)c;
+        len++;
+        if (c == 10) { break; };
+    };
+    if (len == 0) { return (i64)-1; };
+    (*lineptr)[len] = 0;
+    return (i64)len;
+};
+
+def !!fseek(void* stream, long offset, int whence) -> int
+{
+    LCFile* f = (LCFile*)stream;
+    int off = (int)offset;
+    int r;
+    if (whence == 1) { off = off - (f.rlen - f.rpos); };
+    f.rpos = 0;
+    f.rlen = 0;
+    r = lc_sys(19, f.fd, off, whence);
+    if (r < 0) { return -1; };
+    f.eof = 0;
+    return 0;
+};
+
+def !!ftell(void* stream) -> long
+{
+    LCFile* f = (LCFile*)stream;
+    int r = lc_sys(19, f.fd, 0, 1);
+    if (r < 0) { return (long)-1; };
+    return (long)(r - (f.rlen - f.rpos));
+};
+
+def !!rewind(void* stream) -> void
+{
+    LCFile* f = (LCFile*)stream;
+    fseek(stream, (long)0, 0);
+    f.err = 0;
+};
+
+// ---------------------------------------------------------------- files and processes
+
+def !!access(byte* path, int mode) -> int
+{
+    if (lc_sys(33, lc_addr((void*)path), mode, 0) < 0) { return -1; };
+    return 0;
+};
+
+def !!chmod(byte* path, int mode) -> int
+{
+    if (lc_sys(15, lc_addr((void*)path), mode, 0) < 0) { return -1; };
+    return 0;
+};
+
+def !!unlink(byte* path) -> int
+{
+    if (lc_sys(10, lc_addr((void*)path), 0, 0) < 0) { return -1; };
+    return 0;
+};
+
+def !!remove(byte* path) -> int
+{
+    int r = lc_sys(10, lc_addr((void*)path), 0, 0);
+    // a directory: unlink says EISDIR (21), so it is rmdir's job
+    if (r == -21) { r = lc_sys(40, lc_addr((void*)path), 0, 0); };
+    if (r < 0) { return -1; };
+    return 0;
+};
+
+def !!rename(byte* oldp, byte* newp) -> int
+{
+    if (lc_sys(38, lc_addr((void*)oldp), lc_addr((void*)newp), 0) < 0) { return -1; };
+    return 0;
+};
+
+def !!getcwd(byte* buf, u64 size) -> byte*
+{
+    int r = lc_sys(183, lc_addr((void*)buf), (int)size, 0);
+    if (r <= 0) { return (byte*)0; };
+    return buf;
+};
+
+def !!isatty(int fd) -> int
+{
+    // TCGETS fills a struct termios, 36 bytes on i386
+    byte[64] tio;
+    byte* t = (byte*)@tio;
+    if (lc_sys(54, fd, 21505, lc_addr((void*)t)) < 0) { return 0; };
+    return 1;
+};
+
+def !!clock_gettime(int clk, void* ts) -> int
+{
+    // ts is two 64 bit fields, the layout of clock_gettime64 (403)
+    int r = lc_sys(403, clk, lc_addr(ts), 0);
+    int[2] old;
+    int* o = (int*)@old;
+    i64* out = (i64*)ts;
+    if (r == -38)
+    {
+        // a kernel before 5.1: clock_gettime (265) fills two 32 bit fields
+        r = lc_sys(265, clk, lc_addr((void*)o), 0);
+        if (r < 0) { return -1; };
+        out[0] = (i64)o[0];
+        out[1] = (i64)o[1];
+        return 0;
+    };
+    if (r < 0) { return -1; };
+    return 0;
+};
+
+def !!system(byte* cmd) -> int
+{
+    int pid;
+    int status = 0;
+    int w;
+    byte*[4] argv;
+    byte** av = (byte**)@argv;
+
+    if (cmd == void) { return 1; };
+
+    pid = lc_sys(2, 0, 0, 0);
+    if (pid < 0) { return -1; };
+    if (pid == 0)
+    {
+        // the child
+        av[0] = g"sh\0";
+        av[1] = g"-c\0";
+        av[2] = cmd;
+        av[3] = (byte*)0;
+        lc_sys(11, lc_addr((void*)g"/bin/sh\0"), lc_addr((void*)av), lc_addr((void*)environ));
+        // execve only returns on failure
+        lc_sys(252, 127, 0, 0);
+        noreturn;
+    };
+
+    while (true)
+    {
+        w = lc_sys_wait4(pid, lc_addr((void*)@status), 0);
+        if (w == pid) { break; };
+        // -4 is EINTR, try again; anything else is a failure
+        if (w !== -4) { return -1; };
+    };
+    return status;
+};
+
+// resolves path into out (4096 bytes), following links. Returns false when a component is missing.
+def lc_realpath(byte* path, byte* out) -> bool
+{
+    byte* work = (byte*)fmalloc((size_t)8192);
+    byte* link = (byte*)fmalloc((size_t)4096);
+    int wlen = 0;
+    int olen = 0;
+    int i;
+    int j;
+    int n;
+    int links = 0;
+    bool ok = true;
+
+    if (work == void | link == void)
+    {
+        if (work!?) { ffree(work); };
+        if (link!?) { ffree(link); };
+        return false;
+    };
+
+    // work holds the path still to do, as an absolute path
+    if (path[0] !== '/')
+    {
+        n = lc_sys(183, lc_addr((void*)work), 4096, 0);
+        if (n <= 0)
+        {
+            ffree(work);
+            ffree(link);
+            return false;
+        };
+        wlen = n - 1;
+        work[wlen] = '/';
+        wlen++;
+    };
+    i = 0;
+    while (path[i]!?)
+    {
+        if (wlen >= 8000) { ok = false; break; };
+        work[wlen] = path[i];
+        wlen++;
+        i++;
+    };
+    work[wlen] = 0;
+    out[0] = '/';
+    out[1] = 0;
+    olen = 1;
+
+    i = 0;
+    while (ok & i < wlen)
+    {
+        // next component of work: work[i .. j)
+        while (i < wlen & work[i] == '/') { i++; };
+        if (i >= wlen) { break; };
+        j = i;
+        while (j < wlen & work[j] !== '/') { j++; };
+        n = j - i;
+
+        if (n == 1 & work[i] == '.')
+        {
+            i = j;
+        }
+        elif (n == 2 & work[i] == '.' & work[i + 1] == '.')
+        {
+            // up one level
+            if (olen > 1)
+            {
+                olen--;
+                while (olen > 1 & out[olen - 1] !== '/') { olen--; };
+                if (olen > 1) { olen--; };
+                out[olen] = 0;
+            };
+            i = j;
+        }
+        else
+        {
+            // append the component and see if it is a link
+            int base = olen;
+            if (olen > 1) { out[olen] = '/'; olen++; };
+            if (olen + n >= 4095) { ok = false; break; };
+            int k = 0;
+            while (k < n) { out[olen + k] = work[i + k]; k++; };
+            olen = olen + n;
+            out[olen] = 0;
+            i = j;
+
+            int r = lc_sys(85, lc_addr((void*)out), lc_addr((void*)link), 4095);
+            if (r >= 0)
+            {
+                // a link: its target, then what is left of the path, becomes the new work
+                links++;
+                if (links > 40) { ok = false; break; };
+                link[r] = 0;
+                int rest = wlen - i;
+                if (r + rest + 1 >= 8000) { ok = false; break; };
+                byte* nw = (byte*)fmalloc((size_t)8192);
+                if (nw == void) { ok = false; break; };
+                int p = 0;
+                if (link[0] == '/')
+                {
+                    olen = 1;
+                    out[1] = 0;
+                }
+                else
+                {
+                    // relative: it starts from the directory the link is in
+                    olen = base;
+                    if (olen < 1) { olen = 1; };
+                    out[olen] = 0;
+                };
+                int q = 0;
+                while (q < r) { nw[p] = link[q]; p++; q++; };
+                nw[p] = '/';
+                p++;
+                q = 0;
+                while (q < rest) { nw[p] = work[i + q]; p++; q++; };
+                nw[p] = 0;
+                int m = 0;
+                while (m <= p) { work[m] = nw[m]; m++; };
+                wlen = p;
+                ffree(nw);
+                i = 0;
+            }
+            elif (r !== -22)
+            {
+                // -22 is EINVAL, not a link. Anything else, ENOENT first, means the path does not resolve
+                ok = false;
+                break;
+            };
+        };
+    };
+
+    ffree(work);
+    ffree(link);
+    return ok;
+};
+
+def !!realpath(byte* path, byte* resolved) -> byte*
+{
+    byte* out = resolved;
+    if (path == void) { return (byte*)0; };
+    if (out == void)
+    {
+        out = (byte*)fmalloc((size_t)4096);
+        if (out == void) { return (byte*)0; };
+        if (!lc_realpath(path, out))
+        {
+            ffree(out);
+            return (byte*)0;
+        };
+        return out;
+    };
+    if (!lc_realpath(path, out)) { return (byte*)0; };
+    return out;
+};
+
+// ---------------------------------------------------------------- strtok
+
+def !!strtok_r(byte* str, byte* delim, byte** saveptr) -> byte*
+{
+    byte* s = str;
+    int start;
+    int i;
+    int d;
+    int nd = lc_strlen(delim);
+    bool isd;
+
+    if (s == void) { s = *saveptr; };
+    if (s == void) { return (byte*)0; };
+
+    // skip leading delimiters
+    start = 0;
+    while (s[start]!?)
+    {
+        isd = false;
+        d = 0;
+        while (d < nd) { if (s[start] == delim[d]) { isd = true; }; d++; };
+        if (!isd) { break; };
+        start++;
+    };
+    if (s[start] == 0)
+    {
+        *saveptr = (byte*)0;
+        return (byte*)0;
+    };
+
+    // the token runs to the next delimiter
+    i = start;
+    while (s[i]!?)
+    {
+        isd = false;
+        d = 0;
+        while (d < nd) { if (s[i] == delim[d]) { isd = true; }; d++; };
+        if (isd) { break; };
+        i++;
+    };
+    if (s[i]!?)
+    {
+        s[i] = 0;
+        *saveptr = (byte*)((int)s + i + 1);
+    }
+    else
+    {
+        *saveptr = (byte*)0;
+    };
+    return (byte*)((int)s + start);
+};
+
+def !!strtok(byte* str, byte* delim) -> byte*
+{
+    return strtok_r(str, delim, @lc_tok_save);
+};
+
+// ---------------------------------------------------------------- strtod
+
+// 10 ^ n for n >= 0. Exact up to 22, then the product of rounded squares.
+def lc_p10(int n) -> double
+{
+    double r = 1.0;
+    double b = 10.0;
+    while (n > 0)
+    {
+        if (n `& 1) { r = r * b; };
+        b = b * b;
+        n = n >> 1;
+    };
+    return r;
+};
+
+// true when the text at s starts with word, ignoring case. word is lower case.
+def lc_prefix_ci(byte* s, byte* word) -> bool
+{
+    int i = 0;
+    while (word[i]!?)
+    {
+        if (lc_lower((int)s[i]) !== (int)word[i]) { return false; };
+        i++;
+    };
+    return true;
+};
+
+def !!strtod(byte* s, byte** endp) -> double
+{
+    int p = 0;
+    bool neg = false;
+    u64 mant = 0;
+    int nd = 0;
+    int e10 = 0;
+    bool any = false;
+    int d;
+    double v;
+    double zero = 0.0;
+
+    while (lc_isspace((int)s[p])) { p++; };
+    if (s[p] == '-') { neg = true; p++; }
+    elif (s[p] == '+') { p++; };
+
+    // inf, infinity, nan
+    if (lc_prefix_ci((byte*)((int)s + p), g"inf\0"))
+    {
+        p = p + 3;
+        if (lc_prefix_ci((byte*)((int)s + p), g"inity\0")) { p = p + 5; };
+        if (endp!?) { *endp = (byte*)((int)s + p); };
+        v = 1.0 / zero;
+        if (neg) { v = 0.0 - v; };
+        return v;
+    };
+    if (lc_prefix_ci((byte*)((int)s + p), g"nan\0"))
+    {
+        p = p + 3;
+        if (endp!?) { *endp = (byte*)((int)s + p); };
+        v = zero / zero;
+        return v;
+    };
+
+    while (lc_isdigit((int)s[p]))
+    {
+        any = true;
+        d = (int)s[p] - 48;
+        if (mant == 0 & d == 0) { }
+        elif (nd < 19) { mant = mant * 10 + (u64)d; nd++; }
+        else { e10++; };
+        p++;
+    };
+    if (s[p] == '.')
+    {
+        p++;
+        while (lc_isdigit((int)s[p]))
+        {
+            any = true;
+            d = (int)s[p] - 48;
+            if (mant == 0 & d == 0) { e10--; }
+            elif (nd < 19) { mant = mant * 10 + (u64)d; nd++; e10--; };
+            p++;
+        };
+    };
+    if (!any)
+    {
+        if (endp!?) { *endp = s; };
+        return 0.0;
+    };
+
+    // an exponent counts only when it has digits
+    if (s[p] == 'e' | s[p] == 'E')
+    {
+        int q = p + 1;
+        bool eneg = false;
+        int ev = 0;
+        if (s[q] == '-') { eneg = true; q++; }
+        elif (s[q] == '+') { q++; };
+        if (lc_isdigit((int)s[q]))
+        {
+            while (lc_isdigit((int)s[q]))
+            {
+                if (ev < 100000) { ev = ev * 10 + ((int)s[q] - 48); };
+                q++;
+            };
+            if (eneg) { e10 = e10 - ev; } else { e10 = e10 + ev; };
+            p = q;
+        };
+    };
+    if (endp!?) { *endp = (byte*)((int)s + p); };
+
+    if (mant == 0)
+    {
+        if (neg) { return 0.0 - zero; };
+        return 0.0;
+    };
+
+    // the mantissa in limbs of 31 bits, each one below 2^31, so each converts to a double exactly
+    int limb0 = (int)(mant `& (u64)2147483647);
+    int limb1 = (int)((mant >> 31) `& (u64)2147483647);
+    int limb2 = (int)(mant >> 62);
+    v = (double)limb2 * 4611686018427387904.0 + (double)limb1 * 2147483648.0 + (double)limb0;
+
+    // keep the power of ten inside the range of a double, then scale
+    while (e10 > 300)
+    {
+        v = v * lc_p10(300);
+        e10 = e10 - 300;
+    };
+    while (e10 < -300)
+    {
+        v = v / lc_p10(300);
+        e10 = e10 + 300;
+    };
+    if (e10 > 0) { v = v * lc_p10(e10); }
+    elif (e10 < 0) { v = v / lc_p10(0 - e10); };
+
+    if (neg) { v = 0.0 - v; };
+    return v;
+};
+
+// ---------------------------------------------------------------- dynamic loading
+
+// A static executable has no dynamic loader: nothing can be opened and no name can be looked up.
+def !!dlopen(byte* name, int flags) -> void*
+{
+    return (void*)0;
+};
+
+def !!dlsym(void* handle, byte* name) -> void*
+{
+    return (void*)0;
+};
+
+#endif; // __ARCH_X86__
+#endif; // __LINUX__
+#endif; // IDEKA_LIBC32

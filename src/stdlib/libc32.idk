@@ -8,7 +8,7 @@
 //
 // What is here: stdio file streams (fopen fclose fread fwrite fgets getline fflush fseek ftell rewind feof
 // ferror), process and file system calls (system access chmod unlink remove rename getcwd realpath isatty
-// clock_gettime), the environment (environ getenv setenv), strtok, strtok_r and strtod, plus dlopen and
+// read ioctl nanosleep clock_gettime), the environment (environ getenv setenv), strtok, strtok_r and strtod, plus dlopen and
 // dlsym. Streams: reads are buffered (4096 bytes), writes go straight to the kernel, so fflush has nothing
 // to do and nothing is lost if a stream is never closed.
 //
@@ -528,6 +528,42 @@ def !!isatty(int fd) -> int
     return 1;
 };
 
+def !!read(int fd, void* buf, u32 n) -> i64
+{
+    int r = lc_sys(3, fd, lc_addr(buf), (int)n);
+    return (i64)r;
+};
+
+def !!ioctl(int fd, u64 req, void* arg) -> int
+{
+    if (lc_sys(54, fd, (int)req, lc_addr(arg)) < 0) { return -1; };
+    return 0;
+};
+
+def !!nanosleep(void* req, void* rem) -> int
+{
+    // req and rem are two 64 bit fields like the timespec of clock_gettime, the kernel call (162) takes two 32 bit ones
+    int[2] kreq;
+    int[2] krem;
+    int* q = (int*)@kreq;
+    int* m = (int*)@krem;
+    i64* src = (i64*)req;
+    i64* out = (i64*)rem;
+    q[0] = (int)src[0];
+    q[1] = (int)src[1];
+    int r = lc_sys(162, lc_addr((void*)q), lc_addr((void*)m), 0);
+    if (r < 0)
+    {
+        if (rem!?)
+        {
+            out[0] = (i64)m[0];
+            out[1] = (i64)m[1];
+        };
+        return -1;
+    };
+    return 0;
+};
+
 def !!clock_gettime(int clk, void* ts) -> int
 {
     // ts is two 64 bit fields, the layout of clock_gettime64 (403)
@@ -933,6 +969,528 @@ def !!strtod(byte* s, byte** endp) -> double
 
     if (neg) { v = 0.0 - v; };
     return v;
+};
+
+// ---------------------------------------------------------------- file descriptors, directories
+
+def !!open(byte* path, int flags, u32 mode) -> int
+{
+    int r = lc_sys(5, lc_addr((void*)path), flags, (int)mode);
+    if (r < 0) { return -1; };
+    return r;
+};
+
+def !!close(int fd) -> int
+{
+    if (lc_sys(6, fd, 0, 0) < 0) { return -1; };
+    return 0;
+};
+
+def !!write(int fd, void* buf, u32 n) -> i64
+{
+    return (i64)lc_sys(4, fd, lc_addr(buf), (int)n);
+};
+
+def !!mkdir(byte* path, u32 mode) -> int
+{
+    if (lc_sys(39, lc_addr((void*)path), (int)mode, 0) < 0) { return -1; };
+    return 0;
+};
+
+def !!chdir(byte* path) -> int
+{
+    if (lc_sys(12, lc_addr((void*)path), 0, 0) < 0) { return -1; };
+    return 0;
+};
+
+def !!readlink(byte* path, byte* buf, u64 n) -> i64
+{
+    return (i64)lc_sys(85, lc_addr((void*)path), lc_addr((void*)buf), (int)n);
+};
+
+def !!fcntl(int fd, int cmd, int arg) -> int
+{
+    int r = lc_sys(55, fd, cmd, arg);
+    if (r < 0) { return -1; };
+    return r;
+};
+
+def !!poll(void* fds, u32 n, int timeout) -> int
+{
+    int r = lc_sys(168, lc_addr(fds), (int)n, timeout);
+    if (r < 0) { return -1; };
+    return r;
+};
+
+// stat fills the kernel's struct stat64 (the layout of a C library on i386): st_mode at offset 16, st_size at 44
+def !!stat(byte* path, void* buf) -> int
+{
+    if (lc_sys(195, lc_addr((void*)path), lc_addr(buf), 0) < 0) { return -1; };
+    return 0;
+};
+
+def !!_exit(int code) -> void
+{
+    lc_sys(1, code, 0, 0);
+};
+
+def !!kill(int pid, int sig) -> int
+{
+    if (lc_sys(37, pid, sig, 0) < 0) { return -1; };
+    return 0;
+};
+
+def !!fork() -> int
+{
+    int r = lc_sys(2, 0, 0, 0);
+    if (r < 0) { return -1; };
+    return r;
+};
+
+def !!waitpid(int pid, int* status, int options) -> int
+{
+    int r = lc_sys_wait4(pid, lc_addr((void*)status), options);
+    if (r < 0) { return -1; };
+    return r;
+};
+
+// execvp: a name with a slash is run as it is, any other is searched along PATH (the default is /bin:/usr/bin)
+def !!execvp(byte* file, byte** argv) -> int
+{
+    byte[1024] cand;
+    byte* path;
+    int i, j, n, k;
+    bool slash;
+    n = lc_strlen(file);
+    for (i = 0; i < n; i++) { if (file[i] == '/') { slash = true; }; };
+    if (slash)
+    {
+        lc_sys(11, lc_addr((void*)file), lc_addr((void*)argv), lc_addr((void*)environ));
+        return -1;
+    };
+    path = getenv(g"PATH\0");
+    if (path == void) { path = g"/bin:/usr/bin\0"; };
+    i = 0;
+    while (true)
+    {
+        j = 0;
+        while (path[i + j]!? & path[i + j] !== ':') { j++; };
+        if (j > 0 & j + n + 2 < 1024)
+        {
+            for (k = 0; k < j; k++) { cand[k] = path[i + k]; };
+            cand[j] = '/';
+            for (k = 0; k < n; k++) { cand[j + 1 + k] = file[k]; };
+            cand[j + 1 + n] = (byte)0;
+            lc_sys(11, lc_addr((void*)@cand[0]), lc_addr((void*)argv), lc_addr((void*)environ));
+        };
+        if (path[i + j] == (byte)0) { break; };
+        i = i + j + 1;
+    };
+    return -1;
+};
+
+// A directory stream over getdents64: the entries are the kernel's linux_dirent64, d_type at offset 18 and d_name at 19
+struct LCDir
+{
+    int fd, pos, len;
+    byte[4096] buf;
+};
+
+def !!opendir(byte* path) -> void*
+{
+    // O_RDONLY | O_DIRECTORY | O_CLOEXEC
+    int fd = lc_sys(5, lc_addr((void*)path), 0x90000, 0);
+    LCDir* d;
+    if (fd < 0) { return (void*)0; };
+    d = (LCDir*)fmalloc((size_t)sizeof(LCDir) / 8);
+    if (d == void)
+    {
+        lc_sys(6, fd, 0, 0);
+        return (void*)0;
+    };
+    d.fd = fd;
+    d.pos = 0;
+    d.len = 0;
+    return (void*)d;
+};
+
+def !!readdir(void* dir) -> void*
+{
+    LCDir* d = (LCDir*)dir;
+    byte* e;
+    int reclen;
+    if (d == void) { return (void*)0; };
+    if (d.pos >= d.len)
+    {
+        d.len = lc_sys(220, d.fd, lc_addr((void*)@d.buf[0]), 4096);
+        d.pos = 0;
+        if (d.len <= 0) { d.len = 0; return (void*)0; };
+    };
+    e = (byte*)@d.buf[0] + d.pos;
+    reclen = (int)e[16] `| ((int)e[17] << 8);
+    d.pos = d.pos + reclen;
+    return (void*)e;
+};
+
+def !!closedir(void* dir) -> int
+{
+    LCDir* d = (LCDir*)dir;
+    if (d == void) { return -1; };
+    lc_sys(6, d.fd, 0, 0);
+    ffree((byte*)d);
+    return 0;
+};
+
+// ---------------------------------------------------------------- sockets (the socketcall multiplexer, 102)
+
+def lc_sock(int call, int a, int b, int c, int d, int e, int f) -> int
+{
+    int[6] args;
+    int* p = (int*)@args;
+    int r;
+    p[0] = a; p[1] = b; p[2] = c; p[3] = d; p[4] = e; p[5] = f;
+    r = lc_sys(102, call, lc_addr((void*)p), 0);
+    if (r < 0) { return -1; };
+    return r;
+};
+
+def !!socket(int domain, int type, int proto) -> int
+{
+    return lc_sock(1, domain, type, proto, 0, 0, 0);
+};
+
+def !!bind(int fd, void* addr, u32 len) -> int
+{
+    return lc_sock(2, fd, lc_addr(addr), (int)len, 0, 0, 0);
+};
+
+def !!connect(int fd, void* addr, u32 len) -> int
+{
+    return lc_sock(3, fd, lc_addr(addr), (int)len, 0, 0, 0);
+};
+
+def !!listen(int fd, int backlog) -> int
+{
+    return lc_sock(4, fd, backlog, 0, 0, 0, 0);
+};
+
+def !!accept(int fd, void* addr, u32* len) -> int
+{
+    return lc_sock(5, fd, lc_addr(addr), lc_addr((void*)len), 0, 0, 0);
+};
+
+def !!send(int fd, void* buf, u32 n, int flags) -> i64
+{
+    return (i64)lc_sock(9, fd, lc_addr(buf), (int)n, flags, 0, 0);
+};
+
+def !!recv(int fd, void* buf, u32 n, int flags) -> i64
+{
+    return (i64)lc_sock(10, fd, lc_addr(buf), (int)n, flags, 0, 0);
+};
+
+def !!sendto(int fd, void* buf, u32 n, int flags, void* addr, u32 alen) -> i64
+{
+    return (i64)lc_sock(11, fd, lc_addr(buf), (int)n, flags, lc_addr(addr), (int)alen);
+};
+
+def !!recvfrom(int fd, void* buf, u32 n, int flags, void* addr, u32* alen) -> i64
+{
+    return (i64)lc_sock(12, fd, lc_addr(buf), (int)n, flags, lc_addr(addr), lc_addr((void*)alen));
+};
+
+def !!shutdown(int fd, int how) -> int
+{
+    return lc_sock(13, fd, how, 0, 0, 0, 0);
+};
+
+def !!setsockopt(int fd, int level, int name, void* val, u32 len) -> int
+{
+    return lc_sock(14, fd, level, name, lc_addr(val), (int)len, 0);
+};
+
+def !!getsockopt(int fd, int level, int name, void* val, u32* len) -> int
+{
+    return lc_sock(15, fd, level, name, lc_addr(val), lc_addr((void*)len), 0);
+};
+
+def !!htons(u16 x) -> u16
+{
+    return (u16)((((int)x `& 0xFF) << 8) `| (((int)x >> 8) `& 0xFF));
+};
+
+def !!ntohs(u16 x) -> u16
+{
+    return htons(x);
+};
+
+def !!htonl(u32 x) -> u32
+{
+    int v = (int)x;
+    return (u32)(((v `& 0xFF) << 24) `| (((v >> 8) `& 0xFF) << 16) `| (((v >> 16) `& 0xFF) << 8) `| ((v >> 24) `& 0xFF));
+};
+
+def !!ntohl(u32 x) -> u32
+{
+    return htonl(x);
+};
+
+// "a.b.c.d" to the address in network byte order, 0xFFFFFFFF when the text is not that
+def !!inet_addr(byte* s) -> u32
+{
+    int part, digits, nparts, i;
+    int v = 0;
+    byte c;
+    while (true)
+    {
+        c = s[i];
+        if (c >= '0' & c <= '9')
+        {
+            part = part * 10 + ((int)c - 48);
+            digits++;
+            if (part > 255 | digits > 3) { return (u32)0xFFFFFFFF; };
+        }
+        elif (c == '.' | c == (byte)0)
+        {
+            if (digits == 0 | nparts > 3) { return (u32)0xFFFFFFFF; };
+            // the first part is the lowest byte: the memory order is the network order
+            v = v `| (part << (nparts * 8));
+            nparts++;
+            part = 0;
+            digits = 0;
+            if (c == (byte)0) { break; };
+        }
+        else { return (u32)0xFFFFFFFF; };
+        i++;
+    };
+    if (nparts !== 4) { return (u32)0xFFFFFFFF; };
+    return (u32)v;
+};
+
+global byte[20] lc_ntoa_buf;
+
+def lc_put_part(byte* out, int at, int v) -> int
+{
+    if (v >= 100) { out[at] = (byte)(48 + v / 100); at++; };
+    if (v >= 10) { out[at] = (byte)(48 + (v / 10) % 10); at++; };
+    out[at] = (byte)(48 + v % 10);
+    return at + 1;
+};
+
+def !!inet_ntoa(u32 addr) -> byte*
+{
+    byte* o = (byte*)@lc_ntoa_buf[0];
+    int v = (int)addr;
+    int at = 0;
+    int k;
+    for (k = 0; k < 4; k++)
+    {
+        at = lc_put_part(o, at, (v >> (k * 8)) `& 0xFF);
+        if (k < 3) { o[at] = '.'; at++; };
+    };
+    o[at] = (byte)0;
+    return o;
+};
+
+// ---------------------------------------------------------------- threads (clone), mutexes and semaphores (futex)
+
+// futex(uaddr, op, val): the kernel call has six arguments, the first four go in ebx, ecx, edx and esi
+def lc_futex(int uaddr, int op, int val) -> int
+{
+    int r;
+    volatile asm
+    {
+        movl $2, %ebx
+        xorl %esi, %esi
+        int $$0x80
+    } : "={eax}"(r) : "{eax}"(240), "r"(uaddr), "{ecx}"(op), "{edx}"(val) : "ebx", "esi", "memory";
+    return r;
+};
+
+// Atomic compare and swap: the old value of *p, which is old when the swap happened
+def lc_cas(int* p, int old, int nw) -> int
+{
+    int r;
+    volatile asm
+    {
+        lock cmpxchgl $3, ($2)
+    } : "={eax}"(r) : "{eax}"(old), "r"(p), "r"(nw) : "memory", "cc";
+    return r;
+};
+
+// Atomic add: the old value of *p
+def lc_xadd(int* p, int v) -> int
+{
+    int r;
+    volatile asm
+    {
+        lock xaddl $3, ($2)
+        movl $3, $0
+    } : "=r"(r) : "{eax}"(0), "r"(p), "r"(v) : "memory", "cc";
+    return r;
+};
+
+def lc_xchg(int* p, int v) -> int
+{
+    int r;
+    volatile asm
+    {
+        xchgl $3, ($2)
+        movl $3, $0
+    } : "=r"(r) : "{eax}"(0), "r"(p), "r"(v) : "memory";
+    return r;
+};
+
+struct LCThread
+{
+    int tid;            // the kernel clears it and wakes the futex when the thread ends (CLONE_CHILD_CLEARTID)
+    int pad;
+    byte* stk_mem;
+    void* fn;
+    void* arg;
+    void* ret;
+    void* entry;
+};
+
+// The first code of a thread: calls fn(arg), keeps the result for pthread_join and ends the thread
+def !!lc_thread_main(LCThread* t) -> void
+{
+    {}* f(void*) -> void* = (void*)t.fn;
+    t.ret = f(t.arg);
+    lc_sys(1, 0, 0, 0);
+};
+
+// clone(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_CHILD_CLEARTID):
+// the new thread starts on stk with the thread record on top of it and runs lc_thread_main
+def lc_clone(int stk, int ctid) -> int
+{
+    int r;
+    volatile asm
+    {
+        movl $$0x00250F00, %ebx
+        orl $$0x00200000, %ebx
+        xorl %esi, %esi
+        int $$0x80
+        testl %eax, %eax
+        jnz lc_clone_done
+        popl %eax
+        pushl $$0
+        pushl %eax
+        call lc_thread_main
+        movl $$1, %eax
+        xorl %ebx, %ebx
+        int $$0x80
+    lc_clone_done:
+    } : "={eax}"(r) : "{eax}"(120), "{ecx}"(stk), "{edi}"(ctid), "{edx}"(0) : "ebx", "esi", "memory";
+    return r;
+};
+
+def !!pthread_create(void* thread, void* attr, void* fn, void* arg) -> int
+{
+    LCThread* t = (LCThread*)fmalloc((size_t)sizeof(LCThread) / 8);
+    int* top;
+    int sz = 262144;
+    int r;
+    if (t == void) { return 11; };
+    t.stk_mem = (byte*)fmalloc((size_t)sz);
+    if (t.stk_mem == void)
+    {
+        ffree((byte*)t);
+        return 11;
+    };
+    // the entry of the new thread is reached only from the assembly of lc_clone, so the compiler is shown the use here
+    t.entry = @lc_thread_main;
+    t.fn = fn;
+    t.arg = arg;
+    t.ret = (void*)0;
+    t.tid = 1;
+    top = (int*)((int)t.stk_mem + sz - 16);
+    top[0] = lc_addr((void*)t);
+    r = lc_clone(lc_addr((void*)top), lc_addr((void*)@t.tid));
+    if (r < 0)
+    {
+        ffree(t.stk_mem);
+        ffree((byte*)t);
+        return 11;
+    };
+    *(int*)thread = lc_addr((void*)t);
+    return 0;
+};
+
+def !!pthread_join(void* thread, void** ret) -> int
+{
+    LCThread* t = (LCThread*)thread;
+    int v;
+    if (t == void) { return 3; };
+    while (true)
+    {
+        v = t.tid;
+        if (v == 0) { break; };
+        lc_futex(lc_addr((void*)@t.tid), 0, v);
+    };
+    if (ret !== void) { *ret = t.ret; };
+    ffree(t.stk_mem);
+    ffree((byte*)t);
+    return 0;
+};
+
+// The mutex is one word: 0 free, 1 locked, 2 locked with waiters
+def !!pthread_mutex_init(void* m, void* attr) -> int
+{
+    *(int*)m = 0;
+    return 0;
+};
+
+def !!pthread_mutex_lock(void* m) -> int
+{
+    int* p = (int*)m;
+    int c = lc_cas(p, 0, 1);
+    if (c == 0) { return 0; };
+    while (true)
+    {
+        if (c == 2 | lc_cas(p, 1, 2) !== 0) { lc_futex(lc_addr((void*)p), 0, 2); };
+        c = lc_cas(p, 0, 2);
+        if (c == 0) { break; };
+    };
+    return 0;
+};
+
+def !!pthread_mutex_unlock(void* m) -> int
+{
+    int* p = (int*)m;
+    if (lc_xchg(p, 0) == 2) { lc_futex(lc_addr((void*)p), 1, 1); };
+    return 0;
+};
+
+// The semaphore is one word: its value
+def !!sem_init(void* s, int shared, u32 value) -> int
+{
+    *(int*)s = (int)value;
+    return 0;
+};
+
+def !!sem_wait(void* s) -> int
+{
+    int* p = (int*)s;
+    int v;
+    while (true)
+    {
+        v = *p;
+        if (v > 0)
+        {
+            if (lc_cas(p, v, v - 1) == v) { break; };
+        }
+        else { lc_futex(lc_addr((void*)p), 0, 0); };
+    };
+    return 0;
+};
+
+def !!sem_post(void* s) -> int
+{
+    int* p = (int*)s;
+    lc_xadd(p, 1);
+    lc_futex(lc_addr((void*)p), 1, 1);
+    return 0;
 };
 
 // ---------------------------------------------------------------- dynamic loading
