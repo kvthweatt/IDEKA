@@ -15,7 +15,7 @@ currently being supported with security updates.
 | 1.5.1              | :white_check_mark: |       :x:          |
 | 2.0.8              | :white_check_mark: |       :x:          |
 | 2.2.0              | :white_check_mark: |       :x:          |
-|Gracious Guillotine | :white_check_mark: |  :white_check_mark:|
+|v3.0.1              | :white_check_mark: |  :white_check_mark:|
 ## Reporting a Vulnerability
 
 Please do **not** report vulnerabilities via the issues section.
