@@ -189,6 +189,72 @@ namespace IDEKA
             -> true;
         };
 
+        // The branch offset of a Thumb-2 B.W or BL (ty 30, 10) or B<c>.W (ty 51) as the signed byte count its fields hold
+        e32_thm_off(i64 h1, i64 h2, int ty) -> i64
+        {
+            i64 s, j1, j2, i1, i2, v;
+            s = (h1 >> 10) `& 1;
+            j1 = (h2 >> 13) `& 1;
+            j2 = (h2 >> 11) `& 1;
+            if (ty == 51)
+            {
+                v = (s << 20) `| (j2 << 19) `| (j1 << 18) `| ((h1 `& 0x3F) << 12) `| ((h2 `& 0x7FF) << 1);
+                if (s == 1) { v = v - 2097152; };
+                -> v;
+            };
+            i1 = (j1 `^| s) `^| 1;
+            i2 = (j2 `^| s) `^| 1;
+            v = (s << 24) `| (i1 << 23) `| (i2 << 22) `| ((h1 `& 0x3FF) << 12) `| ((h2 `& 0x7FF) << 1);
+            if (s == 1) { v = v - 33554432; };
+            -> v;
+        };
+
+        // A Thumb-2 relocation: branches 10, 30, 51 and the 16 bit moves 47, 48
+        e32_apply_thumb(E32Link* L, byte* img, int fo, int ty, i64 S, i64 P) -> bool
+        {
+            i64 w, h1, h2, d, im, s, j1, j2, i1, i2, A, v;
+            w = lk_r32(img, fo);
+            h1 = w `& 0xFFFF;
+            h2 = (w >> 16) `& 0xFFFF;
+            if (ty == 47 | ty == 48)
+            {
+                A = ((h1 `& 15) << 12) `| (((h1 >> 10) `& 1) << 11) `| (((h2 >> 12) `& 7) << 8) `| (h2 `& 0xFF);
+                if (A >= 32768) { A = A - 65536; };
+                v = S + A;
+                if (ty == 48) { v = v >> 16; };
+                v = v `& 0xFFFF;
+                h1 = (h1 `& 0xFBF0) `| (((v >> 11) `& 1) << 10) `| ((v >> 12) `& 15);
+                h2 = (h2 `& 0x8F00) `| (((v >> 8) `& 7) << 12) `| (v `& 0xFF);
+                lk_w32(img, fo, h1 `| (h2 << 16));
+                -> true;
+            };
+            A = e32_thm_off(h1, h2, ty);
+            d = ((S + A) `& (i64)(0 - 2)) - P;
+            if (ty == 51)
+            {
+                if (d < 0 - 1048576 | d >= 1048576) { -> e32_fail(L, "branch target out of range\0"); };
+                im = d `& 0x1FFFFF;
+                s = (im >> 20) `& 1;
+                j2 = (im >> 19) `& 1;
+                j1 = (im >> 18) `& 1;
+                h1 = (h1 `& 0xFBC0) `| (s << 10) `| ((im >> 12) `& 0x3F);
+                h2 = (h2 `& 0xD000) `| (j1 << 13) `| (j2 << 11) `| ((im >> 1) `& 0x7FF);
+                lk_w32(img, fo, h1 `| (h2 << 16));
+                -> true;
+            };
+            if (d < 0 - 16777216 | d >= 16777216) { -> e32_fail(L, "branch target out of range\0"); };
+            im = d `& 0x1FFFFFF;
+            s = (im >> 24) `& 1;
+            i1 = (im >> 23) `& 1;
+            i2 = (im >> 22) `& 1;
+            j1 = (i1 `^| s) `^| 1;
+            j2 = (i2 `^| s) `^| 1;
+            h1 = (h1 `& 0xF800) `| (s << 10) `| ((im >> 12) `& 0x3FF);
+            h2 = (h2 `& 0xD000) `| (j1 << 13) `| (j2 << 11) `| ((im >> 1) `& 0x7FF);
+            lk_w32(img, fo, h1 `| (h2 << 16));
+            -> true;
+        };
+
         // One ARM relocation at file offset fo of the image: S is the symbol address, P the address of the place
         e32_apply_arm(E32Link* L, byte* img, int fo, int ty, i64 S, i64 P) -> bool
         {
@@ -197,6 +263,7 @@ namespace IDEKA
             w = lk_r32(img, fo);
             if (ty == 2 | ty == 38) { lk_w32(img, fo, S + w); -> true; };
             if (ty == 3) { lk_w32(img, fo, S + w - P); -> true; };
+            if (ty == 10 | ty == 30 | ty == 51 | ty == 47 | ty == 48) { -> e32_apply_thumb(L, img, fo, ty, S, P); };
             if (ty == 27 | ty == 28 | ty == 29)
             {
                 A = (w `& 0xFFFFFF) << 2;
@@ -532,6 +599,288 @@ namespace IDEKA
                 -> g"cannot write the output file\0";
             };
             lk_make_exec(out);
+            ffree(img);
+            e32_free(@L);
+            -> (byte*)0;
+        };
+
+        // Names the linker defines for a bare metal image, the startup code refers to them
+        e32_bm_sym(byte* n) -> int
+        {
+            if (lk_streq(n, g"__data_lma\0")) { -> 0; };
+            if (lk_streq(n, g"__data_start\0")) { -> 1; };
+            if (lk_streq(n, g"__data_end\0")) { -> 2; };
+            if (lk_streq(n, g"__bss_start\0")) { -> 3; };
+            if (lk_streq(n, g"__bss_end\0")) { -> 4; };
+            if (lk_streq(n, g"__stack_top\0")) { -> 5; };
+            -> 0 - 1;
+        };
+
+        // Links a freestanding bare metal image (Cortex-M): no operating system, no loader.
+        //
+        // Flash, from flash_base: the section named .vectors first (the vector table), then the executable and read only
+        // sections, then the initial values of the writable sections (loaded at __data_lma, linked at ram_base).
+        // RAM, from ram_base: the writable sections, then the zero filled ones. The stack grows down from ram_base + ram_size,
+        // stack_size bytes of it are reserved: the data and zero filled sections must leave that much room.
+        // Writes out as an ELF32 file (two PT_LOAD segments, the second one loaded at its flash address) and out + ".bin", the
+        // flash image as raw bytes.
+        lk_elf32_link_bm(byte** objs, int nobjs, byte* entry, byte* out, i64 flash, i64 ram, i64 ramsize, i64 stk) -> byte*
+        {
+            E32Link L;
+            LkMap defs;
+            defer (void)defs;
+            int i, g, gy, gs, k, shndx, bind, dfi, ei, nsec, nsym, cur, pos, vi, bi;
+            i64 doff, ev, dstart, dend, bstart, bend, lma0, symv;
+            byte* m, img, err, binname;
+            if (!e32_open(@L, objs, nobjs))
+            {
+                err = L.err;
+                e32_free(@L);
+                -> err;
+            };
+            if (L.machine !== 40)
+            {
+                e32_free(@L);
+                -> g"a bare metal image needs ARM objects\0";
+            };
+            nsec = L.nsec;
+            nsym = L.nsym;
+            // flash: .vectors, then the executable and read only sections
+            cur = 0;
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] >= 0 & lk_streq(L.s_name[i], g".vectors\0"))
+                {
+                    cur = (int)lk_align_up(cur, L.s_align[i]);
+                    L.s_foff[i] = cur;
+                    L.s_addr[i] = (int)(flash + cur);
+                    cur = cur + L.s_size[i];
+                    L.s_grp[i] = 1;
+                };
+                i++;
+            };
+            vi = cur;
+            g = 0;
+            while (g < 2)
+            {
+                i = 0;
+                while (i < nsec)
+                {
+                    if (L.s_grp[i] == g & L.s_foff[i] < 0)
+                    {
+                        cur = (int)lk_align_up(cur, L.s_align[i]);
+                        L.s_foff[i] = cur;
+                        L.s_addr[i] = (int)(flash + cur);
+                        cur = cur + L.s_size[i];
+                    };
+                    i++;
+                };
+                g++;
+            };
+            // the initial values of the writable sections
+            cur = (int)lk_align_up(cur, 4);
+            lma0 = cur;
+            doff = 0;
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 2)
+                {
+                    // the copy at reset is flat: a section sits at the same offset from __data_lma as from __data_start
+                    doff = lk_align_up(doff, L.s_align[i]);
+                    L.s_foff[i] = (int)(lma0 + doff);
+                    L.s_addr[i] = (int)(ram + doff);
+                    doff = doff + L.s_size[i];
+                };
+                i++;
+            };
+            cur = (int)lk_align_up(lma0 + doff, 4);
+            dstart = ram;
+            dend = ram + lk_align_up(doff, 4);
+            // zero filled sections and common symbols follow the data in RAM
+            bstart = dend;
+            doff = dend - ram;
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] == 3)
+                {
+                    doff = lk_align_up(doff, L.s_align[i]);
+                    L.s_addr[i] = (int)(ram + doff);
+                    doff = doff + L.s_size[i];
+                };
+                i++;
+            };
+            gy = 0;
+            while (gy < nsym)
+            {
+                if (L.y_shndx[gy] == 65522)
+                {
+                    doff = lk_align_up(doff, L.y_val[gy]);
+                    L.y_addr[gy] = ram + doff;
+                    doff = doff + L.y_size[gy];
+                };
+                gy++;
+            };
+            bend = ram + lk_align_up(doff, 4);
+            if ((bend - ram) + stk > ramsize)
+            {
+                e32_free(@L);
+                -> g"the RAM is too small for the data, the zero filled data and the stack (see #[ram_size] and #[stack_size])\0";
+            };
+            lm_init(@defs, nsym);
+            gy = 0;
+            while (gy < nsym)
+            {
+                k = L.y_obj[gy];
+                shndx = L.y_shndx[gy];
+                bind = (L.y_info[gy] >> 4) `& 15;
+                if (shndx!? & shndx !== 65522)
+                {
+                    if (shndx == 65521) { L.y_addr[gy] = L.y_val[gy]; }
+                    else
+                    {
+                        gs = L.o_sec0[k] + shndx;
+                        L.y_addr[gy] = (i64)L.s_addr[gs] + L.y_val[gy];
+                    };
+                };
+                if (bind!? & shndx!? & L.y_name[gy][0]!?)
+                {
+                    if (!lm_put(@defs, L.y_name[gy], gy))
+                    {
+                        if (bind == 1 & (L.y_info[lm_get(@defs, L.y_name[gy])] >> 4) == 1)
+                        {
+                            e32_fail(@L, "multiple definition of a global symbol\0");
+                        };
+                    };
+                };
+                gy++;
+            };
+            if (L.err!?)
+            {
+                err = L.err;
+                e32_free(@L);
+                -> err;
+            };
+            gy = 0;
+            while (gy < nsym)
+            {
+                if (L.y_shndx[gy] == 0 & L.y_name[gy][0]!?)
+                {
+                    dfi = lm_get(@defs, L.y_name[gy]);
+                    bi = e32_bm_sym(L.y_name[gy]);
+                    if (dfi >= 0) { L.y_addr[gy] = L.y_addr[dfi]; }
+                    elif (bi >= 0)
+                    {
+                        if (bi == 0) { symv = flash + lma0; }
+                        elif (bi == 1) { symv = dstart; }
+                        elif (bi == 2) { symv = dend; }
+                        elif (bi == 3) { symv = bstart; }
+                        elif (bi == 4) { symv = bend; }
+                        else { symv = ram + ramsize; };
+                        L.y_addr[gy] = symv;
+                    }
+                    elif (((L.y_info[gy] >> 4) `& 15) !== 2)
+                    {
+                        err = lk_cat2(g"undefined reference to \0", L.y_name[gy]);
+                        e32_free(@L);
+                        -> err;
+                    };
+                };
+                gy++;
+            };
+            ei = lm_get(@defs, entry);
+            if (ei < 0)
+            {
+                e32_free(@L);
+                -> g"entry point symbol is not defined\0";
+            };
+            ev = L.y_addr[ei];
+            img = (byte*)fmalloc(cur + 16);
+            lk_zero(img, cur + 16);
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_grp[i] >= 0 & L.s_grp[i] !== 3 & L.s_type[i] !== 8 & L.s_size[i] > 0)
+                {
+                    m = L.o_img[L.s_obj[i]];
+                    pos = 0;
+                    while (pos < L.s_size[i])
+                    {
+                        img[L.s_foff[i] + pos] = m[L.s_off[i] + pos];
+                        pos++;
+                    };
+                };
+                i++;
+            };
+            i = 0;
+            while (i < nsec)
+            {
+                if (L.s_type[i] == 9)
+                {
+                    if (!e32_apply(@L, img, i))
+                    {
+                        err = L.err;
+                        ffree(img);
+                        e32_free(@L);
+                        -> err;
+                    };
+                };
+                i++;
+            };
+            // the ELF file: header, two program headers, then the flash image at file offset 128
+            m = (byte*)fmalloc(128 + cur + 16);
+            lk_zero(m, 128 + cur + 16);
+            pos = 0;
+            while (pos < cur) { m[128 + pos] = img[pos]; pos++; };
+            m[0] = 127; m[1] = 69; m[2] = 76; m[3] = 70;
+            m[4] = 1; m[5] = 1; m[6] = 1;
+            lk_w16(m, 16, 2);
+            lk_w16(m, 18, 40);
+            lk_w32(m, 20, 1);
+            // EABI version 5, soft float calling convention
+            lk_w32(m, 36, 83886592);
+            lk_w32(m, 24, ev);
+            lk_w32(m, 28, 52);
+            lk_w16(m, 40, 52);
+            lk_w16(m, 42, 32);
+            lk_w16(m, 44, 2);
+            lk_w16(m, 46, 40);
+            // the flash: everything up to the initial values of the writable sections
+            lk_w32(m, 52, 1);
+            lk_w32(m, 56, 128);
+            lk_w32(m, 60, flash);
+            lk_w32(m, 64, flash);
+            lk_w32(m, 68, lma0);
+            lk_w32(m, 72, lma0);
+            lk_w32(m, 76, 5);
+            lk_w32(m, 80, 4);
+            // the writable data: loaded at the flash address after the code, linked at the RAM address
+            lk_w32(m, 84, 1);
+            lk_w32(m, 88, 128 + lma0);
+            lk_w32(m, 92, dstart);
+            lk_w32(m, 96, flash + lma0);
+            lk_w32(m, 100, cur - lma0);
+            lk_w32(m, 104, bend - dstart);
+            lk_w32(m, 108, 6);
+            lk_w32(m, 112, 4);
+            if (!lk_write_file(out, m, 128 + cur))
+            {
+                ffree(m);
+                ffree(img);
+                e32_free(@L);
+                -> g"cannot write the output file\0";
+            };
+            binname = lk_cat2(out, g".bin\0");
+            if (!lk_write_file(binname, img, cur))
+            {
+                ffree(m);
+                ffree(img);
+                e32_free(@L);
+                -> g"cannot write the .bin file\0";
+            };
+            ffree(m);
             ffree(img);
             e32_free(@L);
             -> (byte*)0;

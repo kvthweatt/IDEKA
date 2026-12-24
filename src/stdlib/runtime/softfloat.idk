@@ -1,0 +1,485 @@
+// Author: Karac V. Thweatt
+//
+// softfloat.idk - IEEE 754 binary64 and binary32 arithmetic on integers
+//
+// For targets with no double precision unit (Thumb-2 on Cortex-M with the single precision FPv4-SP). Everything here is plain integer
+// code. A double travels as its 64 bit pattern, a float as its 32 bit pattern. Rounding is to nearest, ties to even. A NaN result is the
+// quiet NaN, the payload of an input NaN is not kept, the exception flags are not raised. The names follow the ARM runtime ABI.
+
+#ifndef IDEKA_STANDARD_TYPES
+#import <..\types.idk>;
+#endif;
+
+#ifndef IDEKA_SOFTFLOAT
+#def IDEKA_SOFTFLOAT 1;
+
+// The position of the highest set bit of x, x is not zero
+def sf_lead(u64 x) -> int
+{
+    int p = 0;
+    if ((x >> 32) !== (u64)0) { p = p + 32; x = x >> 32; };
+    if ((x >> 16) !== (u64)0) { p = p + 16; x = x >> 16; };
+    if ((x >> 8) !== (u64)0) { p = p + 8; x = x >> 8; };
+    if ((x >> 4) !== (u64)0) { p = p + 4; x = x >> 4; };
+    if ((x >> 2) !== (u64)0) { p = p + 2; x = x >> 2; };
+    if ((x >> 1) !== (u64)0) { p = p + 1; };
+    -> p;
+};
+
+// 64 by 64 bit product, the low half is returned and the high half stored
+def sf_mul128(u64 a, u64 b, u64* hi) -> u64
+{
+    u64 m = (u64)0xFFFFFFFF;
+    u64 a0 = a `& m;
+    u64 a1 = a >> 32;
+    u64 b0 = b `& m;
+    u64 b1 = b >> 32;
+    u64 p00 = a0 * b0;
+    u64 p01 = a0 * b1;
+    u64 p10 = a1 * b0;
+    u64 p11 = a1 * b1;
+    u64 mid = (p00 >> 32) + (p01 `& m) + (p10 `& m);
+    *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    -> (p00 `& m) `| (mid << 32);
+};
+
+// The mantissa of the double x with its highest bit at bit 62, the biased exponent of that bit in *ep. A subnormal is normalized, zero gives 0.
+def sf_unpack(u64 x, int* ep) -> u64
+{
+    u64 f = x `& (u64)0xFFFFFFFFFFFFF;
+    int e = (int)((x >> 52) `& (u64)2047);
+    int p, sh;
+    if (e == 0)
+    {
+        if (f == (u64)0) { *ep = 0; -> (u64)0; };
+        p = sf_lead(f);
+        sh = 62 - p;
+        *ep = 11 - sh;
+        -> f << sh;
+    };
+    *ep = e;
+    -> (f `| ((u64)1 << 52)) << 10;
+};
+
+// Rounds and packs: the value is m * 2^(e - 1085), m has its highest bit at bit 62 (or is zero), e may be out of the normal range
+def sf_pack(u64 sign, int e, u64 m) -> u64
+{
+    u64 r, lost;
+    int sh;
+    if (m == (u64)0) { -> sign << 63; };
+    if (e <= 0)
+    {
+        sh = 1 - e;
+        if (sh > 63) { m = (u64)1; }
+        else
+        {
+            lost = m `& (((u64)1 << sh) - (u64)1);
+            m = m >> sh;
+            if (lost !== (u64)0) { m = m `| (u64)1; };
+        };
+        e = 1;
+    };
+    r = m `& (u64)1023;
+    m = m >> 10;
+    if (r > (u64)512 | (r == (u64)512 & (m `& (u64)1) == (u64)1)) { m = m + (u64)1; };
+    if (m >= ((u64)1 << 53)) { m = m >> 1; e = e + 1; };
+    if (e >= 2047) { -> (sign << 63) `| ((u64)2047 << 52); };
+    if ((m >> 52) == (u64)0) { e = 0; };
+    -> (sign << 63) `| ((u64)e << 52) `| (m `& (u64)0xFFFFFFFFFFFFF);
+};
+
+// The same for a binary32 result, the bit pattern is returned in the low word
+def sf_packf(u64 sign, int e, u64 m) -> u32
+{
+    u64 r, lost;
+    int sh;
+    if (m == (u64)0) { -> (u32)(sign << 31); };
+    if (e <= 0)
+    {
+        sh = 1 - e;
+        if (sh > 63) { m = (u64)1; }
+        else
+        {
+            lost = m `& (((u64)1 << sh) - (u64)1);
+            m = m >> sh;
+            if (lost !== (u64)0) { m = m `| (u64)1; };
+        };
+        e = 1;
+    };
+    r = m `& (u64)0x7FFFFFFFFF;
+    m = m >> 39;
+    if (r > (u64)0x4000000000 | (r == (u64)0x4000000000 & (m `& (u64)1) == (u64)1)) { m = m + (u64)1; };
+    if (m >= ((u64)1 << 24)) { m = m >> 1; e = e + 1; };
+    if (e >= 255) { -> (u32)((sign << 31) `| ((u64)255 << 23)); };
+    if ((m >> 23) == (u64)0) { e = 0; };
+    -> (u32)((sign << 31) `| ((u64)e << 23) `| (m `& (u64)0x7FFFFF));
+};
+
+// a + b, the caller flips the sign of b for a subtraction
+def sf_add(u64 a, u64 b) -> u64
+{
+    u64 inf = (u64)0x7FF0000000000000;
+    u64 mask = (u64)0x7FFFFFFFFFFFFFFF;
+    u64 aa = a `& mask;
+    u64 ab = b `& mask;
+    u64 sa, sb, ma, mb, m, t, lost;
+    int ea, eb, d, e, p, sh;
+    if (aa > inf | ab > inf) { -> (u64)0x7FF8000000000000; };
+    if (aa == inf)
+    {
+        if (ab == inf & (a >> 63) !== (b >> 63)) { -> (u64)0x7FF8000000000000; };
+        -> a;
+    };
+    if (ab == inf) { -> b; };
+    if (aa < ab) { t = a; a = b; b = t; t = aa; aa = ab; ab = t; };
+    sa = a >> 63;
+    sb = b >> 63;
+    if (ab == (u64)0)
+    {
+        if (aa == (u64)0) { -> (sa `& sb) << 63; };
+        -> a;
+    };
+    ma = sf_unpack(a, @ea);
+    mb = sf_unpack(b, @eb);
+    d = ea - eb;
+    if (d > 0)
+    {
+        if (d > 63) { mb = (u64)1; }
+        else
+        {
+            lost = mb `& (((u64)1 << d) - (u64)1);
+            mb = mb >> d;
+            if (lost !== (u64)0) { mb = mb `| (u64)1; };
+        };
+    };
+    e = ea;
+    if (sa == sb)
+    {
+        m = ma + mb;
+        if ((m >> 63) !== (u64)0) { m = (m >> 1) `| (m `& (u64)1); e = e + 1; };
+    }
+    else
+    {
+        m = ma - mb;
+        if (m == (u64)0) { -> (u64)0; };
+        p = sf_lead(m);
+        if (p < 62) { sh = 62 - p; m = m << sh; e = e - sh; };
+    };
+    -> sf_pack(sa, e, m);
+};
+
+def !!__aeabi_dadd(u64 a, u64 b) -> u64
+{
+    -> sf_add(a, b);
+};
+
+def !!__aeabi_dsub(u64 a, u64 b) -> u64
+{
+    -> sf_add(a, b `^| (u64)0x8000000000000000);
+};
+
+def !!__aeabi_dmul(u64 a, u64 b) -> u64
+{
+    u64 inf = (u64)0x7FF0000000000000;
+    u64 mask = (u64)0x7FFFFFFFFFFFFFFF;
+    u64 aa = a `& mask;
+    u64 ab = b `& mask;
+    u64 s = (a `^| b) >> 63;
+    u64 ma, mb, hi, lo, m;
+    int ea, eb, e;
+    if (aa > inf | ab > inf) { -> (u64)0x7FF8000000000000; };
+    if (aa == inf | ab == inf)
+    {
+        if (aa == (u64)0 | ab == (u64)0) { -> (u64)0x7FF8000000000000; };
+        -> (s << 63) `| inf;
+    };
+    if (aa == (u64)0 | ab == (u64)0) { -> s << 63; };
+    ma = sf_unpack(a, @ea);
+    mb = sf_unpack(b, @eb);
+    lo = sf_mul128(ma, mb, @hi);
+    m = (hi << 2) `| (lo >> 62);
+    if ((lo `& (((u64)1 << 62) - (u64)1)) !== (u64)0) { m = m `| (u64)1; };
+    e = ea + eb - 1023;
+    if ((m >> 63) !== (u64)0) { m = (m >> 1) `| (m `& (u64)1); e = e + 1; };
+    -> sf_pack(s, e, m);
+};
+
+def !!__aeabi_ddiv(u64 a, u64 b) -> u64
+{
+    u64 inf = (u64)0x7FF0000000000000;
+    u64 mask = (u64)0x7FFFFFFFFFFFFFFF;
+    u64 aa = a `& mask;
+    u64 ab = b `& mask;
+    u64 s = (a `^| b) >> 63;
+    u64 ma, mb, rem, q;
+    int ea, eb, e, i;
+    if (aa > inf | ab > inf) { -> (u64)0x7FF8000000000000; };
+    if (aa == inf)
+    {
+        if (ab == inf) { -> (u64)0x7FF8000000000000; };
+        -> (s << 63) `| inf;
+    };
+    if (ab == inf) { -> s << 63; };
+    if (ab == (u64)0)
+    {
+        if (aa == (u64)0) { -> (u64)0x7FF8000000000000; };
+        -> (s << 63) `| inf;
+    };
+    if (aa == (u64)0) { -> s << 63; };
+    ma = sf_unpack(a, @ea);
+    mb = sf_unpack(b, @eb);
+    e = ea - eb + 1023;
+    if (ma < mb) { ma = ma << 1; e = e - 1; };
+    rem = ma;
+    i = 0;
+    while (i < 63)
+    {
+        q = q << 1;
+        if (rem >= mb) { rem = rem - mb; q = q `| (u64)1; };
+        rem = rem << 1;
+        i++;
+    };
+    if (rem !== (u64)0) { q = q `| (u64)1; };
+    -> sf_pack(s, e, q);
+};
+
+// Square root of a double
+def !!__idk_dsqrt(u64 a) -> u64
+{
+    u64 inf = (u64)0x7FF0000000000000;
+    u64 m, q, rh, rl, th, tl, bits, lo2;
+    int e, k, E, borrow;
+    if ((a `& (u64)0x7FFFFFFFFFFFFFFF) > inf) { -> (u64)0x7FF8000000000000; };
+    if ((a `& (u64)0x7FFFFFFFFFFFFFFF) == (u64)0) { -> a; };
+    if ((a >> 63) !== (u64)0) { -> (u64)0x7FF8000000000000; };
+    if (a == inf) { -> a; };
+    m = sf_unpack(a, @e);
+    E = e - 1023;
+    // m is 1.x * 2^62, an odd exponent moves one bit into the mantissa: radicand is m * 2^62 as a 128 bit number
+    if ((E `& 1) !== 0) { m = m << 1; E = E - 1; };
+    // radicand: high word m >> 2, low word m << 62
+    k = 63;
+    while (k >= 0)
+    {
+        if (k >= 32) { bits = ((m >> 2) >> (2 * (k - 32))) `& (u64)3; }
+        else { bits = ((m << 62) >> (2 * k)) `& (u64)3; };
+        rh = (rh << 2) `| (rl >> 62);
+        rl = (rl << 2) `| bits;
+        th = q >> 62;
+        tl = (q << 2) `| (u64)1;
+        if (rh > th | (rh == th & rl >= tl))
+        {
+            lo2 = rl - tl;
+            borrow = 0;
+            if (rl < tl) { borrow = 1; };
+            rl = lo2;
+            rh = rh - th - (u64)borrow;
+            q = (q << 1) `| (u64)1;
+        }
+        else { q = q << 1; };
+        k--;
+    };
+    if (rh !== (u64)0 | rl !== (u64)0) { q = q `| (u64)1; };
+    -> sf_pack((u64)0, (E >> 1) + 1023, q);
+};
+
+// -1, 0, 1 for less, equal, greater and 2 for unordered
+def sf_cmp(u64 a, u64 b) -> int
+{
+    u64 inf = (u64)0x7FF0000000000000;
+    u64 mask = (u64)0x7FFFFFFFFFFFFFFF;
+    u64 aa = a `& mask;
+    u64 ab = b `& mask;
+    u64 sa = a >> 63;
+    u64 sb = b >> 63;
+    int r;
+    if (aa > inf | ab > inf) { -> 2; };
+    if (aa == (u64)0 & ab == (u64)0) { -> 0; };
+    if (sa !== sb)
+    {
+        if (sa == (u64)1) { -> 0 - 1; };
+        -> 1;
+    };
+    if (aa == ab) { -> 0; };
+    r = 1;
+    if (aa < ab) { r = 0 - 1; };
+    if (sa == (u64)1) { r = 0 - r; };
+    -> r;
+};
+
+def !!__aeabi_dcmpeq(u64 a, u64 b) -> int
+{
+    if (sf_cmp(a, b) == 0) { -> 1; };
+    -> 0;
+};
+
+def !!__aeabi_dcmplt(u64 a, u64 b) -> int
+{
+    if (sf_cmp(a, b) == (0 - 1)) { -> 1; };
+    -> 0;
+};
+
+def !!__aeabi_dcmple(u64 a, u64 b) -> int
+{
+    int c = sf_cmp(a, b);
+    if (c == (0 - 1) | c == 0) { -> 1; };
+    -> 0;
+};
+
+def !!__aeabi_dcmpge(u64 a, u64 b) -> int
+{
+    int c = sf_cmp(a, b);
+    if (c == 1 | c == 0) { -> 1; };
+    -> 0;
+};
+
+def !!__aeabi_dcmpgt(u64 a, u64 b) -> int
+{
+    if (sf_cmp(a, b) == 1) { -> 1; };
+    -> 0;
+};
+
+def !!__aeabi_dcmpun(u64 a, u64 b) -> int
+{
+    if (sf_cmp(a, b) == 2) { -> 1; };
+    -> 0;
+};
+
+// binary32 to binary64
+def !!__aeabi_f2d(u32 f) -> u64
+{
+    u64 s = (u64)(f >> 31);
+    u64 fr = (u64)(f `& (u32)0x7FFFFF);
+    int e = (int)((f >> 23) `& (u32)255);
+    int p, sh;
+    if (e == 255)
+    {
+        if (fr !== (u64)0) { -> (s << 63) `| (u64)0x7FF8000000000000; };
+        -> (s << 63) `| (u64)0x7FF0000000000000;
+    };
+    if (e == 0)
+    {
+        if (fr == (u64)0) { -> s << 63; };
+        p = sf_lead(fr);
+        sh = 62 - p;
+        -> sf_pack(s, 874 + p, fr << sh);
+    };
+    -> sf_pack(s, e - 127 + 1023, (fr `| ((u64)1 << 23)) << 39);
+};
+
+// binary64 to binary32
+def !!__aeabi_d2f(u64 d) -> u32
+{
+    u64 s = d >> 63;
+    u64 aa = d `& (u64)0x7FFFFFFFFFFFFFFF;
+    u64 m;
+    int e;
+    if (aa > (u64)0x7FF0000000000000) { -> (u32)((s << 31) `| (u64)0x7FC00000); };
+    if (aa == (u64)0x7FF0000000000000) { -> (u32)((s << 31) `| (u64)0x7F800000); };
+    if (aa == (u64)0) { -> (u32)(s << 31); };
+    m = sf_unpack(d, @e);
+    -> sf_packf(s, e - 1023 + 127, m);
+};
+
+// the double for the magnitude u with the sign s
+def sf_from_u64(u64 s, u64 u) -> u64
+{
+    int p;
+    u64 m;
+    if (u == (u64)0) { -> (u64)0; };
+    p = sf_lead(u);
+    if (p > 62) { m = (u >> 1) `| (u `& (u64)1); }
+    else { m = u << (62 - p); };
+    -> sf_pack(s, 1023 + p, m);
+};
+
+def !!__aeabi_i2d(int v) -> u64
+{
+    u32 mag;
+    if (v < 0)
+    {
+        mag = (u32)(0 - v);
+        -> sf_from_u64((u64)1, (u64)mag);
+    };
+    mag = (u32)v;
+    -> sf_from_u64((u64)0, (u64)mag);
+};
+
+def !!__aeabi_ui2d(u32 v) -> u64
+{
+    -> sf_from_u64((u64)0, (u64)v);
+};
+
+def !!__aeabi_l2d(i64 v) -> u64
+{
+    if (v < (i64)0) { -> sf_from_u64((u64)1, (u64)((i64)0 - v)); };
+    -> sf_from_u64((u64)0, (u64)v);
+};
+
+def !!__aeabi_ul2d(u64 v) -> u64
+{
+    -> sf_from_u64((u64)0, v);
+};
+
+// the magnitude of d truncated to an integer, set to the all ones pattern when it does not fit in bits. NaN is 0.
+def sf_trunc(u64 d, int bits) -> u64
+{
+    u64 s = d >> 63;
+    int e = (int)((d >> 52) `& (u64)2047);
+    u64 m;
+    int ex;
+    if ((d `& (u64)0x7FFFFFFFFFFFFFFF) > (u64)0x7FF0000000000000) { -> (u64)0; };
+    if (e < 1023) { -> (u64)0; };
+    ex = e - 1023;
+    if (ex >= bits) { -> (u64)0xFFFFFFFFFFFFFFFF; };
+    m = (d `& (u64)0xFFFFFFFFFFFFF) `| ((u64)1 << 52);
+    if (ex <= 52) { -> m >> (52 - ex); };
+    -> m << (ex - 52);
+};
+
+def !!__aeabi_d2iz(u64 d) -> int
+{
+    u64 s = d >> 63;
+    u64 m;
+    if ((d `& (u64)0x7FFFFFFFFFFFFFFF) > (u64)0x7FF0000000000000) { -> 0; };
+    m = sf_trunc(d, 31);
+    if (m == (u64)0xFFFFFFFFFFFFFFFF)
+    {
+        if (s == (u64)1) { -> (int)0x80000000; };
+        -> (int)0x7FFFFFFF;
+    };
+    if (s == (u64)1) { -> 0 - (int)m; };
+    -> (int)m;
+};
+
+def !!__aeabi_d2uiz(u64 d) -> u32
+{
+    u64 m;
+    if ((d >> 63) == (u64)1) { -> (u32)0; };
+    m = sf_trunc(d, 32);
+    if (m == (u64)0xFFFFFFFFFFFFFFFF) { -> (u32)0xFFFFFFFF; };
+    -> (u32)m;
+};
+
+def !!__aeabi_d2lz(u64 d) -> i64
+{
+    u64 s = d >> 63;
+    u64 m;
+    if ((d `& (u64)0x7FFFFFFFFFFFFFFF) > (u64)0x7FF0000000000000) { -> (i64)0; };
+    m = sf_trunc(d, 63);
+    if (m == (u64)0xFFFFFFFFFFFFFFFF)
+    {
+        if (s == (u64)1) { -> (i64)0x8000000000000000; };
+        -> (i64)0x7FFFFFFFFFFFFFFF;
+    };
+    if (s == (u64)1) { -> (i64)0 - (i64)m; };
+    -> (i64)m;
+};
+
+def !!__aeabi_d2ulz(u64 d) -> u64
+{
+    if ((d >> 63) == (u64)1) { -> (u64)0; };
+    -> sf_trunc(d, 64);
+};
+
+#endif;

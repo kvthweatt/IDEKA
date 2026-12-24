@@ -481,6 +481,44 @@ namespace IDEKA
             };
         };
 
+        // The end of a chain of names joined by '|' that continues after t[.., te): for "A | B | C" with te after A it is
+        // the end of C. A te that no '|' follows comes back unchanged. *bad is set when a '|' has no name after it.
+        pp_or_end(byte* t, int hi, int te, bool* bad) -> int
+        {
+            int p = te, q, w;
+            bool more = true;
+            while (more)
+            {
+                q = p;
+                while (q < hi)
+                {
+                    w = pp_ws_fwd(t, hi, q);
+                    if (w == 0) { break; };
+                    q = q + w;
+                };
+                if (pp_at(t, hi, q) !== '|')
+                {
+                    more = false;
+                    continue;
+                };
+                q++;
+                while (q < hi)
+                {
+                    w = pp_ws_fwd(t, hi, q);
+                    if (w == 0) { break; };
+                    q = q + w;
+                };
+                p = q;
+                while (p < hi & pp_is_word((int)t[p])) { p++; };
+                if (p == q)
+                {
+                    *bad = true;
+                    -> q;
+                };
+            };
+            -> p;
+        };
+
         // End of the line that starts at p, following str.splitlines().
         // *tl receives the terminator length (0 at end of text).
         pp_eol(byte* t, int n, int p, int* tl) -> int
@@ -1688,6 +1726,7 @@ namespace IDEKA
         bool pp_x64 = false;
         bool pp_x32 = false;
         bool pp_a32 = false;
+        bool pp_thumb = false;
         // 0 the host decides, 1 the target is Windows, 2 the target is Linux (set with an i386 target)
         int pp_os = 0;
 
@@ -2063,6 +2102,14 @@ namespace IDEKA
                 ->;
             };
 
+            // The ARM32 target generates Thumb-2 code (no double precision unit): __THUMB__ is 1
+            set_thumb() -> void
+            {
+                pp_thumb = true;
+                this.define(g"__THUMB__\0", g"1\0");
+                ->;
+            };
+
             // Makes the target a 32 bit ARM processor (A32, ARM mode), whatever the host is (cross compilation)
             set_arch_arm32() -> void
             {
@@ -2129,6 +2176,7 @@ namespace IDEKA
                 this.define(g"__ARCH_ARM__\0", g"0\0");
                 this.define(g"__ARCH_ARM64__\0", g"0\0");
                 this.define(g"__ARCH_RISCV__\0", g"0\0");
+                this.define(g"__THUMB__\0", g"0\0");
 
                 this.define(g"__WINDOWS__\0", g"0\0");
                 this.define(g"__LINUX__\0", g"0\0");
@@ -2183,6 +2231,7 @@ namespace IDEKA
                 if (pp_x64) { this.set_arch_x86_64(); };
                 if (pp_x32) { this.set_arch_x86_32(); };
                 if (pp_a32) { this.set_arch_arm32(); };
+                if (pp_thumb) { this.set_thumb(); };
                 if (pp_os == 1) { this.set_os_windows(); };
                 if (pp_os == 2) { this.set_os_linux(); };
                 ->;
@@ -3784,7 +3833,7 @@ namespace IDEKA
                     s = lo,
                     e = hi;
                 int a, b, ts, te, nx, semi, q1, q2, j, k, np, w, tcount, name_off, name_len, paren_open, paren_close, body_off, body_len, pa, pe, pc, njoin;
-                bool more, have;
+                bool more, have, orbad;
                 int ent;
 
                 pp_trim(text, @s, @e);
@@ -4171,7 +4220,17 @@ namespace IDEKA
                                                         }
                                                             default
                                                             {
-                                                                -> this.process_conditional(ll, i, ts, te - ts, pp_starts(text, s, e, g"#ifndef\0", 7), false);
+                                                                // '|' joins names: #ifdef A | B is true when A or B is defined
+                                                                orbad = text[ts] == '|';
+                                                                k = pp_or_end(text, hi, te, @orbad);
+                                                                if (orbad)
+                                                                {
+                                                                    this.e_begin(PPError.SYNTAX);
+                                                                    this.errb.put_str(g"[PREPROCESSOR] Missing name after '|' in the condition at line \0");
+                                                                    this.errb.put_int(this.cur_lineno);
+                                                                    -> -1;
+                                                                };
+                                                                -> this.process_conditional(ll, i, ts, k - ts, pp_starts(text, s, e, g"#ifndef\0", 7), false);
                                                             };
                                                         };
                                                     }
@@ -4521,7 +4580,26 @@ namespace IDEKA
             cond_true(byte* text, int off, int n, bool invert, bool check_macros) -> bool
             {
                 bool defined;
-                int e;
+                int e, p, q, end;
+                // "A | B | C": defined when any of the names is
+                if (pp_find(text, off, off + n, 124) !== -1)
+                {
+                    end = off + n;
+                    p = off;
+                    while (p < end)
+                    {
+                        while (p < end & !pp_is_word((int)text[p])) { p++; };
+                        q = p;
+                        while (q < end & pp_is_word((int)text[q])) { q++; };
+                        if (q > p)
+                        {
+                            if (this.cond_true(text, p, q - p, false, check_macros)) { defined = true; };
+                        };
+                        p = q;
+                    };
+                    if (invert) { -> !defined; };
+                    -> defined;
+                };
                 switch (check_macros)
                 {
                     case (true) {
@@ -4564,7 +4642,7 @@ namespace IDEKA
             parse_condition(byte* text, int lo, int hi, int lineno) -> bool
             {
                 int p, q, n, w;
-                bool inv, ok3;
+                bool inv, ok3, orb;
 
                 // defined(X) and !defined(X)
                 p = lo;
@@ -4698,6 +4776,18 @@ namespace IDEKA
                 }
                     default {};
                 };
+                // "A | B | C": names joined by '|'
+                if (!ok3 & hi > lo)
+                {
+                    p = lo;
+                    while (p < hi & pp_is_word((int)text[p])) { p++; };
+                    if (p > lo)
+                    {
+                        orb = false;
+                        q = pp_or_end(text, hi, p, @orb);
+                        if (!orb & q == hi & q > p) { ok3 = true; };
+                    };
+                };
                 switch (ok3)
                 {
                     case (true) {
@@ -4711,7 +4801,7 @@ namespace IDEKA
                         this.e_begin(PPError.SYNTAX);
                         this.errb.put_str(g"[PREPROCESSOR] Unsupported #elif condition '\0");
                         this.errb.put_n(text + lo, hi - lo);
-                        this.errb.put_str(f"' at line {lineno}. Only 'SYMBOL', 'defined(SYMBOL)', and '!defined(SYMBOL)' are supported.\0");
+                        this.errb.put_str(f"' at line {lineno}. Only 'SYMBOL', 'SYMBOL | SYMBOL', 'defined(SYMBOL)', and '!defined(SYMBOL)' are supported.\0");
                         -> false;
                     };
                 };

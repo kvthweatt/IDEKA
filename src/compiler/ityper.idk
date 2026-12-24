@@ -551,6 +551,7 @@ namespace IDEKA
             Node* cur_fn;       // function being walked, or null
             TypeSpec* cur_ret;  // its return type
             int typed, untyped;
+            int in_defer;       // nesting depth of defer statements being walked; a ~ in one runs at scope end
             bool raw;           // next type_of call skips __expr promotion
             int ov_line;        // line of the call being resolved, 0 when every declaration is visible
             int fs_line;        // line of the enclosing f-string, whose parts carry no line of their own
@@ -2696,7 +2697,18 @@ namespace IDEKA
                                 e = st_lookup_any(this.st, n.text, (byte*)0);
                                 switch (e == (IDKC_SYMENTRY*)0)
                                 {
-                                    case (true) { -> (TypeSpec*)0; }
+                                    case (true) {
+                                    switch (this.was_moved(n.text))
+                                    {
+                                        case (true) {
+                                        this.ck.clear_msg();
+                                        this.ck.mb.put_str(f"unknown identifier '{n.text}', it was moved out by ~\0");
+                                        this.report(Severity.ERROR, n);
+                                    }
+                                        default {};
+                                    };
+                                    -> (TypeSpec*)0;
+                                }
                                     default
                                     {
                                         switch (e.kind_id == SymbolKind.VARIABLE)
@@ -3268,6 +3280,70 @@ namespace IDEKA
                 -> false;
             };
 
+            // `~x` moves x out of its scope: when x lives in the scope the move is written in, the name is removed from
+            // the symbol table, so a later use is an unknown identifier. A move inside a nested block leaves the name
+            // alone, because the block may be an arm that does not run; the code generator tracks those.
+            tie_remove(Node* an) -> void
+            {
+                NameMap* sc;
+                switch (an == (Node*)0)
+                {
+                    case (true) { ->; }
+                    default {};
+                };
+                switch (an.kind !== NodeKind.IDENTIFIER | an.text == (byte*)0 | this.in_defer > 0)
+                {
+                    case (true) { ->; }
+                    default {};
+                };
+                sc = (NameMap*)this.st.scopes.items[this.st.scopes.len - 1];
+                switch (nm_get(sc, an.text)!?)
+                {
+                    case (true) {
+                    nm_del(sc, an.text);
+                    // the scope keeps a marker under "~name", so a later use can say the name was moved
+                    nm_put(sc, join3(g"~\0", an.text, g"\0"), (void*)1);
+                }
+                    default {};
+                };
+                ->;
+            };
+
+            // True when a ~ removed name from one of the scopes that are open now
+            was_moved(byte* name) -> bool
+            {
+                int i = this.st.scopes.len - 1;
+                bool r;
+                byte* key = join3(g"~\0", name, g"\0");
+                while (i >= 0 & !r)
+                {
+                    r = nm_get((NameMap*)this.st.scopes.items[i], key)!?;
+                    i--;
+                };
+                ffree(key);
+                -> r;
+            };
+
+            // A tied variable read into an untied variable needs the explicit move: `int y = ~x;`
+            tied_move_check(TypeSpec* dst, Node* sn) -> void
+            {
+                switch (dst == (TypeSpec*)0 | sn == (Node*)0)
+                {
+                    case (true) { ->; }
+                    default {};
+                };
+                switch ((dst.flags `& TS_TIED) == 0 & this.tied_var_arg(sn))
+                {
+                    case (true) {
+                    this.ck.clear_msg();
+                    this.ck.mb.put_str(f"'{sn.text}' is tied and must be moved with ~ to be read into an untied variable\0");
+                    this.report(Severity.ERROR, sn);
+                }
+                    default {};
+                };
+                ->;
+            };
+
             // A tied parameter accepts only a tied variable, an untied parameter never one
             tied_ok(TypeSpec* pt, Node* an) -> bool
             {
@@ -3395,6 +3471,15 @@ namespace IDEKA
                                             case (true) {
                                             this.ck.clear_msg();
                                             this.ck.mb.put_str(f"parameter {i} of '{n.text}' requires a tied argument (~), but a non-tied expression was passed\0");
+                                            this.report(Severity.ERROR, n);
+                                        }
+                                            default {};
+                                        };
+                                        switch (((pt.flags `& TS_TIED) == 0) & this.tied_var_arg(an))
+                                        {
+                                            case (true) {
+                                            this.ck.clear_msg();
+                                            this.ck.mb.put_str(f"argument {i} of '{n.text}' is tied and must be moved with ~ to be passed to an untied parameter\0");
                                             this.report(Severity.ERROR, n);
                                         }
                                             default {};
@@ -4326,7 +4411,7 @@ namespace IDEKA
                                                                                                                                                                                                                                             {
                                                                                                                                                                                                                                                 switch (k == NodeKind.TIE_EXPRESSION)
                                                                                                                                                                                                                                                 {
-                                                                                                                                                                                                                                                    case (true) { -> this.type_raw(n.a); }
+                                                                                                                                                                                                                                                    case (true) { t = this.type_raw(n.a); this.tie_remove(n.a); -> t; }
                                                                                                                                                                                                                                                     default
                                                                                                                                                                                                                                                     {
                                                                                                                                                                                                                                                         switch (k == NodeKind.FUNCTION_POINTER_CALL)
@@ -5772,6 +5857,27 @@ namespace IDEKA
                         };
                     };
                 };
+                // a global is read by every function, so one move would invalidate it for the whole program
+                switch (ts!? & (st_is_global_scope(this.st) | ts.storage_class == StorageClass.GLOBAL))
+                {
+                    case (true) {
+                    switch ((ts.flags `& TS_TIED) !== 0)
+                    {
+                        case (true) {
+                        this.ck.clear_msg();
+                        this.ck.mb.put_str(f"global variable '{n.text}' cannot have a tied type\0");
+                        this.report(Severity.ERROR, n);
+                    }
+                        default {};
+                    };
+                }
+                    default {};
+                };
+                switch (n.a!?)
+                {
+                    case (true) { this.tied_move_check(ts, n.a); }
+                    default {};
+                };
                 switch (chk & !st_is_global_scope(this.st))
                 {
                     case (true) {
@@ -5945,6 +6051,13 @@ namespace IDEKA
                     default
                     {
                         int k = n.kind;
+                        if (k == NodeKind.DEFER_STATEMENT)
+                        {
+                            this.in_defer++;
+                            this.walk_children(n);
+                            this.in_defer--;
+                            ->;
+                        };
                         switch (is_expr_kind(k))
                         {
                             case (true) {
@@ -5979,7 +6092,7 @@ namespace IDEKA
                                                         case (true) {
                                                         switch (n.a!?)
                                                         {
-                                                            case (true) { this.conv_check(n.a.ety, n.b, Site.STORE); }
+                                                            case (true) { this.tied_move_check(n.a.ety, n.b); this.conv_check(n.a.ety, n.b, Site.STORE); }
                                                             default {};
                                                         };
                                                     }

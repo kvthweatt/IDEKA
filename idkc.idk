@@ -92,6 +92,7 @@ module IDEKA_MEP
         println("  --backend <name>  Code generator backend: x64 (native x86_64 assembly, iasm and ilink, the default) llvm (LLVM IR, llc and a system linker) or a64 (AArch64 assembly, system as and ld)\0");
         println("  --arch <name>     Target processor: x86_64, arm64, x86_32 or arm32 (A32, Linux EABI), default is the host. Another processor than the host's also implies the portable baseline instruction set\0");
         println("  --portable        Restrict the generated code to the baseline instruction set of the target instead of what this processor has\0");
+        println("  --thumb           with --arch arm32: Thumb-2 code (Cortex-M class cores)\0");
         println("  --abi <name>      calling convention and executable format: sysv (ELF), win64 (PE32+) or win32 (PE32, with --arch x86_32), default is the host\0");
         print();
         println("Additional:\0");
@@ -599,6 +600,7 @@ module IDEKA_MEP
     bool X64_TARGET;       // --arch x86_64: preprocess for an x86_64 target even when the host is another processor
     bool X32_BACKEND;      // --arch x86_32: i386 assembly assembled with iasm in 32 bit mode and linked with ilink_elf32
     bool A64_BACKEND;      // --backend a64: AArch64 assembly (GNU syntax) assembled with iasm and linked with ilink
+    bool A32_THUMB;        // --thumb: with --arch arm32, Thumb-2 code for Cortex-M class cores
     bool A32_BACKEND;      // --arch arm32: ARM (A32) assembly assembled with iasm_a32 and linked with ilink_elf32, Linux EABI only
 
     // The debug block idkc.py prints before compiling
@@ -619,8 +621,16 @@ module IDEKA_MEP
         println("START DEBUG\0");
         if (A32_BACKEND)
         {
-            println("Target platform: Linux\0");
-            println("Module triple: armv7-unknown-linux-gnueabi\0");
+            if (X64_ABI == 1)
+            {
+                println("Target platform: Windows\0");
+                println("Module triple: thumbv7-pc-windows-msvc\0");
+            }
+            else
+            {
+                println("Target platform: Linux\0");
+                println("Module triple: armv7-unknown-linux-gnueabi\0");
+            };
         }
         elif (X32_BACKEND)
         {
@@ -899,24 +909,80 @@ module IDEKA_MEP
     bool BUILD_EXPECT_FAIL;
     // '#[bin_mode]' of the module being built: the bit width of the data model, 64 by default
     int BUILD_BIN_MODE = 64;
+    // '#[target] = baremetal': a freestanding Cortex-M image, with the '#[flash_base]', '#[ram_base]', '#[ram_size]' and '#[stack_size]' of the module
+    bool BM_ON;
+    byte* BM_ENTRY_SYM;     // the mangled symbol of '#[entrypoint_function]', null: the first main
+    byte* BM_ENTRY_NAME;    // its plain function name, the DCE root
+    i64 BM_FLASH, BM_RAM, BM_RAMSIZE, BM_STACK;
     // --asm-only: llc writes AT&T assembly to the output path and the chain stops before linking
     bool ASM_ONLY;
     bool SHARED_OUT;    // --shared: the output is a shared library, every global symbol is exported and nothing is dead code
     bool X64_BACKEND;      // --backend x64: x86_64 assembly through iasm instead of LLVM IR through llc
 
+    // True when text[st..en) is a function label: starts in column 0 with a name and ends with ':' (not .L locals or directives)
+    iasm_is_func_label(byte* t, int st, int en) -> bool
+    {
+        while (en > st & (t[en - 1] == 13 | t[en - 1] == 32 | t[en - 1] == 9)) { en--; };
+        if (en <= st) { -> false; };
+        if (t[st] == 32 | t[st] == 9 | t[st] == '.') { -> false; };
+        -> t[en - 1] == ':';
+    };
+
+    // Prints the lines of text[st..en) followed by a newline
+    iasm_print_span(byte* t, int st, int en) -> void
+    {
+        int k;
+        byte* b = (byte*)fmalloc((u64)(en - st + 1));
+        defer ffree(b);
+        while (k < en - st) { b[k] = t[st + k]; k++; };
+        b[k] = (byte)0;
+        println(b);
+    };
+
+    // Reports an assembler error: the message, then the whole function holding the failing line, with a marker under it
+    iasm_report(byte* text, int len, int line, byte* err) -> void
+    {
+        int i, ln, st, en, fs, fl;
+        print("iasm: line \0");
+        print(line);
+        print(": \0");
+        println(err);
+        if (line < 1) { -> void; };
+        // pass 1: the start of the function holding the failing line
+        i = 0; ln = 0; fs = -1; fl = 0;
+        while (i < len & ln < line)
+        {
+            st = i;
+            while (i < len & text[i] !== 10) { i++; };
+            ln++;
+            if (iasm_is_func_label(text, st, i)) { fs = st; fl = ln; };
+            i++;
+        };
+        if (ln < line) { -> void; };
+        if (fs < 0) { fs = 0; fl = 1; };
+        // pass 2: print from the function label to the next function label
+        i = fs; ln = fl;
+        while (i < len)
+        {
+            st = i;
+            while (i < len & text[i] !== 10) { i++; };
+            en = i;
+            if (ln > line & iasm_is_func_label(text, st, en)) { -> void; };
+            iasm_print_span(text, st, en);
+            if (ln == line) { println("----^\0"); };
+            ln++;
+            i++;
+        };
+    };
+
     // Assembles the x86_64 text the x64 backend emitted into an ELF or COFF object with iasm
     iasm_object(byte* text, int len, byte* dst) -> bool
     {
-        ~Asm* a;
-        defer ffree((byte*)~a);
-        if (X64_ABI == 1) { a = iasm_new_for(IA_FMT_COFF); }
-        else { a = iasm_new_for(IA_FMT_ELF); };
+        const Asm* a = iasm_new_for(X64_ABI == 1 ? IA_FMT_COFF : IA_FMT_ELF);
+        defer ffree((byte*)a);
         if (!iasm_assemble(a, text, len))
         {
-            print("iasm: line \0");
-            print(a.line);
-            print(": \0");
-            println(a.err);
+            iasm_report(text, len, a.line, a.err);
             -> false;
         };
         if (!iasm_finish(a))
@@ -950,14 +1016,11 @@ module IDEKA_MEP
     // Assembles the i386 text the x32 backend emitted into an ELF32 object with iasm in 32 bit mode
     iasm_object32(byte* text, int len, byte* dst) -> bool
     {
-        ~Asm* a = iasm_new32();
+        const Asm* a = iasm_new32();
         defer ffree((byte*)~a);
         if (!iasm_assemble(a, text, len))
         {
-            print("iasm: line \0");
-            print(a.line);
-            print(": \0");
-            println(a.err);
+            iasm_report(text, len, a.line, a.err);
             -> false;
         };
         if (!iasm_finish(a))
@@ -978,14 +1041,13 @@ module IDEKA_MEP
     // Assembles the ARM (A32) text the a32 backend emitted into an ELF32 object with iasm_a32
     iasm_object_a32(byte* text, int len, byte* dst) -> bool
     {
-        ~A3* a = a3_new();
+        const A3* a = a3_new();
         defer ffree((byte*)~a);
+        a.thumb = A32_THUMB;
+        a.dpvfp = X64_ABI == 1;
         if (!a3_assemble(a, text, len))
         {
-            print("iasm: line \0");
-            print(a.line);
-            print(": \0");
-            println(a.err);
+            iasm_report(text, len, a.line, a.err);
             -> false;
         };
         if (!a3_write_elf(a, dst))
@@ -1000,14 +1062,11 @@ module IDEKA_MEP
     // Assembles the AArch64 text the a64 backend emitted into an ELF object with iasm
     iasm_object_a64(byte* text, int len, byte* dst) -> bool
     {
-        ~A6* a = a6_new();
+        const A6* a = a6_new();
         defer ffree((byte*)~a);
         if (!a6_assemble(a, text, len))
         {
-            print("iasm: line \0");
-            print(a.line);
-            print(": \0");
-            println(a.err);
+            iasm_report(text, len, a.line, a.err);
             -> false;
         };
         bool wrote64;
@@ -1032,7 +1091,7 @@ module IDEKA_MEP
     native_link_pe(byte* obj, byte* exe, int* rc) -> void
     {
         int i = -1;
-        ~byte** objs = (byte**)fmalloc(8 * (9*(++i)*i + 13*i + 2)),
+        const byte** objs = (byte**)fmalloc(8 * (9*(++i)*i + 13*i + 2)),
                 libs = #",
                 dirs = #";
         defer(ffree(~objs));
@@ -1101,11 +1160,11 @@ module IDEKA_MEP
         }
         else
         {
-            ~byte* subs = cfg_str("subsystem\0", "console\0");
+            const byte* subs = cfg_str("subsystem\0", "console\0");
             defer ffree((byte*)~subs);
             if (lk_streq(subs, "windows\0")) { sub = 2; };
         };
-        ~byte* ent = cfg_str("entrypoint\0", "FRTStartup\0");
+        const byte* ent = cfg_str("entrypoint\0", "FRTStartup\0");
         defer ffree((byte*)~ent);
         lkerr = lk_pe_link(objs, 1, libs, nl, dirs, nd, ent, sub, 67108864, exe);
         if (lkerr == (byte*)0) { *rc = 0; }
@@ -1246,14 +1305,151 @@ module IDEKA_MEP
         -> found;
     };
 
+    // The name of the first symbol the object defines that starts with nm, null when there is none
+    x32_sym_pre(byte* obj, byte* nm) -> byte*
+    {
+        int size, k, j, shoff, shnum, shent, sh, off, len, link, strsh, stroff, i, nsym, nameoff, sym;
+        byte* m = lk_read_file(obj, @size);
+        bool found, same;
+        byte* fname;
+        if (m == (byte*)0) { -> (byte*)0; };
+        shoff = x32_rd32(m, 32);
+        shent = (int)m[46] `| ((int)m[47] << 8);
+        shnum = (int)m[48] `| ((int)m[49] << 8);
+        k = 0;
+        while (k < shnum & !found)
+        {
+            sh = shoff + k * shent;
+            // SHT_SYMTAB
+            if (x32_rd32(m, sh + 4) == 2)
+            {
+                off = x32_rd32(m, sh + 16);
+                len = x32_rd32(m, sh + 20);
+                link = x32_rd32(m, sh + 24);
+                strsh = shoff + link * shent;
+                stroff = x32_rd32(m, strsh + 16);
+                nsym = len / 16;
+                i = 0;
+                while (i < nsym & !found)
+                {
+                    sym = off + i * 16;
+                    // st_shndx is not SHN_UNDEF: the object defines it
+                    if (((int)m[sym + 14] `| ((int)m[sym + 15] << 8)) !== 0)
+                    {
+                        nameoff = stroff + x32_rd32(m, sym);
+                        j = 0;
+                        while (nm[j]!? & m[nameoff + j] == nm[j]) { j++; };
+                        same = nm[j] == (byte)0;
+                        if (same) { found = true; fname = lk_dup(m + nameoff); };
+                    };
+                    i++;
+                };
+            };
+            k++;
+        };
+        ffree(m);
+        -> fname;
+    };
+
+    x32_defines_pre(byte* obj, byte* nm) -> bool
+    {
+        byte* f = x32_sym_pre(obj, nm);
+        if (f == (byte*)0) { -> false; };
+        ffree(f);
+        -> true;
+    };
+
     // The runtime brought its own start code
     x32_has_start(byte* obj) -> bool -> x32_defines(obj, g"_start\0");
 
     // The start code of a Windows i386 program that has no runtime: main(0, 0), then ExitProcess with its result
     x32_crt0_win() -> byte* -> g"\t.text\n\t.globl _start\n_start:\n\txorl %ebp, %ebp\n\tpushl $0\n\tpushl $0\n\tcall main\n\taddl $8, %esp\n\tpushl %eax\n\tcall ExitProcess\n\0";
 
+    // The start code of a Windows ARM32 program that has no runtime: main(0, 0), then ExitProcess with its result
+    a32_crt0_win() -> byte* -> g"\t.text\n\t.globl _start\n\t.type _start,%function\n_start:\n\tmov r11, #0\n\tmov r0, #0\n\tmov r1, #0\n\tbl main\n\tbl ExitProcess\n\0";
+
     // The start code of a Linux ARM program that has no runtime: main(argc, argv), then exit with its result
     a32_crt0() -> byte* -> g"\t.text\n\t.globl _start\n_start:\n\tmov r11, #0\n\tldr r0, [sp]\n\tadd r1, sp, #4\n\tbic sp, sp, #7\n\tbl main\n\tmov r7, #1\n\tsvc #0\n\0";
+
+
+    // The start code of a bare metal image: the vector table of a Cortex-M core and the reset handler. The reset handler copies
+    // the initial values of the writable data from flash to RAM, zeroes the rest, calls main(0, 0) and sleeps when it returns.
+    // The linker defines __stack_top, __data_lma, __data_start, __data_end, __bss_start and __bss_end.
+    bm_start_a() -> byte*
+    {
+        -> g"\t.section .vectors,\"a\"\n\t.globl __vectors\n__vectors:\n\t.word __stack_top\n\t.word Reset_Handler\n\t.word Default_Handler\n\t.word Default_Handler\n\t.word Default_Handler\n\t.word Default_Handler\n\t.word Default_Handler\n\t.word 0\n\t.word 0\n\t.word 0\n\t.word 0\n\t.word Default_Handler\n\t.word Default_Handler\n\t.word 0\n\t.word Default_Handler\n\t.word Default_Handler\n\t.text\n\t.globl Reset_Handler\n\t.type Reset_Handler,%function\nReset_Handler:\n\tmovw r0, #:lower16:__data_lma\n\tmovt r0, #:upper16:__data_lma\n\tmovw r1, #:lower16:__data_start\n\tmovt r1, #:upper16:__data_start\n\tmovw r2, #:lower16:__data_end\n\tmovt r2, #:upper16:__data_end\n.Lbm_copy:\n\tcmp r1, r2\n\tbhs .Lbm_copied\n\tldr r3, [r0]\n\tstr r3, [r1]\n\tadd r0, r0, #4\n\tadd r1, r1, #4\n\tb .Lbm_copy\n.Lbm_copied:\n\tmovw r1, #:lower16:__bss_start\n\tmovt r1, #:upper16:__bss_start\n\tmovw r2, #:lower16:__bss_end\n\tmovt r2, #:upper16:__bss_end\n\tmov r3, #0\n.Lbm_zero:\n\tcmp r1, r2\n\tbhs .Lbm_zeroed\n\tstr r3, [r1]\n\tadd r1, r1, #4\n\tb .Lbm_zero\n.Lbm_zeroed:\n\tmov r11, #0\n\tmov r0, #0\n\tmov r1, #0\n\tbl \0";
+    };
+
+    bm_start_b() -> byte*
+    {
+        -> g"\n.Lbm_halt:\n\twfi\n\tb .Lbm_halt\n\t.size Reset_Handler, .-Reset_Handler\n\t.globl Default_Handler\n\t.type Default_Handler,%function\nDefault_Handler:\n\tb Default_Handler\n\t.size Default_Handler, .-Default_Handler\n\0";
+    };
+
+    // Links the object as a bare metal image: the ELF file exe and the raw flash image exe + ".bin"
+    native_link_bm(byte* obj, byte* exe, int* rc) -> void
+    {
+        byte** objs = (byte**)fmalloc(8 * 3);
+        byte* lkerr, st, mn;
+        Buf crt, src;
+        int cl;
+        crt.__init();
+        defer crt.__exit();
+        src.__init();
+        defer src.__exit();
+        // freestanding: the Linux system call layer of the runtime has no place in an image that has no operating system
+        if (x32_defines_pre(obj, g"lc_sys\0"))
+        {
+            *rc = 1;
+            println("ilink: a bare metal image is freestanding, the program uses the Linux system call layer (libc32)\0");
+            ffree((byte*)objs);
+            ->;
+        };
+        objs[0] = obj;
+        crt.put_str(exe);
+        crt.put_str(".start.o\0");
+        // main has the name of its module around it: the symbol that starts with main__, or plain main
+        if (BM_ENTRY_SYM!?)
+        {
+            if (x32_defines(obj, BM_ENTRY_SYM)) { mn = lk_dup(BM_ENTRY_SYM); };
+        }
+        else
+        {
+            mn = x32_sym_pre(obj, g"main__\0");
+            if (mn == (byte*)0 & x32_defines(obj, g"main\0")) { mn = lk_dup(g"main\0"); };
+        };
+        if (mn == (byte*)0)
+        {
+            *rc = 1;
+            if (BM_ENTRY_SYM!?) { println("ilink: the function of '#[entrypoint_function]' is not defined with that signature\0"); }
+            else { println("ilink: a bare metal image needs a main function\0"); };
+            ffree((byte*)objs);
+            ->;
+        };
+        src.put_str(bm_start_a());
+        src.put_str(mn);
+        src.put_str(bm_start_b());
+        src.put(0);
+        ffree(mn);
+        st = src.mem;
+        while (st[cl]!?) { cl++; };
+        if (!iasm_object_a32(st, cl, crt.mem))
+        {
+            *rc = 1;
+            ffree((byte*)objs);
+            ->;
+        };
+        objs[1] = crt.mem;
+        lkerr = lk_elf32_link_bm(objs, 2, g"Reset_Handler\0", exe, BM_FLASH, BM_RAM, BM_RAMSIZE, BM_STACK);
+        if (lkerr == (byte*)0) { *rc = 0; }
+        else
+        {
+            *rc = 1;
+            print("ilink: \0");
+            println(lkerr);
+        };
+        ffree((byte*)objs);
+        ->;
+    };
 
     native_link_elf_a32(byte* obj, byte* exe, byte* errpath, int* rc) -> void
     {
@@ -1338,6 +1534,7 @@ module IDEKA_MEP
         byte* lkerr, ct, entry, dd, sr, sw, s32;
         Buf crt;
         int cl, no, nd, sub;
+        bool crt_ok;
         crt.__init();
         defer crt.__exit();
         objs[0] = obj;
@@ -1348,9 +1545,11 @@ module IDEKA_MEP
             entry = g"_start\0";
             crt.put_str(exe);
             crt.put_str(".crt0.o\0");
-            ct = x32_crt0_win();
+            if (A32_BACKEND) { ct = a32_crt0_win(); } else { ct = x32_crt0_win(); };
             while (ct[cl]!?) { cl++; };
-            if (!iasm_object32(ct, cl, crt.mem))
+            if (A32_BACKEND) { crt_ok = iasm_object_a32(ct, cl, crt.mem); }
+            else { crt_ok = iasm_object32(ct, cl, crt.mem); };
+            if (!crt_ok)
             {
                 *rc = 1;
                 ffree((byte*)objs);
@@ -1365,7 +1564,9 @@ module IDEKA_MEP
         if (dd!?) { dirs[nd] = dd; nd++; };
         if (sr!?)
         {
-            sw = join3(sr, g"\\SysWOW64\\\0", g"\0");
+            // an ARM32 program takes the names of the system DLLs of an ARM64 Windows (SysArm32), else of the host
+            if (A32_BACKEND) { sw = join3(sr, g"\\SysArm32\\\0", g"\0"); }
+            else { sw = join3(sr, g"\\SysWOW64\\\0", g"\0"); };
             s32 = join3(sr, g"\\System32\\\0", g"\0");
             dirs[nd] = sw;
             nd++;
@@ -1478,7 +1679,7 @@ module IDEKA_MEP
         obj.put_str(f"build/{bd_s}/{stem}.o\0");
         exe.put_str(f"build/{ed_s}/\0");
         exe.put_str(ostem);
-        if ((X32_BACKEND | A64_BACKEND) & X64_ABI == 1) { exe.put_str(".exe\0"); };
+        if ((X32_BACKEND | A64_BACKEND | A32_BACKEND) & X64_ABI == 1) { exe.put_str(".exe\0"); };
         errp.put_str(f"build/{ed_s}/{ostem}.link.err\0");
         cmd.put_str("mkdir -p build/\0");
         cmd.put_str(bd_s);
@@ -1685,8 +1886,10 @@ module IDEKA_MEP
         #ifdef __WINDOWS__
         if (A32_BACKEND)
         {
-            // native linker: static ARM Linux executable
-            native_link_elf_a32(obj.mem, exe.mem, errp.mem, @rc);
+            // native linker: static ARM Linux executable, a bare metal image, or a Windows ARM32 PE32 file
+            if (BM_ON) { native_link_bm(obj.mem, exe.mem, @rc); }
+            elif (X64_ABI == 1) { native_link_pe32(obj.mem, exe.mem, @rc); }
+            else { native_link_elf_a32(obj.mem, exe.mem, errp.mem, @rc); };
         }
         elif (X32_BACKEND)
         {
@@ -1773,8 +1976,10 @@ module IDEKA_MEP
         #else
         if (A32_BACKEND)
         {
-            // native linker: static ARM Linux executable
-            native_link_elf_a32(obj.mem, exe.mem, errp.mem, @rc);
+            // native linker: static ARM Linux executable, a bare metal image, or a Windows ARM32 PE32 file
+            if (BM_ON) { native_link_bm(obj.mem, exe.mem, @rc); }
+            elif (X64_ABI == 1) { native_link_pe32(obj.mem, exe.mem, @rc); }
+            else { native_link_elf_a32(obj.mem, exe.mem, errp.mem, @rc); };
         }
         elif (X32_BACKEND)
         {
@@ -1930,7 +2135,7 @@ module IDEKA_MEP
     // The rewrite of one file from the records that belong to it. Returns the rewrites applied, 0 when it cannot be read.
     pd_dry_file(PtrVec* rw, byte* nm, PtrVec* files, PtrVec* outs) -> int
     {
-        ~PtrVec* recs = pv_new();
+        const PtrVec* recs = pv_new();
         defer pv_free(~recs);
         IDEKA::unused::RwRec* r;
         Buf* ob;
@@ -2067,9 +2272,9 @@ module IDEKA_MEP
     // the chosen ones and returns the number of rewrites applied, 0 when none were chosen or none can be applied.
     pd_audit(PtrVec* rw, PtrVec* files, PtrVec* outs) -> int
     {
-        ~PtrVec* sorted = pv_new();
+        const PtrVec* sorted = pv_new();
         defer pv_free(~sorted);
-        ~PtrVec* chosen = pv_new();
+        const PtrVec* chosen = pv_new();
         defer pv_free(~chosen);
         IDEKA::unused::RwRec* ra, rb;
         int i, j;
@@ -2114,13 +2319,13 @@ module IDEKA_MEP
     // rewrite is kept or undone by the answer.
     pedantic_rwx(PtrVec* rw, byte* main_path, int argc, byte** argv) -> int
     {
-        ~PtrVec* files = pv_new();
+        const PtrVec* files = pv_new();
         defer pv_free(~files);
-        ~PtrVec* outs = pv_new();
+        const PtrVec* outs = pv_new();
         defer pv_free(~outs);
-        ~PtrVec* pnames = pv_new();
+        const PtrVec* pnames = pv_new();
         defer pv_free(~pnames);
-        ~PtrVec* bnames = pv_new();
+        const PtrVec* bnames = pv_new();
         defer pv_free(~bnames);
         Buf* ob;
         byte* nm;
@@ -2274,7 +2479,7 @@ module IDEKA_MEP
         #endif;
         bool lex_mode, pp_mode, parse_mode, check_mode, dump_mode, verbose, show_count, emit_mode, full_mode, borrow_mode, borrow_warn, warn_as_error, pedantic_mode, rwx_mode, egraph_mode;
         int rwx_limit;
-        bool want_x64, want_a64, host_x64, abi_win_set;
+        bool want_x64, want_a64, host_x64, abi_win_set, abi_win64_set;
         byte* entry_name = (byte*)0,
               module_sel = (byte*)0,
               path = (byte*)0,
@@ -2340,9 +2545,9 @@ module IDEKA_MEP
                     println("This compiler was built without the arm32 backend\0");
                     -> 1;
                     #endif;
-                    if (abi_win_set)
+                    if (abi_win64_set)
                     {
-                        println("--arch arm32 makes Linux EABI programs only: --abi win64 and --abi win32 are not supported for it\0");
+                        println("--arch arm32 makes Linux EABI programs, or Windows ARM32 programs with --abi win32: --abi win64 is not supported for it\0");
                         -> 1;
                     };
                     X64_BACKEND = true;
@@ -2351,6 +2556,8 @@ module IDEKA_MEP
                     A32_BACKEND = true;
                     X64_TARGET = false;
                     X64_ABI = 0;
+                    // --abi win32 given before --arch arm32 still selects Windows ARM32
+                    if (abi_win_set) { X64_ABI = 1; };
                     i++;
                     continue;
                 };
@@ -2404,15 +2611,16 @@ module IDEKA_MEP
             {
                 i++;
                 if (i >= argc) { println("--abi needs a name: sysv, win64 or win32\0"); usage(); -> 1; };
-                if (arg_eq(argv[i], "sysv", 4)) { X64_ABI = 0; i++; continue; };
+                if (arg_eq(argv[i], "sysv", 4)) { X64_ABI = 0; abi_win_set = false; abi_win64_set = false; i++; continue; };
                 if (arg_eq(argv[i], "win64", 5) | arg_eq(argv[i], "win32", 5))
                 {
-                    if (A32_BACKEND)
+                    if (A32_BACKEND & arg_eq(argv[i], "win64", 5))
                     {
-                        println("--arch arm32 makes Linux EABI programs only: --abi win64 and --abi win32 are not supported for it\0");
+                        println("--arch arm32 makes Linux EABI programs, or Windows ARM32 programs with --abi win32: --abi win64 is not supported for it\0");
                         -> 1;
                     };
                     abi_win_set = true;
+                    abi_win64_set = arg_eq(argv[i], "win64", 5);
                     X64_ABI = 1;
                     i++;
                     continue;
@@ -2423,6 +2631,7 @@ module IDEKA_MEP
                 -> 1;
             };
             if (arg_eq(a, "--asm-only", 10)) { ASM_ONLY = true; i++; continue; };
+            if (arg_eq(a, "--thumb", 7)) { A32_THUMB = true; i++; continue; };
             if (arg_eq(a, "--shared", 8)) { SHARED_OUT = true; i++; continue; };
             if (arg_eq(a, "--pedantic-rwx", 14))
             {
@@ -2615,7 +2824,19 @@ module IDEKA_MEP
         if (PP_LIB_PATHS!?) { pp.add_lib_paths(PP_LIB_PATHS); };
         if (pp_mode | parse_mode) { pp.add_default_macros(); };
         if (A64_BACKEND) { pp.set_arch_arm64(); if (X64_ABI == 1) { pp.set_os_windows(); }; };
-        if (A32_BACKEND) { pp.set_arch_arm32(); pp.set_os_linux(); };
+        if (A32_THUMB & !A32_BACKEND)
+        {
+            println("--thumb needs --arch arm32\0");
+            -> 1;
+        };
+        // Windows on ARM runs Thumb-2 code only
+        if (A32_BACKEND & X64_ABI == 1) { A32_THUMB = true; };
+        if (A32_BACKEND)
+        {
+            pp.set_arch_arm32();
+            if (X64_ABI == 1) { pp.set_os_windows(); } else { pp.set_os_linux(); };
+            if (A32_THUMB) { pp.set_thumb(); };
+        };
         if (X64_TARGET) { pp.set_arch_x86_64(); };
         if (X32_BACKEND)
         {
@@ -2821,6 +3042,51 @@ module IDEKA_MEP
                 build_name = munit.entry.oname;
                 BUILD_SUBSYSTEM = munit.entry.subsystem;
                 BUILD_BIN_MODE = munit.entry.bin_mode;
+                BM_ON = lk_streq(munit.entry.target, "baremetal\0");
+                if (munit.entry.entry_sig!? & !BM_ON)
+                {
+                    log_error3("modules\0", "Module error: '#[entrypoint_function]' is for '#[target] = baremetal': \0", munit.entry.name, "\0");
+                    -> 1;
+                };
+                if (munit.entry.entry_sig!?)
+                {
+                    int esn = node_count(munit.entry.entry_sig, 0), esi, esl;
+                    TypeSpec** esp = (TypeSpec**)fmalloc((u64)(esn + 1) * (u64)8);
+                    Buf esb;
+                    esb.__init();
+                    while (esi < esn)
+                    {
+                        esp[esi] = node_child(munit.entry.entry_sig, 0, esi).ts;
+                        esi++;
+                    };
+                    mangle_function(@esb, munit.entry.entry_sig.text2, esp, esn, munit.entry.entry_sig.ts);
+                    BM_ENTRY_SYM = lk_dup(esb.mem);
+                    // the function name is what follows the last __ of the scoped name
+                    BM_ENTRY_NAME = munit.entry.entry_sig.text2;
+                    while (BM_ENTRY_NAME[esl]!?)
+                    {
+                        if (BM_ENTRY_NAME[esl] == '_' & BM_ENTRY_NAME[esl + 1] == '_') { BM_ENTRY_NAME = BM_ENTRY_NAME + esl + 2; esl = 0; }
+                        else { esl++; };
+                    };
+                    esb.__exit();
+                    ffree((byte*)esp);
+                };
+                if (BM_ON)
+                {
+                    if (!A32_BACKEND | !A32_THUMB | X64_ABI == 1)
+                    {
+                        log_error3("modules\0", "Module error: '#[target] = baremetal' needs --arch arm32 --thumb, and not --abi win32: \0", munit.entry.name, "\0");
+                        -> 1;
+                    };
+                    BM_FLASH = munit.entry.flash_base;
+                    BM_RAM = munit.entry.ram_base;
+                    BM_RAMSIZE = munit.entry.ram_size;
+                    BM_STACK = munit.entry.stack_size;
+                    if (BM_FLASH < (i64)0) { BM_FLASH = (i64)134217728; };
+                    if (BM_RAM < (i64)0) { BM_RAM = (i64)536870912; };
+                    if (BM_RAMSIZE < (i64)0) { BM_RAMSIZE = (i64)131072; };
+                    if (BM_STACK < (i64)0) { BM_STACK = (i64)4096; };
+                };
                 // a module that sets no '#[bin_mode]' takes the width of this compiler's backend
                 if (BUILD_BIN_MODE == 0)
                 {
@@ -2859,9 +3125,8 @@ module IDEKA_MEP
                 #endif;
                 ffree(ltmp);
             };
-            ~PtrVec* pd_rw = (PtrVec*)0;
-            defer pv_free(~pd_rw);
-            if (rwx_mode) { pd_rw = pv_new(); };
+            const PtrVec* pd_rw = rwx_mode ? pv_new() : (PtrVec*)0;
+            defer pv_free(pd_rw);
             IDEKA::unused::unused_warnings(prog, usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles, ps.diag_color, pd_rw, path);
             if (rwx_mode)
             {
@@ -2962,6 +3227,12 @@ module IDEKA_MEP
                 -> 1;
             };
             log_step("DCE\0", "Dead Code Elimination\0");
+            // a bare metal image starts at main: there is no runtime startup code
+            if (entry_name == (byte*)0 & BM_ON)
+            {
+                entry_name = "main\0";
+                if (BM_ENTRY_NAME!?) { entry_name = BM_ENTRY_NAME; };
+            };
             if (entry_name == (byte*)0)
             {
                 entry_heap = cfg_get("entrypoint\0");
@@ -3261,7 +3532,7 @@ module IDEKA_MEP
                 if (X32_BACKEND) { set_target(BK.X32); set_bin_bits(32); };
                 #endif;
                 #ifndef IDEKA_NO_A32
-                if (A32_BACKEND) { set_target(BK.A32); set_bin_bits(32); };
+                if (A32_BACKEND) { set_target(BK.A32); set_bin_bits(32); a32_set_thumb(A32_THUMB); };
                 #endif;
                 CodeGen cg(est);
                 defer cg.__exit();

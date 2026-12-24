@@ -31,13 +31,18 @@
 // Settings (tag, default):
 //     entrypoint   'this' marks an entry module of the target file
 //     name         module name   output name (entry module)
-//     target       executable    bootloader | executable | compact | library | driver
+//     target       executable    bootloader | executable | compact | library | driver | baremetal
 //     debug        false         Debug instead of Release output folder
 //     borrow_check false         report borrow violations for this module's code
 //     dce          true          false keeps every declaration of the module alive
 //     using        {}            namespaces made visible to the module's code
 //     platform     {}            platforms the module builds for (empty = any)
 //     bin_mode     compiler's   bit width of the data model of the binary: 8, 16, 32 or 64
+//     entrypoint_function  main  bare metal: the entry function as a signature, for example main(int, byte**) -> int
+//     flash_base   0x08000000   bare metal (target baremetal): address of the flash, the vector table goes there
+//     ram_base     0x20000000   bare metal: address of the RAM
+//     ram_size     0x20000      bare metal: bytes of RAM (the stack starts at the top of it)
+//     stack_size   0x1000       bare metal: bytes of RAM kept free for the stack, a link error when the data leaves less
 //
 // A module's own entries set its settings. '#[override for {M}] = { ... }' in another
 // module overrides M's settings as M is built into this target, unless M locked the tag
@@ -99,6 +104,8 @@ namespace IDEKA
                     using_ns,     // byte*
                     platform,     // byte*
                     requires;     // byte* module names named by '#[requires]'
+            Node* entry_sig;     // '#[entrypoint_function]': BUILD_ENTRY with ival 6, text2 = scoped name joined by __, l0 = PARAMETER (ts), ts = return type
+            i64 flash_base, ram_base, ram_size, stack_size;   // bare metal tags, -1 when the module does not set them
             int bin_mode;        // '#[bin_mode]': 8, 16, 32 or 64 (0 when the module does not set it: the compiler's own width decides)
             bool borrow_check,
                  dce,
@@ -374,6 +381,11 @@ namespace IDEKA
                 .oname = m.text;
                 .subsystem = (byte*)0;
                 .bin_mode = 0;
+                .entry_sig = (Node*)0;
+                .flash_base = (i64)0 - (i64)1;
+                .ram_base = (i64)0 - (i64)1;
+                .ram_size = (i64)0 - (i64)1;
+                .stack_size = (i64)0 - (i64)1;
                 .deps = pv_new();
                 .locked = pv_new();
                 .using_ns = pv_new();
@@ -475,7 +487,7 @@ namespace IDEKA
             path = mu_resolve_path(node_child(imp, 1, 0).text, from_file);
             if (path == (byte*)0)
             {
-                ~byte* dir = mu_dir(from_file);
+                const byte* dir = mu_dir(from_file);
                 u.lerr = join3_f(join3(g"module \0", name, g" from \""), node_child(imp, 1, 0).text,
                                join3(g"\": file not found (looked in \0", dir, g" and the working directory)\0"), 5);
                 ffree(~dir);
@@ -726,7 +738,8 @@ namespace IDEKA
                  | cstr_eq(t, g"debug\0") | cstr_eq(t, g"borrow_check\0")
                  | cstr_eq(t, g"dce\0") | cstr_eq(t, g"using\0") | cstr_eq(t, g"platform\0")
                  | cstr_eq(t, g"requires\0") | cstr_eq(t, g"test\0")
-                 | cstr_eq(t, g"subsystem\0") | cstr_eq(t, g"bin_mode\0");
+                 | cstr_eq(t, g"subsystem\0") | cstr_eq(t, g"bin_mode\0")
+                 | cstr_eq(t, g"entrypoint_function\0") | cstr_eq(t, g"flash_base\0") | cstr_eq(t, g"ram_base\0") | cstr_eq(t, g"ram_size\0") | cstr_eq(t, g"stack_size\0");
         };
 
         mu_is_bool_tag(byte* t) -> bool
@@ -738,7 +751,7 @@ namespace IDEKA
         mu_is_target(byte* t) -> bool
         {
             -> cstr_eq(t, g"bootloader\0") | cstr_eq(t, g"executable\0") | cstr_eq(t, g"compact\0")
-                 | cstr_eq(t, g"library\0") | cstr_eq(t, g"driver\0");
+                 | cstr_eq(t, g"library\0") | cstr_eq(t, g"driver\0") | cstr_eq(t, g"baremetal\0");
         };
 
         mu_list_of(Node* e) -> PtrVec*
@@ -773,6 +786,7 @@ namespace IDEKA
         mu_apply(ModInfo* mi, Node* e) -> byte*
         {
             byte* tag = e.text;
+            i64 nv;
             if (mu_is_bool_tag(tag))
             {
                 if (e.ival !== 1) { -> join3_f(join3(g"module '\0", mi.name, g"': '#[\0"), tag, g"]' takes true or false\0", 1); };
@@ -815,22 +829,44 @@ namespace IDEKA
                 else { pv_free(mi.platform); mi.platform = mu_list_of(e); };
                 -> (byte*)0;
             };
-            if (e.ival!? | e.text2 == (byte*)0)
-            {
-                -> join3_f(join3(g"module '\0", mi.name, g"': '#[\0"), tag, g"]' takes a single name\0", 1);
-            };
             if (cstr_eq(tag, g"bin_mode\0"))
             {
-                if (cstr_eq(e.text2, g"8\0")) { mi.bin_mode = 8; }
-                elif (cstr_eq(e.text2, g"16\0")) { mi.bin_mode = 16; }
-                elif (cstr_eq(e.text2, g"32\0")) { mi.bin_mode = 32; }
-                elif (cstr_eq(e.text2, g"64\0")) { mi.bin_mode = 64; }
+                if (e.ival !== 5) { -> join3_f(join3(g"module '\0", mi.name, g"': '#[bin_mode]' takes a number (8, 16, 32 or 64)\0"), g"\0", g"\0", 1); };
+                nv = node_child(e, 0, 0).ival;
+                if (nv == (i64)8 | nv == (i64)16 | nv == (i64)32 | nv == (i64)64) { mi.bin_mode = (int)nv; }
                 else
                 {
                     -> join3_f(join3(g"module '\0", mi.name, g"': '#[bin_mode] = \0"), e.text2,
                                g"' is not known (8, 16, 32 or 64)\0", 1);
                 };
                 -> (byte*)0;
+            };
+            if (cstr_eq(tag, g"flash_base\0") | cstr_eq(tag, g"ram_base\0") | cstr_eq(tag, g"ram_size\0") | cstr_eq(tag, g"stack_size\0"))
+            {
+                // the value is an integer literal, as the lexer and parser read it
+                if (e.ival !== 5)
+                {
+                    -> join3_f(join3(g"module '\0", mi.name, g"': '#[\0"), tag, g"]' takes a number\0", 1);
+                };
+                nv = node_child(e, 0, 0).ival;
+                if (cstr_eq(tag, g"flash_base\0")) { mi.flash_base = nv; }
+                elif (cstr_eq(tag, g"ram_base\0")) { mi.ram_base = nv; }
+                elif (cstr_eq(tag, g"ram_size\0")) { mi.ram_size = nv; }
+                else { mi.stack_size = nv; };
+                -> (byte*)0;
+            };
+            if (cstr_eq(tag, g"entrypoint_function\0"))
+            {
+                if (e.ival !== 6)
+                {
+                    -> join3_f(join3(g"module '\0", mi.name, g"': '#[entrypoint_function]' takes a signature: name(types) -> type\0"), g"\0", g"\0", 1);
+                };
+                mi.entry_sig = e;
+                -> (byte*)0;
+            };
+            if (e.ival!? | e.text2 == (byte*)0)
+            {
+                -> join3_f(join3(g"module '\0", mi.name, g"': '#[\0"), tag, g"]' takes a single name\0", 1);
             };
             if (cstr_eq(tag, g"subsystem\0"))
             {
@@ -887,7 +923,7 @@ namespace IDEKA
                 if (!mu_is_target(mi.target))
                 {
                     -> join3_f(join3(g"module '\0", mi.name, g"': '#[target] = \0"), mi.target,
-                                 g"' is not one of bootloader, executable, compact, library, driver\0", 1);
+                                 g"' is not one of bootloader, executable, compact, library, driver, baremetal\0", 1);
                 };
             };
 
@@ -1168,7 +1204,7 @@ namespace IDEKA
         // Keeps the nodes of one module that no earlier module already contributed, as its body
         mu_keep_nodes(ModInfo* mi, FileMap* fm, byte* entry_fn, NameMap* seen) -> void
         {
-            ~NodeVec* kept = nv_new();
+            const NodeVec* kept = nv_new();
             int j;
             int c = node_count(mi.node, 0);
             Node* s, f;
@@ -1223,7 +1259,7 @@ namespace IDEKA
             FileMap* fm;
             FileMap* rootfm = mu_file_map(u, u.root_file);
             IntVec amap;
-            ~PtrVec* afiles = pv_new();
+            const PtrVec* afiles = pv_new();
             defer pv_free(~afiles);
             Buf asrc;
             NameMap* seen = nm_new();

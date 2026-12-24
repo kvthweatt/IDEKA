@@ -23,6 +23,12 @@
 //   .data    writable sections, then the zero filled sections (memory only)
 //
 // Relocations: R_386_32 (S + A), R_386_PC32 and R_386_PLT32 (S + A - P), through ilink_elf32.
+//
+// Windows ARM32 (ARMNT, machine 0x1C4): the objects are ARM ELF32 with Thumb-2 code, the relocations are the ARM ones of
+// ilink_elf32. Windows on ARM loads every image at a base of its own choosing, so the image carries a .reloc section: a
+// HIGHLOW entry for each 32 bit address in data and an ARM_MOV32T entry for each movw/movt pair that builds an address
+// (the pair must be adjacent, movw first, with the same symbol and the same addend). The import thunks are
+// "movw ip, lo; movt ip, hi; ldr.w pc, [ip]", 16 bytes each, and a symbol that resolves to code keeps the Thumb bit.
 
 #ifndef IDEKA_ILINK_ELF32
 #import "ilink_elf32.idk";
@@ -272,6 +278,131 @@ namespace IDEKA
 
         p32_align(int v, int a) -> int -> (int)lk_align_up((i64)v, (i64)a);
 
+        // The 32 bit word of a Thumb-2 movw (h1base 0xF240) or movt (h1base 0xF2C0) of the 16 bit value v into register rd
+        p32_mov16(int h1base, int rd, int v) -> i64
+        {
+            i64 h1, h2;
+            h1 = h1base `| (((v >> 11) `& 1) << 10) `| ((v >> 12) `& 15);
+            h2 = (((v >> 8) `& 7) << 12) `| (rd << 8) `| (v `& 0xFF);
+            -> h1 `| (h2 << 16);
+        };
+
+        // Shell sort of the parallel arrays a (the keys) and b
+        p32_sort2(int* a, int* b, int n) -> void
+        {
+            int gap = n / 2, i, j, ta, tb;
+            while (gap > 0)
+            {
+                i = gap;
+                while (i < n)
+                {
+                    ta = a[i];
+                    tb = b[i];
+                    j = i;
+                    while (j >= gap)
+                    {
+                        if (a[j - gap] <= ta) { break; };
+                        a[j] = a[j - gap];
+                        b[j] = b[j - gap];
+                        j = j - gap;
+                    };
+                    a[j] = ta;
+                    b[j] = tb;
+                    i++;
+                };
+                gap = gap / 2;
+            };
+            ->;
+        };
+
+        // The 16 bit immediate of a Thumb-2 movw or movt at byte offset o of m, sign extended as the relocation reads it
+        p32_thm_imm(byte* m, int o) -> i64
+        {
+            i64 w, h1, h2, a;
+            w = lk_r32(m, o);
+            h1 = w `& 0xFFFF;
+            h2 = (w >> 16) `& 0xFFFF;
+            a = ((h1 `& 15) << 12) `| (((h1 >> 10) `& 1) << 11) `| (((h2 >> 12) `& 7) << 8) `| (h2 `& 0xFF);
+            if (a >= 32768) { a = a - 65536; };
+            -> a;
+        };
+
+        // ARM: adds the base relocation entries that the relocation section gs needs to rv (the RVA of the place) and rt (the type)
+        // at index *n. Type 3 is HIGHLOW (R_ARM_ABS32: a 32 bit address), type 7 is ARM_MOV32T (a movw at the place and its movt 4
+        // bytes after it). False with L.err set when a movw has no movt of the same symbol and addend right after it.
+        p32_arm_relocs(E32Link* L, int gs, int* rv, int* rt, int* n) -> bool
+        {
+            int k = L.s_obj[gs];
+            byte* m = L.o_img[k];
+            int gt = L.o_sec0[k] + L.s_info[gs], cnt = L.s_size[gs] / 8, j, q, off, inf, si, ty, off2, inf2, si2, ty2, found, pass;
+            byte* used;
+            if (L.s_grp[gt] < 0) { -> true; };
+            used = (byte*)fmalloc(cnt + 8);
+            lk_zero(used, cnt + 8);
+            pass = 0;
+            while (pass < 2)
+            {
+                j = 0;
+                while (j < cnt)
+                {
+                    off = (int)lk_r32(m, L.s_off[gs] + j * 8);
+                    inf = (int)lk_r32(m, L.s_off[gs] + j * 8 + 4);
+                    si = L.o_sym0[k] + ((inf >> 8) `& 16777215);
+                    ty = inf `& 255;
+                    if (L.y_shndx[si] == 65521) { j++; continue; };
+                    if (pass == 0)
+                    {
+                        if (ty == 2 | ty == 38)
+                        {
+                            rv[*n] = L.s_addr[gt] + off - P32_BASE;
+                            rt[*n] = 3;
+                            *n = *n + 1;
+                        }
+                        elif (ty == 47)
+                        {
+                            // the movt of the pair is the next entry as a rule, else it is looked for in the whole table
+                            found = -1;
+                            q = j + 1;
+                            while (q < cnt + j + 1 & found < 0)
+                            {
+                                if (q % cnt !== j)
+                                {
+                                    off2 = (int)lk_r32(m, L.s_off[gs] + (q % cnt) * 8);
+                                    inf2 = (int)lk_r32(m, L.s_off[gs] + (q % cnt) * 8 + 4);
+                                    si2 = L.o_sym0[k] + ((inf2 >> 8) `& 16777215);
+                                    ty2 = inf2 `& 255;
+                                    if (ty2 == 48 & off2 == off + 4 & si2 == si & used[q % cnt] == 0)
+                                    {
+                                        if (p32_thm_imm(m, L.s_off[gt] + off) == p32_thm_imm(m, L.s_off[gt] + off2)) { found = q % cnt; };
+                                    };
+                                };
+                                q++;
+                            };
+                            if (found < 0)
+                            {
+                                ffree(used);
+                                -> e32_fail(L, "a movw has no movt of the same symbol and addend right after it, the image cannot be relocated\0");
+                            };
+                            used[found] = 1;
+                            rv[*n] = L.s_addr[gt] + off - P32_BASE;
+                            rt[*n] = 7;
+                            *n = *n + 1;
+                        };
+                    }
+                    elif (ty == 48 & used[j] == 0)
+                    {
+                        ffree(used);
+                        -> e32_fail(L, "a movt has no movw of the same symbol and addend right before it, the image cannot be relocated\0");
+                    };
+                    j++;
+                };
+                pass++;
+            };
+            ffree(used);
+            -> true;
+        };
+
+
         lk_pe32_link(byte** objs, int nobjs, byte* entry, byte** dirs, int ndirs, int subsystem, byte* out) -> byte*
         {
             E32Link L;
@@ -282,8 +413,11 @@ namespace IDEKA
             P32Imp I;
             int k, i, gy, gs, ei, bind, shndx, dfi, nsec, nsym, pos, cur, fb, di, j, dd, cnt, nuse, tot, hn,
                 text_rva, text_vs, text_raw, text_rs, rd_rva, rd_vs, rd_raw, rd_rs, dt_rva, dt_vs, dt_raw, dt_rs, dt_fe,
-                ib_off, ib_size, thunk_off, dir_size, nsecs, img_size, hdr, soff, e_rva;
-            byte* img, err, m, nm;
+                ib_off, ib_size, thunk_off, dir_size, nsecs, img_size, hdr, soff, e_rva,
+                thunk_sz, nrel, maxrel, rl_rva, rl_vs, rl_raw, rl_rs, pg, blk, ni;
+            bool arm;
+            int* br_rva, br_ty;
+            byte* rl_buf, img, err, m, nm;
             // per DLL (as used): import count and table offsets
             int* u_dll, u_cnt, u_ilt, u_iat, u_nm, i_hn, i_iat;
             if (!e32_open(@L, objs, nobjs))
@@ -294,6 +428,9 @@ namespace IDEKA
             };
             nsec = L.nsec;
             nsym = L.nsym;
+            arm = L.machine == 40;
+            thunk_sz = 8;
+            if (arm) { thunk_sz = 16; };
             D.n = 0;
             D.name = (byte**)0;
             D.img = (byte**)0;
@@ -462,7 +599,7 @@ namespace IDEKA
             };
             cur = p32_align(cur, 16);
             thunk_off = cur;
-            cur = cur + 8 * I.n;
+            cur = cur + thunk_sz * I.n;
             if (cur == 0) { cur = 1; };
             text_vs = cur;
             text_raw = P32_FILEALIGN;
@@ -584,17 +721,111 @@ namespace IDEKA
                     else
                     {
                         j = lm_get(@imap, L.y_name[gy]);
-                        if (j >= 0) { L.y_addr[gy] = (i64)(P32_BASE + text_rva + thunk_off + 8 * j); };
+                        if (j >= 0)
+                        {
+                            L.y_addr[gy] = (i64)(P32_BASE + text_rva + thunk_off + thunk_sz * j);
+                            // a thunk is Thumb code
+                            if (arm) { L.y_addr[gy] = L.y_addr[gy] `| 1; };
+                        };
                     };
                 };
                 gy++;
             };
             e_rva = (int)(L.y_addr[ei] - P32_BASE);
+            // ARM: the base relocation table, the loader needs it because it does not keep the image at its preferred base
+            rl_vs = 0;
+            rl_rs = 0;
+            rl_buf = (byte*)0;
+            if (arm)
+            {
+                maxrel = I.n + 1;
+                i = 0;
+                while (i < nsec)
+                {
+                    if (L.s_type[i] == 9) { maxrel = maxrel + L.s_size[i] / 8; };
+                    i++;
+                };
+                br_rva = (int*)fmalloc(4 * maxrel + 8);
+                br_ty = (int*)fmalloc(4 * maxrel + 8);
+                nrel = 0;
+                i = 0;
+                while (i < nsec)
+                {
+                    if (L.s_type[i] == 9)
+                    {
+                        if (!p32_arm_relocs(@L, i, br_rva, br_ty, @nrel))
+                        {
+                            err = L.err;
+                            ffree((byte*)br_rva);
+                            ffree((byte*)br_ty);
+                            ffree((byte*)u_dll); ffree((byte*)u_cnt); ffree((byte*)u_ilt); ffree((byte*)u_iat); ffree((byte*)u_nm);
+                            ffree((byte*)i_hn); ffree((byte*)i_iat);
+                            p32_imp_free(@I);
+                            p32_dlls_free(@D);
+                            e32_free(@L);
+                            -> err;
+                        };
+                    };
+                    i++;
+                };
+                // the movw of each import thunk holds the address of its IAT slot
+                i = 0;
+                while (i < I.n)
+                {
+                    br_rva[nrel] = text_rva + thunk_off + thunk_sz * i;
+                    br_ty[nrel] = 7;
+                    nrel++;
+                    i++;
+                };
+                p32_sort2(br_rva, br_ty, nrel);
+                // one block per 4 KB page: the page RVA, the block size, then 16 bit entries (type << 12 | offset), padded to 4 bytes
+                rl_buf = (byte*)fmalloc(nrel * 2 + (nrel + 2) * 12 + 16);
+                lk_zero(rl_buf, nrel * 2 + (nrel + 2) * 12 + 16);
+                pos = 0;
+                i = 0;
+                while (i < nrel)
+                {
+                    pg = (br_rva[i] / 4096) * 4096;
+                    blk = pos;
+                    pos = pos + 8;
+                    while (i < nrel)
+                    {
+                        if ((br_rva[i] / 4096) * 4096 !== pg) { break; };
+                        lk_w16(rl_buf, pos, (br_ty[i] << 12) `| (br_rva[i] - pg));
+                        pos = pos + 2;
+                        i++;
+                    };
+                    if ((pos - blk) % 4 !== 0)
+                    {
+                        lk_w16(rl_buf, pos, 0);
+                        pos = pos + 2;
+                    };
+                    lk_w32(rl_buf, blk, pg);
+                    lk_w32(rl_buf, blk + 4, pos - blk);
+                };
+                if (nrel == 0)
+                {
+                    lk_w32(rl_buf, 4, 8);
+                    pos = 8;
+                };
+                rl_vs = pos;
+                rl_rs = p32_align(rl_vs, P32_FILEALIGN);
+                ffree((byte*)br_rva);
+                ffree((byte*)br_ty);
+            };
             // the image
             nsecs = 2;
             if (dt_vs > 0) { nsecs = 3; };
             hdr = P32_FILEALIGN;
             tot = hdr + text_rs + rd_rs + dt_rs;
+            if (arm)
+            {
+                if (dt_vs > 0) { rl_rva = p32_align(dt_rva + dt_vs, P32_SECALIGN); }
+                else { rl_rva = p32_align(rd_rva + rd_vs, P32_SECALIGN); };
+                rl_raw = tot;
+                tot = tot + rl_rs;
+                nsecs = nsecs + 1;
+            };
             img = (byte*)fmalloc(tot + 16);
             lk_zero(img, tot + 16);
             i = 0;
@@ -621,6 +852,7 @@ namespace IDEKA
                     {
                         err = L.err;
                         ffree(img);
+                        ffree(rl_buf);
                         ffree((byte*)u_dll); ffree((byte*)u_cnt); ffree((byte*)u_ilt); ffree((byte*)u_iat); ffree((byte*)u_nm);
                         ffree((byte*)i_hn); ffree((byte*)i_iat);
                         p32_imp_free(@I);
@@ -635,14 +867,37 @@ namespace IDEKA
             i = 0;
             while (i < I.n)
             {
-                soff = text_raw + thunk_off + 8 * i;
-                img[soff] = 255;
-                img[soff + 1] = 37;
-                lk_w32(img, soff + 2, P32_BASE + rd_rva + ib_off + i_iat[i]);
-                img[soff + 6] = 204;
-                img[soff + 7] = 204;
+                soff = text_raw + thunk_off + thunk_sz * i;
+                if (arm)
+                {
+                    // movw ip, lo; movt ip, hi; ldr.w pc, [ip]; nop; nop
+                    ni = P32_BASE + rd_rva + ib_off + i_iat[i];
+                    lk_w32(img, soff, p32_mov16(0xF240, 12, ni `& 0xFFFF));
+                    lk_w32(img, soff + 4, p32_mov16(0xF2C0, 12, (ni >> 16) `& 0xFFFF));
+                    lk_w32(img, soff + 8, 0xF000F8DC);
+                    lk_w32(img, soff + 12, 0xBF00BF00);
+                }
+                else
+                {
+                    img[soff] = 255;
+                    img[soff + 1] = 37;
+                    lk_w32(img, soff + 2, P32_BASE + rd_rva + ib_off + i_iat[i]);
+                    img[soff + 6] = 204;
+                    img[soff + 7] = 204;
+                };
                 i++;
             };
+            if (arm)
+            {
+                i = 0;
+                while (i < rl_vs)
+                {
+                    img[rl_raw + i] = rl_buf[i];
+                    i++;
+                };
+            };
+            // rl_buf is null unless arm, and ffree of null does nothing
+            ffree(rl_buf);
             // the import tables
             soff = rd_raw + ib_off;
             i = 0;
@@ -690,15 +945,15 @@ namespace IDEKA
             // PE signature and COFF header
             img[64] = 80;
             img[65] = 69;
-            lk_w16(img, 68, 332);
+            if (arm) { lk_w16(img, 68, 452); } else { lk_w16(img, 68, 332); };
             lk_w16(img, 70, nsecs);
             lk_w16(img, 84, 224);
-            lk_w16(img, 86, 271);
+            if (arm) { lk_w16(img, 86, 258); } else { lk_w16(img, 86, 271); };
             // optional header
             lk_w16(img, 88, 267);
             img[90] = 1;
             lk_w32(img, 92, text_rs);
-            lk_w32(img, 96, rd_rs + dt_rs);
+            lk_w32(img, 96, rd_rs + dt_rs + rl_rs);
             lk_w32(img, 100, dt_vs - dt_fe);
             lk_w32(img, 104, e_rva);
             lk_w32(img, 108, text_rva);
@@ -706,10 +961,21 @@ namespace IDEKA
             lk_w32(img, 116, P32_BASE);
             lk_w32(img, 120, P32_SECALIGN);
             lk_w32(img, 124, P32_FILEALIGN);
-            lk_w16(img, 128, 4);
-            lk_w16(img, 136, 4);
+            if (arm)
+            {
+                // Windows 6.0, ASLR and DEP aware: the loader relocates the image with the .reloc section
+                lk_w16(img, 128, 6);
+                lk_w16(img, 136, 6);
+                lk_w16(img, 158, 33088);
+            }
+            else
+            {
+                lk_w16(img, 128, 4);
+                lk_w16(img, 136, 4);
+            };
             if (dt_vs > 0) { img_size = p32_align(dt_rva + dt_vs, P32_SECALIGN); }
             else { img_size = p32_align(rd_rva + rd_vs, P32_SECALIGN); };
+            if (arm) { img_size = p32_align(rl_rva + rl_vs, P32_SECALIGN); };
             lk_w32(img, 144, img_size);
             lk_w32(img, 148, hdr);
             lk_w16(img, 156, subsystem);
@@ -718,9 +984,14 @@ namespace IDEKA
             lk_w32(img, 168, 1048576);
             lk_w32(img, 172, 4096);
             lk_w32(img, 180, 16);
-            // data directories: import (1) and IAT (12)
+            // data directories: import (1), base relocations (5) and IAT (12)
             lk_w32(img, 88 + 96 + 8, rd_rva + ib_off);
             lk_w32(img, 88 + 96 + 12, dir_size);
+            if (arm)
+            {
+                lk_w32(img, 88 + 96 + 40, rl_rva);
+                lk_w32(img, 88 + 96 + 44, rl_vs);
+            };
             if (nuse > 0)
             {
                 lk_w32(img, 88 + 96 + 96, rd_rva + ib_off + u_iat[0]);
@@ -750,6 +1021,16 @@ namespace IDEKA
                 lk_w32(img, soff + 16, dt_rs);
                 lk_w32(img, soff + 20, dt_raw);
                 lk_w32(img, soff + 36, 3221225536);
+            };
+            if (arm)
+            {
+                soff = soff + 40;
+                img[soff] = 46; img[soff + 1] = 114; img[soff + 2] = 101; img[soff + 3] = 108; img[soff + 4] = 111; img[soff + 5] = 99;
+                lk_w32(img, soff + 8, rl_vs);
+                lk_w32(img, soff + 12, rl_rva);
+                lk_w32(img, soff + 16, rl_rs);
+                lk_w32(img, soff + 20, rl_raw);
+                lk_w32(img, soff + 36, 1107296320);
             };
             ffree((byte*)u_dll); ffree((byte*)u_cnt); ffree((byte*)u_ilt); ffree((byte*)u_iat); ffree((byte*)u_nm);
             ffree((byte*)i_hn); ffree((byte*)i_iat);

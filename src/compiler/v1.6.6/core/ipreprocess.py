@@ -622,14 +622,14 @@ class FXPreprocessor:
         if stripped.startswith("#ifdef"):
             parts = line.split()
             if len(parts) >= 2:
-                constant_name = parts[1]
+                constant_name = self._or_names(stripped[len("#ifdef"):], i + 1) or parts[1]
                 return self._process_conditional_block(lines, i, constant_name, False)
         
         # Check for #ifndef
         if stripped.startswith("#ifndef"):
             parts = line.split()
             if len(parts) >= 2:
-                constant_name = parts[1]
+                constant_name = self._or_names(stripped[len("#ifndef"):], i + 1) or parts[1]
                 return self._process_conditional_block(lines, i, constant_name, True)
         
         # Check for #package
@@ -777,8 +777,13 @@ class FXPreprocessor:
                 if check_macros:
                     defined = cname in self.psubs
                 else:
-                    val = self.constants.get(cname)
-                    defined = val is not None and val != '0'
+                    # a list of names (A | B | C) is defined when any of them is
+                    names = cname if isinstance(cname, list) else [cname]
+                    defined = False
+                    for nm in names:
+                        val = self.constants.get(nm)
+                        if val is not None and val != '0':
+                            defined = True
                 return not defined if invert else defined
             return _cond
 
@@ -885,11 +890,56 @@ class FXPreprocessor:
 
         raise SyntaxError(f"Unclosed conditional block starting at line {start_i + 1}")
 
+    @staticmethod
+    def _is_word_char(ch: str) -> bool:
+        return ch == '_' or (ch.isascii() and ch.isalnum())
+
+    @staticmethod
+    def _or_end(text: str, te: int):
+        """The end of a chain of names joined by '|' that continues after text[:te].
+        Returns (end, names, bad): names are the names after the bars, bad is True
+        when a '|' has no name after it."""
+        names = []
+        p = te
+        n = len(text)
+        while True:
+            q = p
+            while q < n and text[q].isspace():
+                q += 1
+            if q >= n or text[q] != '|':
+                return p, names, False
+            q += 1
+            while q < n and text[q].isspace():
+                q += 1
+            p = q
+            while p < n and FXPreprocessor._is_word_char(text[p]):
+                p += 1
+            if p == q:
+                return q, names, True
+            names.append(text[q:p])
+
+    def _or_names(self, rest: str, lineno: int):
+        """For the text after #ifdef or #ifndef: None when no '|' joins names (the
+        ordinary single name path applies), else the list of names of 'A | B | C'."""
+        if '|' not in rest:
+            return None
+        rest = rest.strip()
+        p = 0
+        while p < len(rest) and self._is_word_char(rest[p]):
+            p += 1
+        end, more, bad = self._or_end(rest, p)
+        if p == 0 or bad:
+            raise SyntaxError(f"[PREPROCESSOR] Missing name after '|' in the condition at line {lineno}")
+        if not more:
+            return None
+        return [rest[:p]] + more
+
     def _parse_ifdef_condition(self, expr: str, lineno: int):
         """Parse a condition expression from #ifdef, #ifndef, or #elif.
 
         Supported forms:
             SYMBOL              -> (SYMBOL, is_ifndef=False)
+            A | B | C           -> ([A, B, C], is_ifndef=False)
             defined(SYMBOL)     -> (SYMBOL, is_ifndef=False)
             !defined(SYMBOL)    -> (SYMBOL, is_ifndef=True)
 
@@ -914,9 +964,18 @@ class FXPreprocessor:
         if m:
             return expr, False
 
+        # A | B | C: names joined by '|'
+        p = 0
+        while p < len(expr) and self._is_word_char(expr[p]):
+            p += 1
+        if p > 0:
+            end, more, bad = self._or_end(expr, p)
+            if not bad and end == len(expr) and more:
+                return [expr[:p]] + more, False
+
         raise SyntaxError(
             f"[PREPROCESSOR] Unsupported #elif condition '{expr}' at line {lineno}. "
-            "Only 'SYMBOL', 'defined(SYMBOL)', and '!defined(SYMBOL)' are supported."
+            "Only 'SYMBOL', 'SYMBOL | SYMBOL', 'defined(SYMBOL)', and '!defined(SYMBOL)' are supported."
         )
     
     def _expand_macros(self, line: str, _depth: int = 0) -> str:
