@@ -180,8 +180,6 @@
     - [Using modules with `#[requires]`](#using-modules-with-requires)
     - [Placement](#module-placement)
     - [Build tags](#build-tags)
-      - [Bare metal: `#[target] = baremetal`](#build-baremetal)
-      - [Windows ARM32: `--arch arm32 --abi win32`](#build-winarm32)
       - [`#[test]`](#build-test)
     - [Overrides and locks](#overrides-and-locks)
       - [Modular Programs](#modular-programs)
@@ -973,172 +971,36 @@ def get_nullable() -> int*
 <a id="ownership-with-the-tie-operator"></a>
 ## **Ownership with the tie operator `~`**
 
-Ownership is opt-in. A value only has an owner when its type is **tied**, written with a `~` in front of the type.
-The compiler then enforces a small set of rules:
+Ownership only occurs if you use `~` to tell the compiler to perform a very simple set of rules:
+- A tied value requires it to be untied on-use
+- A tied value can only move to a tied type
+- One-time use, old reference invalidated on use
 
-- A tied value is an owner. There is exactly one live name for it at any time.
-- A tied value moves, it is never copied. Moving it invalidates the old name.
-- A tied value moves freely into another tied type. Moving it into an untied type requires the explicit move `~x`.
-- An untied value can never move into a tied type.
-
-The `~` appears in two places and means two different things:
-
-| Written | Where | Meaning |
-|---|---|---|
-| `~T` | in front of a type | the type is tied: values of it are owners |
-| `~x` | in front of an identifier in an expression | the move: take `x` out of its owner, `x` is invalidated |
-
-```
-~byte*   a;                      // a tied variable, a is an owner
-def take(~byte* p) -> void;      // a tied parameter, take() becomes the owner
-def mk() -> ~byte*;              // a tied return type, the caller becomes the owner
-```
-
-### **The four moves**
-
-| From | To | Written | Allowed |
-|---|---|---|---|
-| tied | tied | `~byte* b = a;` | yes, no `~` needed, `a` is moved |
-| tied | untied | `byte* c = ~a;` | yes, `~` is required |
-| tied | untied | `byte* c = a;` | **error**, the move must be explicit |
-| tied result of a call | untied | `byte* w = mk();` | **error**, the result of a call returning a tied type is an owner |
-| untied | tied | `take(c);` | **error**, the parameter requires a tied argument |
-
-The explicit move applies everywhere a value is read out of a tied variable into an untied one: a declaration,
-an assignment and a call argument.
+A function returning a tied type cannot return to a variable of non-tied type.  
+Similarly, you cannot pass a non-tied variable to a tied parameter.
 
 ```
 #import <standard.idk>;
 
-def mk() -> ~byte*
+def foo(~int z) -> void  // accepts a tied parameter
 {
-    return (~byte*)fmalloc(16);
-};
-
-def take(~byte* p) -> void       // takes ownership, frees it
-{
-    ffree(~p);
-};
-
-def look(byte* p) -> int         // an untied parameter, only borrows
-{
-    return (int)p[0];
+    return;
 };
 
 def main() -> int
 {
-    ~byte* a = mk();
-    ~byte* b = a;        // tied to tied: a is moved into b, no ~ needed
-    take(~b);            // b is moved into take(), which owns it now
+    ~int x;
+    int  y;  // Non-tied var
 
-    ~byte* d = mk();
-    byte*  e = ~d;       // tied to untied: ~ required, d is moved out
-    look(e);             // e is an ordinary pointer
-    look(e);             // and can be read as often as you like
-    ffree(e);
+    foo(~x); // Untie from main, tie to foo()
+
+    foo(~x); // Compile error, use after untie
+
+    foo(y);  // Compile error, foo expects tied param
 
     return 0;
 };
 ```
-
-The following are all compile errors:
-
-```
-~byte* a = mk();
-byte*  c = a;            // error: 'a' is tied and must be moved with ~ to be read into an untied variable
-byte*  d;
-d = a;                   // error: the same, in an assignment
-look(a);                 // error: argument 0 of 'look' is tied and must be moved with ~ to be passed to an untied parameter
-
-byte* w = mk();          // error: the result of 'mk' is tied and cannot be read into an untied variable
-~byte* t = mk();         // fine, the owner is a tied variable
-
-byte* u = (byte*)fmalloc(16);
-take(u);                 // error: parameter 0 of 'take' requires a tied argument (~), but a non-tied expression was passed
-```
-
-A function that returns a tied type cannot return to a variable of non-tied type.
-Similarly, you cannot pass a non-tied variable to a tied parameter.
-
-All of this is decided by the type checker. The type checker is what tracks every `~` move, and the borrow checker
-works from what the type checker has established.
-
-### **After a move**
-
-A move removes the name from the scope it was declared in. This is the same for `~x` and for a tied variable read
-into a tied one (`~byte* b = a;`). A later use of the old name is not a use of an invalid variable, the name simply
-no longer exists:
-
-```
-~byte* a = mk();
-take(~a);
-take(~a);                // error: unknown identifier 'a', it was moved out by ~
-```
-
-The same holds when the move is a declaration or an assignment:
-
-```
-~byte* a = mk();
-byte*  c = ~a;           // valid, a is moved out
-byte*  d = ~a;           // error: unknown identifier 'a', it was moved out by ~
-
-~byte* e = mk();
-~byte* f = e;            // valid, tied to tied, e is moved into f
-~byte* g = e;            // error: unknown identifier 'e', it was moved out by ~
-```
-
-When the move happens in a nested block or in one arm of an `if`/`else` and `x` was declared in an outer scope,
-the name stays in scope, but using `x` after a path that moved it is still an error:
-`Use after untie: variable 'x' was moved`. An `if`/`else` where every arm moves `x` leaves `x` moved afterwards.
-
-A `~x` inside a `defer` does not remove `x` where it is written. The deferred statement runs when the scope ends,
-so `x` stays usable until then.
-
-### **Values that are read more than once**
-
-A tied value is read once, because the read is the move. A value that has to be read many times is not an owner,
-it is a constant: a `const` has any number of readers and exactly one writer, the initializer in its declaration.
-The borrow checker enforces this.
-
-```
-const byte* v = (byte*)fmalloc(16);   // written once, here
-look(v);                              // read
-look(v);                              // read again
-ffree(v);                             // released once
-```
-
-Do not make a value tied only to have somewhere to put it. If it is read in more than one place, declare it `const`
-at the point where it is initialized.
-
-### **Tied values and globals**
-
-The type of a global variable can never be tied, whether it is declared at the top level or with the `global`
-keyword. There is no scope that ends for a global, so there is no place at which an owner could be released.
-
-```
-~byte* g;                // error: global variable 'g' cannot have a tied type
-global ~byte* h;         // error: the same
-byte*  k;                // fine, an ordinary global
-```
-
-An untied global can receive a moved value: `k = ~a;` is valid, and `k` is then read like any other untied variable.
-It is up to the program to release it.
-
-### **Tied struct members**
-
-A struct definition is a type, not storage. It is used through an instance (`MyStruct s;`), and a member of a tied
-type is owned by the instance that holds it.
-
-### **Tied type functions**
-
-A type function can be defined on a tied type, and its receiver `_` is tied. See
-[Defining Type Functions](#defining-type-functions).
-
-### **Ownership transfer elsewhere in the language**
-
-`from` consumes its source by the same rule: after `Header h from buf;` the name `buf` is gone, see
-[Struct recast with `from`](#struct-recast-with-from). Heap allocation, `ffree` and `(void)x` interact with ownership
-through the borrow checker, see [Freeing from the heap](#freeing-from-the-heap) and the borrow checker documentation.
 
 ---
 
@@ -2320,6 +2182,25 @@ def main() -> int
     return 0;
 };
 ```
+
+#### Error returns in `<~` functions
+
+A `<~` function may have a dual return type, `T ^| E`. A function with no parameters or with a single parameter has exactly one thing to take in, so its single parameter is the dual value itself, written as the dual type followed by the two names, success first:
+```
+def count(int ^| bool i, b) <~ int ^| bool
+{
+    if (b!?) { escape done(); };   // entered through an error return: leave
+    println(i);
+    if (i >= 3) { error -> true; };
+    return i + 1;
+};
+```
+- `i` is the success half and `b` the error half of the value the function was entered with. `b!?` tests the error half the way it does after `T ^| E ok, err = f();`.
+- `return v;` re-enters the function with `v` as the success half, and `error -> e;` re-enters it with `e` as the error half. An error return acts like `return`: the function is entered again, it does not hand the error to a caller.
+- The type before `^|` equals the return type before `^|`, and likewise after it. The parameter and the return type must be dual together.
+- The dual parameter form is only valid as the single parameter of a `<~` function.
+- A call passes a plain value as the success half, `count(0);`, or a dual value as it is, `count(f());`.
+- `escape` leaves the function with the result of its call, so for a dual return type the called function returns the same dual type.
 
 <a id="escaping-strict-recursion-with-escape"></a>
 ### **Escaping strict recursion with `escape`**
@@ -6494,23 +6375,17 @@ A tag is written `#[name] = value`. The value forms are:
 
 | Form | Used by |
 |---|---|
-| `name` | `entrypoint`, `name`, `target`: a single name |
+| `name` | `entrypoint`, `name`, `target`, `subsystem`: a single name |
 | `true` / `false` | `debug`, `borrow_check`, `effect_check`, `dce` |
 | `{A, B, ...}` | `requires`, `using`, `platform`: a list |
-| integer literal | `flash_base`, `ram_base`, `ram_size`, `stack_size` (bare metal): any integer literal the lexer reads (`4096`, `0x20000000`, `0b1000`, `0o17`) |
-| `name(types) -> type` | `entrypoint_function` (bare metal): a function signature |
 | `{ #[subtag], ... }` | `test`: a block of test subtags |
 
 | Tag | Default | Values |
 |-----|---------|--------|
 | `entrypoint` | `this` | `this` or a module name |
 | `name` | module name | Output name |
-| `target` | `executable` | `executable`, `bootloader`, `compact`, `library`, `driver`, `baremetal` (`baremetal` is routed, see [Bare metal](#build-baremetal); the others are validated only and not yet routed) |
-| `entrypoint_function` | `main` | `baremetal` only: the function the reset handler calls, as a signature |
-| `flash_base` | `0x08000000` | `baremetal` only: address of the flash, the vector table is placed there |
-| `ram_base` | `0x20000000` | `baremetal` only: address of the RAM |
-| `ram_size` | `0x20000` | `baremetal` only: bytes of RAM, the stack starts at the top of it |
-| `stack_size` | `0x1000` | `baremetal` only: bytes of RAM kept free for the stack |
+| `target` | `executable` | `executable`, `bootloader`, `compact`, `library`, `driver` (validated only, other targets are not yet routed) |
+| `subsystem` | the config's `subsystem` | `console`, `windows` or `gui` (the same as `windows`). Overrides the config for this module, so one program can be a GUI program without a console while the compiler stays a console program. Windows output only |
 | `debug` | `false` | bool |
 | `borrow_check` | `false` | bool |
 | `effect_check` | `false` | bool |
@@ -6543,50 +6418,6 @@ module Main
     #[using] = {standard::io::console}
 };
 ```
-
-<a id="build-baremetal"></a>
-### Bare metal: `#[target] = baremetal`
-
-These tags build a freestanding image for ARM32 Thumb-2 (Cortex-M class) cores. They are valid only with `--arch arm32 --thumb`, and `#[target] = baremetal` is an error without both flags. `flash_base`, `ram_base`, `ram_size`, `stack_size` and `entrypoint_function` are accepted only on a `baremetal` module (a module that sets `entrypoint_function` without the target is an error).
-
-```
-module Blink
-{
-    def main(int argc, byte** argv) -> int { ... };
-}
-# build
-{
-    #[name] = blink,
-    #[target] = baremetal,
-    #[flash_base] = 0x08000000,
-    #[ram_base] = 0x20000000,
-    #[ram_size] = 0x20000,
-    #[stack_size] = 0x800,
-    #[entrypoint_function] = main(int, byte**) -> int
-};
-```
-
-- Numeric tags take an integer literal exactly as the lexer reads one in an expression. Anything else is an error.
-- `#[entrypoint_function] = name(types) -> type` names the function the reset handler calls, with the parameter types and the return type that select among overloads. The name may be scoped (`a::b::f`). The same function is the dead code elimination root. Without the tag the entry is the first function named `main`.
-- The compiler adds the start code: a 16 entry vector table at `flash_base` (initial stack pointer, reset, and a `Default_Handler` that loops for the fault and system exceptions), and a reset handler that copies the initial values of the writable data from flash to RAM, zeroes the zero filled data, and calls the entry function with `0, 0`. When it returns the core sleeps with `wfi`.
-- Flash holds the vector table, the code, the read only data, then the initial values of the writable data. RAM holds the writable data, then the zero filled data, and the stack grows down from `ram_base + ram_size`. The link fails when the data plus `stack_size` do not fit `ram_size`.
-- The image is freestanding. There is no operating system, no runtime startup (`FRTStartup` does not run), no loader and no FFI: an undefined symbol is a link error, and a program that pulls in the Linux system call layer of the runtime is a link error.
-- The target has the single precision FPv4-SP unit only. `double` arithmetic, comparisons and conversions are calls to the soft routines of `runtime\softfloat.idk` (`#import <runtime\softfloat.idk>;`), which a program using doubles must import itself. `sqrt(double)` of `math.idk` uses `__idk_dsqrt` when `__THUMB__` is 1.
-- The preprocessor defines `__THUMB__` as 1 for `--thumb` and 0 otherwise.
-- Output is `<name>` (an ELF32 file) and `<name>.bin` (the raw flash image from `flash_base`).
-
-<a id="build-winarm32"></a>
-### Windows ARM32: `--arch arm32 --abi win32`
-
-`idkc prog.idk --arch arm32 --abi win32 -o name` builds `name.exe`, a PE32 program for 32 bit Windows on ARM (machine type ARMNT, Thumb-2 code). Thumb-2 is implied: `--thumb` is not needed, and `__THUMB__`, `__ARCH_ARM__` and `__WINDOWS__` are all defined. `--abi win64` with `--arch arm32` is an error.
-
-- The image is relocatable (Windows on ARM requires it): the linker writes a `.reloc` section with `HIGHLOW` entries for addresses held in data and `ARM_MOV32T` entries for each `movw`/`movt` pair that builds an address. A `movw` or `movt` whose partner is not the next instruction with the same symbol and addend is a link error.
-- Imports go through the import table and a thunk per imported function (`movw`, `movt`, `ldr.w pc, [ip]`). The entry point is the runtime start code, which calls `main` and then `ExitProcess`.
-- `double` arithmetic, comparisons and conversions are calls to the soft routines of `runtime\softfloat.idk`, as in [Bare metal](#build-baremetal). `float` uses the single precision VFP unit.
-- A call to an imported function follows the AAPCS core register rules: arguments go in `r0` to `r3` and then on the stack, and a 64 bit argument starts on an even register or an 8 byte aligned stack slot. The VFP part of the convention is not implemented, so a `float` or `double` argument or result of an imported function is a compile error. Functions written in Ideka keep the compiler's own convention.
-- A function frame of 4096 bytes or more, and every dynamic stack allocation, touch each page on the way down so the Windows stack guard page grows the stack.
-- No unwind data (`.pdata`, `.xdata`) is written, so structured exception handling and stack walking by the system do not see these functions.
-- The standard library takes its 32 bit Windows branches (`#ifdef __ARCH_X86__ | __ARCH_ARM__`) for this target.
 
 <a id="build-test"></a>
 ### `#[test]`
@@ -7001,7 +6832,8 @@ Control effects describe how a function's control flow is built. `!Control` stat
 |--------|-------------|
 | `Control` | Any control flow construct |
 | `Control.Branch` | `if`, `elif`, `else`, `if` expressions, the ternary `?:`, the null coalesce `??`, and the short-circuiting logical `&`, `|`, `!&`, `!|` |
-| `Control.Branch.Indirection` | A call through a function pointer |
+| `Control.Branch.Direct` | A branch whose target is fixed, the counterpart of `Control.Branch.Indirect` |
+| `Control.Branch.Indirect` | A call through a function pointer |
 | `Control.Loop` | Any loop |
 | `Control.Loop.For` | `for (init; cond; update)` and `for (x in y)` |
 | `Control.Loop.While` | `while`, `do` and `do`-`while` |
@@ -7129,7 +6961,7 @@ annotation. The compiler seeds these into the call graph automatically.
 | `defer` statement | `Deferral` |
 | `assert` statement | `Assertion` |
 | `if`, `elif`, `else`, `if` expression, `?:`, `??`, logical `&` `|` `!&` `!|` | `Control.Branch` |
-| Call through a function pointer | `Control.Branch.Indirection` |
+| Call through a function pointer | `Control.Branch.Indirect` |
 | `for (;;)`, `for (x in y)` | `Control.Loop.For` |
 | `while`, `do`, `do`-`while` | `Control.Loop.While` |
 | `for switch (x in y)` | `Control.Loop.Switch` and `Control.JumpTable` |
@@ -7900,11 +7732,11 @@ otherwise resembles:
 | `#dir` | Add a path to the preprocessor's search list |
 | `#def` | Define a text substitution constant |
 | `#psub` | Define a parameterized text substitution |
-| `#ifdef NAME` | True when `NAME` is defined. `#ifdef A \| B \| C` is true when any of the names is defined |
-| `#ifndef NAME` | True when `NAME` is not defined. `#ifndef A \| B` is true when none of the names is defined |
+| `#ifdef NAME` | True when `NAME` is defined |
+| `#ifndef NAME` | True when `NAME` is not defined |
 | `#ifpsub NAME` | True when the `#psub` `NAME` is defined |
 | `#ifnpsub NAME` | True when the `#psub` `NAME` is not defined |
-| `#elif NAME` | Else-if branch of a conditional, takes the same condition forms as `#ifdef`, including `A \| B` |
+| `#elif NAME` | Else-if branch of a conditional |
 | `#else` | Else branch of a conditional |
 | `#endif;` | Closes a conditional |
 | `#segment NAME` | Begin a code segment within a file |

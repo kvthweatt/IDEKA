@@ -555,6 +555,20 @@ namespace IDEKA
             bool raw;           // next type_of call skips __expr promotion
             int ov_line;        // line of the call being resolved, 0 when every declaration is visible
             int fs_line;        // line of the enclosing f-string, whose parts carry no line of their own
+            NameMap* ifc_call;  // "caller|callee" to method set (CALL_ON protocols)
+            NameMap* ifc_ret;   // "provider|consumer" to method set (RETURN_TO protocols)
+            NameMap* ifc_pass;  // "provider|consumer" to method set (PASS_INTO protocols)
+            NameMap* ifc_cap;   // "cap|caller|callee" to method set (CAPS protocols)
+            Buf ib;             // interface message scratch
+            Node* dot_ok;       // the leading-dot case value of a switch on a tag that is being walked
+            Node* va_ok_a;      // operands of the comparison being checked that may be typeof(...[i])
+            Node* va_ok_b;
+            NameMap* mv;        // variables moved by ~ on the paths reaching the statement being walked
+            PtrVec* mv_log;     // names added to mv in order, so a branch can take its own moves back
+            int mv_jumps;       // break, continue and goto seen so far
+            Node* mv_quiet;     // identifier whose move state is reported by the caller
+            bool ifc_ready;     // build_interfaces has run
+            int redef_phase;    // 0 while lext symbols are collected, 1 while definitions are checked
             NameMap* macro_defs; // macro name to its MACRO_DEF node, borrowed
             bool mac_fail;      // the substitution met something it cannot mirror
             int mac_depth;      // macro expansions in progress
@@ -582,6 +596,16 @@ namespace IDEKA
                 this.ov_line = 0;
                 this.fs_line = 0;
                 this.macro_defs = nm_new();
+                this.ifc_call = nm_new();
+                this.ifc_ret = nm_new();
+                this.ifc_pass = nm_new();
+                this.ifc_cap = nm_new();
+                this.ib.__init();
+                this.ifc_ready = false;
+                this.mv = nm_new();
+                this.mv_log = pv_new();
+                this.mv_jumps = 0;
+                this.redef_phase = 0;
                 this.mac_fail = false;
                 this.mac_depth = 0;
                 this.null_term = false;
@@ -643,7 +667,27 @@ namespace IDEKA
                 pv_free(this.blobs);
                 pv_free(this.unk);
                 this.mb.__exit();
+                this.ib.__exit();
+                nm_free(this.mv);
+                pv_free(this.mv_log);
+                this.ifc_free(this.ifc_call);
+                this.ifc_free(this.ifc_ret);
+                this.ifc_free(this.ifc_pass);
+                this.ifc_free(this.ifc_cap);
                 -> nm_free(this.macro_defs);
+            };
+
+            // a whitelist table and the method sets it owns
+            ifc_free(NameMap* m) -> void
+            {
+                int i;
+                while (i < m.count)
+                {
+                    nm_free((NameMap*)m.vals[i]);
+                    i++;
+                };
+                nm_free(m);
+                ->;
             };
 
             clear_mb() -> void
@@ -2695,6 +2739,15 @@ namespace IDEKA
                             default
                             {
                                 e = st_lookup_any(this.st, n.text, (byte*)0);
+                                if (e!? & this.in_defer == 0 & n !== this.mv_quiet & nm_get(this.mv, n.text)!?)
+                                {
+                                    if (this.mv_is_local(n.text))
+                                    {
+                                        this.ib.clear();
+                                        this.ib.put_str(f"Use after untie: variable '{n.text}' was moved\0");
+                                        this.ifc_err(n, this.ib.mem);
+                                    };
+                                };
                                 switch (e == (IDKC_SYMENTRY*)0)
                                 {
                                     case (true) {
@@ -2890,9 +2943,119 @@ namespace IDEKA
                 };
             };
 
+            // typeof(...[i]) tag of a declared type, the IDKVM TTag numbering; -1 when it has none
+            va_tag_spec(TypeSpec* s) -> int
+            {
+                if (ts_is_pointer(s) | ts_is_array(s) | s.pointer_depth > 0) { -> 10; };
+                switch (s.base_type)
+                {
+                    case (DataType.SINT) { -> 0; }
+                    case (DataType.UINT) { -> 1; }
+                    case (DataType.SLONG) { -> 2; }
+                    case (DataType.ULONG) { -> 3; }
+                    case (DataType.FLOAT) { -> 4; }
+                    case (DataType.DOUBLE) { -> 5; }
+                    case (DataType.BOOL) { -> 6; }
+                    case (DataType.BYTE) { -> 7; }
+                    case (DataType.CHAR) { -> 8; }
+                    case (DataType.DATA) { -> 9; }
+                    case (DataType.ENUM) { -> 13; }
+                    default {};
+                };
+                -> 0 - 1;
+            };
+
+            is_va_typeof(Node* t) -> bool
+            {
+                if (t.kind !== NodeKind.TYPE_OF) { -> false; };
+                if (t.ts!?) { -> false; };
+                -> t.a!? & t.a.kind == NodeKind.VARIADIC_ACCESS;
+            };
+
+            // typeof(struct) or typeof(object) with no named type: the bare category, else -1
+            typeof_bare_cat(Node* t) -> int
+            {
+                TypeSpec* s = t.ts;
+                if (s!?)
+                {
+                    if (s.custom_typename == (byte*)0 & (s.base_type == DataType.STRUCT | s.base_type == DataType.OBJECT) &
+                        !ts_is_pointer(s) & !ts_is_array(s) & s.pointer_depth == 0) { -> s.base_type; };
+                    -> 0 - 1;
+                };
+                if (t.a == (Node*)0) { -> 0 - 1; };
+                if (t.a.kind == NodeKind.LITERAL & (t.a.op == DataType.STRUCT | t.a.op == DataType.OBJECT) & t.a.text!?)
+                {
+                    if (cstr_eq(t.a.text, datatype_text(t.a.op))) { -> t.a.op; };
+                };
+                -> 0 - 1;
+            };
+
+            // Comparisons of typeof values that can never be decided
+            check_typeof_cmp(Node* n) -> void
+            {
+                Node* on, vn;
+                TypeSpec* s;
+                IDKC_SYMENTRY* e;
+                if (n.a == (Node*)0 | n.b == (Node*)0) { ->; };
+                this.va_ok_a = n.a;
+                this.va_ok_b = n.b;
+                if (this.is_va_typeof(n.a) | this.is_va_typeof(n.b))
+                {
+                    if (this.is_va_typeof(n.a)) { vn = n.a; on = n.b; } else { vn = n.b; on = n.a; };
+                    if (this.is_va_typeof(on)) { ->; };
+                    if (on.kind !== NodeKind.TYPE_OF)
+                    {
+                        this.ifc_err(n, g"typeof(...[i]) can only be compared with typeof(T) or another typeof(...[j])\0");
+                        ->;
+                    };
+                    s = on.ts;
+                    if (s == (TypeSpec*)0 & on.a!? & on.a.kind == NodeKind.IDENTIFIER & on.a.text!?)
+                    {
+                        e = st_lookup_any(this.st, on.a.text, (byte*)0);
+                        if (e!? & e.kind_id == SymbolKind.VARIABLE) { s = (TypeSpec*)e.ts; };
+                    };
+                    if (s == (TypeSpec*)0 | this.va_tag_spec(s) < 0)
+                    {
+                        this.ifc_err(n, g"typeof(...[i]) can only be compared with a built-in scalar or pointer type\0");
+                    };
+                    ->;
+                };
+                if (n.a.kind == NodeKind.TYPE_OF & n.b.kind == NodeKind.TYPE_OF)
+                {
+                    if (this.typeof_bare_cat(n.a) >= 0 & this.typeof_bare_cat(n.b) >= 0)
+                    {
+                        this.ifc_err(n, g"typeof(struct) == typeof(struct)-style comparison has no specific type on either side to check category membership for\0");
+                    };
+                };
+            };
+
+            // dict + dict: both operands dicts of one key and value type, and only +
+            check_dict_binary(Node* n, TypeSpec* lt, TypeSpec* rt) -> void
+            {
+                bool ld, rd;
+                if (lt!? & n.a.kind == NodeKind.IDENTIFIER) { ld = this.kind_of(lt) == TyKind.DICT; };
+                if (rt!? & n.b.kind == NodeKind.IDENTIFIER) { rd = this.kind_of(rt) == TyKind.DICT; };
+                if (!ld & !rd) { ->; };
+                if (!ld | !rd)
+                {
+                    this.ifc_err(n, g"Dict operator '+' requires both operands to be dicts\0");
+                    ->;
+                };
+                if (n.op !== Operator.ADD)
+                {
+                    this.ifc_err(n, g"Unsupported operator for dict types\0");
+                    ->;
+                };
+                if (!this.ty_same(this.resolve_alias(lt).dict_key, this.resolve_alias(rt).dict_key) | !this.ty_same(this.resolve_alias(lt).dict_value, this.resolve_alias(rt).dict_value))
+                {
+                    this.ifc_err(n, g"Dict type mismatch: cannot combine dicts of different key or value types\0");
+                };
+            };
+
             t_binary(Node* n) -> TypeSpec*
             {
                 int op = n.op;
+                if (op == Operator.EQUAL | op == Operator.NOT_EQUAL) { this.check_typeof_cmp(n); };
                 TypeSpec* lt, rt;
                 Overload* ov;
                 int lk, rk, w, lw, rw;
@@ -2900,6 +3063,13 @@ namespace IDEKA
                 switch (op == Operator.ASSIGN)
                 {
                     case (true) {
+                    if (n.a.kind == NodeKind.IDENTIFIER & n.a.text!? & nm_get(this.mv, n.a.text)!?)
+                    {
+                        this.mv_quiet = n.a;
+                        this.ib.clear();
+                        this.ib.put_str(f"Use after invalidation: '{n.a.text}' was previously invalidated by a tie-transfer (~) and cannot be assigned to. Redeclare '{n.a.text}' here.\0");
+                        this.ifc_err(n.a, this.ib.mem);
+                    };
                     lt = this.type_raw(n.a);
                     this.type_of(n.b);
                     this.conv_check(lt, n.b, Site.STORE);
@@ -2909,6 +3079,7 @@ namespace IDEKA
                     {
                         lt = this.type_of(n.a);
                         rt = this.type_of(n.b);
+                        this.check_dict_binary(n, lt, rt);
                         ov = this.binary_overload(op, lt, rt);
                         switch (ov!?)
                         {
@@ -3283,6 +3454,44 @@ namespace IDEKA
             // `~x` moves x out of its scope: when x lives in the scope the move is written in, the name is removed from
             // the symbol table, so a later use is an unknown identifier. A move inside a nested block leaves the name
             // alone, because the block may be an arm that does not run; the code generator tracks those.
+            // a tied pointer declaration takes possession of the data it points into: the variable it is taken
+            // from (@a.f, a.f, (T)a) is stolen from. The borrow checker reads the result from NF_STOLEN.
+            tied_steal(TypeSpec* dst, byte* self, Node* init) -> void
+            {
+                Node* x = init;
+                if (dst == (TypeSpec*)0 | init == (Node*)0) { ->; };
+                if ((dst.flags `& TS_TIED) == 0 | (dst.flags `& TS_ARRAY) !== 0) { ->; };
+                if ((dst.flags `& TS_POINTER) == 0 & dst.pointer_depth <= 0) { ->; };
+                while (x!?)
+                {
+                    if (x.kind == NodeKind.ADDRESS_OF | x.kind == NodeKind.CAST_EXPRESSION) { x = x.a; }
+                    else { break; };
+                };
+                while (x!?)
+                {
+                    if (x.kind == NodeKind.IDENTIFIER) { break; };
+                    if (x.kind == NodeKind.POINTER_DEREF | x.kind == NodeKind.ARRAY_ACCESS
+                        | x.kind == NodeKind.MEMBER_ACCESS | x.kind == NodeKind.CAST_EXPRESSION) { x = x.a; }
+                    else { ->; };
+                };
+                if (x == (Node*)0) { ->; };
+                if (cstr_eq(x.text, self)) { ->; };
+                // a tied variable read into this one is moved whole (NF_MOVED), not stolen from
+                if ((x.flags `& NF_MOVED) !== 0) { ->; };
+                x.flags = x.flags `| NF_STOLEN;
+                ->;
+            };
+
+            // the borrow checker reads the moves from this flag instead of working them out again
+            mark_moved(Node* an) -> void
+            {
+                if (an!?)
+                {
+                    if (an.kind == NodeKind.IDENTIFIER) { an.flags = an.flags `| NF_MOVED; if (this.in_defer == 0) { this.mv_mark(an.text); }; };
+                };
+                ->;
+            };
+
             tie_remove(Node* an) -> void
             {
                 NameMap* sc;
@@ -3307,6 +3516,283 @@ namespace IDEKA
                     default {};
                 };
                 ->;
+            };
+
+            // A variable moved by ~ is moved from that point on, along the paths that reach it
+            mv_mark(byte* name) -> void
+            {
+                if (name == (byte*)0) { ->; };
+                if (nm_get(this.mv, name) == (void*)0)
+                {
+                    nm_put(this.mv, name, (void*)1);
+                    pv_push(this.mv_log, (void*)name);
+                };
+            };
+
+            // True when a break out of the switch being looked at is anywhere under the statement
+            has_break(Node* s) -> bool
+            {
+                int l, i;
+                if (s == (Node*)0) { -> false; };
+                if (s.kind == NodeKind.BREAK_SWITCH_STATEMENT) { -> true; };
+                if (s.kind == NodeKind.SWITCH_STATEMENT) { -> false; };
+                if (this.has_break(s.a) | this.has_break(s.b) | this.has_break(s.c) | this.has_break(s.d) | this.has_break(s.e)) { -> true; };
+                while (l < 6)
+                {
+                    i = 0;
+                    while (i < node_count(s, l))
+                    {
+                        if (this.has_break(node_child(s, l, i))) { -> true; };
+                        i++;
+                    };
+                    l++;
+                };
+                -> false;
+            };
+
+            // True when the statement always ends the path it is on
+            stmt_ends(Node* s) -> bool
+            {
+                int c, i;
+                bool dflt, all;
+                if (s == (Node*)0) { -> false; };
+                if (s.kind == NodeKind.RETURN_STATEMENT | s.kind == NodeKind.ERROR_RETURN_STATEMENT | s.kind == NodeKind.THROW_STATEMENT |
+                    s.kind == NodeKind.NORETURN_STATEMENT | s.kind == NodeKind.ESCAPE_STATEMENT | s.kind == NodeKind.GOTO_STATEMENT | s.kind == NodeKind.JUMP_STATEMENT) { -> true; };
+                if (s.kind == NodeKind.SWITCH_STATEMENT)
+                {
+                    // every case ends the path, a default exists and nothing breaks out of it
+                    c = node_count(s, 0);
+                    all = true;
+                    while (i < c)
+                    {
+                        if (node_child(s, 0, i).a == (Node*)0) { dflt = true; };
+                        if (!this.stmt_ends(node_child(s, 0, i).b) | this.has_break(node_child(s, 0, i).b)) { all = false; };
+                        i++;
+                    };
+                    -> dflt & all;
+                };
+                if (s.kind == NodeKind.BLOCK)
+                {
+                    c = node_count(s, 0);
+                    if (c == 0) { -> false; };
+                    -> this.stmt_ends(node_child(s, 0, c - 1));
+                };
+                -> false;
+            };
+
+            // The end of a branch arm: what the arm moved is taken back so the next arm starts from the state
+            // before the branch, and is kept in acc when control leaves the arm to the code after the branch
+            mv_arm_end(Node* arm, int base, PtrVec* acc, int jumps) -> void
+            {
+                int i = base;
+                bool live = !this.stmt_ends(arm) | this.mv_jumps !== jumps;
+                while (i < this.mv_log.len)
+                {
+                    if (live) { pv_push(acc, this.mv_log.items[i]); };
+                    nm_del(this.mv, (byte*)this.mv_log.items[i]);
+                    i++;
+                };
+                this.mv_log.len = base;
+            };
+
+            mv_merge(PtrVec* acc) -> void
+            {
+                int i;
+                while (i < acc.len)
+                {
+                    this.mv_mark((byte*)acc.items[i]);
+                    i++;
+                };
+                pv_free(acc);
+            };
+
+            // True for a name that is a local of the function being walked
+            mv_is_local(byte* name) -> bool
+            {
+                int i = this.st.scopes.len - 1;
+                while (i >= 1)
+                {
+                    if (nm_get((NameMap*)this.st.scopes.items[i], name)!?) { -> true; };
+                    i--;
+                };
+                -> false;
+            };
+
+            walk_if(Node* n) -> void
+            {
+                int i, ne;
+                int tb = this.mv_log.len,
+                    tj = this.mv_jumps;
+                PtrVec* ta = pv_new();
+                this.walk(n.a);
+                this.walk(n.b);
+                this.mv_arm_end(n.b, tb, ta, tj);
+                ne = node_count(n, 0);
+                while (i < ne)
+                {
+                    this.walk(node_child(n, 0, i));
+                    this.walk(node_child(n, 1, i));
+                    this.mv_arm_end(node_child(n, 1, i), tb, ta, tj);
+                    i++;
+                };
+                if (n.c!?)
+                {
+                    this.walk(n.c);
+                    this.mv_arm_end(n.c, tb, ta, tj);
+                };
+                this.mv_merge(ta);
+            };
+
+            // switch (typeof(x)): every case value is a typeof
+            check_typeof_cases(Node* n) -> void
+            {
+                int i;
+                int nc = node_count(n, 0);
+                Node* c;
+                if (n.a == (Node*)0) { ->; };
+                if (n.a.kind !== NodeKind.TYPE_OF) { ->; };
+                while (i < nc)
+                {
+                    c = node_child(n, 0, i);
+                    if (c.a!? & c.a.kind !== NodeKind.TYPE_OF)
+                    {
+                        this.ifc_err(n, g"switch typeof with a case that is not typeof: a switch is a jump table\0");
+                        ->;
+                    };
+                    i++;
+                };
+            };
+
+            name_lt(byte* a, byte* b) -> bool
+            {
+                int i;
+                while (a[i] !== (byte)0 & b[i] !== (byte)0 & a[i] == b[i])
+                {
+                    i++;
+                };
+                -> (int)a[i] < (int)b[i];
+            };
+
+            // A switch on the tag of a tagged union (v.#) has no default and covers every member of the tag enum
+            check_tag_cover(Node* n) -> void
+            {
+                Node* ex = n.a;
+                Node* c, ud, ed, item;
+                IDKC_SYMENTRY* ve, ue, ee;
+                TypeSpec* vts;
+                PtrVec* missing;
+                byte* uname, tname, tmp;
+                int i, j, nc, ni;
+                bool has_default, found, moving;
+                if (ex == (Node*)0) { ->; };
+                if (ex.text == (byte*)0 | ex.a == (Node*)0) { ->; };
+                if (ex.text[0] !== '#' | ex.text[1] !== (byte)0) { ->; };
+                if (ex.a.kind !== NodeKind.IDENTIFIER | ex.a.text == (byte*)0) { ->; };
+                ve = st_lookup_any(this.st, ex.a.text, (byte*)0);
+                if (ve == (IDKC_SYMENTRY*)0) { ->; };
+                if (ve.kind_id !== SymbolKind.VARIABLE) { ->; };
+                vts = (TypeSpec*)ve.ts;
+                if (vts == (TypeSpec*)0) { ->; };
+                uname = vts.custom_typename;
+                if (uname == (byte*)0) { ->; };
+                ue = st_lookup_any(this.st, uname, (byte*)0);
+                if (ue == (IDKC_SYMENTRY*)0) { ->; };
+                if (ue.kind_id !== SymbolKind.UNION | ue.node == (void*)0) { ->; };
+                ud = (Node*)ue.node;
+                tname = ud.text2;
+                if (tname == (byte*)0) { ->; };
+                nc = node_count(n, 0);
+                while (i < nc)
+                {
+                    if (node_child(n, 0, i).a == (Node*)0) { has_default = true; };
+                    i++;
+                };
+                if (has_default)
+                {
+                    this.ib.clear();
+                    this.ib.put_str(f"'{uname}' is tagged and thereby a sum type. A switch on its tag has no default case, the cases must cover every tag.\0");
+                    this.ifc_err(n, this.ib.mem);
+                    ->;
+                };
+                ee = st_lookup_any(this.st, tname, (byte*)0);
+                if (ee == (IDKC_SYMENTRY*)0) { ->; };
+                if (ee.kind_id !== SymbolKind.ENUM | ee.node == (void*)0) { ->; };
+                ed = (Node*)ee.node;
+                missing = pv_new();
+                ni = node_count(ed, 0);
+                i = 0;
+                while (i < ni)
+                {
+                    item = node_child(ed, 0, i);
+                    found = false;
+                    j = 0;
+                    while (j < nc & !found)
+                    {
+                        c = node_child(n, 0, j);
+                        if (c.a!? & (c.a.kind == NodeKind.MEMBER_ACCESS | c.a.kind == NodeKind.ENUM_DOT) & c.a.text!?)
+                        {
+                            found = cstr_eq(c.a.text, item.text);
+                        };
+                        j++;
+                    };
+                    if (!found) { pv_push(missing, (void*)item.text); };
+                    i++;
+                };
+                if (missing.len == 0) { pv_free(missing); ->; };
+                i = 1;
+                while (i < missing.len)
+                {
+                    tmp = (byte*)missing.items[i];
+                    j = i - 1;
+                    moving = true;
+                    while (moving)
+                    {
+                        if (j < 0) { moving = false; }
+                        else { moving = this.name_lt(tmp, (byte*)missing.items[j]); };
+                        if (moving)
+                        {
+                            missing.items[j + 1] = missing.items[j];
+                            j--;
+                        };
+                    };
+                    missing.items[j + 1] = (void*)tmp;
+                    i++;
+                };
+                this.ib.clear();
+                this.ib.put_str(f"'{uname}' is tagged and thereby a sum type. Missing case(s): \0");
+                i = 0;
+                while (i < missing.len)
+                {
+                    if (i > 0) { this.ib.put_str(g", \0"); };
+                    this.ib.put_str(f"{tname}.\0");
+                    this.ib.put_str((byte*)missing.items[i]);
+                    i++;
+                };
+                this.ifc_err(n, this.ib.mem);
+                pv_free(missing);
+            };
+
+            walk_switch(Node* n) -> void
+            {
+                int i, nc;
+                int tb = this.mv_log.len,
+                    tj = this.mv_jumps;
+                PtrVec* ta = pv_new();
+                Node* c;
+                this.walk(n.a);
+                this.check_tag_cover(n);
+                this.check_typeof_cases(n);
+                nc = node_count(n, 0);
+                while (i < nc)
+                {
+                    c = node_child(n, 0, i);
+                    if (n.a!? & n.a.text!?) { if (n.a.text[0] == '#') { this.dot_ok = c.a; }; };
+                    this.walk(c.a);
+                    this.walk(c.b);
+                    this.mv_arm_end(c.b, tb, ta, tj);
+                    i++;
+                };
+                this.mv_merge(ta);
             };
 
             // True when a ~ removed name from one of the scopes that are open now
@@ -3356,7 +3842,12 @@ namespace IDEKA
             tied_to_tied(TypeSpec* dst, Node* sn) -> void
             {
                 if (dst == (TypeSpec*)0 | sn == (Node*)0) { ->; };
-                if ((dst.flags `& TS_TIED) !== 0 & this.tied_var_arg(sn)) { this.tie_remove(sn); };
+                if ((dst.flags `& TS_TIED) !== 0 & this.tied_var_arg(sn))
+                {
+                    // the borrow checker reads the move from this flag instead of working it out again
+                    sn.flags = sn.flags `| NF_MOVED;
+                    this.tie_remove(sn);
+                };
                 ->;
             };
 
@@ -3613,6 +4104,872 @@ namespace IDEKA
                 };
             };
 
+            // ------------------------------------------------------------------
+            // Interface protocols (CALL_ON, RETURN_TO, PASS_INTO and CAPS): rules about which object
+            // may call, read, write, construct or take what from which, so they are checked here
+            // ------------------------------------------------------------------
+
+            ifc_err(Node* n, byte* msg) -> void
+            {
+                if (this.ck == (Checker*)0) { ->; };
+                this.ck.clear_msg();
+                this.ck.mb.put_str(msg);
+                this.report(Severity.ERROR, n);
+                ->;
+            };
+
+            ifc_unwrap(Node* n) -> Node*
+            {
+                int k = n.kind;
+                if (k == NodeKind.FUNCTION_DEF_STATEMENT | k == NodeKind.STRUCT_DEF_STATEMENT |
+                    k == NodeKind.OBJECT_DEF_STATEMENT | k == NodeKind.ENUM_DEF_STATEMENT |
+                    k == NodeKind.UNION_DEF_STATEMENT | k == NodeKind.NAMESPACE_DEF_STATEMENT)
+                {
+                    -> n.a;
+                };
+                -> n;
+            };
+
+            // a|b or a|b|c (c null for the two part form), built fresh
+            ifc_key(byte* a, byte* b, byte* c) -> byte*
+            {
+                byte* k1 = join3(a, g"|\0", b);
+                byte* k2;
+                if (c == (byte*)0) { -> k1; };
+                k2 = join3(k1, g"|\0", c);
+                ffree(k1);
+                -> k2;
+            };
+
+            // Method-name set stored under "a|b" in an interface whitelist table
+            ifc_set(NameMap* table, byte* a, byte* b) -> NameMap*
+            {
+                byte* key = this.ifc_key(a, b, (byte*)0);
+                NameMap* set = (NameMap*)nm_get(table, key);
+                if (set == (NameMap*)0)
+                {
+                    set = nm_new();
+                    nm_put(table, key, (void*)set);
+                };
+                ffree(key);
+                -> set;
+            };
+
+            // Interface definition by name among the top level statements
+            ifc_find(Node* prog, byte* name) -> Node*
+            {
+                int i;
+                Node* s;
+                while (i < node_count(prog, 0))
+                {
+                    s = this.ifc_unwrap(node_child(prog, 0, i));
+                    if (s.kind == NodeKind.INTERFACE_DEF)
+                    {
+                        if (cstr_eq(s.text, name)) { -> s; };
+                    };
+                    i++;
+                };
+                -> (Node*)0;
+            };
+
+            // Table key part of a CAPS capability bit
+            ifc_cap_name(int bit) -> byte*
+            {
+                switch (bit)
+                {
+                    case (IFC_READ) { -> g"r\0"; }
+                    case (IFC_WRITE) { -> g"w\0"; }
+                    case (IFC_ATOMIC) { -> g"a\0"; }
+                    case (IFC_CONSTRUCT) { -> g"c\0"; }
+                    case (IFC_DESTRUCT) { -> g"d\0"; }
+                    case (IFC_PTR) { -> g"p\0"; }
+                    case (IFC_NOPTR) { -> g"np\0"; }
+                    case (IFC_STEAL) { -> g"s\0"; }
+                    default { -> g"ns\0"; };
+                };
+            };
+
+            // Whitelists of every protocol block of every interface attached to an object (CALL_ON,
+            // PASS_INTO, RETURN_TO and CAPS), keyed by the concrete types bound to the roles
+            build_interfaces(Node* prog) -> void
+            {
+                int i, k, j, p, m, bit;
+                Node* od, at, idef, pr, prm;
+                byte* caller, callee, arg, ckey;
+                NameMap* set, table;
+                if (this.ifc_ready) { ->; };
+                this.ifc_ready = true;
+                while (i < node_count(prog, 0))
+                {
+                    od = this.ifc_unwrap(node_child(prog, 0, i));
+                    i++;
+                    if (od.kind !== NodeKind.OBJECT_DEF) { continue; };
+                    if (od.e == (Node*)0) { continue; };
+                    if (od.d!?)
+                    {
+                        if (od.d.l0!?) { if (od.d.l0.len > 0) { continue; }; };
+                    };
+                    k = 0;
+                    while (k < node_count(od.e, 0))
+                    {
+                        at = node_child(od.e, 0, k);
+                        k++;
+                        idef = this.ifc_find(prog, at.text);
+                        if (idef == (Node*)0)
+                        {
+                            this.ib.clear();
+                            this.ib.put_str(f"Interface '{at.text}' attached to an object is not defined\0");
+                            this.ifc_err(od, this.ib.mem);
+                            continue;
+                        };
+                        if (node_count(at, 0) !== node_count(idef, 0))
+                        {
+                            this.ib.clear();
+                            this.ib.put_str(f"Interface '{at.text}' is given the wrong number of arguments\0");
+                            this.ifc_err(od, this.ib.mem);
+                            continue;
+                        };
+                        // Pre-register governed pairs so that unlisted calls are blocked
+                        p = 0;
+                        while (p < node_count(idef, 1))
+                        {
+                            pr = node_child(idef, 1, p);
+                            p++;
+                            caller = (byte*)0;
+                            callee = (byte*)0;
+                            j = 0;
+                            while (j < node_count(idef, 0))
+                            {
+                                prm = node_child(idef, 0, j);
+                                arg = node_child(at, 0, j).text;
+                                if (cstr_eq(arg, g"this\0")) { arg = od.text; };
+                                if (cstr_eq(prm.text, pr.text)) { caller = arg; };
+                                if (cstr_eq(prm.text, pr.text2)) { callee = arg; };
+                                j++;
+                            };
+                            if (caller == (byte*)0 | callee == (byte*)0) { continue; };
+                            if (pr.op == ProtocolKind.CAPS)
+                            {
+                                bit = 1;
+                                while (bit <= IFC_NOSTEAL)
+                                {
+                                    if (((int)pr.ival `& bit) !== 0)
+                                    {
+                                        ckey = join3(this.ifc_cap_name(bit), g"|\0", caller);
+                                        set = this.ifc_set(this.ifc_cap, ckey, callee);
+                                        ffree(ckey);
+                                        m = 0;
+                                        while (m < node_count(pr, 0))
+                                        {
+                                            nm_put(set, node_child(pr, 0, m).text, (void*)set);
+                                            m++;
+                                        };
+                                    };
+                                    bit = bit * 2;
+                                };
+                                continue;
+                            };
+                            switch (pr.op)
+                            {
+                                case (ProtocolKind.CALL_ON) { table = this.ifc_call; }
+                                case (ProtocolKind.PASS_INTO) { table = this.ifc_pass; }
+                                default { table = this.ifc_ret; };
+                            };
+                            set = this.ifc_set(table, caller, callee);
+                            m = 0;
+                            while (m < node_count(pr, 0))
+                            {
+                                nm_put(set, node_child(pr, 0, m).text, (void*)set);
+                                m++;
+                            };
+                        };
+                    };
+                };
+                ->;
+            };
+
+            // Rejects 'meth' of 'callee' used by cur_obj in the way 'what' says when a CAPS protocol
+            // for that capability governs the pair and does not list the method
+            ifc_cap_gate(Node* n, int bit, byte* callee, byte* meth, byte* what) -> bool
+            {
+                byte* ckey = join3(this.ifc_cap_name(bit), g"|\0", this.cur_obj),
+                      key = this.ifc_key(ckey, callee, (byte*)0);
+                NameMap* set = (NameMap*)nm_get(this.ifc_cap, key);
+                ffree(ckey);
+                ffree(key);
+                if (set == (NameMap*)0) { -> true; };
+                if (nm_has(set, meth)) { -> true; };
+                this.ib.clear();
+                this.ib.put_str(f"Interface violation: {this.cur_obj} is not permitted to {what} {callee} through {meth}\0");
+                this.ifc_err(n, this.ib.mem);
+                -> false;
+            };
+
+            // Reads (1) and writes (2) of this members that a method body performs directly
+            ifc_rw_scan(Node* n, int* acc) -> void
+            {
+                int k, s, c, i;
+                Node* rt;
+                if (n == (Node*)0) { ->; };
+                k = n.kind;
+                if (k == NodeKind.ASSIGNMENT | k == NodeKind.COMPOUND_ASSIGNMENT | k == NodeKind.TERNARY_ASSIGN | k == NodeKind.RANGE_ASSIGNMENT | k == NodeKind.STRUCT_FIELD_ASSIGN)
+                {
+                    rt = n.a;
+                    while (rt!? & (rt.kind == NodeKind.MEMBER_ACCESS | rt.kind == NodeKind.ARRAY_ACCESS | rt.kind == NodeKind.ARRAY_SLICE))
+                    {
+                        rt = rt.a;
+                    };
+                    if (rt!?)
+                    {
+                        if (rt.kind == NodeKind.IDENTIFIER & cstr_eq(rt.text, g"this\0"))
+                        {
+                            *acc = *acc `| 2;
+                            if (k == NodeKind.COMPOUND_ASSIGNMENT | k == NodeKind.TERNARY_ASSIGN) { *acc = *acc `| 1; };
+                            this.ifc_rw_scan(n.b, acc);
+                            this.ifc_rw_scan(n.c, acc);
+                            this.ifc_rw_scan(n.d, acc);
+                            ->;
+                        };
+                    };
+                };
+                if (k == NodeKind.UNARY_OP & (n.op == Operator.INCREMENT | n.op == Operator.DECREMENT))
+                {
+                    rt = n.a;
+                    while (rt!? & (rt.kind == NodeKind.MEMBER_ACCESS | rt.kind == NodeKind.ARRAY_ACCESS)) { rt = rt.a; };
+                    if (rt!?)
+                    {
+                        if (rt.kind == NodeKind.IDENTIFIER & cstr_eq(rt.text, g"this\0")) { *acc = *acc `| 3; ->; };
+                    };
+                };
+                if (k == NodeKind.ADDRESS_OF & n.a!?)
+                {
+                    if (n.a.kind == NodeKind.MEMBER_ACCESS | n.a.kind == NodeKind.ARRAY_ACCESS)
+                    {
+                        rt = n.a;
+                        while (rt!? & (rt.kind == NodeKind.MEMBER_ACCESS | rt.kind == NodeKind.ARRAY_ACCESS)) { rt = rt.a; };
+                        if (rt!?)
+                        {
+                            if (rt.kind == NodeKind.IDENTIFIER & cstr_eq(rt.text, g"this\0")) { ->; };
+                        };
+                    };
+                };
+                if (k == NodeKind.MEMBER_ACCESS)
+                {
+                    if (n.a!?)
+                    {
+                        if (n.a.kind == NodeKind.IDENTIFIER & cstr_eq(n.a.text, g"this\0")) { *acc = *acc `| 1; };
+                    };
+                };
+                this.ifc_rw_scan(n.a, acc);
+                this.ifc_rw_scan(n.b, acc);
+                this.ifc_rw_scan(n.c, acc);
+                this.ifc_rw_scan(n.d, acc);
+                this.ifc_rw_scan(n.e, acc);
+                s = 0;
+                while (s < 6)
+                {
+                    c = node_count(n, s);
+                    i = 0;
+                    while (i < c)
+                    {
+                        this.ifc_rw_scan(node_child(n, s, i), acc);
+                        i++;
+                    };
+                    s++;
+                };
+                ->;
+            };
+
+            // CAPS protocols (<: >: @ !@ +~ !~ :+ :-) on a call of 'meth' on a 'callee' instance made from
+            // inside cur_obj. What a call does is derived from the method o: a pointer return takes a pointer
+            // to its data, a tied return steals, the body decides read and write.
+            ifc_cap_call(Node* n, byte* callee, byte* meth, Overload* o) -> bool
+            {
+                int acc;
+                if (this.cur_obj == (byte*)0 | callee == (byte*)0) { -> true; };
+                if (cstr_eq(meth, g"__init\0")) { -> this.ifc_cap_gate(n, IFC_CONSTRUCT, callee, meth, g"construct\0"); };
+                if (cstr_eq(meth, g"__exit\0")) { -> this.ifc_cap_gate(n, IFC_DESTRUCT, callee, meth, g"destruct\0"); };
+                if (o == (Overload*)0) { -> true; };
+                if (o.ret!?)
+                {
+                    if (o.ret.pointer_depth > 0)
+                    {
+                        if (!this.ifc_cap_gate(n, IFC_PTR, callee, meth, g"take a pointer to\0")) { -> false; };
+                        if (!this.ifc_cap_gate(n, IFC_NOPTR, callee, meth, g"take a pointer to\0")) { -> false; };
+                    };
+                    if ((o.ret.flags `& TS_TIED) !== 0)
+                    {
+                        if (!this.ifc_cap_gate(n, IFC_STEAL, callee, meth, g"take ownership of\0")) { -> false; };
+                        if (!this.ifc_cap_gate(n, IFC_NOSTEAL, callee, meth, g"take ownership of\0")) { -> false; };
+                    };
+                };
+                if (o.func!?)
+                {
+                    this.ifc_rw_scan(o.func, @acc);
+                    if ((acc `& 1) !== 0) { if (!this.ifc_cap_gate(n, IFC_READ, callee, meth, g"read\0")) { -> false; }; };
+                    if ((acc `& 2) !== 0) { if (!this.ifc_cap_gate(n, IFC_WRITE, callee, meth, g"write\0")) { -> false; }; };
+                };
+                -> true;
+            };
+
+            // A local or temporary of type 'obj' is constructed here and destructed at the end of its scope
+            ifc_check_life(Node* n, byte* obj) -> bool
+            {
+                if (this.cur_obj == (byte*)0 | obj == (byte*)0) { -> true; };
+                if (!this.ifc_cap_gate(n, IFC_CONSTRUCT, obj, g"__init\0", g"construct\0")) { -> false; };
+                -> this.ifc_cap_gate(n, IFC_DESTRUCT, obj, g"__exit\0", g"destruct\0");
+            };
+
+            // PASS_INTO: the return value of a method called on an instance may only be passed into
+            // the listed consumers; arg is an argument of a call made on a 'consumer' instance
+            ifc_check_pass(Node* arg, byte* consumer) -> bool
+            {
+                IDKC_SYMENTRY* e;
+                NameMap* set;
+                byte* key;
+                if (this.cur_obj == (byte*)0 | arg.kind !== NodeKind.METHOD_CALL | arg.a == (Node*)0) { -> true; };
+                if (arg.a.kind !== NodeKind.IDENTIFIER | arg.a.ety == (TypeSpec*)0) { -> true; };
+                e = this.type_entry(arg.a.ety);
+                if (e == (IDKC_SYMENTRY*)0) { -> true; };
+                if (e.kind_id !== SymbolKind.OBJECT & e.kind_id !== SymbolKind.STRUCT) { -> true; };
+                key = this.ifc_key(e.name, consumer, (byte*)0);
+                set = (NameMap*)nm_get(this.ifc_pass, key);
+                ffree(key);
+                if (set!? & arg.text!?)
+                {
+                    if (!nm_has(set, arg.text))
+                    {
+                        this.ib.clear();
+                        this.ib.put_str(f"Interface violation: return value of '{e.name}.{arg.text}' is not permitted to be passed as an argument into '{consumer}'\0");
+                        this.ifc_err(arg, this.ib.mem);
+                        -> false;
+                    };
+                };
+                -> true;
+            };
+
+            // Enforces the interface whitelists on a call of 'meth' (overload o) on a 'callee' instance made
+            // from inside 'cur_obj'
+            ifc_check_call(Node* n, byte* callee, byte* meth, Overload* o) -> bool
+            {
+                NameMap* rset, cset;
+                byte* key;
+                bool allowed;
+                if (this.cur_obj == (byte*)0 | callee == (byte*)0) { -> true; };
+                key = this.ifc_key(callee, this.cur_obj, (byte*)0);
+                rset = (NameMap*)nm_get(this.ifc_ret, key);
+                ffree(key);
+                if (rset!?)
+                {
+                    allowed = nm_has(rset, meth);
+                    if (!allowed)
+                    {
+                        this.ib.clear();
+                        this.ib.put_str(f"Interface violation: '{callee}.{meth}' is not permitted to be called from inside '{this.cur_obj}'\0");
+                        this.ifc_err(n, this.ib.mem);
+                        -> false;
+                    };
+                };
+                if (!allowed)
+                {
+                    key = this.ifc_key(this.cur_obj, callee, (byte*)0);
+                    cset = (NameMap*)nm_get(this.ifc_call, key);
+                    ffree(key);
+                    if (cset!?)
+                    {
+                        if (!nm_has(cset, meth))
+                        {
+                            this.ib.clear();
+                            this.ib.put_str(f"Interface violation: {this.cur_obj} is not permitted to call {meth} from {callee}\0");
+                            this.ifc_err(n, this.ib.mem);
+                            -> false;
+                        };
+                    };
+                };
+                -> this.ifc_cap_call(n, callee, meth, o);
+            };
+
+            // The arguments of a call made on a 'callee' instance
+            ifc_check_args(Node* n, byte* callee) -> void
+            {
+                int i;
+                int cnt = node_count(n, 0);
+                while (i < cnt)
+                {
+                    this.ifc_check_pass(node_child(n, 0, i), callee);
+                    i++;
+                };
+                ->;
+            };
+
+            // True when 'who' is one of the comma separated object names in 'list'
+            priv_in(byte* who, byte* list) -> bool
+            {
+                int s, i;
+                while (true)
+                {
+                    i = s;
+                    while (list[i]!? & list[i] !== ',') { i++; };
+                    if (i > s)
+                    {
+                        if (pp_cstrlen(who) == i - s)
+                        {
+                            if (this.priv_same(who, list + s, i - s)) { -> true; };
+                        };
+                    };
+                    if (list[i] == 0) { -> false; };
+                    s = i + 1;
+                };
+                -> false;
+            };
+
+            priv_same(byte* a, byte* b, int len) -> bool
+            {
+                int j;
+                while (j < len)
+                {
+                    if (a[j] !== b[j]) { -> false; };
+                    j++;
+                };
+                -> true;
+            };
+
+            // Enforces private access of 'member' of the object or struct 'e' made from inside cur_obj. A
+            // private member of an object is seen by the object itself and by the friends it lists, a
+            // private field of a struct by any object.
+            priv_check(IDKC_SYMENTRY* e, byte* member, Node* at) -> bool
+            {
+                Node* dn, m;
+                byte* frd;
+                int i, cnt;
+                bool found, is_obj;
+                if (e == (IDKC_SYMENTRY*)0 | member == (byte*)0) { -> true; };
+                dn = (Node*)e.node;
+                if (dn == (Node*)0) { -> true; };
+                is_obj = e.kind_id == SymbolKind.OBJECT;
+                if (e.kind_id !== SymbolKind.OBJECT & e.kind_id !== SymbolKind.STRUCT) { -> true; };
+                cnt = node_count(dn, 0);
+                while (i < cnt & !found)
+                {
+                    m = node_child(dn, 0, i);
+                    i++;
+                    if (m.text == (byte*)0) { continue; };
+                    if (!cstr_eq(m.text, member)) { continue; };
+                    if ((m.flags `& NF_PRIVATE) == 0) { -> true; };
+                    found = true;
+                    frd = m.text2;
+                };
+                if (!found & is_obj)
+                {
+                    i = 0;
+                    cnt = node_count(dn, 1);
+                    while (i < cnt & !found)
+                    {
+                        m = node_child(dn, 1, i);
+                        i++;
+                        if (m.text == (byte*)0) { continue; };
+                        if (!cstr_eq(m.text, member)) { continue; };
+                        if ((m.flags `& NF_PRIVATE) == 0) { -> true; };
+                        found = true;
+                        frd = m.text3;
+                    };
+                };
+                if (!found) { -> true; };
+                if (this.cur_obj!?)
+                {
+                    if (!is_obj) { -> true; };
+                    if (cstr_eq(this.cur_obj, e.name)) { -> true; };
+                    if (frd!?) { if (this.priv_in(this.cur_obj, frd)) { -> true; }; };
+                };
+                this.ib.clear();
+                if (is_obj) { this.ib.put_str(f"Cannot access private member '{member}' of object '{e.name}' from outside its definition\0"); }
+                else { this.ib.put_str(f"Cannot access private field '{member}' of struct '{e.name}' from outside its definition\0"); };
+                this.ifc_err(at, this.ib.mem);
+                -> false;
+            };
+
+            // ------------------------------------------------------------------
+            // Redefinitions: a function with the same name and parameter types defined twice, a struct,
+            // object, union or enum defined twice, a global variable declared twice. Namespaces merge,
+            // so a member is checked against the same namespace across every reopening of it.
+            // ------------------------------------------------------------------
+
+            // Name of the definition d inside the namespace path prefix, built fresh
+            redef_name(byte* prefix, byte* name) -> byte*
+            {
+                if (prefix == (byte*)0) { -> ts_dup(name); };
+                -> join3(prefix, g"::\0", name);
+            };
+
+            // Records the definition once under 'what' and reports the second one
+            redef_note(NameMap* seen, byte* key, byte* what, Node* at) -> void
+            {
+                Node* first = (Node*)nm_get(seen, key);
+                if (first!?)
+                {
+                    this.ib.clear();
+                    this.ib.put_str(f"{what} redefined, first defined at line {first.line}\0");
+                    this.ifc_err(at, this.ib.mem);
+                    ->;
+                };
+                nm_put(seen, key, (void*)at);
+                ->;
+            };
+
+            // Parameter types of function fd as text, built fresh
+            redef_sig(Node* fd) -> byte*
+            {
+                int j;
+                int cnt = node_count(fd, 0);
+                TypeSpec* t;
+                Buf sg;
+                byte* r;
+                sg.__init();
+                while (j < cnt)
+                {
+                    t = node_child(fd, 0, j).ts;
+                    j++;
+                    if (t == (TypeSpec*)0) { sg.put_str(g"?,\0"); continue; };
+                    sg.put_int((int)t.base_type);
+                    sg.put_str(g".\0");
+                    sg.put_int(t.pointer_depth);
+                    sg.put_str(g".\0");
+                    sg.put_int((int)(t.flags `& TS_ARRAY));
+                    sg.put_str(g".\0");
+                    sg.put_int(typespec_bit_width(t));
+                    sg.put_str(g".\0");
+                    if (ts_is_signed(t)) { sg.put_str(g"s.\0"); };
+                    if (t.custom_typename!?) { sg.put_str(t.custom_typename); };
+                    sg.put_str(g",\0");
+                };
+                r = ts_dup(sg.mem);
+                sg.__exit();
+                -> r;
+            };
+
+            redef_item(Node* d0, byte* prefix, NameMap* seen) -> void
+            {
+                Node* d = this.ifc_unwrap(d0);
+                Node* first;
+                byte* nm, key, sig, sub, lab;
+                int s, i, j, cnt;
+                if (d == (Node*)0) { ->; };
+                if (d.kind == NodeKind.NAMESPACE_DEF)
+                {
+                    if (d.text == (byte*)0) { ->; };
+                    sub = this.redef_name(prefix, d.text);
+                    s = 0;
+                    while (s < 5)
+                    {
+                        cnt = node_count(d, s);
+                        i = 0;
+                        while (i < cnt) { this.redef_item(node_child(d, s, i), sub, seen); i++; };
+                        s++;
+                    };
+                    if (d.a!?)
+                    {
+                        cnt = node_count(d.a, 0);
+                        i = 0;
+                        while (i < cnt) { this.redef_item(node_child(d.a, 0, i), sub, seen); i++; };
+                    };
+                    if (d.b!?)
+                    {
+                        cnt = node_count(d.b, 0);
+                        i = 0;
+                        while (i < cnt) { this.redef_item(node_child(d.b, 0, i), sub, seen); i++; };
+                    };
+                    ffree(sub);
+                    ->;
+                };
+                if (d.kind == NodeKind.EXTERN_BLOCK)
+                {
+                    if (this.redef_phase == 1)
+                    {
+                        // an extern block holds prototypes only
+                        cnt = node_count(d, 0);
+                        while (i < cnt)
+                        {
+                            sub = node_child(d, 0, i).text;
+                            if (node_child(d, 0, i).kind == NodeKind.FUNCTION_DEF & sub!?)
+                            {
+                                if ((node_child(d, 0, i).flags `& NF_PROTOTYPE) == 0)
+                                {
+                                    this.ib.clear();
+                                    this.ib.put_str(f"Extern functions must be prototypes: {sub}\0");
+                                    this.ifc_err(node_child(d, 0, i), this.ib.mem);
+                                };
+                            };
+                            i++;
+                        };
+                        ->;
+                    };
+                    if ((d.flags `& NF_LEXT) == 0) { ->; };
+                    cnt = node_count(d, 0);
+                    while (i < cnt)
+                    {
+                        sub = node_child(d, 0, i).text;
+                        i++;
+                        if (sub == (byte*)0) { continue; };
+                        nm = this.redef_name(prefix, sub);
+                        key = join3(g"x|\0", nm, g"\0");
+                        nm_put(seen, key, (void*)d);
+                        ffree(key);
+                        ffree(nm);
+                    };
+                    ->;
+                };
+                if (d.text == (byte*)0) { ->; };
+                if (d.kind == NodeKind.FUNCTION_DEF)
+                {
+                    if ((d.flags `& NF_PROTOTYPE) !== 0 | (d.flags `& NF_TEMPLATE) !== 0 | d.a == (Node*)0) { ->; };
+                    if (this.redef_phase == 0) { ->; };
+                    nm = this.redef_name(prefix, d.text);
+                    key = join3(g"x|\0", nm, g"\0");
+                    if (nm_has(seen, key))
+                    {
+                        this.ib.clear();
+                        this.ib.put_str(f"lext symbol '{d.text}' has a definition, a lext symbol is never defined by the program\0");
+                        this.ifc_err(d, this.ib.mem);
+                    };
+                    ffree(key);
+                    sig = this.redef_sig(d);
+                    key = join3(g"f|\0", nm, g"|\0");
+                    lab = join3(key, sig, g"\0");
+                    ffree(key);
+                    this.ib.clear();
+                    this.ib.put_str(f"Function '{nm}' with these parameter types is\0");
+                    key = ts_dup(this.ib.mem);
+                    first = (Node*)nm_get(seen, lab);
+                    if (first!?)
+                    {
+                        this.ib.clear();
+                        this.ib.put_str(f"{key} redefined, first defined at line {first.line}\0");
+                        this.ifc_err(d, this.ib.mem);
+                    }
+                    else { nm_put(seen, lab, (void*)d); };
+                    ffree(key);
+                    ffree(lab);
+                    ffree(sig);
+                    ffree(nm);
+                    ->;
+                };
+                if (this.redef_phase == 0) { ->; };
+                if (d.kind == NodeKind.STRUCT_DEF | d.kind == NodeKind.OBJECT_DEF | d.kind == NodeKind.UNION_DEF | d.kind == NodeKind.ENUM_DEF)
+                {
+                    if ((d.flags `& NF_PROTOTYPE) !== 0) { ->; };
+                    if (d.kind == NodeKind.STRUCT_DEF) { if (node_count(d, 4) > 0) { ->; }; };
+                    // a name list such as 'struct A, B;' declares names ahead of their definition and has no members
+                    if (d.kind !== NodeKind.OBJECT_DEF) { if (node_count(d, 0) == 0) { ->; }; };
+                    if (d.kind == NodeKind.OBJECT_DEF) { if (d.d!?) { if (d.d.l0!?) { if (d.d.l0.len > 0) { ->; }; }; }; };
+                    if (d.kind == NodeKind.ENUM_DEF)
+                    {
+                        cnt = node_count(d, 0);
+                        i = 1;
+                        while (i < cnt)
+                        {
+                            j = 0;
+                            while (j < i)
+                            {
+                                if (node_child(d, 0, i).text!? & node_child(d, 0, j).text!?)
+                                {
+                                    if (cstr_eq(node_child(d, 0, i).text, node_child(d, 0, j).text))
+                                    {
+                                        this.ib.clear();
+                                        this.ib.put_str(f"Enum '{d.text}' member '{node_child(d, 0, i).text}' is defined twice\0");
+                                        this.ifc_err(node_child(d, 0, i), this.ib.mem);
+                                        j = i;
+                                    };
+                                };
+                                j++;
+                            };
+                            i++;
+                        };
+                    };
+                    nm = this.redef_name(prefix, d.text);
+                    key = join3(g"t|\0", nm, g"\0");
+                    switch (d.kind)
+                    {
+                        case (NodeKind.STRUCT_DEF) { lab = join3(g"Struct '\0", nm, g"' is\0"); }
+                        case (NodeKind.OBJECT_DEF) { lab = join3(g"Object '\0", nm, g"' is\0"); }
+                        case (NodeKind.UNION_DEF) { lab = join3(g"Union '\0", nm, g"' is\0"); }
+                        default { lab = join3(g"Enum '\0", nm, g"' is\0"); };
+                    };
+                    this.redef_note(seen, key, lab, d);
+                    ffree(lab);
+                    ffree(key);
+                    ffree(nm);
+                    ->;
+                };
+                if (d.kind == NodeKind.VARIABLE_DECLARATION)
+                {
+                    nm = this.redef_name(prefix, d.text);
+                    key = join3(g"v|\0", nm, g"\0");
+                    lab = join3(g"Global variable '\0", nm, g"' is\0");
+                    this.redef_note(seen, key, lab, d);
+                    ffree(lab);
+                    ffree(key);
+                    ffree(nm);
+                };
+                ->;
+            };
+
+            // Reports every redefinition among the top level definitions of prog
+            check_redefs(Node* prog) -> void
+            {
+                int i;
+                NameMap* seen = nm_new();
+                int cnt = node_count(prog, 0);
+                this.redef_phase = 0;
+                while (i < cnt)
+                {
+                    this.redef_item(node_child(prog, 0, i), (byte*)0, seen);
+                    i++;
+                };
+                this.redef_phase = 1;
+                i = 0;
+                while (i < cnt)
+                {
+                    this.redef_item(node_child(prog, 0, i), (byte*)0, seen);
+                    i++;
+                };
+                nm_free(seen);
+                ->;
+            };
+
+            // A union holds at least two members, and a tagged union has one member per element of its tag enum
+            check_union(Node* ud) -> void
+            {
+                int n = node_count(ud, 0);
+                int en, xi;
+                IDKC_SYMENTRY* e;
+                Node* ep;
+                if (n < 2)
+                {
+                    this.ib.clear();
+                    this.ib.put_str(f"Union '{ud.text}' has {n} member(s). A union needs at least 2 members.\0");
+                    this.ifc_err(ud, this.ib.mem);
+                };
+                if (ud.text2 == (byte*)0) { ->; };
+                e = st_lookup_type(this.st, ud.text2, (byte*)0);
+                if (e == (IDKC_SYMENTRY*)0) { ->; };
+                if (e.kind_id !== SymbolKind.ENUM) { ->; };
+                ep = (Node*)e.node;
+                if (ep == (Node*)0) { ->; };
+                en = node_count(ep, 0);
+                if (en == n) { ->; };
+                this.ib.clear();
+                this.ib.put_str(f"Tagged union '{ud.text}' has {n} member(s) but its tag enum '{ud.text2}' has {en} element(s). \0");
+                xi = n;
+                if (en > n)
+                {
+                    this.ib.put_str(g"Enum element(s) with no member: \0");
+                    while (xi < en)
+                    {
+                        this.ib.put_str(node_child(ep, 0, xi).text);
+                        if (xi + 1 < en) { this.ib.put_str(g", \0"); };
+                        xi++;
+                    };
+                }
+                else
+                {
+                    xi = en;
+                    this.ib.put_str(g"Member(s) with no enum element: \0");
+                    while (xi < n)
+                    {
+                        this.ib.put_str(node_child(ud, 0, xi).text);
+                        if (xi + 1 < n) { this.ib.put_str(g", \0"); };
+                        xi++;
+                    };
+                };
+                this.ib.put_str(g". A tagged union needs exactly one member per enum element.\0");
+                this.ifc_err(ud, this.ib.mem);
+                ->;
+            };
+
+            // A C layout needs whole bytes: a data field of a cstruct is a whole number of bytes wide
+            check_cstruct(Node* sd) -> void
+            {
+                int i;
+                int cnt = node_count(sd, 0);
+                Node* m;
+                TypeSpec* t;
+                while (i < cnt)
+                {
+                    m = node_child(sd, 0, i);
+                    i++;
+                    t = this.resolve_alias(m.ts);
+                    if (t == (TypeSpec*)0 | m.text == (byte*)0) { continue; };
+                    if (t.base_type !== DataType.DATA | t.pointer_depth > 0 | (t.flags `& TS_ARRAY) !== 0 | (t.flags `& TS_POINTER) !== 0) { continue; };
+                    if (t.bit_width > 0 & t.bit_width % 8 !== 0)
+                    {
+                        this.ib.clear();
+                        this.ib.put_str(f"cstruct field '{m.text}' is not a whole number of bytes wide: a C layout needs whole bytes\0");
+                        this.ifc_err(m, this.ib.mem);
+                    };
+                };
+                ->;
+            };
+
+            // Every base of a composed struct is a defined struct, before the body and after it
+            check_struct_bases(Node* sd) -> void
+            {
+                int i;
+                Node* b;
+                IDKC_SYMENTRY* e;
+                while (i < node_count(sd, 1))
+                {
+                    b = node_child(sd, 1, i);
+                    i++;
+                    e = st_lookup_type(this.st, b.text, (byte*)0);
+                    if (e == (IDKC_SYMENTRY*)0)
+                    {
+                        this.ib.clear();
+                        this.ib.put_str(f"Struct composition: base struct '{b.text}' has not been defined\0");
+                        this.ifc_err(sd, this.ib.mem);
+                    };
+                };
+                i = 0;
+                while (i < node_count(sd, 2))
+                {
+                    b = node_child(sd, 2, i);
+                    i++;
+                    e = st_lookup_type(this.st, b.text, (byte*)0);
+                    if (e == (IDKC_SYMENTRY*)0)
+                    {
+                        this.ib.clear();
+                        this.ib.put_str(f"Struct post-composition: struct '{b.text}' has not been defined\0");
+                        this.ifc_err(sd, this.ib.mem);
+                    };
+                };
+                ->;
+            };
+
+            // A call to a volatile function wipes its code afterwards, through the runtime
+            check_volatile_call(Node* n, Overload* o) -> void
+            {
+                if (o.func == (Node*)0) { ->; };
+                if ((o.func.flags `& NF_VOLATILE) == 0) { ->; };
+                if (st_lookup_any(this.st, g"__idk_wipe_code\0", (byte*)0) == (IDKC_SYMENTRY*)0)
+                {
+                    this.ifc_err(n, g"A call to a volatile function needs __idk_wipe_code from the runtime, which is not declared\0");
+                };
+            };
+
+            // A local variable cannot leave its scope through return or a method call
+            local_leave_check(Node* at, Node* arg, byte* via) -> void
+            {
+                IDKC_SYMENTRY* e;
+                if (arg == (Node*)0) { ->; };
+                if (arg.kind !== NodeKind.IDENTIFIER | arg.text == (byte*)0) { ->; };
+                e = st_lookup_any(this.st, arg.text, (byte*)0);
+                if (e == (IDKC_SYMENTRY*)0) { ->; };
+                if (e.kind_id !== SymbolKind.VARIABLE | (TypeSpec*)e.ts == (TypeSpec*)0) { ->; };
+                if ((((TypeSpec*)e.ts).flags `& TS_LOCAL) == 0) { ->; };
+                this.ib.clear();
+                this.ib.put_str(f"local variable '{arg.text}' cannot leave its scope via {via}\0");
+                this.ifc_err(at, this.ib.mem);
+            };
+
             t_call(Node* n) -> TypeSpec*
             {
                 int i;
@@ -3670,6 +5027,7 @@ namespace IDEKA
                             this.implicit_untie(o, n.l0);
                             this.conv_args(o, n.l0);
                             n.text3 = o.mangled;
+                            this.check_volatile_call(n, o);
                             // A constructor used as a value is the object it builds
                             switch (ends_with(n.text, g".__init\0"))
                             {
@@ -3683,6 +5041,7 @@ namespace IDEKA
                                 }
                                     default {};
                                 };
+                                this.ifc_check_life(n, n.text2);
                                 -> this.mk_named(DataType.OBJECT, n.text2);
                             }
                                 default {};
@@ -3808,6 +5167,7 @@ namespace IDEKA
 
             t_method(Node* n) -> TypeSpec*
             {
+                int lai;
                 TypeSpec* rt = this.type_raw(n.a);
                 PtrVec* fl;
                 IDKC_SYMENTRY* e;
@@ -3853,7 +5213,7 @@ namespace IDEKA
                                                     case (true) {
                                                     switch ((o.func.ts.flags `& TS_TIED) !== 0)
                                                     {
-                                                        case (true) { n.flags = n.flags `| NF_TIED_THIS; }
+                                                        case (true) { n.flags = n.flags `| NF_TIED_THIS; this.mark_moved(n.a); }
                                                         default {};
                                                     };
                                                 }
@@ -3865,6 +5225,12 @@ namespace IDEKA
                                             this.implicit_untie(o, n.l0);
                                             this.conv_args(o, n.l0);
                                             n.text3 = o.mangled;
+                                            this.check_volatile_call(n, o);
+                                            lai = 0;
+                                            while (lai < node_count(n, 0)) { this.local_leave_check(n, node_child(n, 0, lai), g"method call\0"); lai++; };
+                                            this.priv_check(e, n.text, n);
+                                            this.ifc_check_call(n, e.name, n.text, o);
+                                            this.ifc_check_args(n, e.name);
                                             -> this.ret_of_fn(o.func, e.name);
                                         }
                                             default {};
@@ -3957,6 +5323,7 @@ namespace IDEKA
                             case (true) { -> (TypeSpec*)0; }
                             default
                             {
+                                this.priv_check(this.type_entry(ot), n.text, n);
                                 -> this.member_type_of(ot, n.text);
                             };
                         };
@@ -4372,6 +5739,10 @@ namespace IDEKA
                                                                                                                                                                                                 switch (k == NodeKind.TYPE_OF)
                                                                                                                                                                                                 {
                                                                                                                                                                                                     case (true) {
+if (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS & n !== this.va_ok_a & n !== this.va_ok_b)
+{
+    this.ifc_err(n, g"typeof(...[i]) can only be compared with typeof(T) or another typeof(...[j])\0");
+};
                                                                                                                                                                                                     switch (n.a!?)
                                                                                                                                                                                                     {
                                                                                                                                                                                                         case (true) { this.type_raw(n.a); }
@@ -4439,7 +5810,7 @@ namespace IDEKA
                                                                                                                                                                                                                                             {
                                                                                                                                                                                                                                                 switch (k == NodeKind.TIE_EXPRESSION)
                                                                                                                                                                                                                                                 {
-                                                                                                                                                                                                                                                    case (true) { t = this.type_raw(n.a); this.tie_remove(n.a); -> t; }
+                                                                                                                                                                                                                                                    case (true) { t = this.type_raw(n.a); this.tie_remove(n.a); this.mark_moved(n.a); -> t; }
                                                                                                                                                                                                                                                     default
                                                                                                                                                                                                                                                     {
                                                                                                                                                                                                                                                         switch (k == NodeKind.FUNCTION_POINTER_CALL)
@@ -5310,6 +6681,17 @@ namespace IDEKA
             };
 
             // Records the conversion of source expression sn to type dst
+            // A float or double stored into an integer must have the integer's bit width, a cast says what is meant
+            float_store_check(TypeSpec* dst, TypeSpec* src, Node* at) -> void
+            {
+                int kd = this.kind_of(dst),
+                    ks = this.kind_of(src);
+                if (kd !== TyKind.INT | !this.is_fkind(ks)) { ->; };
+                if (ks == TyKind.FLOAT & this.width_of(dst) == 32) { ->; };
+                if (ks == TyKind.DOUBLE & this.width_of(dst) == 64) { ->; };
+                this.ifc_err(at, g"a float or double cannot be stored into an integer of a different bit width, use an explicit cast\0");
+            };
+
             conv_check(TypeSpec* dst, Node* sn, int site) -> void
             {
                 int c;
@@ -5331,6 +6713,7 @@ namespace IDEKA
                             default
                             {
                                 c = this.classify(dst, sty, site, sn);
+                                this.float_store_check(dst, sty, sn);
                                 switch (c == Conv.NONE)
                                 {
                                     case (true) { ->; }
@@ -5494,8 +6877,31 @@ namespace IDEKA
             // Statements
             // ----------------------------------------------------------
 
+            // A declared type is not a trait, and a data type needs its width. A name the symbol table does not
+            // know can be a type that comptime emits after this pass, the lowering reports a name nothing defines
+            check_ts(TypeSpec* ts, Node* at) -> void
+            {
+                IDKC_SYMENTRY* e;
+                if (ts == (TypeSpec*)0 | at == (Node*)0) { ->; };
+                if (ts.custom_typename!?)
+                {
+                    e = st_lookup_any(this.st, ts.custom_typename, (byte*)0);
+                    if (e == (IDKC_SYMENTRY*)0) { ->; };
+                    if (e.kind_id == SymbolKind.TRAIT)
+                    {
+                        this.ifc_err(at, g"trait cannot be used in type contexts\0");
+                    };
+                    ->;
+                };
+                if (ts.base_type == DataType.DATA & ts.bit_width <= 0 & ts.fp_ret == (TypeSpec*)0)
+                {
+                    this.ifc_err(at, g"DATA type missing bit_width\0");
+                };
+            };
+
             def_var(byte* name, TypeSpec* ts, Node* decl) -> void
             {
+                this.check_ts(ts, decl);
                 switch (st_is_global_scope(this.st))
                 {
                     case (true) { ->; }
@@ -5620,6 +7026,20 @@ namespace IDEKA
                 ->;
             };
 
+            // A function that returns a value ends in a return, an empty body is not a return
+            check_fn_end(Node* fn) -> void
+            {
+                if (fn.a == (Node*)0 | fn.text == (byte*)0) { ->; };
+                if ((fn.flags `& NF_NAKED) !== 0 | (fn.flags `& NF_PROTOTYPE) !== 0) { ->; };
+                if (fn.ts == (TypeSpec*)0) { ->; };
+                if (this.kind_of(fn.ts) == TyKind.VOID) { ->; };
+                if (this.cur_obj!? & cstr_eq(fn.text, g"__init\0")) { ->; };
+                if (this.stmt_ends(fn.a)) { ->; };
+                this.ib.clear();
+                this.ib.put_str(f"Function '{fn.text}' must end with a return of its declared type\0");
+                this.ifc_err(fn, this.ib.mem);
+            };
+
             walk_function(Node* fn) -> void
             {
                 Node* prev_fn = this.cur_fn;
@@ -5637,6 +7057,11 @@ namespace IDEKA
                             case (true) { ->; }
                             default
                             {
+                                nm_free(this.mv);
+                                this.mv = nm_new();
+                                this.mv_log.len = 0;
+                                this.check_ts(fn.ts, fn);
+                                this.check_fn_end(fn);
                                 st_enter_scope(this.st);
                                 this.cur_fn = fn;
                                 this.cur_ret = fn.ts;
@@ -5700,6 +7125,8 @@ namespace IDEKA
                 byte* prev_obj = this.cur_obj;
                 Node* m;
                 int i, cnt;
+                if (d.kind == NodeKind.STRUCT_DEF) { if ((d.flags `& NF_CSTRUCT) !== 0) { this.check_cstruct(d); }; };
+                if (d.kind == NodeKind.STRUCT_DEF) { this.check_struct_bases(d); };
                 switch (d.kind == NodeKind.OBJECT_DEF)
                 {
                     case (true) {
@@ -5903,7 +7330,7 @@ namespace IDEKA
                 };
                 switch (n.a!?)
                 {
-                    case (true) { this.tied_move_check(ts, n.a); this.tied_to_tied(ts, n.a); }
+                    case (true) { this.tied_move_check(ts, n.a); this.tied_to_tied(ts, n.a); this.tied_steal(ts, n.text, n.a); }
                     default {};
                 };
                 switch (chk & !st_is_global_scope(this.st))
@@ -6071,6 +7498,27 @@ namespace IDEKA
                 ->;
             };
 
+            // A dual assignment must bind the result of a call to a dual-return function
+            check_dual_call(Node* n) -> void
+            {
+                Overload* o;
+                Node* c = n.a;
+                if (c == (Node*)0) { ->; };
+                if (c.kind !== NodeKind.FUNCTION_CALL & c.kind !== NodeKind.METHOD_CALL)
+                {
+                    this.ifc_err(n, g"the call in a dual assignment must call a dual-return function (def f() -> T ^| E)\0");
+                    ->;
+                };
+                if (c.text3 == (byte*)0) { ->; };
+                o = this.by_mangled(c.text3);
+                if (o == (Overload*)0) { ->; };
+                if (o.func == (Node*)0) { ->; };
+                if (o.func.ts2 == (TypeSpec*)0)
+                {
+                    this.ifc_err(n, g"the call in a dual assignment must call a dual-return function (def f() -> T ^| E)\0");
+                };
+            };
+
             walk(Node* n) -> void
             {
                 switch (n == (Node*)0)
@@ -6085,6 +7533,38 @@ namespace IDEKA
                             this.walk_children(n);
                             this.in_defer--;
                             ->;
+                        };
+                        if (k == NodeKind.BREAK_STATEMENT | k == NodeKind.BREAK_SWITCH_STATEMENT | k == NodeKind.CONTINUE_STATEMENT | k == NodeKind.GOTO_STATEMENT | k == NodeKind.JUMP_STATEMENT)
+                        {
+                            this.mv_jumps++;
+                        };
+                        if (k == NodeKind.RETURN_STATEMENT | k == NodeKind.ERROR_RETURN_STATEMENT) { this.local_leave_check(n, n.a, g"return\0"); };
+                        if (k == NodeKind.ENUM_DOT & n !== this.dot_ok)
+                        {
+                            this.ib.clear();
+                            this.ib.put_str(f"'.{n.text}' has no enum to take its meaning from. A leading '.' is only valid as a case of a switch on the tag of a tagged union.\0");
+                            this.ifc_err(n, this.ib.mem);
+                        };
+                        if (k == NodeKind.EXPRESSION_STATEMENT)
+                        {
+                            this.walk_children(n);
+                            // the result of a tied-this method is the moved receiver and must be received
+                            if (n.a!? & n.a.kind == NodeKind.METHOD_CALL & (n.a.flags `& NF_TIED_THIS) !== 0)
+                            {
+                                this.ib.clear();
+                                this.ib.put_str(f"the result of '{n.a.text}' must be received, its tied this was moved into the call\0");
+                                this.ifc_err(n.a, this.ib.mem);
+                            };
+                            ->;
+                        };
+                        if (k == NodeKind.IF_STATEMENT) { this.walk_if(n); ->; };
+                        if (k == NodeKind.SWITCH_STATEMENT) { this.walk_switch(n); ->; };
+                        if (k == NodeKind.ERROR_RETURN_STATEMENT)
+                        {
+                            if (this.cur_fn!? !& this.cur_fn.ts2!?)
+                            {
+                                this.ifc_err(n, g"error return is only valid inside a dual-return function (def f() -> T ^| E)\0");
+                            };
                         };
                         switch (is_expr_kind(k))
                         {
@@ -6258,7 +7738,7 @@ namespace IDEKA
                                                                                                                                                                 switch (k == NodeKind.DUAL_ASSIGN_DECLARATION)
                                                                                                                                                                 {
                                                                                                                                                                     case (true) {
-                                                                                                                                                                    this.type_of(n.a);
+                                                                                                                                                                    this.type_of(n.a); this.check_dual_call(n);
                                                                                                                                                                     switch (n.text!?)
                                                                                                                                                                     {
                                                                                                                                                                         case (true) { this.def_var(n.text, n.ts, n); }
@@ -6287,6 +7767,7 @@ namespace IDEKA
                                                                                                                                                                             default
                                                                                                                                                                             {
                                                                                                                                                                                 switch (k == NodeKind.MACRO_DEF) { case (true) { nm_put(this.macro_defs, n.text, (void*)n); } default {}; };
+                           switch (k == NodeKind.UNION_DEF) { case (true) { this.check_union(n); } default {}; };
                                                                                                                                                                                 switch (k == NodeKind.ENUM_DEF | k == NodeKind.UNION_DEF | k == NodeKind.TRAIT_DEF |
                                                                                                                                                                                     k == NodeKind.INTERFACE_DEF | k == NodeKind.CONTRACT_DEF | k == NodeKind.CONSTRA_DEF |
                                                                                                                                                                                     k == NodeKind.MACRO_DEF | k == NodeKind.EFFECT_DEF | k == NodeKind.ASYNC_TAG_DEF | k == NodeKind.EMIT_IDEKA |
@@ -6346,6 +7827,7 @@ namespace IDEKA
             // Types every expression of a parsed program
             walk_program(Node* prog) -> void
             {
+                this.build_interfaces(prog);
                 -> this.walk_list(prog, 0);
             };
 

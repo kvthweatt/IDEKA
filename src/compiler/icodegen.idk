@@ -487,11 +487,6 @@ namespace IDEKA
             // the global whose initializer is being written, which may point into itself
             byte* gv_self_m;
             IRType* gv_self_ty;
-            NameMap* ifc_call;      // "caller|callee" to method set (CALL_ON protocols)
-            NameMap* ifc_ret;       // "provider|consumer" to method set (RETURN_TO protocols)
-            NameMap* ifc_pass;      // "provider|consumer" to method set (PASS_INTO protocols)
-            NameMap* ifc_cap;       // "cap|caller|callee" to method set (CAPS protocols: read, write, atomic, construct, ...)
-            NameMap* privs;         // "Owner|member" to 'O' or 'S' followed by the friend name, for private members
             int byte_width;
             SymTab* pp_consts;      // preprocessor #def constants, captured by comptime blocks
             byte* ct_srcfile;       // path of the program source, where a local import resolves from
@@ -561,9 +556,6 @@ namespace IDEKA
             NameMap* ucounts;   // construct name to count of bodies it stopped
             NameMap* gvars;     // mangled global name to its LVar
             NameMap* labels;    // label name to its block in the current function
-            NameMap* untied;    // variables moved out by ~ at the current point of the function body
-            PtrVec* untied_log; // names added to untied in order, so a branch can take its own moves back
-            int jump_cnt;       // break, continue and goto statements visited so far
             int in_defer;       // above zero while deferred statements are being emitted
             int ret_defers;     // above zero while the deferred statements of a return are being emitted: (void) keeps the name,
                                 // since the code after the return still uses the variable
@@ -630,11 +622,6 @@ namespace IDEKA
                 this.owned = pv_new();
                 this.cur_ns = ts_dup(g"\0");
                 this.cur_obj = (byte*)0;
-                this.ifc_call = nm_new();
-                this.ifc_ret = nm_new();
-                this.ifc_cap = nm_new();
-                this.ifc_pass = nm_new();
-                this.privs = nm_new();
                 this.byte_width = 8;
                 this.nerrors = 0;
                 this.err_line = 0;
@@ -693,8 +680,6 @@ namespace IDEKA
                 };
                 this.ucounts = nm_new();
                 this.gvars = nm_new();
-                this.untied = nm_new();
-                this.untied_log = pv_new();
                 this.dicts = nm_new();
                 this.labels = nm_new();
                 this.inited_unions = pv_new();
@@ -764,10 +749,6 @@ namespace IDEKA
                 nm_free(this.tf_ast);
                 pv_free(this.tf_pend);
                 nm_free(this.structs);
-                nm_free(this.ifc_call);
-                nm_free(this.ifc_ret);
-                nm_free(this.ifc_pass);
-                nm_free(this.privs);
                 nm_free(this.unions);
                 nm_free(this.enums);
                 nm_free(this.aliases);
@@ -785,7 +766,6 @@ namespace IDEKA
                 nm_free(this.ucounts);
                 nm_free(this.gvars);
                 nm_free(this.labels);
-                nm_free(this.untied);
                 nm_free(this.fdefs);
                 nm_free(this.frspec);
                 nm_free(this.gcache);
@@ -801,7 +781,6 @@ namespace IDEKA
                 pv_free(this.al_idx);
                 pv_free(this.scopes);
                 pv_free(this.inited_unions);
-                pv_free(this.untied_log);
                 ffree(this.cur_ns);
                 this.mod.__exit();
                 ffree((byte*)this.mod);
@@ -2037,11 +2016,6 @@ namespace IDEKA
                     al = ea;
                     if (c)
                     {
-                        if (bw % 8 !== 0)
-                        {
-                            this.fail(join3(g"cstruct field '\0", mname, g"' is not a whole number of bytes wide: a C layout needs whole bytes\0"), line);
-                            -> false;
-                        };
                         if ((sp.bit_width > 0 & sp.alignment > 0) !& (sp.base_type == DataType.DATA))
                         {
                             nat = ew `& (0 - ew);
@@ -2132,7 +2106,7 @@ namespace IDEKA
                             switch (p == (void*)0)
                             {
                                 case (true) {
-                                this.fail(join3(g"Struct composition: base struct '\0", b.text, g"' has not been defined\0"), sd.line);
+                                ->;
                             }
                                 default {
                                 bi = (SInfo*)p;
@@ -2154,7 +2128,6 @@ namespace IDEKA
                             mem = node_child(sd, 0, i);
                             si.names[idx] = mem.text;
                             si.specs[idx] = mem.ts;
-                            if ((mem.flags `& NF_PRIVATE) !== 0) { this.priv_note(name, mem.text, false, (byte*)0); };
                             idx++;
                             i++;
                         };
@@ -2166,7 +2139,7 @@ namespace IDEKA
                             switch (p == (void*)0)
                             {
                                 case (true) {
-                                this.fail(join3(g"Struct post-composition: struct '\0", b.text, g"' has not been defined\0"), sd.line);
+                                ->;
                             }
                                 default {
                                 bi = (SInfo*)p;
@@ -2339,7 +2312,6 @@ namespace IDEKA
                                     mem = node_child(od, 0, i);
                                     si.names[i] = mem.text;
                                     si.specs[i] = mem.ts;
-                                    if ((mem.flags `& NF_PRIVATE) !== 0) { this.priv_note(name, mem.text, true, mem.text2); };
                                     si.ftys[i] = this.lower(mem.ts, true, od.line);
                                     bw = obj_field_bits(si.ftys[i], @this.al_tmp);
                                     si.offs[i] = off;
@@ -2536,78 +2508,6 @@ namespace IDEKA
                 IRType** parts;
                 Node* mem;
                 nm_put(this.union_defs, name, (void*)ud);
-                // A union holds at least two members, one alone is just that member
-                switch (n < 2)
-                {
-                    case (true)
-                    {
-                        this.sc.clear();
-                        this.sc.put_str(f"Union '{ud.text}' has {n} member(s). A union needs at least 2 members.\0");
-                        this.fail_at(ud, this.sc.mem);
-                    }
-                    default {};
-                };
-                // A tagged union is dictated by its members: one member per element of the tag enum
-                switch (ud.text2!?)
-                {
-                    case (true)
-                    {
-                        byte* ek = this.find_enum_key(ud.text2);
-                        switch (ek!?)
-                        {
-                            case (true)
-                            {
-                                void* ep = nm_get(this.enum_defs, ek);
-                                switch (ep!?)
-                                {
-                                    case (true)
-                                    {
-                                        int en = node_count((Node*)ep, 0);
-                                        switch (en !== n)
-                                        {
-                                            case (true)
-                                            {
-                                                this.sc.clear();
-                                                this.sc.put_str(f"Tagged union '{ud.text}' has {n} member(s) but its tag enum '{ud.text2}' has {en} element(s). \0");
-                                                int xi = n;
-                                                switch (en > n)
-                                                {
-                                                    case (true)
-                                                    {
-                                                        this.sc.put_str(g"Enum element(s) with no member: \0");
-                                                        while (xi < en)
-                                                        {
-                                                            this.sc.put_str(node_child((Node*)ep, 0, xi).text);
-                                                            switch (xi + 1 < en) { case (true) { this.sc.put_str(g", \0"); } default {}; };
-                                                            xi++;
-                                                        };
-                                                    }
-                                                    default
-                                                    {
-                                                        xi = en;
-                                                        this.sc.put_str(g"Member(s) with no enum element: \0");
-                                                        while (xi < n)
-                                                        {
-                                                            this.sc.put_str(node_child(ud, 0, xi).text);
-                                                            switch (xi + 1 < n) { case (true) { this.sc.put_str(g", \0"); } default {}; };
-                                                            xi++;
-                                                        };
-                                                    };
-                                                };
-                                                this.sc.put_str(g". A tagged union needs exactly one member per enum element.\0");
-                                                this.fail_at(ud, this.sc.mem);
-                                            }
-                                            default {};
-                                        };
-                                    }
-                                    default {};
-                                };
-                            }
-                            default {};
-                        };
-                    }
-                    default {};
-                };
                 i = 0;
                 while (i < n)
                 {
@@ -2908,7 +2808,6 @@ namespace IDEKA
                                     case (true) {
                                     if (!proto & nm_get(this.lext_slots, ex.name)!?)
                                     {
-                                        this.fail(join3(g"lext symbol '\0", fd.text, g"' has a definition, a lext symbol is never defined by the program\0"), fd.line);
                                         ffree(base);
                                         ffree(mn);
                                         -> ex;
@@ -3042,7 +2941,7 @@ namespace IDEKA
                                 switch ((fd.flags `& NF_PROTOTYPE) == 0)
                                 {
                                     case (true) {
-                                    -> this.fail(join3(g"Extern functions must be prototypes: \0", fd.text, g"\0"), fd.line);
+                                    ->;
                                 }
                                     default
                                     {
@@ -3189,7 +3088,6 @@ namespace IDEKA
                 IRType* st_ty = this.mod.t_named(obj_name),
                         self_ty = this.ptr_of(st_ty);
                 byte* prev = this.cur_obj;
-                if (m.text!?) { if ((m.flags `& NF_PRIVATE) !== 0) { this.priv_note(obj_name, m.text, true, m.text3); }; };
                 IRType* ft;
                 IRFunc* f;
                 byte* mn, full;
@@ -6916,22 +6814,6 @@ namespace IDEKA
                 -> false;
             };
 
-            // A float or double stored into an integer must have the integer's bit width: the value converts, and a
-            // different width is an error, an explicit cast says what is meant. Returns true when it reported one.
-            fl_int_bad(IRValue* v, IRType* target, Node* site) -> bool
-            {
-                int fw;
-                if ((v.ty.kind == LK.FLOAT) !| (v.ty.kind == LK.DOUBLE)) { -> false; };
-                if (target.kind !== LK.INT) { -> false; };
-                fw = 64;
-                if (v.ty.kind == LK.FLOAT) { fw = 32; };
-                if (target.width == fw) { -> false; };
-                if (site == (Node*)0) { -> false; };
-                this.fail_at(site, g"a float or double cannot be stored into an integer of a different bit width, use an explicit cast\0");
-                this.stop_body(site);
-                -> true;
-            };
-
             // CoercionContext.is_unsigned
             is_uns(IRValue* v) -> bool
             {
@@ -7795,11 +7677,6 @@ namespace IDEKA
             init_ctor(IRValue* alloca, IRType* lt, Node* ini, Node* site) -> void
             {
                 int argc = node_count(ini, 0);
-                switch (!this.ifc_check_life(ini, lt.name))
-                {
-                    case (true) { ->; }
-                    default {};
-                };
                 int i;
                 IRValue* probe, v;
                 IRValue** args;
@@ -8692,17 +8569,7 @@ namespace IDEKA
                 }
                     default
                     {
-                        switch (nm_get(this.untied, n.a.text)!? & this.in_defer == 0)
-                        {
-                            case (true) {
-                            this.sc.clear();
-                            this.sc.put_str(f"Use after untie: variable '{n.a.text}' was moved\0");
-                            this.fail_at(n, this.sc.mem);
-                            this.stop_body(n);
-                            -> (IRValue*)0;
-                        }
-                            default
-                            {
+{
                                 lv = this.find_var(n.a.text);
                                 switch (lv == (LVar*)0)
                                 {
@@ -8715,7 +8582,6 @@ namespace IDEKA
                                         this.sc.clear();
                                         this.sc.put_str(f"{n.a.text}_tied\0");
                                         tied = this.mod.load(lv.ptr, this.sc.mem);
-                                        this.untie_mark(n.a.text);
                                         pt = lv.ptr.ty.elem;
                                         switch (pt.kind == LK.PTR | pt.kind == LK.INT | pt.kind == LK.FLOAT | pt.kind == LK.DOUBLE |
                                                 pt.kind == LK.STRUCT | pt.kind == LK.ISTRUCT | pt.kind == LK.ARRAY)
@@ -8727,7 +8593,6 @@ namespace IDEKA
                                     };
                                 };
                             };
-                        };
                     };
                 };
             };
@@ -8932,11 +8797,6 @@ namespace IDEKA
                 while (i < argc)
                 {
                     an = node_child(n, 0, i);
-                    switch (this.local_leaves(n, an, g"function call \0"))
-                    {
-                        case (true) { -> (IRValue*)0; }
-                        default {};
-                    };
                     this.want_obj = (IRType*)0;
                     switch (an.kind == NodeKind.IDENTIFIER & i < nf)
                     {
@@ -9330,7 +9190,6 @@ namespace IDEKA
                     r = this.f80_convert(v, expected, site);
                     if (r!?) { -> r; };
                 };
-                if (this.fl_int_bad(v, expected, site)) { -> (IRValue*)0; };
                 switch (lt_eq(src, expected))
                 {
                     case (true) { -> v; }
@@ -9472,7 +9331,6 @@ namespace IDEKA
                         vt = v.ty;
                     };
                 };
-                if (this.fl_int_bad(v, llvm_type, site)) { ->; };
                 switch (ik == NodeKind.CAST_EXPRESSION & vt.kind == LK.PTR & llvm_type.kind == LK.ARRAY)
                 {
                     case (true) {
@@ -9662,7 +9520,6 @@ namespace IDEKA
                     IRValue* f80r = this.f80_convert(v, target, (Node*)0);
                     if (f80r!?) { -> f80r; };
                 };
-                if (this.fl_int_bad(v, target, site)) { -> (IRValue*)0; };
                 if (this.bp_is_ty(vt) & this.bp_is_ty(target) & !lt_eq(vt, target)) { -> this.bp_cast(v, target, (Node*)0); };
                 switch (lt_eq(vt, target))
                 {
@@ -10213,17 +10070,7 @@ namespace IDEKA
                         ptr = lv.ptr;
                         ts = lv.ts;
                         // Use after untie, checked for locals only
-                        switch (nm_get(this.untied, n.text)!? & this.find_local(n.text)!? & this.in_defer == 0)
-                        {
-                            case (true) {
-                            this.sc.clear();
-                            this.sc.put_str(f"Use after untie: variable '{n.text}' was moved\0");
-                            this.fail_at(n, this.sc.mem);
-                            this.stop_body(n);
-                            -> (IRValue*)0;
-                        }
-                            default
-                            {
+{
                                 switch (cstr_eq(n.text, g"this\0"))
                                 {
                                     case (true) { -> ptr; }
@@ -10297,7 +10144,6 @@ namespace IDEKA
                                     };
                                 };
                             };
-                        };
                     };
                 };
             };
@@ -11680,7 +11526,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                             switch (lcat >= 0 & rcat >= 0)
                             {
                                 case (true) {
-                                this.fail(g"typeof(struct) == typeof(struct)-style comparison has no specific type on either side to check category membership for\0", n.line);
                                 this.stop_body(n);
                                 -> (IRValue*)0;
                             }
@@ -12800,7 +12645,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 switch (wf == (IRFunc*)0)
                 {
                     case (true) {
-                    this.fail_at(n, g"A call to a volatile function needs __idk_wipe_code from the runtime, which is not declared\0");
                     this.stop_body(n);
                     ->;
                 }
@@ -12860,9 +12704,9 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 IRType* ft;
                 Node* an, dn;
                 IRValue** pslot;
-                Node* fd_e, pe;
+                Node* fd_e;
                 TypeSpec* rts;
-                int se_v, te_v, ne_v;
+                int ne_v;
                 switch (n.text!? & n.text3!?)
                 {
                     case (true) {
@@ -12936,11 +12780,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 while (i < argc)
                                 {
                                     an = node_child(n, 0, i);
-                                    switch (this.local_leaves(n, an, g"function call \0"))
-                                    {
-                                        case (true) { -> (IRValue*)0; }
-                                        default {};
-                                    };
                                     this.want_obj = (IRType*)0;
                                     switch (an.kind == NodeKind.IDENTIFIER & i < ft.nitems)
                                     {
@@ -13005,29 +12844,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                         fd_e = (Node*)nm_get(this.fdefs, f.name);
                                         ne_v = 0;
                                         switch (fd_e!?) { case (true) { ne_v = node_count(fd_e, 0); } default {}; };
-                                        i = 0;
-                                        while (i < argc & i < ne_v)
-                                        {
-                                            pe = node_child(fd_e, 0, i);
-                                            se_v = this.endian_of(args[i].spec);
-                                            te_v = this.endian_of(pe.ts);
-                                            switch (se_v !== te_v)
-                                            {
-                                                case (true) {
-                                                this.sc.clear();
-                                                this.sc.put_str(f"Compile error: Passing argument {i} of function {n.text} is \0");
-                                                switch (se_v == 0) { case (true) { this.sc.put_str(g"little-endian\0"); } default { this.sc.put_str(g"big-endian\0"); }; };
-                                                this.sc.put_str(f", but parameter {i} expects \0");
-                                                switch (te_v == 0) { case (true) { this.sc.put_str(g"little-endian\0"); } default { this.sc.put_str(g"big-endian\0"); }; };
-                                                this.sc.put_str(g".\nEndianness mismatch in function call disallowed (assignment auto-swaps, parameter passing does not). \0");
-                                                this.fail_at(n, this.sc.mem);
-                                                this.stop_body(n);
-                                                -> (IRValue*)0;
-                                            }
-                                                default {};
-                                            };
-                                            i++;
-                                        };
                                         i = 0;
                                         while (i < total & i < ft.nitems)
                                         {
@@ -13472,53 +13288,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
             };
 
-            // A local variable may not leave its scope: through return, a function call or a method call
-            local_leaves(Node* n, Node* arg, byte* via) -> bool
-            {
-                switch (arg.kind == NodeKind.IDENTIFIER)
-                {
-                    case (true)
-                    {
-                        switch (this.local_flag(arg.text, TS_LOCAL))
-                        {
-                            case (true)
-                            {
-                                this.sc.clear();
-                                this.sc.put_str(f"Compile error: local variable '{arg.text}' cannot leave its scope via \0");
-                                this.sc.put_str(via);
-                                this.fail_at(n, this.sc.mem);
-                                this.stop_body(n);
-                                -> true;
-                            }
-                            default {};
-                        };
-                    }
-                    default {};
-                };
-                -> false;
-            };
-
-            // True when the variable name has the TypeSpec flag
-            local_flag(byte* name, int flag) -> bool
-            {
-                LVar* lv = this.find_var(name);
-                switch (lv == (LVar*)0)
-                {
-                    case (true) { -> false; }
-                    default
-                    {
-                        switch (lv.ts == (TypeSpec*)0)
-                        {
-                            case (true) { -> false; }
-                            default
-                            {
-                                -> (lv.ts.flags `& flag) !== 0;
-                            };
-                        };
-                    };
-                };
-            };
-
             // ----------------------------------------------------------
             // Assignment
             // ----------------------------------------------------------
@@ -13560,17 +13329,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         }
                             default {};
                         };
-                        switch (nm_get(this.untied, target.text)!?)
-                        {
-                            case (true) {
-                            this.sc.clear();
-                            this.sc.put_str(f"Use after invalidation: '{target.text}' was previously invalidated by a tie-transfer (~) and cannot be assigned to. Redeclare '{target.text}' here.\0");
-                            this.fail_at(target, this.sc.mem);
-                            this.stop_body(target);
-                            -> (IRValue*)0;
-                        }
-                            default
-                            {
+{
                                 switch (value_expr.kind == NodeKind.BINARY_OP)
                                 {
                                     case (true) {
@@ -13615,7 +13374,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                     };
                                 };
                             };
-                        };
                     };
                 };
             };
@@ -14544,9 +14302,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     switch (n.a.kind == NodeKind.METHOD_CALL & (n.a.flags `& NF_TIED_THIS) !== 0)
                     {
                         case (true) {
-                        this.sc.clear();
-                        this.sc.put_str(f"the result of '{n.a.text}' must be received, its tied this was moved into the call\0");
-                        this.fail_at(n.a, this.sc.mem);
                         this.stop_body(n.a);
                         -> (IRValue*)0;
                     }
@@ -14593,17 +14348,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 }
                                     default
                                     {
-                                        switch (nm_get(this.untied, o.text)!?)
-                                        {
-                                            case (true) {
-                                            this.sc.clear();
-                                            this.sc.put_str(f"Use after untie: variable '{o.text}' was moved\0");
-                                            this.fail_at(n, this.sc.mem);
-                                            this.stop_body(n);
-                                            -> (IRValue*)0;
-                                        }
-                                            default {};
-                                        };
                                         objp = lv.ptr;
                                         vname = o.text;
                                     };
@@ -14660,11 +14404,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                 };
                                             };
                                         };
-                                        switch (!this.ifc_check_call(n, thisp.ty.elem.name, n.text))
-                                        {
-                                            case (true) { -> (IRValue*)0; }
-                                            default {};
-                                        };
                                         f = this.mod.find_function(n.text3);
                                         switch (f == (IRFunc*)0)
                                         {
@@ -14681,16 +14420,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                 i = 0;
                                                 while (i < argc)
                                                 {
-                                                    switch (this.local_leaves(n, node_child(n, 0, i), g"method call\0"))
-                                                    {
-                                                        case (true) { -> (IRValue*)0; }
-                                                        default {};
-                                                    };
-                                                    switch (!this.ifc_check_pass(node_child(n, 0, i), thisp.ty.elem.name))
-                                                    {
-                                                        case (true) { -> (IRValue*)0; }
-                                                        default {};
-                                                    };
                                                     if (i + 1 < ft.nitems) { this.arg_raw(node_child(n, 0, i), ft.items[i + 1]); };
                                                     v = this.visit(node_child(n, 0, i));
                                                     switch (this.bad)
@@ -14754,7 +14483,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                 TypeSpec* mts = (TypeSpec*)nm_get(this.frspec, f.name);
                                                 if (mcr!? & mts!?) { mcr.spec = mts; };
                                                 // a tied this is moved into the call, the receiver name is dead after it
-                                                if ((n.flags `& NF_TIED_THIS) !== 0 & vname!?) { this.untie_mark(vname); };
                                                 -> mcr;
                                             };
                                         };
@@ -19384,46 +19112,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
             };
 
-            // A variable moved by ~ is moved from that point on, along the paths that reach it
-            untie_mark(byte* name) -> void
-            {
-                switch (nm_get(this.untied, name) == (void*)0)
-                {
-                    case (true) {
-                    nm_put(this.untied, name, (void*)1);
-                    pv_push(this.untied_log, (void*)name);
-                }
-                    default {};
-                };
-            };
-
-            // The end of a branch arm: what the arm moved is taken back so the next arm starts from the state
-            // before the branch, and is kept in acc when control leaves the arm to the code after the branch.
-            // An arm that ends in a return and has no break, continue or goto in it never reaches that code.
-            untie_arm_end(int base, PtrVec* acc, int jumps) -> void
-            {
-                int i = base;
-                bool live = !this.mod.is_terminated() | this.jump_cnt !== jumps;
-                while (i < this.untied_log.len)
-                {
-                    if (live) { pv_push(acc, this.untied_log.items[i]); };
-                    nm_del(this.untied, (byte*)this.untied_log.items[i]);
-                    i++;
-                };
-                this.untied_log.len = base;
-            };
-
-            untie_merge(PtrVec* acc) -> void
-            {
-                int i;
-                while (i < acc.len)
-                {
-                    this.untie_mark((byte*)acc.items[i]);
-                    i++;
-                };
-                pv_free(acc);
-            };
-
             // A union variable assigned in one branch of an if is not assigned in the others: each branch
             // starts from the state before the if, and afterwards the union of what the branches assigned
             union_branch_end(int base, PtrVec* acc) -> void
@@ -19457,9 +19145,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 int ne = node_count(n, 0),
                     ub = this.inited_unions.len;
                 PtrVec* ua = pv_new();
-                int tb = this.untied_log.len,
-                    tj = this.jump_cnt;
-                PtrVec* ta = pv_new();
                 cv = this.cond_value(n.a);
                 switch (this.bad)
                 {
@@ -19473,7 +19158,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         this.mod.position(this.fn, then_b);
                         this.visit(n.b);
                         this.union_branch_end(ub, ua);
-                        this.untie_arm_end(tb, ta, tj);
                         switch (this.bad)
                         {
                             case (true) { ->; }
@@ -19503,7 +19187,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                             this.mod.position(this.fn, et);
                                             this.visit(node_child(n, 1, i));
                                             this.union_branch_end(ub, ua);
-                                            this.untie_arm_end(tb, ta, tj);
                                             switch (this.bad)
                                             {
                                                 case (true) { ->; }
@@ -19526,7 +19209,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                     case (true) {
                                     this.visit(n.c);
                                     this.union_branch_end(ub, ua);
-                                    this.untie_arm_end(tb, ta, tj);
                                     switch (this.bad)
                                     {
                                         case (true) { ->; }
@@ -19541,7 +19223,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                     default {};
                                 };
                                 this.union_branch_merge(ub, ua);
-                                this.untie_merge(ta);
                                 -> this.mod.position(this.fn, merge_b);
                             };
                         };
@@ -19745,7 +19426,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
                 switch (!all_typeof)
                 {
-                    case (true) { this.fail_at(n, g"switch typeof with a case that is not typeof: a switch is a jump table\0"); ->; }
+                    case (true) { ->; }
                     default {};
                 };
                 nm = this.typeof_name(n.a);
@@ -20038,277 +19719,46 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
             };
 
-            // Byte order comparison of two names, like Python sorted() on str
-            name_lt(byte* a, byte* b) -> bool
-            {
-                int i;
-                while (a[i] !== (byte)0 & b[i] !== (byte)0 & a[i] == b[i])
-                {
-                    i++;
-                };
-                -> (int)a[i] < (int)b[i];
-            };
-
-            // visit_SwitchStatement exhaustiveness check: switching on the tag of a
-            // tagged union (v.#) without a default must cover every member of the tag enum
+            // A case written .NAME in a switch on the tag of a tagged union (v.#) is NAME of the tag enum: the
+            // case value becomes tname.NAME. The tag rules (no default, every tag covered) are the typer's.
             check_tag_cover(Node* n) -> void
             {
                 Node* ex = n.a;
-                Node* c, ed, ud, item;
+                Node* ec, ud, eid;
                 LVar* lv;
-                byte* ukey, ekey, uname, tname, tmp;
-                PtrVec* missing;
+                byte* uname, ukey, tname;
                 void* p;
-                int i, j, nc, ni;
-                bool found, has_default;
-                switch (ex.kind !== NodeKind.MEMBER_ACCESS)
+                int ei, nc;
+                if (ex == (Node*)0) { ->; };
+                if (ex.text == (byte*)0 | ex.a == (Node*)0) { ->; };
+                if (ex.text[0] !== '#' | ex.text[1] !== (byte)0) { ->; };
+                if (ex.a.kind !== NodeKind.IDENTIFIER | ex.a.text == (byte*)0) { ->; };
+                lv = this.find_var(ex.a.text);
+                if (lv == (LVar*)0) { ->; };
+                if (lv.ts == (TypeSpec*)0) { ->; };
+                uname = lv.ts.custom_typename;
+                if (uname == (byte*)0) { ->; };
+                ukey = this.find_union_key(uname);
+                if (ukey == (byte*)0) { ->; };
+                p = nm_get(this.union_defs, ukey);
+                if (p == (void*)0) { ->; };
+                ud = (Node*)p;
+                tname = ud.text2;
+                if (tname == (byte*)0) { ->; };
+                nc = node_count(n, 0);
+                while (ei < nc)
                 {
-                    case (true) { ->; }
-                    default
+                    ec = node_child(n, 0, ei);
+                    if (ec.a!? & ec.a.kind == NodeKind.ENUM_DOT)
                     {
-                        switch (ex.text == (byte*)0 | ex.a == (Node*)0)
-                        {
-                            case (true) { ->; }
-                            default
-                            {
-                                switch (ex.text[0] !== '#')
-                                {
-                                    case (true) { ->; }
-                                    default
-                                    {
-                                        switch (ex.text[1] !== (byte)0)
-                                        {
-                                            case (true) { ->; }
-                                            default
-                                            {
-                                                switch (ex.a.kind !== NodeKind.IDENTIFIER)
-                                                {
-                                                    case (true) { ->; }
-                                                    default
-                                                    {
-                                                        switch (ex.a.text == (byte*)0)
-                                                        {
-                                                            case (true) { ->; }
-                                                            default
-                                                            {
-                                                                nc = node_count(n, 0);
-                                                                while (i < nc)
-                                                                {
-                                                                    c = node_child(n, 0, i);
-                                                                    switch (c.a == (Node*)0)
-                                                                    {
-                                                                        case (true) { has_default = true; }
-                                                                        default {};
-                                                                    };
-                                                                    i++;
-                                                                };
-                                                                // A default is rejected below, once the union is known to be tagged
-                                                                switch (false)
-                                                                {
-                                                                    case (true) { ->; }
-                                                                    default
-                                                                    {
-                                                                        lv = this.find_var(ex.a.text);
-                                                                        switch (lv == (LVar*)0)
-                                                                        {
-                                                                            case (true) { ->; }
-                                                                            default
-                                                                            {
-                                                                                switch (lv.ts == (TypeSpec*)0)
-                                                                                {
-                                                                                    case (true) { ->; }
-                                                                                    default
-                                                                                    {
-                                                                                        uname = lv.ts.custom_typename;
-                                                                                        switch (uname == (byte*)0)
-                                                                                        {
-                                                                                            case (true) { ->; }
-                                                                                            default
-                                                                                            {
-                                                                                                ukey = this.find_union_key(uname);
-                                                                                                switch (ukey == (byte*)0)
-                                                                                                {
-                                                                                                    case (true) { ->; }
-                                                                                                    default
-                                                                                                    {
-                                                                                                        p = nm_get(this.union_defs, ukey);
-                                                                                                        switch (p == (void*)0)
-                                                                                                        {
-                                                                                                            case (true) { ->; }
-                                                                                                            default
-                                                                                                            {
-                                                                                                                ud = (Node*)p;
-                                                                                                                tname = ud.text2;
-                                                                                                                // case (.NAME) in a switch on a tag: the enum is the tag's enum, so .NAME is tname.NAME
-                                                                                                                int ei;
-                                                                                                                Node* ec, eid;
-                                                                                                                while (tname!? & ei < node_count(n, 0))
-                                                                                                                {
-                                                                                                                    ec = node_child(n, 0, ei);
-                                                                                                                    switch (ec.a!?)
-                                                                                                                    {
-                                                                                                                        case (true)
-                                                                                                                        {
-                                                                                                                            switch (ec.a.kind == NodeKind.ENUM_DOT)
-                                                                                                                            {
-                                                                                                                                case (true)
-                                                                                                                                {
-                                                                                                                                    eid = node_new(NodeKind.IDENTIFIER, ec.a.line, ec.a.col);
-                                                                                                                                    eid.text = tname;
-                                                                                                                                    ec.a.kind = NodeKind.MEMBER_ACCESS;
-                                                                                                                                    ec.a.a = eid;
-                                                                                                                                }
-                                                                                                                                default {};
-                                                                                                                            };
-                                                                                                                        }
-                                                                                                                        default {};
-                                                                                                                    };
-                                                                                                                    ei++;
-                                                                                                                };
-                                                                                                                switch (tname == (byte*)0)
-                                                                                                                {
-                                                                                                                    case (true) { ->; }
-                                                                                                                    default
-                                                                                                                    {
-                                                                                                                        switch (has_default)
-                                                                                                                        {
-                                                                                                                            case (true)
-                                                                                                                            {
-                                                                                                                                this.sc.clear();
-                                                                                                                                this.sc.put_str(f"'{uname}' is tagged and thereby a sum type. A switch on its tag has no default case, the cases must cover every tag.\0");
-                                                                                                                                this.fail_at(n, this.sc.mem);
-                                                                                                                                this.stop_body(n);
-                                                                                                                                ->;
-                                                                                                                            }
-                                                                                                                            default {};
-                                                                                                                        };
-                                                                                                                        ekey = this.find_enum_key(tname);
-                                                                                                                        switch (ekey == (byte*)0)
-                                                                                                                        {
-                                                                                                                            case (true) { ->; }
-                                                                                                                            default
-                                                                                                                            {
-                                                                                                                                p = nm_get(this.enum_defs, ekey);
-                                                                                                                                switch (p == (void*)0)
-                                                                                                                                {
-                                                                                                                                    case (true) { ->; }
-                                                                                                                                    default
-                                                                                                                                    {
-                                                                                                                                        ed = (Node*)p;
-                                                                                                                                        missing = pv_new();
-                                                                                                                                        ni = node_count(ed, 0);
-                                                                                                                                        i = 0;
-                                                                                                                                        while (i < ni)
-                                                                                                                                        {
-                                                                                                                                            item = node_child(ed, 0, i);
-                                                                                                                                            found = false;
-                                                                                                                                            j = 0;
-                                                                                                                                            while (j < nc & !found)
-                                                                                                                                            {
-                                                                                                                                                c = node_child(n, 0, j);
-                                                                                                                                                switch (c.a!?)
-                                                                                                                                                {
-                                                                                                                                                    case (true) {
-                                                                                                                                                    switch (c.a.kind == NodeKind.MEMBER_ACCESS & c.a.text!?)
-                                                                                                                                                    {
-                                                                                                                                                        case (true) { found = cstr_eq(c.a.text, item.text); }
-                                                                                                                                                        default {};
-                                                                                                                                                    };
-                                                                                                                                                }
-                                                                                                                                                    default {};
-                                                                                                                                                };
-                                                                                                                                                j++;
-                                                                                                                                            };
-                                                                                                                                            switch (!found)
-                                                                                                                                            {
-                                                                                                                                                case (true) { pv_push(missing, (void*)item.text); }
-                                                                                                                                                default {};
-                                                                                                                                            };
-                                                                                                                                            i++;
-                                                                                                                                        };
-                                                                                                                                        switch (missing.len == 0)
-                                                                                                                                        {
-                                                                                                                                            case (true) {
-                                                                                                                                            -> pv_free(missing);
-                                                                                                                                        }
-                                                                                                                                            default
-                                                                                                                                            {
-                                                                                                                                                i = 1;
-                                                                                                                                                while (i < missing.len)
-                                                                                                                                                {
-                                                                                                                                                    tmp = (byte*)missing.items[i];
-                                                                                                                                                    j = i - 1;
-                                                                                                                                                    found = true;
-                                                                                                                                                    while (found)
-                                                                                                                                                    {
-                                                                                                                                                        switch (j < 0)
-                                                                                                                                                        {
-                                                                                                                                                            case (true) { found = false; }
-                                                                                                                                                            default {
-                                                                                                                                                            found = this.name_lt(tmp, (byte*)missing.items[j]);
-                                                                                                                                                        };
-                                                                                                                                                        };
-                                                                                                                                                        switch (found)
-                                                                                                                                                        {
-                                                                                                                                                            case (true) {
-                                                                                                                                                            missing.items[j + 1] = missing.items[j];
-                                                                                                                                                            j--;
-                                                                                                                                                        }
-                                                                                                                                                            default {};
-                                                                                                                                                        };
-                                                                                                                                                    };
-                                                                                                                                                    missing.items[j + 1] = (void*)tmp;
-                                                                                                                                                    i++;
-                                                                                                                                                };
-                                                                                                                                                this.sc.clear();
-                                                                                                                                                this.sc.put_str(f"'{uname}' is tagged and thereby a sum type. Missing case(s): \0");
-                                                                                                                                                i = 0;
-                                                                                                                                                while (i < missing.len)
-                                                                                                                                                {
-                                                                                                                                                    switch (i > 0)
-                                                                                                                                                    {
-                                                                                                                                                        case (true) { this.sc.put_str(g", \0"); }
-                                                                                                                                                        default {};
-                                                                                                                                                    };
-                                                                                                                                                    this.sc.put_str(f"{tname}.\0");
-                                                                                                                                                    this.sc.put_str((byte*)missing.items[i]);
-                                                                                                                                                    i++;
-                                                                                                                                                };
-                                                                                                                                                this.fail_at(n, this.sc.mem);
-                                                                                                                                                this.stop_body(n);
-                                                                                                                                                -> pv_free(missing);
-                                                                                                                                            };
-                                                                                                                                        };
-                                                                                                                                    };
-                                                                                                                                };
-                                                                                                                            };
-                                                                                                                        };
-                                                                                                                    };
-                                                                                                                };
-                                                                                                            };
-                                                                                                        };
-                                                                                                    };
-                                                                                                };
-                                                                                            };
-                                                                                        };
-                                                                                    };
-                                                                                };
-                                                                            };
-                                                                        };
-                                                                    };
-                                                                };
-                                                            };
-                                                        };
-                                                    };
-                                                };
-                                            };
-                                        };
-                                    };
-                                };
-                            };
-                        };
+                        eid = node_new(NodeKind.IDENTIFIER, ec.a.line, ec.a.col);
+                        eid.text = tname;
+                        ec.a.kind = NodeKind.MEMBER_ACCESS;
+                        ec.a.a = eid;
                     };
+                    ei++;
                 };
+                ->;
             };
 
             // The bodies of a switch whose dispatch is already emitted: each case body in order, falling
@@ -20321,9 +19771,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 IRBlock* osw;
                 bool osu;
                 bool merge_reach = dflt_b == merge_b;
-                int tb = this.untied_log.len,
-                    tj = this.jump_cnt;
-                PtrVec* ta = pv_new();
                 osw = this.sw_brk;
                 osu = this.sw_used;
                 this.sw_brk = merge_b;
@@ -20334,7 +19781,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     c = node_child(n, 0, i);
                     this.mod.position(this.fn, bodies[i]);
                     this.visit(case_body(c));
-                    this.untie_arm_end(tb, ta, tj);
                     switch (this.bad)
                     {
                         case (true) { ->; }
@@ -20350,7 +19796,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     };
                 };
                 if (this.sw_used) { merge_reach = true; };
-                this.untie_merge(ta);
                 this.sw_brk = osw;
                 this.sw_used = osu;
                 this.mod.position(this.fn, merge_b);
@@ -22123,11 +21568,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     case (true) { v = this.mod.c_null(want); }
                     default
                     {
-                        switch (this.local_leaves(n, val, g"return\0"))
-                        {
-                            case (true) { ->; }
-                            default {};
-                        };
                         suppress = want.kind == LK.STRUCT | want.kind == LK.ISTRUCT;
                         switch (suppress)
                         {
@@ -22201,7 +21641,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     case (true) { this.s_return_dual(n, n.a, true); }
                     default
                     {
-                        this.fail_at(n, g"error return is only valid inside a dual-return function (def f() -> T ^| E)\0");
                         this.stop_body(n);
                     };
                 };
@@ -22219,7 +21658,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 switch (cv.ty.kind !== LK.STRUCT | cv.ty.nitems !== 3)
                 {
                     case (true) {
-                    this.fail_at(n, g"the call in a dual assignment must call a dual-return function (def f() -> T ^| E)\0");
                     this.stop_body(n);
                     ->;
                 }
@@ -22282,11 +21720,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         }
                             default
                             {
-                                switch (this.local_leaves(n, n.a, g"return\0"))
-                                {
-                                    case (true) { ->; }
-                                    default {};
-                                };
                                 suppress = expected.kind == LK.STRUCT | expected.kind == LK.ISTRUCT;
                                 switch (suppress)
                                 {
@@ -25239,7 +24672,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         switch (on.kind !== NodeKind.TYPE_OF)
                         {
                             case (true) {
-                            this.fail_at(n, g"typeof(...[i]) can only be compared with typeof(T) or another typeof(...[j])\0");
                             this.stop_body(n);
                             -> (IRValue*)0;
                         }
@@ -25259,7 +24691,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         switch (tag < 0)
                         {
                             case (true) {
-                            this.fail_at(n, g"typeof(...[i]) can only be compared with a built-in scalar or pointer type\0");
                             this.stop_body(n);
                             -> (IRValue*)0;
                         }
@@ -25281,7 +24712,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 switch (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS)
                 {
                     case (true) {
-                    this.fail_at(n, g"typeof(...[i]) can only be compared with typeof(T) or another typeof(...[j])\0");
                     this.stop_body(n);
                     -> (IRValue*)0;
                 }
@@ -26142,7 +25572,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                         default {};
                                     };
                                     idx = this.sidx(si, field);
-                                    if (idx >= 0) { if (!this.priv_ok(si.name, field, n)) { -> (IRValue*)0; }; };
                                     switch (idx < 0)
                                     {
                                         case (true) {
@@ -26343,7 +25772,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                 default {};
                                                             };
                                                             idx = this.sidx(si, n.text);
-                                                            if (idx >= 0) { if (!this.priv_ok(si.name, n.text, n)) { -> (IRValue*)0; }; };
                                                             switch (idx < 0)
                                                             {
                                                                 case (true) {
@@ -26568,7 +25996,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 default {};
                             };
                             idx = this.sidx(si, n.text);
-                            if (idx >= 0) { if (!this.priv_ok(si.name, n.text, n)) { -> (IRValue*)0; }; };
                             switch (idx < 0)
                             {
                                 case (true) {
@@ -27076,7 +26503,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         switch (li == (DictInfo*)0 | ri == (DictInfo*)0)
                         {
                             case (true) {
-                            this.fail(g"Dict operator '+' requires both operands to be dicts\0", n.line);
                             this.stop_body(n);
                             -> (IRValue*)0;
                         }
@@ -27085,7 +26511,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                 switch (n.op !== Operator.ADD)
                                 {
                                     case (true) {
-                                    this.fail(g"Unsupported operator for dict types\0", n.line);
                                     this.stop_body(n);
                                     -> (IRValue*)0;
                                 }
@@ -27094,7 +26519,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                         switch (li.kl !== ri.kl | li.vl !== ri.vl)
                                         {
                                             case (true) {
-                                            this.fail(g"Dict type mismatch: cannot combine dicts of different key or value types\0", n.line);
                                             this.stop_body(n);
                                             -> (IRValue*)0;
                                         }
@@ -27735,7 +27159,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                             default
                                             {
                                                 idx = this.sidx(si, t.text);
-                                                if (idx >= 0) { if (!this.priv_ok(si.name, t.text, t)) { -> (IRValue*)0; }; };
                                                 switch (idx < 0)
                                                 {
                                                     case (true) {
@@ -28152,7 +27575,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                             default
                             {
                                 k = n.kind;
-                                if (k == NodeKind.BREAK_STATEMENT | k == NodeKind.BREAK_SWITCH_STATEMENT | k == NodeKind.CONTINUE_STATEMENT | k == NodeKind.GOTO_STATEMENT | k == NodeKind.JUMP_STATEMENT) { this.jump_cnt++; };
                                 if (k == NodeKind.ERROR_RETURN_STATEMENT) { this.s_error_return(n); -> (IRValue*)0; };
                                 if (k == NodeKind.DUAL_ASSIGN_DECLARATION) { this.s_dual_assign(n); -> (IRValue*)0; };
                                 if (k == NodeKind.BIT_POINTER_DEREF) { -> this.x_bitptr_deref(n); };
@@ -28595,9 +28017,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
 {
     case (true)
     {
-        this.sc.clear();
-        this.sc.put_str(f"'.{n.text}' has no enum to take its meaning from. A leading '.' is only valid as a case of a switch on the tag of a tagged union.\0");
-        this.fail_at(n, this.sc.mem);
+        ->;
     }
     default { this.unsup(n, node_kind_name(k)); };
 };
@@ -28776,9 +28196,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         this.loc_str_consts = nm_new();
                         nm_free(this.labels);
                         this.labels = nm_new();
-                        nm_free(this.untied);
-                        this.untied = nm_new();
-                        this.untied_log.len = 0;
                         nm_put(this.labels, this.mod.own(g"entry\0"), (void*)ebk);
                         this.collect_labels(fd.a, f);
                         this.push_scope();
@@ -28927,10 +28344,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                     this.mod.ret_void();
                                                 }
                                                 default {
-                                                    // A function that returns a value must return on every path, an empty body is not a return
-                                                    this.sc.clear();
-                                                    this.sc.put_str(f"Function '{fd.text}' must end with a return of its declared type [{fd.line}:{fd.col}]\0");
-                                                    this.fail_at(fd, this.sc.mem);
+                                                    // a function that returns a value ends in a return, the typer rejects the others
+                                                    this.mod.unreachable();
                                                 };
                                             };
                                         };
@@ -29237,608 +28652,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
                 ->;
             };
-
-            // Method-name set stored under "a|b" in an interface whitelist table
-            ifc_set(NameMap* table, byte* a, byte* b) -> NameMap*
-            {
-                byte* key = this.mod.own(join3(a, g"|\0", b));
-                NameMap* set = (NameMap*)nm_get(table, key);
-                switch (set == (NameMap*)0)
-                {
-                    case (true) {
-                    set = nm_new();
-                    nm_put(table, key, (void*)set);
-                }
-                    default {};
-                };
-                -> set;
-            };
-
-            // Interface definition by name among the top level statements
-            ifc_find(Node* prog, byte* name) -> Node*
-            {
-                int i;
-                Node* s;
-                while (i < node_count(prog, 0))
-                {
-                    s = this.unwrap(node_child(prog, 0, i));
-                    switch (s.kind == NodeKind.INTERFACE_DEF)
-                    {
-                        case (true) {
-                        switch (cstr_eq(s.text, name))
-                        {
-                            case (true) { -> s; }
-                            default {};
-                        };
-                    }
-                        default {};
-                    };
-                    i++;
-                };
-                -> (Node*)0;
-            };
-
-            // Pass 3.6: whitelists of every protocol block of every interface attached to an object
-            // (CALL_ON, PASS_INTO and RETURN_TO), keyed by the concrete types bound to the roles
-            build_interfaces(Node* prog) -> void
-            {
-                int i, k, j, p, m, bit;
-                Node* od, at, idef, pr, prm;
-                byte* caller, callee, arg;
-                NameMap* set, table;
-                while (i < node_count(prog, 0))
-                {
-                    od = this.unwrap(node_child(prog, 0, i));
-                    switch (od.kind == NodeKind.OBJECT_DEF & od.e!? & !this.is_template(od))
-                    {
-                        case (true) {
-                        k = 0;
-                        while (k < node_count(od.e, 0))
-                        {
-                            at = node_child(od.e, 0, k);
-                            idef = this.ifc_find(prog, at.text);
-                            switch (idef == (Node*)0)
-                            {
-                                case (true) {
-                                this.fail(join3(g"Interface '\0", at.text, g"' attached to an object is not defined\0"), od.line);
-                            }
-                                default
-                                {
-                                    switch (node_count(at, 0) !== node_count(idef, 0))
-                                    {
-                                        case (true) {
-                                        this.fail(join3(g"Interface '\0", at.text, g"' is given the wrong number of arguments\0"), od.line);
-                                    }
-                                        default
-                                        {
-                                            // Pre-register governed pairs so that unlisted calls are blocked
-                                            p = 0;
-                                            while (p < node_count(idef, 1))
-                                            {
-                                                pr = node_child(idef, 1, p);
-                                                caller = (byte*)0;
-                                                callee = (byte*)0;
-                                                j = 0;
-                                                while (j < node_count(idef, 0))
-                                                {
-                                                    prm = node_child(idef, 0, j);
-                                                    arg = node_child(at, 0, j).text;
-                                                    switch (cstr_eq(arg, g"this\0"))
-                                                    {
-                                                        case (true) { arg = od.text; }
-                                                        default {};
-                                                    };
-                                                    switch (cstr_eq(prm.text, pr.text)) { case (true) { caller = arg; } default {}; };
-                                                    switch (cstr_eq(prm.text, pr.text2)) { case (true) { callee = arg; } default {}; };
-                                                    j++;
-                                                };
-                                                switch (caller!? & callee!?)
-                                                {
-                                                    case (true) {
-                                                    switch (pr.op == ProtocolKind.CAPS)
-                                                    {
-                                                        case (true) {
-                                                        bit = 1;
-                                                        while (bit <= IFC_NOSTEAL)
-                                                        {
-                                                            switch (((int)pr.ival `& bit) !== 0)
-                                                            {
-                                                                case (true) {
-                                                                set = this.ifc_set(this.ifc_cap, join3(this.ifc_cap_name(bit), g"|\0", caller), callee);
-                                                                m = 0;
-                                                                while (m < node_count(pr, 0))
-                                                                {
-                                                                    nm_put(set, node_child(pr, 0, m).text, (void*)set);
-                                                                    m++;
-                                                                };
-                                                            }
-                                                                default {};
-                                                            };
-                                                            bit = bit * 2;
-                                                        };
-                                                    }
-                                                        default
-                                                        {
-                                                            switch (pr.op)
-                                                            {
-                                                                case (ProtocolKind.CALL_ON) { table = this.ifc_call; }
-                                                                case (ProtocolKind.PASS_INTO) { table = this.ifc_pass; }
-                                                                default { table = this.ifc_ret; };
-                                                            };
-                                                            set = this.ifc_set(table, caller, callee);
-                                                            m = 0;
-                                                            while (m < node_count(pr, 0))
-                                                            {
-                                                                nm_put(set, node_child(pr, 0, m).text, (void*)set);
-                                                                m++;
-                                                            };
-                                                        };
-                                                    };
-                                                }
-                                                    default {};
-                                                };
-                                                p++;
-                                            };
-                                        };
-                                    };
-                                };
-                            };
-                            k++;
-                        };
-                    }
-                        default {};
-                    };
-                    i++;
-                };
-                ->;
-            };
-
-            // Table key part of a CAPS capability bit
-            ifc_cap_name(int bit) -> byte*
-            {
-                switch (bit)
-                {
-                    case (IFC_READ) { -> g"r\0"; }
-                    case (IFC_WRITE) { -> g"w\0"; }
-                    case (IFC_ATOMIC) { -> g"a\0"; }
-                    case (IFC_CONSTRUCT) { -> g"c\0"; }
-                    case (IFC_DESTRUCT) { -> g"d\0"; }
-                    case (IFC_PTR) { -> g"p\0"; }
-                    case (IFC_NOPTR) { -> g"np\0"; }
-                    case (IFC_STEAL) { -> g"s\0"; }
-                    default { -> g"ns\0"; };
-                };
-            };
-
-            // Rejects 'meth' of 'callee' used by cur_obj in the way 'what' says when a CAPS protocol
-            // for that capability governs the pair and does not list the method
-            ifc_cap_gate(Node* n, int bit, byte* callee, byte* meth, byte* what) -> bool
-            {
-                NameMap* set = (NameMap*)nm_get(this.ifc_cap, join3(join3(this.ifc_cap_name(bit), g"|\0", this.cur_obj), g"|\0", callee));
-                switch (set == (NameMap*)0)
-                {
-                    case (true) { -> true; }
-                    default {};
-                };
-                switch (nm_has(set, meth))
-                {
-                    case (true) { -> true; }
-                    default {};
-                };
-                this.sc.clear();
-                this.sc.put_str(f"Interface violation: {this.cur_obj} is not permitted to {what} {callee} through {meth} [{n.line}:{n.col}]\0");
-                this.fail_at(n, this.sc.mem);
-                -> false;
-            };
-
-            // Reads (1) and writes (2) of this members that a method body performs directly
-            ifc_rw_scan(Node* n, int* acc) -> void
-            {
-                int k, s, c, i;
-                Node* rt;
-                switch (n == (Node*)0)
-                {
-                    case (true) { ->; }
-                    default {};
-                };
-                k = n.kind;
-                switch (k == NodeKind.ASSIGNMENT | k == NodeKind.COMPOUND_ASSIGNMENT | k == NodeKind.TERNARY_ASSIGN | k == NodeKind.RANGE_ASSIGNMENT | k == NodeKind.STRUCT_FIELD_ASSIGN)
-                {
-                    case (true) {
-                    rt = n.a;
-                    while (rt!? & (rt.kind == NodeKind.MEMBER_ACCESS | rt.kind == NodeKind.ARRAY_ACCESS | rt.kind == NodeKind.ARRAY_SLICE))
-                    {
-                        rt = rt.a;
-                    };
-                    switch (rt!?)
-                    {
-                        case (true) {
-                        switch (rt.kind == NodeKind.IDENTIFIER & cstr_eq(rt.text, g"this\0"))
-                        {
-                            case (true) {
-                            *acc = *acc `| 2;
-                            switch (k == NodeKind.COMPOUND_ASSIGNMENT | k == NodeKind.TERNARY_ASSIGN) { case (true) { *acc = *acc `| 1; } default {}; };
-                            this.ifc_rw_scan(n.b, acc);
-                            this.ifc_rw_scan(n.c, acc);
-                            this.ifc_rw_scan(n.d, acc);
-                            ->;
-                        }
-                            default {};
-                        };
-                    }
-                        default {};
-                    };
-                }
-                    default {};
-                };
-                switch (k == NodeKind.UNARY_OP & (n.op == Operator.INCREMENT | n.op == Operator.DECREMENT))
-                {
-                    case (true) {
-                    rt = n.a;
-                    while (rt!? & (rt.kind == NodeKind.MEMBER_ACCESS | rt.kind == NodeKind.ARRAY_ACCESS)) { rt = rt.a; };
-                    switch (rt!?)
-                    {
-                        case (true) {
-                        switch (rt.kind == NodeKind.IDENTIFIER & cstr_eq(rt.text, g"this\0"))
-                        {
-                            case (true) { *acc = *acc `| 3; ->; }
-                            default {};
-                        };
-                    }
-                        default {};
-                    };
-                }
-                    default {};
-                };
-                switch (k == NodeKind.ADDRESS_OF & n.a!?)
-                {
-                    case (true) {
-                    switch (n.a.kind == NodeKind.MEMBER_ACCESS | n.a.kind == NodeKind.ARRAY_ACCESS)
-                    {
-                        case (true) {
-                        rt = n.a;
-                        while (rt!? & (rt.kind == NodeKind.MEMBER_ACCESS | rt.kind == NodeKind.ARRAY_ACCESS)) { rt = rt.a; };
-                        switch (rt!?)
-                        {
-                            case (true) {
-                            switch (rt.kind == NodeKind.IDENTIFIER & cstr_eq(rt.text, g"this\0")) { case (true) { ->; } default {}; };
-                        }
-                            default {};
-                        };
-                    }
-                        default {};
-                    };
-                }
-                    default {};
-                };
-                switch (k == NodeKind.MEMBER_ACCESS)
-                {
-                    case (true) {
-                    switch (n.a!?)
-                    {
-                        case (true) {
-                        switch (n.a.kind == NodeKind.IDENTIFIER & cstr_eq(n.a.text, g"this\0")) { case (true) { *acc = *acc `| 1; } default {}; };
-                    }
-                        default {};
-                    };
-                }
-                    default {};
-                };
-                this.ifc_rw_scan(n.a, acc);
-                this.ifc_rw_scan(n.b, acc);
-                this.ifc_rw_scan(n.c, acc);
-                this.ifc_rw_scan(n.d, acc);
-                this.ifc_rw_scan(n.e, acc);
-                s = 0;
-                while (s < 6)
-                {
-                    c = node_count(n, s);
-                    i = 0;
-                    while (i < c)
-                    {
-                        this.ifc_rw_scan(node_child(n, s, i), acc);
-                        i++;
-                    };
-                    s++;
-                };
-                ->;
-            };
-
-            // CAPS protocols (<: >: @ !@ +~ !~ :+ :-) on a call of 'meth' on a 'callee' instance made from
-            // inside cur_obj. What a call does is derived from the method: a pointer return takes a pointer
-            // to its data, a tied return steals, the body decides read and write.
-            ifc_cap_call(Node* n, byte* callee, byte* meth) -> bool
-            {
-                PtrVec* list;
-                Overload* o, oc;
-                int oi, acc;
-                byte* key;
-                switch (this.cur_obj == (byte*)0 | callee == (byte*)0)
-                {
-                    case (true) { -> true; }
-                    default {};
-                };
-                switch (cstr_eq(meth, g"__init\0"))
-                {
-                    case (true) { -> this.ifc_cap_gate(n, IFC_CONSTRUCT, callee, meth, g"construct\0"); }
-                    default {};
-                };
-                switch (cstr_eq(meth, g"__exit\0"))
-                {
-                    case (true) { -> this.ifc_cap_gate(n, IFC_DESTRUCT, callee, meth, g"destruct\0"); }
-                    default {};
-                };
-                key = join3(callee, g".\0", meth);
-                list = st_overloads_of(this.st, key);
-                ffree(key);
-                switch (list == (PtrVec*)0)
-                {
-                    case (true) { -> true; }
-                    default {};
-                };
-                o = (Overload*)0;
-                oi = 0;
-                while (oi < list.len)
-                {
-                    oc = (Overload*)list.items[oi];
-                    switch (o == (Overload*)0)
-                    {
-                        case (true) { o = oc; }
-                        default {};
-                    };
-                    switch (n.text3!? & oc.mangled!?)
-                    {
-                        case (true) {
-                        switch (cstr_eq(oc.mangled, n.text3)) { case (true) { o = oc; } default {}; };
-                    }
-                        default {};
-                    };
-                    oi++;
-                };
-                switch (o.ret!?)
-                {
-                    case (true) {
-                    switch (o.ret.pointer_depth > 0)
-                    {
-                        case (true) {
-                        switch (!this.ifc_cap_gate(n, IFC_PTR, callee, meth, g"take a pointer to\0")) { case (true) { -> false; } default {}; };
-                        switch (!this.ifc_cap_gate(n, IFC_NOPTR, callee, meth, g"take a pointer to\0")) { case (true) { -> false; } default {}; };
-                    }
-                        default {};
-                    };
-                    switch ((o.ret.flags `& TS_TIED) !== 0)
-                    {
-                        case (true) {
-                        switch (!this.ifc_cap_gate(n, IFC_STEAL, callee, meth, g"take ownership of\0")) { case (true) { -> false; } default {}; };
-                        switch (!this.ifc_cap_gate(n, IFC_NOSTEAL, callee, meth, g"take ownership of\0")) { case (true) { -> false; } default {}; };
-                    }
-                        default {};
-                    };
-                }
-                    default {};
-                };
-                switch (o.func!?)
-                {
-                    case (true) {
-                    acc = 0;
-                    this.ifc_rw_scan(o.func, @acc);
-                    switch ((acc `& 1) !== 0)
-                    {
-                        case (true) { switch (!this.ifc_cap_gate(n, IFC_READ, callee, meth, g"read\0")) { case (true) { -> false; } default {}; }; }
-                        default {};
-                    };
-                    switch ((acc `& 2) !== 0)
-                    {
-                        case (true) { switch (!this.ifc_cap_gate(n, IFC_WRITE, callee, meth, g"write\0")) { case (true) { -> false; } default {}; }; }
-                        default {};
-                    };
-                }
-                    default {};
-                };
-                -> true;
-            };
-
-            // A local or temporary of type 'obj' is constructed here and destructed at the end of its scope
-            ifc_check_life(Node* n, byte* obj) -> bool
-            {
-                switch (this.cur_obj == (byte*)0 | obj == (byte*)0)
-                {
-                    case (true) { -> true; }
-                    default {};
-                };
-                switch (!this.ifc_cap_gate(n, IFC_CONSTRUCT, obj, g"__init\0", g"construct\0")) { case (true) { -> false; } default {}; };
-                -> this.ifc_cap_gate(n, IFC_DESTRUCT, obj, g"__exit\0", g"destruct\0");
-            };
-
-            // PASS_INTO: the return value of a method called on an instance may only be passed into
-            // the listed consumers; arg is an argument of a call made on a 'consumer' instance
-            ifc_check_pass(Node* arg, byte* consumer) -> bool
-            {
-                LVar* lv;
-                IRType* t;
-                NameMap* set;
-                // The base compiler builds the whitelists after the free functions are emitted,
-                // so only bodies emitted inside an object are governed
-                switch (this.cur_obj == (byte*)0 | arg.kind !== NodeKind.METHOD_CALL | arg.a == (Node*)0)
-                {
-                    case (true) { -> true; }
-                    default {};
-                };
-                switch (arg.a.kind !== NodeKind.IDENTIFIER)
-                {
-                    case (true) { -> true; }
-                    default {};
-                };
-                lv = this.find_local(arg.a.text);
-                switch (lv == (LVar*)0 | lv.ptr == (IRValue*)0 | lv.ptr.ty.kind !== LK.PTR)
-                {
-                    case (true) { -> true; }
-                    default {};
-                };
-                t = lv.ptr.ty.elem;
-                switch (t.kind == LK.PTR)
-                {
-                    case (true) { t = t.elem; }
-                    default {};
-                };
-                switch (t.kind !== LK.ISTRUCT | t.name == (byte*)0)
-                {
-                    case (true) { -> true; }
-                    default {};
-                };
-                set = (NameMap*)nm_get(this.ifc_pass, join3(t.name, g"|\0", consumer));
-                switch (set!? & arg.text!?)
-                {
-                    case (true) {
-                    switch (!nm_has(set, arg.text))
-                    {
-                        case (true) {
-                        this.sc.clear();
-                        this.sc.put_str(f"Interface violation: return value of '{t.name}.{arg.text}' is not permitted to be passed as an argument into '{consumer}' [{arg.line}:{arg.col}]\0");
-                        this.fail_at(arg, this.sc.mem);
-                        -> false;
-                    }
-                        default {};
-                    };
-                }
-                    default {};
-                };
-                -> true;
-            };
-
-            // True when the name 'full' (possibly namespace mangled) is the plain object name seg[0..pl)
-            name_is_n(byte* full, byte* seg, int pl) -> bool
-            {
-                int fl, k, j;
-                while (full[fl]!?) { fl++; };
-                if (fl < pl) { -> false; };
-                k = fl - pl;
-                if (k!?)
-                {
-                    if (k < 2) { -> false; };
-                    if (full[k - 1] !== '_' | full[k - 2] !== '_') { -> false; };
-                };
-                while (j < pl) { if (full[k + j] !== seg[j]) { -> false; }; j++; };
-                -> true;
-            };
-
-            // True when 'full' is one of the comma separated plain object names in 'list'
-            name_in(byte* full, byte* list) -> bool
-            {
-                int s, i;
-                while (true)
-                {
-                    i = s;
-                    while (list[i]!? & list[i] !== ',') { i++; };
-                    if (i > s) { if (this.name_is_n(full, list + s, i - s)) { -> true; }; };
-                    if (list[i] == 0) { -> false; };
-                    s = i + 1;
-                };
-                -> false;
-            };
-
-            // Records a private member of an object or struct, with the frd that may also see it
-            priv_note(byte* owner, byte* member, bool is_obj, byte* frd) -> void
-            {
-                byte* key = join3(owner, g"|\0", member),
-                      fr = g"\0",
-                      tag = g"S\0";
-                if (is_obj) { tag = g"O\0"; };
-                if (frd!?) { fr = frd; };
-                nm_put(this.privs, key, (void*)join3(tag, fr, g"\0"));
-                ffree(key);
-                ->;
-            };
-
-            // Enforces private access of 'member' of the object or struct 'owner' made from inside cur_obj
-            priv_ok(byte* owner, byte* member, Node* at) -> bool
-            {
-                byte* key = join3(owner, g"|\0", member),
-                      v = (byte*)nm_get(this.privs, key);
-                bool ok;
-                ffree(key);
-                if (v == (byte*)0) { -> true; };
-                if (v[0] == 'O')
-                {
-                    if (this.cur_obj!?)
-                    {
-                        if (cstr_eq(this.cur_obj, owner)) { ok = true; };
-                        if (v[1]!?) { if (this.name_in(this.cur_obj, v + 1)) { ok = true; }; };
-                    };
-                }
-                else
-                {
-                    if (this.cur_obj!?) { ok = true; };
-                };
-                if (ok) { -> true; };
-                this.sc.clear();
-                if (v[0] == 'O')
-                {
-                    this.sc.put_str(f"Cannot access private member '{member}' of object '{owner}' from outside its definition [{at.line}:{at.col}]\0");
-                }
-                else
-                {
-                    this.sc.put_str(f"Cannot access private field '{member}' of struct '{owner}' from outside its definition [{at.line}:{at.col}]\0");
-                };
-                this.fail_at(at, this.sc.mem);
-                -> false;
-            };
-
-            // Enforces the interface whitelists on a call of 'meth' on a 'callee' instance made from inside 'cur_obj'
-            ifc_check_call(Node* n, byte* callee, byte* meth) -> bool
-            {
-                NameMap* rset, cset;
-                bool allowed;
-                if (!this.priv_ok(callee, meth, n)) { -> false; };
-                switch (this.cur_obj == (byte*)0 | callee == (byte*)0)
-                {
-                    case (true) { -> true; }
-                    default {};
-                };
-                rset = (NameMap*)nm_get(this.ifc_ret, join3(callee, g"|\0", this.cur_obj));
-                switch (rset!?)
-                {
-                    case (true) {
-                    allowed = nm_has(rset, meth);
-                    switch (!allowed)
-                    {
-                        case (true) {
-                        this.sc.clear();
-                        this.sc.put_str(f"Interface violation: '{callee}.{meth}' is not permitted to be called from inside '{this.cur_obj}' [{n.line}:{n.col}]\0");
-                        this.fail_at(n, this.sc.mem);
-                        -> false;
-                    }
-                        default {};
-                    };
-                }
-                    default {};
-                };
-                switch (!allowed)
-                {
-                    case (true) {
-                    cset = (NameMap*)nm_get(this.ifc_call, join3(this.cur_obj, g"|\0", callee));
-                    switch (cset!?)
-                    {
-                        case (true) {
-                        switch (!nm_has(cset, meth))
-                        {
-                            case (true) {
-                            this.sc.clear();
-                            this.sc.put_str(f"Interface violation: {this.cur_obj} is not permitted to call {meth} from {callee} [{n.line}:{n.col}]\0");
-                            this.fail_at(n, this.sc.mem);
-                            -> false;
-                        }
-                            default {};
-                        };
-                    }
-                        default {};
-                    };
-                }
-                    default {};
-                };
-                -> this.ifc_cap_call(n, callee, meth);
-            };
-
 
             // ----------------------------------------------------------
             // comptime (fcodegen.visit_ComptimeBlock)
@@ -32195,7 +31008,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 // A type that failed to register is half built: nothing after this may use it, so the
                 // error is reported now instead of being carried into the binary
                 if (this.nerrors > 0) { ->; };
-                this.build_interfaces(prog);
                 // Top level extern blocks are registered first, as the base pre-pass does
                 i = 0;
                 while (i < n)

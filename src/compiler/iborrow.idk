@@ -7925,9 +7925,11 @@ namespace IDEKA
                         if ((ts.flags `& TS_TIED) !== 0 & bc_is_pointer_type(ts))
                         {
                             om_put(this.al.tied_vars, node.text, (void*)1);
-                            this.steal_from(iv, node.text, st);
+                            this.steal_from(iv, st);
                         };
                     };
+                    // a tied variable read into this tied one: the type checker has already decided it is a move
+                    if (iv.kind == NodeKind.IDENTIFIER & (iv.flags `& NF_MOVED) !== 0) { this.move_out(iv, st); };
                     if (this.last_task!?)
                     {
                         if (this.last_task.node == iv)
@@ -7971,6 +7973,8 @@ namespace IDEKA
                 v = this.eval(value, st);
                 // a variable given a new value holds a fresh owner, so an earlier move of it no longer applies
                 if (target.kind == NodeKind.IDENTIFIER) { om_del(st.moved, target.text); };
+                // a tied variable assigned to a tied one: the type checker has already decided it is a move
+                if (value.kind == NodeKind.IDENTIFIER & (value.flags `& NF_MOVED) !== 0) { this.move_out(value, st); };
                 if (this.last_task!?)
                 {
                     if (this.last_task.node == value)
@@ -9467,19 +9471,12 @@ namespace IDEKA
                 -> true;
             };
 
-            // the variable a tied declaration takes its pointer from loses it: @a.f, a + n, a.f
-            steal_from(Node* init, byte* self, LState* st) -> void
+            // the variable a tied declaration takes its pointer from loses it. The type checker found it
+            // (NF_STOLEN on the root identifier); only IBC's own pointer tracking is checked here.
+            steal_from(Node* init, LState* st) -> void
             {
-                Node* x = init;
-                Node* rn;
-                while (x!?)
-                {
-                    if (x.kind == NodeKind.ADDRESS_OF | x.kind == NodeKind.CAST_EXPRESSION) { x = x.a; }
-                    else { break; };
-                };
-                rn = this.root_ident(x);
+                Node* rn = this.stolen_ident(init);
                 if (rn == (Node*)0) { ->; };
-                if (cstr_eq(rn.text, self)) { ->; };
                 if (lf_loc_get(this.locals, rn.text) == (LocInfo*)0) { ->; };
                 if (!om_has(this.al.ptr_vars, rn.text)) { ->; };
                 om_put(st.moved, rn.text, (void*)3);
@@ -9491,7 +9488,6 @@ namespace IDEKA
             {
                 Node* op = e.a;
                 byte* key;
-                LocInfo* info;
                 PtrVec* v;
                 if (op.kind == NodeKind.MEMBER_ACCESS)
                 {
@@ -9505,12 +9501,21 @@ namespace IDEKA
                     -> v;
                 };
                 if (op.kind !== NodeKind.IDENTIFIER) { -> this.eval(op, st); };
-                info = lf_loc_get(this.locals, op.text);
                 v = this.eval(op, st);
+                // the type checker marked the operand as moved (NF_MOVED)
+                if ((op.flags `& NF_MOVED) !== 0) { this.move_out(op, st); };
+                -> v;
+            };
+
+            // the variable op is moved: it holds nothing afterwards. Used for ~x and for a move the type checker
+            // decided (NF_MOVED), a tied variable read into a tied one.
+            move_out(Node* op, LState* st) -> void
+            {
+                LocInfo* info = lf_loc_get(this.locals, op.text);
                 om_put(st.moved, op.text, (void*)1);
                 if (info!?)
                 {
-                    if (info.kind == 1) { -> v; };
+                    if (info.kind == 1) { ->; };
                 };
                 om_put(st.env, op.text, (void*)lf_rs_new());
                 if (info!?)
@@ -9518,7 +9523,28 @@ namespace IDEKA
                     // a tied struct carries its contents with it
                     this.mark_esc(this.load(lf_rs_one(info.reg), st), st);
                 };
-                -> v;
+                ->;
+            };
+
+            // the identifier the type checker marked as stolen from inside init
+            stolen_ident(Node* e) -> Node*
+            {
+                Node* x = e;
+                while (x!?)
+                {
+                    if (x.kind == NodeKind.IDENTIFIER)
+                    {
+                        if ((x.flags `& NF_STOLEN) !== 0) { -> x; };
+                        -> (Node*)0;
+                    };
+                    if (x.kind == NodeKind.POINTER_DEREF | x.kind == NodeKind.ARRAY_ACCESS
+                        | x.kind == NodeKind.MEMBER_ACCESS | x.kind == NodeKind.CAST_EXPRESSION | x.kind == NodeKind.ADDRESS_OF)
+                    {
+                        x = x.a;
+                    }
+                    else { -> (Node*)0; };
+                };
+                -> (Node*)0;
             };
 
             root_ident(Node* e) -> Node*
@@ -12417,7 +12443,7 @@ namespace IDEKA
                 // a tied this moves the receiver into the call
                 if ((e.flags `& NF_TIED_THIS) !== 0)
                 {
-                    if (e.a.kind == NodeKind.IDENTIFIER)
+                    if (e.a.kind == NodeKind.IDENTIFIER & (e.a.flags `& NF_MOVED) !== 0)
                     {
                         om_put(st.moved, e.a.text, (void*)1);
                         om_put(st.env, e.a.text, (void*)lf_rs_new());

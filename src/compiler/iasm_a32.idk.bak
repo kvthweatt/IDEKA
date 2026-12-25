@@ -1,0 +1,3385 @@
+// Author: Karac V. Thweatt
+//
+// iasm_a32.idk - ARM (AArch32, A32 instruction set) assembler for the IDEKA toolchain
+// (GNU unified syntax in, ELF32 relocatable out)
+//
+// Library, no main. Reads the text the a32 backend emits plus the inline assembly of the stdlib,
+// encodes every instruction to its fixed 32 bit word and writes an EM_ARM object with REL
+// relocations (the addend lives in the instruction or data word) that ilink resolves.
+//
+// Usage:
+//
+//     A3* a = a3_new();
+//     if (!a3_assemble(a, text, len)) { /* a.err and a.line */ };
+//     a3_write_elf(a, "out.o");
+
+#ifndef IDEKA_IASM_BUF
+#import "src/compiler/iasm_buf.idk";
+#endif;
+
+#ifndef IDEKA_IASM_A32
+#def IDEKA_IASM_A32 1;
+
+namespace IDEKA
+{
+    namespace iasm
+    {
+        // ELF relocation types, R_ARM_*
+        #def A3R_ABS32 2;
+        #def A3R_REL32 3;
+        #def A3R_CALL 28;
+        #def A3R_JUMP24 29;
+        #def A3R_MOVW 43;
+        #def A3R_MOVT 44;
+        // Thumb-2 relocations
+        #def A3R_TCALL 10;
+        #def A3R_TJUMP24 30;
+        #def A3R_TMOVW 47;
+        #def A3R_TMOVT 48;
+        #def A3R_TJUMP19 51;
+        // pseudo kinds resolved by the assembler itself, never written out
+        #def A3X_DIFF8 1001;
+        #def A3X_DIFF16 1002;
+        #def A3X_DIFF32 1003;
+        #def A3X_DIFF64 1004;
+
+        // operand kinds
+        #def A3K_NONE 0;
+        #def A3K_REG 1;
+        #def A3K_IMM 2;
+        #def A3K_SYM 3;
+        #def A3K_MEM 4;
+        #def A3K_SHIFT 5;
+        #def A3K_LIST 6;
+        #def A3K_SPEC 7;
+
+        // register classes: 0 core, 1 single, 2 double, 3 coprocessor, 4 coprocessor register
+        struct A3Sym
+        {
+            byte* name;
+            int sec;
+            i64 val, size;
+            int bind, type, other;
+            bool isdef, used, temp, comm, keep;
+            i64 calign;
+            int eidx;
+        };
+
+        struct A3Rel
+        {
+            i64 off;
+            int type, sym;
+            i64 add;
+        };
+
+        // A pending fixup: filled when every label is known
+        struct A3Fix
+        {
+            int sec, type, sym, sym2, line;
+            i64 off, add;
+        };
+
+        struct A3Sec
+        {
+            byte* name;
+            int stype, align;
+            i64 flags, entsize, len;
+            ElfBuf d;
+            A3Rel* rel;
+            int nrel,
+                relcap,
+                eidx,
+                ridx;
+            bool nobits;
+        };
+
+        struct A3Op
+        {
+            int k, cls, num;
+            bool wb;
+            i64 imm;
+            bool hasimm;
+            int sym;
+            i64 add;
+            int mod;
+            // shift: 0 lsl 1 lsr 2 asr 3 ror 4 rrx, amount or register
+            int stype, samt, sreg;
+            // register list
+            int mask, cnt;
+            // memory
+            int bnum, mk, mrn, mst, msa;
+            i64 moff;
+            bool mneg, hasoff;
+        };
+
+        struct A3
+        {
+            A3Sec[64] secs;
+            int nsec, cur;
+            A3Sym* syms;
+            int nsyms, scap;
+            int* shash;
+            int hcap;
+            A3Fix* fx;
+            int nfx, fxcap;
+            byte* err;
+            int line;
+            byte[512] ebuf;
+            byte[512] nbuf;
+            byte[512] file;
+            int anon;
+            bool ok;
+            byte* lp;
+            bool thumb;
+            bool dpvfp;            // double precision VFP instructions are allowed in Thumb code (Windows ARM32)
+            int[8] ost;
+            int[8] oen;
+            int nops;
+            byte* lbuf;
+            int lcap;
+        };
+
+        a3_symsz() -> int
+        {
+            ~A3Sym* z = (A3Sym*)0;
+            -> (int)(u64)@z[1];
+        };
+
+        a3_fixsz() -> int
+        {
+            ~A3Fix* z = (A3Fix*)0;
+            -> (int)(u64)@z[1];
+        };
+
+        a3_relsz() -> int
+        {
+            ~A3Rel* z = (A3Rel*)0;
+            -> (int)(u64)@z[1];
+        };
+
+        // ===== small helpers =====
+
+        a3_lower(int c) -> int
+        {
+            if (c >= 65 & c <= 90) { -> c + 32; };
+            -> c;
+        };
+
+        a3_isid(int c) -> bool -> (c >= 48 & c <= 57) | (c >= 65 & c <= 90) | (c >= 97 & c <= 122) | c == 95 | c == 46 | c == 36;
+
+        a3_isspace(int c) -> bool -> c == 32 | c == 9 | c == 13;
+
+        a3_skip(byte* s, int i, int n) -> int
+        {
+            while (i < n & a3_isspace((int)s[i])) { i++; };
+            -> i;
+        };
+
+        // Does s[0..n) equal the lowercase text t
+        a3_eq(byte* s, int n, byte* t) -> bool
+        {
+            int i;
+            while (i < n)
+            {
+                if (t[i] == 0) { -> false; };
+                if (a3_lower((int)s[i]) !== (int)t[i]) { -> false; };
+                i++;
+            };
+            -> t[n] == 0;
+        };
+
+        a3_hashs(byte* s, int n) -> int
+        {
+            u64 h = 5381;
+            int i;
+            while (i < n) { h = (h * 33 + (u64)s[i]) `& 0xFFFFFFF; i++; };
+            -> (int)h;
+        };
+
+        a3_fail(A3* a, byte* msg) -> bool
+        {
+            if (a.ok) { a.err = msg; a.ok = false; };
+            -> false;
+        };
+
+        // ===== symbols =====
+
+        a3_sym_find(A3* a, byte* name, int n) -> int
+        {
+            int h = a3_hashs(name, n) `& (a.hcap - 1);
+            int e;
+            while (a.shash[h]!?)
+            {
+                e = a.shash[h] - 1;
+                if (ia_eqn(name, n, a.syms[e].name)) { -> e; };
+                h = (h + 1) `& (a.hcap - 1);
+            };
+            -> -1;
+        };
+
+        // Doubles the hash table and reinserts every symbol
+        a3_rehash(A3* a) -> void
+        {
+            int nc = a.hcap * 2;
+            int i, h;
+            ffree((byte*)a.shash);
+            a.shash = (int*)fmalloc((u64)(4 * nc));
+            a.hcap = nc;
+            while (i < nc) { a.shash[i] = 0; i++; };
+            i = 0;
+            while (i < a.nsyms)
+            {
+                h = a3_hashs(a.syms[i].name, ia_strlen(a.syms[i].name)) `& (nc - 1);
+                while (a.shash[h]!?) { h = (h + 1) `& (nc - 1); };
+                a.shash[h] = i + 1;
+                i++;
+            };
+            ->;
+        };
+
+        a3_sym_new(A3* a, byte* name, int n) -> int
+        {
+            int h, e;
+            A3Sym* s;
+            if ((a.nsyms + 1) * 2 > a.hcap) { a3_rehash(a); };
+            h = a3_hashs(name, n) `& (a.hcap - 1);
+            if (a.nsyms >= a.scap)
+            {
+                a.scap = a.scap * 2;
+                if (a.scap < 1024) { a.scap = 1024; };
+                a.syms = (A3Sym*)ia_grow((byte*)a.syms, a.scap * a3_symsz());
+            };
+            e = a.nsyms;
+            a.nsyms++;
+            s = @a.syms[e];
+            s.name = ia_dup(name, n);
+            s.sec = -1;
+            s.val = 0;
+            s.size = 0;
+            s.bind = 0;
+            s.type = 0;
+            s.other = 0;
+            s.isdef = false;
+            s.used = false;
+            s.comm = false;
+            s.keep = false;
+            s.calign = 0;
+            s.eidx = 0;
+            s.temp = n >= 2 & name[0] == '.' & name[1] == 'L';
+            while (a.shash[h]!?) { h = (h + 1) `& (a.hcap - 1); };
+            a.shash[h] = e + 1;
+            -> e;
+        };
+
+        a3_sym_get(A3* a, byte* name, int n) -> int
+        {
+            int e;
+            // a quoted name stands for the text inside the quotes
+            if (n >= 2 & name[0] == '"' & name[n - 1] == '"') { name = @name[1]; n = n - 2; };
+            e = a3_sym_find(a, name, n);
+            if (e >= 0) { -> e; };
+            -> a3_sym_new(a, name, n);
+        };
+
+        // ===== sections =====
+
+        a3_sec_init(A3Sec* s, byte* name, int stype, i64 flags) -> void
+        {
+            s.name = ia_dup(name, ia_strlen(name));
+            s.stype = stype;
+            s.flags = flags;
+            s.entsize = 0;
+            s.len = 0;
+            s.align = 1;
+            s.rel = (A3Rel*)0;
+            s.nrel = 0;
+            s.relcap = 0;
+            s.eidx = 0;
+            s.ridx = 0;
+            s.nobits = stype == 8;
+            eb_init(@s.d);
+            ->;
+        };
+
+        a3_sec_find(A3* a, byte* name) -> int
+        {
+            int i;
+            while (i < a.nsec)
+            {
+                if (ia_streq(a.secs[i].name, name)) { -> i; };
+                i++;
+            };
+            -> -1;
+        };
+
+        a3_sec_get(A3* a, byte* name, int stype, i64 flags) -> int
+        {
+            int i = a3_sec_find(a, name);
+            if (i >= 0) { -> i; };
+            if (a.nsec >= 64) { a3_fail(a, "too many sections\0"); -> 0; };
+            i = a.nsec;
+            a.nsec++;
+            a3_sec_init(@a.secs[i], name, stype, flags);
+            -> i;
+        };
+
+        // The well known section names get their default type and flags
+        a3_std_sec(A3* a, byte* name) -> int
+        {
+            if (ia_streq(name, ".text\0")) { -> a3_sec_get(a, name, 1, 6); };
+            if (ia_streq(name, ".data\0")) { -> a3_sec_get(a, name, 1, 3); };
+            if (ia_streq(name, ".bss\0")) { -> a3_sec_get(a, name, 8, 3); };
+            if (ia_streq(name, ".rodata\0")) { -> a3_sec_get(a, name, 1, 2); };
+            -> a3_sec_get(a, name, 1, 2);
+        };
+
+        a3_put_bytes(A3* a, byte* p, int n) -> void
+        {
+            A3Sec* s = @a.secs[a.cur];
+            int i;
+            if (!s.nobits)
+            {
+                eb_reserve(@s.d, n);
+                while (i < n) { s.d.m[s.d.len + i] = p[i]; i++; };
+                s.d.len = s.d.len + n;
+            };
+            s.len = s.len + n;
+            ->;
+        };
+
+        a3_put_zero(A3* a, i64 n) -> void
+        {
+            A3Sec* s = @a.secs[a.cur];
+            i64 i;
+            if (!s.nobits)
+            {
+                eb_reserve(@s.d, (int)n);
+                while (i < n) { s.d.m[s.d.len + (int)i] = 0; i++; };
+                s.d.len = s.d.len + (int)n;
+            };
+            s.len = s.len + n;
+            ->;
+        };
+
+        a3_put_le(A3* a, i64 v, int size) -> void
+        {
+            byte[8] t;
+            int i;
+            while (i < size) { t[i] = (byte)((v >> (8 * i)) `& 255); i++; };
+            a3_put_bytes(a, (byte*)t, size);
+            ->;
+        };
+
+        a3_fix_add(A3* a, int type, int sym, int sym2, i64 add) -> void
+        {
+            A3Fix* f;
+            if (a.nfx >= a.fxcap)
+            {
+                a.fxcap = a.fxcap * 2;
+                if (a.fxcap < 4096) { a.fxcap = 4096; };
+                a.fx = (A3Fix*)ia_grow((byte*)a.fx, a.fxcap * a3_fixsz());
+            };
+            f = @a.fx[a.nfx];
+            a.nfx++;
+            f.sec = a.cur;
+            f.off = a.secs[a.cur].len;
+            f.type = type;
+            f.sym = sym;
+            f.sym2 = sym2;
+            f.add = add;
+            f.line = a.line;
+            a.syms[sym].used = true;
+            ->;
+        };
+
+        a3_rel_add(A3Sec* s, i64 off, int type, int sym, i64 add) -> void
+        {
+            A3Rel* r;
+            if (s.nrel >= s.relcap)
+            {
+                s.relcap = s.relcap * 2;
+                if (s.relcap < 64) { s.relcap = 64; };
+                s.rel = (A3Rel*)ia_grow((byte*)s.rel, s.relcap * a3_relsz());
+            };
+            r = @s.rel[s.nrel];
+            s.nrel++;
+            r.off = off;
+            r.type = type;
+            r.sym = sym;
+            r.add = add;
+            ->;
+        };
+
+        // ===== expressions and operands =====
+
+        // A local label at the current position, standing for the dot
+        a3_here_sym(A3* a) -> int
+        {
+            byte[32] nm;
+            int n;
+            int v = a.anon;
+            byte[12] dg;
+            int nd, e;
+            a.anon++;
+            nm[0] = '.'; nm[1] = 'L'; nm[2] = 'h'; nm[3] = 'e'; nm[4] = 'r'; nm[5] = 'e';
+            n = 6;
+            if (v == 0) { dg[0] = '0'; nd = 1; };
+            while (v > 0) { dg[nd] = (byte)(48 + v % 10); nd++; v = v / 10; };
+            while (nd > 0) { nd--; nm[n] = dg[nd]; n++; };
+            e = a3_sym_new(a, (byte*)nm, n);
+            a.syms[e].isdef = true;
+            a.syms[e].sec = a.cur;
+            a.syms[e].val = a.secs[a.cur].len;
+            -> e;
+        };
+
+
+        a3_num(byte* s, int i, int n, i64* v, int* ni) -> bool
+        {
+            i64 r;
+            int base = 10;
+            int d;
+            int st = i;
+            if (i + 1 < n & s[i] == '0' & (s[i + 1] == 'x' | s[i + 1] == 'X')) { base = 16; i = i + 2; }
+            else if (i + 1 < n & s[i] == '0' & (s[i + 1] == 'b' | s[i + 1] == 'B')) { base = 2; i = i + 2; };
+            st = i;
+            while (i < n)
+            {
+                d = ia_hexval((int)s[i]);
+                if (d < 0 | d >= base) { break; };
+                r = r * base + d;
+                i++;
+            };
+            if (i == st) { -> false; };
+            *v = r;
+            *ni = i;
+            -> true;
+        };
+
+        // sum of terms: one positive and one negative symbol at most, plus a constant
+        a3_expr(A3* a, byte* s, int n, int* sa, int* sb, i64* add) -> bool
+        {
+            int i = a3_skip(s, 0, n),
+                sign = 1;
+            int st, e, ni;
+            i64 v;
+            *sa = -1;
+            *sb = -1;
+            *add = 0;
+            while (i < n)
+            {
+                i = a3_skip(s, i, n);
+                if (i >= n) { break; };
+                if (s[i] == '+') { i++; continue; };
+                if (s[i] == '-') { sign = 0 - sign; i++; continue; };
+                if (s[i] >= '0' & s[i] <= '9')
+                {
+                    if (!a3_num(s, i, n, @v, @ni)) { -> false; };
+                    i = ni;
+                    if (sign < 0) { *add = *add - v; } else { *add = *add + v; };
+                    sign = 1;
+                    continue;
+                };
+                if (s[i] == 39)
+                {
+                    // character literal
+                    if (i + 2 < n) { v = (i64)s[i + 1]; i = i + 3; if (sign < 0) { *add = *add - v; } else { *add = *add + v; }; sign = 1; continue; };
+                    -> false;
+                };
+                st = i;
+                if (s[i] == '"')
+                {
+                    i++;
+                    while (i < n & s[i] !== '"') { i++; };
+                    if (i >= n) { -> false; };
+                    i++;
+                }
+                else
+                {
+                    if (!a3_isid((int)s[i])) { -> false; };
+                    while (i < n & a3_isid((int)s[i])) { i++; };
+                };
+                if (i - st == 1 & s[st] == '.') { e = a3_here_sym(a); }
+                else { e = a3_sym_get(a, @s[st], i - st); };
+                if (sign > 0)
+                {
+                    if (*sa >= 0) { -> false; };
+                    *sa = e;
+                }
+                else
+                {
+                    if (*sb >= 0) { -> false; };
+                    *sb = e;
+                };
+                sign = 1;
+            };
+            -> true;
+        };
+
+        // Constant only expression
+        a3_const(A3* a, byte* s, int n, i64* out) -> bool
+        {
+            int sa, sb;
+            i64 add;
+            if (!a3_expr(a, s, n, @sa, @sb, @add)) { -> false; };
+            if (sa >= 0 | sb >= 0) { -> false; };
+            *out = add;
+            -> true;
+        };
+
+        a3_cond(byte* s, int n) -> int
+        {
+            if (a3_eq(s, n, "eq\0")) { -> 0; };
+            if (a3_eq(s, n, "ne\0")) { -> 1; };
+            if (a3_eq(s, n, "cs\0") | a3_eq(s, n, "hs\0")) { -> 2; };
+            if (a3_eq(s, n, "cc\0") | a3_eq(s, n, "lo\0")) { -> 3; };
+            if (a3_eq(s, n, "mi\0")) { -> 4; };
+            if (a3_eq(s, n, "pl\0")) { -> 5; };
+            if (a3_eq(s, n, "vs\0")) { -> 6; };
+            if (a3_eq(s, n, "vc\0")) { -> 7; };
+            if (a3_eq(s, n, "hi\0")) { -> 8; };
+            if (a3_eq(s, n, "ls\0")) { -> 9; };
+            if (a3_eq(s, n, "ge\0")) { -> 10; };
+            if (a3_eq(s, n, "lt\0")) { -> 11; };
+            if (a3_eq(s, n, "gt\0")) { -> 12; };
+            if (a3_eq(s, n, "le\0")) { -> 13; };
+            if (a3_eq(s, n, "al\0")) { -> 14; };
+            if (a3_eq(s, n, "nv\0")) { -> 15; };
+            -> -1;
+        };
+
+
+        // Splits s[0..n) at top level commas into up to max pieces: st[i], en[i] (trimmed)
+        a3_split(byte* s, int n, int* st, int* en, int max) -> int
+        {
+            int cnt, i, d, b, e;
+            if (a3_skip(s, 0, n) >= n) { -> 0; };
+            while (i <= n)
+            {
+                if (i == n | (s[i] == ',' & d == 0))
+                {
+                    if (cnt >= max) { -> -1; };
+                    e = i;
+                    while (b < e & a3_isspace((int)s[b])) { b++; };
+                    while (e > b & a3_isspace((int)s[e - 1])) { e--; };
+                    st[cnt] = b;
+                    en[cnt] = e;
+                    cnt++;
+                    b = i + 1;
+                }
+                else
+                {
+                    if (s[i] == '[' | s[i] == '{') { d++; };
+                    if (s[i] == ']' | s[i] == '}') { d--; };
+                };
+                i++;
+            };
+            -> cnt;
+        };
+
+
+        // ===== operands =====
+
+        a3_op_clear(A3Op* o) -> void
+        {
+            o.k = A3K_NONE;
+            o.cls = 0; o.num = 0; o.wb = false;
+            o.imm = 0; o.hasimm = false; o.sym = -1; o.add = 0; o.mod = 0;
+            o.stype = 0; o.samt = 0; o.sreg = -1;
+            o.mask = 0; o.cnt = 0;
+            o.bnum = 0; o.mk = 0; o.mrn = 0; o.mst = 0; o.msa = 0;
+            o.moff = 0; o.mneg = false; o.hasoff = false;
+            ->;
+        };
+
+        // Parses a register name of exactly n characters
+        a3_reg(byte* s, int n, A3Op* o) -> bool
+        {
+            int c = a3_lower((int)s[0]);
+            int v;
+            int i = 1;
+            int cls;
+            if (n == 2 & a3_eq(s, n, "sp\0")) { o.cls = 0; o.num = 13; -> true; };
+            if (n == 2 & a3_eq(s, n, "lr\0")) { o.cls = 0; o.num = 14; -> true; };
+            if (n == 2 & a3_eq(s, n, "pc\0")) { o.cls = 0; o.num = 15; -> true; };
+            if (n == 2 & a3_eq(s, n, "fp\0")) { o.cls = 0; o.num = 11; -> true; };
+            if (n == 2 & a3_eq(s, n, "ip\0")) { o.cls = 0; o.num = 12; -> true; };
+            if (n == 2 & a3_eq(s, n, "sl\0")) { o.cls = 0; o.num = 10; -> true; };
+            if (n == 2 & a3_eq(s, n, "sb\0")) { o.cls = 0; o.num = 9; -> true; };
+            if (c == 'r') { cls = 0; }
+            elif (c == 's') { cls = 1; }
+            elif (c == 'd') { cls = 2; }
+            elif (c == 'p') { cls = 3; }
+            elif (c == 'c') { cls = 4; }
+            else { -> false; };
+            if (n < 2 | s[1] < '0' | s[1] > '9') { -> false; };
+            while (i < n & s[i] >= '0' & s[i] <= '9') { v = v * 10 + (int)s[i] - 48; i++; };
+            if (i !== n) { -> false; };
+            if (cls == 0 | cls == 3 | cls == 4) { if (v > 15) { -> false; }; }
+            elif (v > 31) { -> false; };
+            o.cls = cls;
+            o.num = v;
+            -> true;
+        };
+
+        // lsl lsr asr ror followed by #n or a register, or rrx alone
+        a3_shift_op(A3* a, byte* s, int n, A3Op* o) -> bool
+        {
+            int t = -1;
+            int sa, sb, i;
+            i64 ad;
+            A3Op r;
+            if (n == 3 & a3_eq(s, n, "rrx\0")) { o.k = A3K_SHIFT; o.stype = 4; o.samt = 0; -> true; };
+            if (n < 4) { -> false; };
+            if (a3_eq(s, 3, "lsl\0")) { t = 0; }
+            elif (a3_eq(s, 3, "lsr\0")) { t = 1; }
+            elif (a3_eq(s, 3, "asr\0")) { t = 2; }
+            elif (a3_eq(s, 3, "ror\0")) { t = 3; }
+            else { -> false; };
+            if (!a3_isspace((int)s[3]) & s[3] !== '#') { -> false; };
+            i = a3_skip(s, 3, n);
+            if (i >= n) { -> false; };
+            o.k = A3K_SHIFT;
+            o.stype = t;
+            if (s[i] == '#')
+            {
+                if (!a3_expr(a, @s[i + 1], n - i - 1, @sa, @sb, @ad)) { -> false; };
+                if (sa >= 0 | sb >= 0) { -> false; };
+                o.samt = (int)ad;
+                -> true;
+            };
+            a3_op_clear(@r);
+            if (!a3_reg(@s[i], n - i, @r)) { -> false; };
+            if (r.cls !== 0) { -> false; };
+            o.sreg = r.num;
+            -> true;
+        };
+
+        // :lower16:sym and :upper16:sym, or a constant
+        a3_modifier(A3* a, byte* s, int n, A3Op* o) -> bool
+        {
+            int sa, sb, m, i;
+            i64 ad;
+            if (n > 9 & a3_eq(@s[0], 9, ":lower16:\0")) { m = 1; i = 9; }
+            elif (n > 9 & a3_eq(@s[0], 9, ":upper16:\0")) { m = 2; i = 9; }
+            else { -> false; };
+            if (!a3_expr(a, @s[i], n - i, @sa, @sb, @ad)) { -> false; };
+            if (sb >= 0) { -> false; };
+            if (sa >= 0)
+            {
+                o.k = A3K_SYM;
+                o.sym = sa;
+                o.add = ad;
+                o.mod = m;
+                o.hasimm = true;
+                o.imm = ad;
+                -> true;
+            };
+            o.k = A3K_IMM;
+            o.hasimm = true;
+            if (m == 1) { o.imm = ad `& 0xFFFF; }
+            else { o.imm = (ad >> 16) `& 0xFFFF; };
+            -> true;
+        };
+
+        // [base{, offset}]{!} where offset is #imm, {+|-}Rm or {+|-}Rm, shift
+        a3_mem(A3* a, byte* s, int n, A3Op* o) -> bool
+        {
+            int[4] st;
+            int[4] en;
+            int e, cnt, i, b;
+            int sa, sb;
+            i64 ad;
+            A3Op r;
+            bool neg;
+            e = n - 1;
+            if (s[e] == '!') { o.wb = true; e--; };
+            if (s[e] !== ']') { -> false; };
+            cnt = a3_split(@s[1], e - 1, (int*)st, (int*)en, 4);
+            if (cnt < 1) { -> false; };
+            a3_op_clear(@r);
+            if (!a3_reg(@s[1 + st[0]], en[0] - st[0], @r)) { -> false; };
+            if (r.cls !== 0) { -> false; };
+            o.k = A3K_MEM;
+            o.bnum = r.num;
+            if (cnt == 1) { -> true; };
+            o.hasoff = true;
+            b = 1 + st[1];
+            i = en[1] - st[1];
+            if (s[b] == '#')
+            {
+                if (!a3_expr(a, @s[b + 1], i - 1, @sa, @sb, @ad)) { -> false; };
+                if (sa >= 0 | sb >= 0) { -> false; };
+                o.mk = 0;
+                o.moff = ad;
+                if (cnt > 2) { -> false; };
+                -> true;
+            };
+            if (s[b] == '-') { neg = true; b++; i--; }
+            elif (s[b] == '+') { b++; i--; };
+            a3_op_clear(@r);
+            if (!a3_reg(@s[b], i, @r)) { -> false; };
+            if (r.cls !== 0) { -> false; };
+            o.mk = 1;
+            o.mrn = r.num;
+            o.mneg = neg;
+            if (cnt == 3)
+            {
+                a3_op_clear(@r);
+                if (!a3_shift_op(a, @s[1 + st[2]], en[2] - st[2], @r)) { -> false; };
+                if (r.sreg >= 0) { -> false; };
+                o.mst = r.stype;
+                o.msa = r.samt;
+            }
+            elif (cnt > 3) { -> false; };
+            -> true;
+        };
+
+        // {r0, r2-r5, lr} or {d8-d15} or {s0-s3}
+        a3_list(A3* a, byte* s, int n, A3Op* o) -> bool
+        {
+            int[20] st;
+            int[20] en;
+            int cnt, i, j, lo, hi, cls, m;
+            A3Op r, q;
+            int dash;
+            if (s[n - 1] !== '}') { -> false; };
+            cnt = a3_split(@s[1], n - 2, (int*)st, (int*)en, 20);
+            if (cnt < 1) { -> false; };
+            o.k = A3K_LIST;
+            o.mask = 0;
+            o.cnt = 0;
+            while (i < cnt)
+            {
+                dash = -1;
+                j = st[i];
+                while (j < en[i]) { if (s[1 + j] == '-') { dash = j; }; j++; };
+                a3_op_clear(@r);
+                if (dash < 0)
+                {
+                    if (!a3_reg(@s[1 + st[i]], en[i] - st[i], @r)) { -> false; };
+                    lo = r.num;
+                    hi = r.num;
+                }
+                else
+                {
+                    if (!a3_reg(@s[1 + st[i]], dash - st[i], @r)) { -> false; };
+                    a3_op_clear(@q);
+                    if (!a3_reg(@s[1 + dash + 1], en[i] - dash - 1, @q)) { -> false; };
+                    if (q.cls !== r.cls) { -> false; };
+                    lo = r.num;
+                    hi = q.num;
+                };
+                if (i == 0) { cls = r.cls; o.cls = cls; o.num = lo; }
+                elif (r.cls !== cls) { -> false; };
+                if (hi < lo) { -> false; };
+                if (cls == 0)
+                {
+                    m = lo;
+                    while (m <= hi) { o.mask = o.mask `| (1 << m); m++; };
+                };
+                o.cnt = o.cnt + (hi - lo + 1);
+                i++;
+            };
+            -> true;
+        };
+
+        a3_operand(A3* a, byte* s, int n, A3Op* o) -> bool
+        {
+            int sa, sb;
+            i64 ad;
+            a3_op_clear(o);
+            if (n == 0) { -> false; };
+            if (s[0] == '[') { -> a3_mem(a, s, n, o); };
+            if (s[0] == '{') { -> a3_list(a, s, n, o); };
+            if (s[0] == ':') { -> a3_modifier(a, s, n, o); };
+            if (s[0] == '=')
+            {
+                if (!a3_expr(a, @s[1], n - 1, @sa, @sb, @ad)) { -> false; };
+                if (sb >= 0) { -> false; };
+                o.mod = 3;
+                o.hasimm = true;
+                o.imm = ad;
+                if (sa >= 0) { o.k = A3K_SYM; o.sym = sa; o.add = ad; }
+                else { o.k = A3K_IMM; };
+                -> true;
+            };
+            if (s[0] == '#')
+            {
+                if (n > 1 & s[1] == ':') { -> a3_modifier(a, @s[1], n - 1, o); };
+                if (!a3_expr(a, @s[1], n - 1, @sa, @sb, @ad)) { -> false; };
+                if (sb >= 0) { -> false; };
+                o.hasimm = true;
+                o.imm = ad;
+                if (sa >= 0) { o.k = A3K_SYM; o.sym = sa; o.add = ad; }
+                else { o.k = A3K_IMM; };
+                -> true;
+            };
+            if (s[n - 1] == '!')
+            {
+                if (a3_reg(s, n - 1, o)) { o.k = A3K_REG; o.wb = true; -> true; };
+            };
+            if (a3_reg(s, n, o)) { o.k = A3K_REG; -> true; };
+            if (n == 9 & a3_eq(s, n, "apsr_nzcv\0")) { o.k = A3K_SPEC; o.num = 1; -> true; };
+            if (n == 5 & a3_eq(s, n, "fpscr\0")) { o.k = A3K_SPEC; o.num = 2; -> true; };
+            if (a3_shift_op(a, s, n, o)) { -> true; };
+            if (!a3_expr(a, s, n, @sa, @sb, @ad)) { -> false; };
+            if (sb >= 0) { -> false; };
+            if (sa >= 0) { o.k = A3K_SYM; o.sym = sa; o.add = ad; -> true; };
+            o.k = A3K_IMM;
+            o.hasimm = true;
+            o.imm = ad;
+            -> true;
+        };
+
+        // ===== instruction encoding =====
+
+        a3_ins(A3* a, i64 w, int rtype, int sym, i64 add) -> bool
+        {
+            if (a.cur < 0) { -> a3_fail(a, "instruction outside a section\0"); };
+            if (rtype!?) { a3_fix_add(a, rtype, sym, -1, add); };
+            if (a.thumb)
+            {
+                // a wide Thumb instruction is two half words, the first one in the high half of w
+                a3_put_le(a, (w >> 16) `& 0xFFFF, 2);
+                a3_put_le(a, w `& 0xFFFF, 2);
+                -> true;
+            };
+            a3_put_le(a, w `& 0xFFFFFFFF, 4);
+            -> true;
+        };
+
+        // value as a rotated 8 bit immediate: sets *out to rot << 8 | imm8
+        a3_rotimm(i64 v, i64* out) -> bool
+        {
+            int rot = 0;
+            i64 r;
+            v = v `& 0xFFFFFFFF;
+            while (rot < 16)
+            {
+                if (rot == 0) { r = v; }
+                else { r = ((v << (2 * rot)) `| (v >> (32 - 2 * rot))) `& 0xFFFFFFFF; };
+                if (r <= 255) { *out = ((i64)rot << 8) `| r; -> true; };
+                rot++;
+            };
+            -> false;
+        };
+
+        // ids of the base mnemonics, -1 when s is none of them
+        a3_base_id(byte* s, int n) -> int
+        {
+            if (a3_eq(s, n, "and\0")) { -> 0; };
+            if (a3_eq(s, n, "eor\0")) { -> 1; };
+            if (a3_eq(s, n, "sub\0")) { -> 2; };
+            if (a3_eq(s, n, "rsb\0")) { -> 3; };
+            if (a3_eq(s, n, "add\0")) { -> 4; };
+            if (a3_eq(s, n, "adc\0")) { -> 5; };
+            if (a3_eq(s, n, "sbc\0")) { -> 6; };
+            if (a3_eq(s, n, "rsc\0")) { -> 7; };
+            if (a3_eq(s, n, "tst\0")) { -> 8; };
+            if (a3_eq(s, n, "teq\0")) { -> 9; };
+            if (a3_eq(s, n, "cmp\0")) { -> 10; };
+            if (a3_eq(s, n, "cmn\0")) { -> 11; };
+            if (a3_eq(s, n, "orr\0")) { -> 12; };
+            if (a3_eq(s, n, "mov\0")) { -> 13; };
+            if (a3_eq(s, n, "bic\0")) { -> 14; };
+            if (a3_eq(s, n, "mvn\0")) { -> 15; };
+            if (a3_eq(s, n, "lsl\0")) { -> 16; };
+            if (a3_eq(s, n, "lsr\0")) { -> 17; };
+            if (a3_eq(s, n, "asr\0")) { -> 18; };
+            if (a3_eq(s, n, "ror\0")) { -> 19; };
+            if (a3_eq(s, n, "rrx\0")) { -> 20; };
+            if (a3_eq(s, n, "mul\0")) { -> 21; };
+            if (a3_eq(s, n, "mla\0")) { -> 22; };
+            if (a3_eq(s, n, "mls\0")) { -> 23; };
+            if (a3_eq(s, n, "umull\0")) { -> 24; };
+            if (a3_eq(s, n, "umlal\0")) { -> 25; };
+            if (a3_eq(s, n, "smull\0")) { -> 26; };
+            if (a3_eq(s, n, "smlal\0")) { -> 27; };
+            if (a3_eq(s, n, "sdiv\0")) { -> 28; };
+            if (a3_eq(s, n, "udiv\0")) { -> 29; };
+            if (a3_eq(s, n, "clz\0")) { -> 30; };
+            if (a3_eq(s, n, "rev\0")) { -> 31; };
+            if (a3_eq(s, n, "rev16\0")) { -> 32; };
+            if (a3_eq(s, n, "revsh\0")) { -> 33; };
+            if (a3_eq(s, n, "rbit\0")) { -> 34; };
+            if (a3_eq(s, n, "uxtb\0")) { -> 35; };
+            if (a3_eq(s, n, "uxth\0")) { -> 36; };
+            if (a3_eq(s, n, "sxtb\0")) { -> 37; };
+            if (a3_eq(s, n, "sxth\0")) { -> 38; };
+            if (a3_eq(s, n, "movw\0")) { -> 39; };
+            if (a3_eq(s, n, "movt\0")) { -> 40; };
+            if (a3_eq(s, n, "ubfx\0")) { -> 41; };
+            if (a3_eq(s, n, "sbfx\0")) { -> 42; };
+            if (a3_eq(s, n, "bfi\0")) { -> 43; };
+            if (a3_eq(s, n, "bfc\0")) { -> 44; };
+            if (a3_eq(s, n, "ldr\0")) { -> 45; };
+            if (a3_eq(s, n, "ldrb\0")) { -> 46; };
+            if (a3_eq(s, n, "ldrh\0")) { -> 47; };
+            if (a3_eq(s, n, "ldrsb\0")) { -> 48; };
+            if (a3_eq(s, n, "ldrsh\0")) { -> 49; };
+            if (a3_eq(s, n, "ldrd\0")) { -> 50; };
+            if (a3_eq(s, n, "str\0")) { -> 51; };
+            if (a3_eq(s, n, "strb\0")) { -> 52; };
+            if (a3_eq(s, n, "strh\0")) { -> 53; };
+            if (a3_eq(s, n, "strd\0")) { -> 54; };
+            if (a3_eq(s, n, "b\0")) { -> 55; };
+            if (a3_eq(s, n, "bl\0")) { -> 56; };
+            if (a3_eq(s, n, "bx\0")) { -> 57; };
+            if (a3_eq(s, n, "blx\0")) { -> 58; };
+            if (a3_eq(s, n, "push\0")) { -> 60; };
+            if (a3_eq(s, n, "pop\0")) { -> 61; };
+            if (a3_eq(s, n, "svc\0") | a3_eq(s, n, "swi\0")) { -> 62; };
+            if (a3_eq(s, n, "nop\0")) { -> 63; };
+            if (a3_eq(s, n, "udf\0")) { -> 64; };
+            if (a3_eq(s, n, "bkpt\0")) { -> 65; };
+            if (a3_eq(s, n, "dmb\0")) { -> 66; };
+            if (a3_eq(s, n, "dsb\0")) { -> 67; };
+            if (a3_eq(s, n, "isb\0")) { -> 68; };
+            if (a3_eq(s, n, "clrex\0")) { -> 69; };
+            if (a3_eq(s, n, "ldrex\0")) { -> 70; };
+            if (a3_eq(s, n, "strex\0")) { -> 71; };
+            if (a3_eq(s, n, "ldrexb\0")) { -> 72; };
+            if (a3_eq(s, n, "strexb\0")) { -> 73; };
+            if (a3_eq(s, n, "ldrexh\0")) { -> 74; };
+            if (a3_eq(s, n, "strexh\0")) { -> 75; };
+            if (a3_eq(s, n, "ldrexd\0")) { -> 76; };
+            if (a3_eq(s, n, "strexd\0")) { -> 77; };
+            if (a3_eq(s, n, "mrc\0")) { -> 78; };
+            if (a3_eq(s, n, "mcr\0")) { -> 79; };
+            if (a3_eq(s, n, "vadd\0")) { -> 80; };
+            if (a3_eq(s, n, "vsub\0")) { -> 81; };
+            if (a3_eq(s, n, "vmul\0")) { -> 82; };
+            if (a3_eq(s, n, "vdiv\0")) { -> 83; };
+            if (a3_eq(s, n, "vabs\0")) { -> 84; };
+            if (a3_eq(s, n, "vneg\0")) { -> 85; };
+            if (a3_eq(s, n, "vsqrt\0")) { -> 86; };
+            if (a3_eq(s, n, "vcmp\0")) { -> 87; };
+            if (a3_eq(s, n, "vcmpe\0")) { -> 88; };
+            if (a3_eq(s, n, "vmov\0")) { -> 89; };
+            if (a3_eq(s, n, "vcvt\0")) { -> 90; };
+            if (a3_eq(s, n, "vldr\0")) { -> 91; };
+            if (a3_eq(s, n, "vstr\0")) { -> 92; };
+            if (a3_eq(s, n, "vmrs\0")) { -> 93; };
+            if (a3_eq(s, n, "vmsr\0")) { -> 94; };
+            if (a3_eq(s, n, "vpush\0")) { -> 95; };
+            if (a3_eq(s, n, "vpop\0")) { -> 96; };
+            if (a3_eq(s, n, "vmla\0")) { -> 97; };
+            if (a3_eq(s, n, "vmls\0")) { -> 98; };
+            if (a3_eq(s, n, "vnmul\0")) { -> 99; };
+            if (a3_eq(s, n, "ldmia\0")) { -> 100; };
+            if (a3_eq(s, n, "ldmib\0")) { -> 101; };
+            if (a3_eq(s, n, "ldmda\0")) { -> 102; };
+            if (a3_eq(s, n, "ldmdb\0")) { -> 103; };
+            if (a3_eq(s, n, "ldmfd\0")) { -> 104; };
+            if (a3_eq(s, n, "ldmed\0")) { -> 105; };
+            if (a3_eq(s, n, "ldmfa\0")) { -> 106; };
+            if (a3_eq(s, n, "ldmea\0")) { -> 107; };
+            if (a3_eq(s, n, "ldm\0")) { -> 108; };
+            if (a3_eq(s, n, "stmia\0")) { -> 110; };
+            if (a3_eq(s, n, "stmib\0")) { -> 111; };
+            if (a3_eq(s, n, "stmda\0")) { -> 112; };
+            if (a3_eq(s, n, "stmdb\0")) { -> 113; };
+            if (a3_eq(s, n, "stmfd\0")) { -> 114; };
+            if (a3_eq(s, n, "stmed\0")) { -> 115; };
+            if (a3_eq(s, n, "stmfa\0")) { -> 116; };
+            if (a3_eq(s, n, "stmea\0")) { -> 117; };
+            if (a3_eq(s, n, "stm\0")) { -> 118; };
+            if (a3_eq(s, n, "yield\0")) { -> 119; };
+            if (a3_eq(s, n, "wfe\0")) { -> 120; };
+            if (a3_eq(s, n, "wfi\0")) { -> 121; };
+            if (a3_eq(s, n, "sev\0")) { -> 122; };
+            -> -1;
+        };
+
+        // can the mnemonic carry the S suffix
+        a3_sok(int id) -> bool
+        {
+            if (id <= 7) { -> true; };
+            if (id >= 12 & id <= 22) { -> true; };
+            if (id >= 24 & id <= 27) { -> true; };
+            -> false;
+        };
+
+        // rest of a mnemonic after the base: {s}{cond}
+        a3_suffix(byte* s, int n, bool sok, int* sflag, int* cond) -> bool
+        {
+            int c;
+            *sflag = 0;
+            *cond = 14;
+            if (n == 0) { -> true; };
+            if (sok & s[0] == 's')
+            {
+                if (n == 1) { *sflag = 1; -> true; };
+                c = a3_cond(@s[1], n - 1);
+                if (c >= 0) { *sflag = 1; *cond = c; -> true; };
+            };
+            if (n == 2)
+            {
+                c = a3_cond(s, n);
+                if (c >= 0) { *cond = c; -> true; };
+            };
+            -> false;
+        };
+
+        // split a mnemonic into base id, S flag and condition
+        a3_mnemonic(byte* m, int ml, int* id, int* sflag, int* cond) -> bool
+        {
+            int bl = ml;
+            int b;
+            while (bl >= 1)
+            {
+                b = a3_base_id(m, bl);
+                if (b >= 0)
+                {
+                    if (a3_suffix(@m[bl], ml - bl, a3_sok(b), sflag, cond)) { *id = b; -> true; };
+                };
+                bl--;
+            };
+            -> false;
+        };
+
+        // the shifter operand of o[idx..): 0 done, 1 constant not encodable, 2 error. Sets *w to bits 25 and 11..0
+        a3_op2(A3* a, A3Op* o, int idx, int n, i64* w) -> int
+        {
+            i64 enc;
+            i64 sh;
+            int amt;
+            if (idx >= n) { -> 2; };
+            if (o[idx].k == A3K_IMM)
+            {
+                if (!a3_rotimm(o[idx].imm, @enc)) { -> 1; };
+                *w = (i64)0x02000000 `| enc;
+                -> 0;
+            };
+            if (o[idx].k !== A3K_REG | o[idx].cls !== 0) { -> 2; };
+            *w = (i64)o[idx].num;
+            if (idx + 1 < n)
+            {
+                if (idx + 2 < n | o[idx + 1].k !== A3K_SHIFT) { -> 2; };
+                if (o[idx + 1].stype == 4) { *w = *w `| (3 << 5); -> 0; };
+                if (o[idx + 1].sreg >= 0)
+                {
+                    *w = *w `| ((i64)o[idx + 1].stype << 5) `| 16 `| ((i64)o[idx + 1].sreg << 8);
+                    -> 0;
+                };
+                amt = o[idx + 1].samt;
+                if (o[idx + 1].stype == 0)
+                {
+                    if (amt < 0 | amt > 31) { -> 2; };
+                }
+                elif (o[idx + 1].stype == 3)
+                {
+                    if (amt < 1 | amt > 31) { -> 2; };
+                }
+                else
+                {
+                    if (amt < 1 | amt > 32) { -> 2; };
+                    if (amt == 32) { amt = 0; };
+                };
+                sh = ((i64)o[idx + 1].stype << 5) `| ((i64)amt << 7);
+                *w = *w `| sh;
+            };
+            -> 0;
+        };
+
+        // data processing: opcode 0..15
+        a3_dp(A3* a, int opc, int sflag, int cond, A3Op* o, int n) -> bool
+        {
+            int rd, rn, idx, st, alt;
+            i64 w, v, nv;
+            i64 save;
+            if (opc >= 8 & opc <= 11)
+            {
+                if (n < 2 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                rn = o[0].num;
+                rd = 0;
+                sflag = 1;
+                idx = 1;
+            }
+            elif (opc == 13 | opc == 15)
+            {
+                if (n < 2 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                rd = o[0].num;
+                rn = 0;
+                idx = 1;
+            }
+            else
+            {
+                if (n < 2 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                rd = o[0].num;
+                if (n == 2 | (n == 3 & o[2].k == A3K_SHIFT))
+                {
+                    rn = rd;
+                    idx = 1;
+                }
+                else
+                {
+                    if (o[1].k !== A3K_REG | o[1].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                    rn = o[1].num;
+                    idx = 2;
+                };
+            };
+            st = a3_op2(a, o, idx, n, @w);
+            if (st == 2) { -> a3_fail(a, "bad operands\0"); };
+            if (st == 1)
+            {
+                v = o[idx].imm `& 0xFFFFFFFF;
+                alt = -1;
+                nv = 0;
+                if (opc == 13) { alt = 15; nv = (v `^| 0xFFFFFFFF); }
+                elif (opc == 15) { alt = 13; nv = (v `^| 0xFFFFFFFF); }
+                elif (opc == 4) { alt = 2; nv = (0 - v) `& 0xFFFFFFFF; }
+                elif (opc == 2) { alt = 4; nv = (0 - v) `& 0xFFFFFFFF; }
+                elif (opc == 10) { alt = 11; nv = (0 - v) `& 0xFFFFFFFF; }
+                elif (opc == 11) { alt = 10; nv = (0 - v) `& 0xFFFFFFFF; }
+                elif (opc == 0) { alt = 14; nv = (v `^| 0xFFFFFFFF); }
+                elif (opc == 14) { alt = 0; nv = (v `^| 0xFFFFFFFF); }
+                elif (opc == 5) { alt = 6; nv = (v `^| 0xFFFFFFFF); }
+                elif (opc == 6) { alt = 5; nv = (v `^| 0xFFFFFFFF); };
+                if (alt >= 0 & a3_rotimm(nv, @save))
+                {
+                    w = (i64)0x02000000 `| save;
+                    opc = alt;
+                }
+                elif (opc == 13 & sflag == 0 & v <= 0xFFFF)
+                {
+                    -> a3_ins(a, ((i64)cond << 28) `| 0x03000000 `| (((v >> 12) `& 15) << 16) `| ((i64)rd << 12) `| (v `& 0xFFF), 0, -1, 0);
+                }
+                else { -> a3_fail(a, "constant cannot be encoded\0"); };
+            };
+            -> a3_ins(a, ((i64)cond << 28) `| ((i64)opc << 21) `| ((i64)sflag << 20) `| ((i64)rn << 16) `| ((i64)rd << 12) `| w, 0, -1, 0);
+        };
+
+        // lsl lsr asr ror rrx as a move with a shifted register
+        a3_shiftmov(A3* a, int id, int sflag, int cond, A3Op* o, int n) -> bool
+        {
+            i64 w;
+            int rd, rm, amt, ai;
+            if (n < 2 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+            rd = o[0].num;
+            w = ((i64)cond << 28) `| 0x01A00000 `| ((i64)sflag << 20) `| ((i64)rd << 12);
+            if (id == 20)
+            {
+                if (n !== 2 | o[1].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                -> a3_ins(a, w `| (3 << 5) `| (i64)o[1].num, 0, -1, 0);
+            };
+            if (n == 2) { rm = rd; ai = 1; }
+            elif (n == 3)
+            {
+                if (o[1].k !== A3K_REG | o[1].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                rm = o[1].num;
+                ai = 2;
+            }
+            else { -> a3_fail(a, "bad operands\0"); };
+            if (o[ai].k == A3K_IMM)
+            {
+                amt = (int)o[ai].imm;
+                if (id == 16) { if (amt < 0 | amt > 31) { -> a3_fail(a, "shift amount out of range\0"); }; }
+                elif (id == 19) { if (amt < 1 | amt > 31) { -> a3_fail(a, "shift amount out of range\0"); }; }
+                else
+                {
+                    if (amt < 1 | amt > 32) { -> a3_fail(a, "shift amount out of range\0"); };
+                    if (amt == 32) { amt = 0; };
+                };
+                -> a3_ins(a, w `| ((i64)(id - 16) << 5) `| ((i64)amt << 7) `| (i64)rm, 0, -1, 0);
+            };
+            if (o[ai].k == A3K_REG & o[ai].cls == 0)
+            {
+                -> a3_ins(a, w `| ((i64)(id - 16) << 5) `| 16 `| ((i64)o[ai].num << 8) `| (i64)rm, 0, -1, 0);
+            };
+            -> a3_fail(a, "bad operands\0");
+        };
+
+        // ldr str and the byte, half, signed and double forms
+        a3_ldst(A3* a, int id, int cond, A3Op* o, int n) -> bool
+        {
+            int load, mi, rt, post, pi;
+            bool misc, up;
+            i64 w, off, ab;
+            int sh;
+            load = 0;
+            if (id >= 45 & id <= 50) { load = 1; };
+            misc = id == 47 | id == 48 | id == 49 | id == 50 | id == 53 | id == 54;
+            if (n < 2 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+            rt = o[0].num;
+            mi = 1;
+            if (id == 50 | id == 54)
+            {
+                if (o[1].k == A3K_REG)
+                {
+                    if (o[1].num !== rt + 1 | rt % 2 !== 0) { -> a3_fail(a, "bad register pair\0"); };
+                    mi = 2;
+                };
+            };
+            if (mi >= n) { -> a3_fail(a, "bad operands\0"); };
+            if (o[mi].k !== A3K_MEM) { -> a3_fail(a, "unsupported addressing mode\0"); };
+            up = true;
+            // post indexed when an offset operand follows a plain [rn]
+            post = 0;
+            pi = mi + 1;
+            if (pi < n)
+            {
+                if (o[mi].hasoff | o[mi].wb) { -> a3_fail(a, "bad operands\0"); };
+                post = 1;
+            };
+            if (post == 1)
+            {
+                if (o[pi].k == A3K_IMM)
+                {
+                    off = o[pi].imm;
+                    if (off < 0) { up = false; ab = 0 - off; } else { ab = off; };
+                    w = 0;
+                    if (misc)
+                    {
+                        if (ab > 255) { -> a3_fail(a, "offset out of range\0"); };
+                        w = 0x00400000 `| (((ab >> 4) `& 15) << 8) `| (ab `& 15);
+                    }
+                    else
+                    {
+                        if (ab > 4095) { -> a3_fail(a, "offset out of range\0"); };
+                        w = ab;
+                    };
+                }
+                elif (o[pi].k == A3K_REG & o[pi].cls == 0)
+                {
+                    w = (i64)o[pi].num;
+                    if (pi + 1 < n)
+                    {
+                        if (misc | o[pi + 1].k !== A3K_SHIFT | o[pi + 1].sreg >= 0) { -> a3_fail(a, "bad operands\0"); };
+                        sh = o[pi + 1].samt;
+                        if (o[pi + 1].stype == 4) { w = w `| (3 << 5); }
+                        else
+                        {
+                            if (o[pi + 1].stype == 1 | o[pi + 1].stype == 2) { if (sh == 32) { sh = 0; }; };
+                            w = w `| ((i64)o[pi + 1].stype << 5) `| ((i64)sh << 7);
+                        };
+                    };
+                }
+                else { -> a3_fail(a, "bad operands\0"); };
+            }
+            else
+            {
+                if (o[mi].mk == 0)
+                {
+                    off = o[mi].moff;
+                    if (off < 0) { up = false; ab = 0 - off; } else { ab = off; };
+                    if (misc)
+                    {
+                        if (ab > 255) { -> a3_fail(a, "offset out of range\0"); };
+                        w = 0x00400000 `| (((ab >> 4) `& 15) << 8) `| (ab `& 15);
+                    }
+                    else
+                    {
+                        if (ab > 4095) { -> a3_fail(a, "offset out of range\0"); };
+                        w = ab;
+                    };
+                }
+                else
+                {
+                    up = !o[mi].mneg;
+                    w = (i64)o[mi].mrn;
+                    if (!misc)
+                    {
+                        sh = o[mi].msa;
+                        if (o[mi].mst == 1 | o[mi].mst == 2) { if (sh == 32) { sh = 0; }; };
+                        w = w `| ((i64)o[mi].mst << 5) `| ((i64)sh << 7);
+                    }
+                    elif (o[mi].msa !== 0) { -> a3_fail(a, "bad operands\0"); };
+                };
+            };
+            if (misc)
+            {
+                w = w `| 0x90;
+                if (id == 47) { w = w `| (1 << 5); }
+                elif (id == 48) { w = w `| (2 << 5); }
+                elif (id == 49) { w = w `| (3 << 5); }
+                elif (id == 50) { w = w `| (2 << 5); }
+                elif (id == 53) { w = w `| (1 << 5); }
+                elif (id == 54) { w = w `| (3 << 5); };
+                w = w `| ((i64)cond << 28) `| ((i64)o[mi].bnum << 16) `| ((i64)rt << 12);
+                if (load == 1 & id !== 50) { w = w `| (1 << 20); };
+                if (post == 0) { w = w `| (1 << 24); if (o[mi].wb) { w = w `| (1 << 21); }; };
+                if (up) { w = w `| (1 << 23); };
+                // a register offset has bit 22 clear, the immediate offset form of the halfword group sets it in its own branch above
+                -> a3_ins(a, w, 0, -1, 0);
+            };
+            w = w `| 0x04000000 `| ((i64)cond << 28) `| ((i64)o[mi].bnum << 16) `| ((i64)rt << 12);
+            if (load == 1) { w = w `| (1 << 20); };
+            if (id == 46 | id == 52) { w = w `| (1 << 22); };
+            if (post == 0) { w = w `| (1 << 24); if (o[mi].wb) { w = w `| (1 << 21); }; };
+            if (up) { w = w `| (1 << 23); };
+            if (post == 1) { if (o[pi].k == A3K_REG) { w = w `| (1 << 25); }; }
+            elif (o[mi].mk == 1) { w = w `| (1 << 25); };
+            -> a3_ins(a, w, 0, -1, 0);
+        };
+
+        a3_ldstm(A3* a, int id, int cond, A3Op* o, int n) -> bool
+        {
+            int pu, load;
+            i64 w;
+            int k;
+            if (id >= 100 & id <= 108) { load = 1; k = id - 100; }
+            else { load = 0; k = id - 110; };
+            // ia ib da db fd ed fa ea (plain = ia)
+            pu = 1;
+            if (k == 0) { pu = 1; }
+            elif (k == 1) { pu = 3; }
+            elif (k == 2) { pu = 0; }
+            elif (k == 3) { pu = 2; }
+            elif (k == 8) { pu = 1; }
+            elif (load == 1)
+            {
+                if (k == 4) { pu = 1; } elif (k == 5) { pu = 3; } elif (k == 6) { pu = 0; } else { pu = 2; };
+            }
+            else
+            {
+                if (k == 4) { pu = 2; } elif (k == 5) { pu = 0; } elif (k == 6) { pu = 3; } else { pu = 1; };
+            };
+            if (n !== 2 | o[0].k !== A3K_REG | o[0].cls !== 0 | o[1].k !== A3K_LIST | o[1].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+            // pu bit 1 is P, bit 0 is U
+            w = ((i64)cond << 28) `| 0x08000000 `| ((i64)(pu >> 1) << 24) `| ((i64)(pu `& 1) << 23) `| ((i64)o[0].num << 16) `| (i64)o[1].mask;
+            if (o[0].wb) { w = w `| (1 << 21); };
+            if (load == 1) { w = w `| (1 << 20); };
+            -> a3_ins(a, w, 0, -1, 0);
+        };
+
+        a3_barrier(byte* s, int n) -> int
+        {
+            if (a3_eq(s, n, "sy\0") | a3_eq(s, n, "\0")) { -> 15; };
+            if (a3_eq(s, n, "st\0")) { -> 14; };
+            if (a3_eq(s, n, "ish\0")) { -> 11; };
+            if (a3_eq(s, n, "ishst\0")) { -> 10; };
+            if (a3_eq(s, n, "nsh\0")) { -> 7; };
+            if (a3_eq(s, n, "nshst\0")) { -> 6; };
+            if (a3_eq(s, n, "osh\0")) { -> 3; };
+            if (a3_eq(s, n, "oshst\0")) { -> 2; };
+            -> -1;
+        };
+
+        // ===== VFP =====
+
+        // the 5 bit number split into D/N/M bit and 4 bit field for a register of class cls
+        a3_vf(A3Op* r, int* hi, int* lo) -> void
+        {
+            if (r.cls == 1) { *hi = r.num `& 1; *lo = r.num >> 1; }
+            else { *hi = r.num >> 4; *lo = r.num `& 15; };
+            ->;
+        };
+
+        // size bit of an operation from the dotted suffix, or from the register class
+        a3_vsz(byte* t, int tl, A3Op* o) -> int
+        {
+            if (tl > 0)
+            {
+                if (a3_eq(t, tl, ".f64\0")) { -> 1; };
+                if (a3_eq(t, tl, ".f32\0")) { -> 0; };
+            };
+            if (o.cls == 2) { -> 1; };
+            -> 0;
+        };
+
+        a3_vfp(A3* a, int id, int cond, byte* t, int tl, A3Op* o, int n) -> bool
+        {
+            int sz, dh, dl, nh, nl, mh, ml2, c1, c2;
+            i64 w, base, ab;
+            bool up;
+            if (id >= 80 & id <= 83 | id == 97 | id == 98 | id == 99)
+            {
+                if (n !== 3 | o[0].k !== A3K_REG | o[1].k !== A3K_REG | o[2].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                sz = a3_vsz(t, tl, @o[0]);
+                if (o[0].cls !== o[1].cls | o[0].cls !== o[2].cls | o[0].cls == 0) { -> a3_fail(a, "bad operands\0"); };
+                a3_vf(@o[0], @dh, @dl);
+                a3_vf(@o[1], @nh, @nl);
+                a3_vf(@o[2], @mh, @ml2);
+                if (id == 80) { base = 0x0E300A00; }
+                elif (id == 81) { base = 0x0E300A40; }
+                elif (id == 82) { base = 0x0E200A00; }
+                elif (id == 83) { base = 0x0E800A00; }
+                elif (id == 97) { base = 0x0E000A00; }
+                elif (id == 98) { base = 0x0E000A40; }
+                else { base = 0x0E200A40; };
+                w = ((i64)cond << 28) `| (base `& 0x0FFFFFFF) `| ((i64)dh << 22) `| ((i64)nl << 16) `| ((i64)dl << 12) `| ((i64)sz << 8) `| ((i64)nh << 7) `| ((i64)mh << 5) `| (i64)ml2;
+                -> a3_ins(a, w, 0, -1, 0);
+            };
+            if (id == 84 | id == 85 | id == 86 | id == 87 | id == 88)
+            {
+                if (n < 2 | o[0].k !== A3K_REG | o[0].cls == 0) { -> a3_fail(a, "bad operands\0"); };
+                sz = a3_vsz(t, tl, @o[0]);
+                a3_vf(@o[0], @dh, @dl);
+                if (id == 84) { base = 0x0EB00AC0; }
+                elif (id == 85) { base = 0x0EB10A40; }
+                elif (id == 86) { base = 0x0EB10AC0; }
+                elif (id == 87) { base = 0x0EB40A40; }
+                else { base = 0x0EB40AC0; };
+                if (id >= 87 & o[1].k == A3K_IMM)
+                {
+                    if (o[1].imm !== 0) { -> a3_fail(a, "only zero can be compared\0"); };
+                    base = base `| 0x00010000;
+                    mh = 0; ml2 = 0;
+                }
+                elif (o[1].k == A3K_REG & o[1].cls == o[0].cls) { a3_vf(@o[1], @mh, @ml2); }
+                else { -> a3_fail(a, "bad operands\0"); };
+                w = ((i64)cond << 28) `| (base `& 0x0FFFFFFF) `| ((i64)dh << 22) `| ((i64)dl << 12) `| ((i64)sz << 8) `| ((i64)mh << 5) `| (i64)ml2;
+                -> a3_ins(a, w, 0, -1, 0);
+            };
+            if (id == 91 | id == 92)
+            {
+                if (n !== 2 | o[0].k !== A3K_REG | o[0].cls == 0 | o[1].k !== A3K_MEM) { -> a3_fail(a, "bad operands\0"); };
+                if (o[1].wb | (o[1].hasoff & o[1].mk !== 0)) { -> a3_fail(a, "bad addressing mode\0"); };
+                ab = o[1].moff;
+                up = true;
+                if (ab < 0) { up = false; ab = 0 - ab; };
+                if (ab > 1020 | ab % 4 !== 0) { -> a3_fail(a, "offset out of range\0"); };
+                a3_vf(@o[0], @dh, @dl);
+                sz = 0;
+                if (o[0].cls == 2) { sz = 1; };
+                base = 0x0D000A00;
+                if (id == 91) { base = 0x0D100A00; };
+                w = ((i64)cond << 28) `| (base `& 0x0FFFFFFF) `| ((i64)dh << 22) `| ((i64)o[1].bnum << 16) `| ((i64)dl << 12) `| ((i64)sz << 8) `| (ab >> 2);
+                if (up) { w = w `| (1 << 23); };
+                -> a3_ins(a, w, 0, -1, 0);
+            };
+            if (id == 95 | id == 96)
+            {
+                if (n !== 1 | o[0].k !== A3K_LIST | o[0].cls == 0) { -> a3_fail(a, "bad operands\0"); };
+                a3_vf(@o[0], @dh, @dl);
+                sz = 0;
+                c1 = o[0].cnt;
+                if (o[0].cls == 2) { sz = 1; c1 = c1 * 2; };
+                if (id == 95) { base = 0x0D2D0A00; } else { base = 0x0CBD0A00; };
+                -> a3_ins(a, ((i64)cond << 28) `| (base `& 0x0FFFFFFF) `| ((i64)dh << 22) `| ((i64)dl << 12) `| ((i64)sz << 8) `| (i64)c1, 0, -1, 0);
+            };
+            if (id == 93)
+            {
+                if (n !== 2 | o[1].k !== A3K_SPEC | o[1].num !== 2) { -> a3_fail(a, "bad operands\0"); };
+                if (o[0].k == A3K_SPEC & o[0].num == 1) { -> a3_ins(a, ((i64)cond << 28) `| 0x0EF1FA10, 0, -1, 0); };
+                if (o[0].k == A3K_REG & o[0].cls == 0) { -> a3_ins(a, ((i64)cond << 28) `| 0x0EF10A10 `| ((i64)o[0].num << 12), 0, -1, 0); };
+                -> a3_fail(a, "bad operands\0");
+            };
+            if (id == 94)
+            {
+                if (n !== 2 | o[0].k !== A3K_SPEC | o[0].num !== 2 | o[1].k !== A3K_REG | o[1].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                -> a3_ins(a, ((i64)cond << 28) `| 0x0EE10A10 `| ((i64)o[1].num << 12), 0, -1, 0);
+            };
+            if (id == 89)
+            {
+                if (n == 2 & o[0].k == A3K_REG & o[1].k == A3K_REG)
+                {
+                    c1 = o[0].cls;
+                    c2 = o[1].cls;
+                    if (c1 == c2 & c1 !== 0)
+                    {
+                        sz = 0;
+                        if (c1 == 2) { sz = 1; };
+                        a3_vf(@o[0], @dh, @dl);
+                        a3_vf(@o[1], @mh, @ml2);
+                        -> a3_ins(a, ((i64)cond << 28) `| 0x0EB00A40 `| ((i64)dh << 22) `| ((i64)dl << 12) `| ((i64)sz << 8) `| ((i64)mh << 5) `| (i64)ml2, 0, -1, 0);
+                    };
+                    if (c1 == 1 & c2 == 0)
+                    {
+                        -> a3_ins(a, ((i64)cond << 28) `| 0x0E000A10 `| ((i64)(o[0].num >> 1) << 16) `| ((i64)o[1].num << 12) `| ((i64)(o[0].num `& 1) << 7), 0, -1, 0);
+                    };
+                    if (c1 == 0 & c2 == 1)
+                    {
+                        -> a3_ins(a, ((i64)cond << 28) `| 0x0E100A10 `| ((i64)(o[1].num >> 1) << 16) `| ((i64)o[0].num << 12) `| ((i64)(o[1].num `& 1) << 7), 0, -1, 0);
+                    };
+                    -> a3_fail(a, "bad operands\0");
+                };
+                if (n == 3 & o[0].k == A3K_REG & o[1].k == A3K_REG & o[2].k == A3K_REG)
+                {
+                    if (o[0].cls == 2 & o[1].cls == 0 & o[2].cls == 0)
+                    {
+                        a3_vf(@o[0], @mh, @ml2);
+                        -> a3_ins(a, ((i64)cond << 28) `| 0x0C400B10 `| ((i64)o[2].num << 16) `| ((i64)o[1].num << 12) `| ((i64)mh << 5) `| (i64)ml2, 0, -1, 0);
+                    };
+                    if (o[0].cls == 0 & o[1].cls == 0 & o[2].cls == 2)
+                    {
+                        a3_vf(@o[2], @mh, @ml2);
+                        -> a3_ins(a, ((i64)cond << 28) `| 0x0C500B10 `| ((i64)o[1].num << 16) `| ((i64)o[0].num << 12) `| ((i64)mh << 5) `| (i64)ml2, 0, -1, 0);
+                    };
+                };
+                -> a3_fail(a, "bad operands\0");
+            };
+            if (id == 90)
+            {
+                if (n !== 2 | o[0].k !== A3K_REG | o[1].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                // vcvt.<dst>.<src>
+                if (a3_eq(t, tl, ".f64.f32\0"))
+                {
+                    a3_vf(@o[0], @dh, @dl); a3_vf(@o[1], @mh, @ml2);
+                    -> a3_ins(a, ((i64)cond << 28) `| 0x0EB70AC0 `| ((i64)dh << 22) `| ((i64)dl << 12) `| ((i64)mh << 5) `| (i64)ml2, 0, -1, 0);
+                };
+                if (a3_eq(t, tl, ".f32.f64\0"))
+                {
+                    a3_vf(@o[0], @dh, @dl); a3_vf(@o[1], @mh, @ml2);
+                    -> a3_ins(a, ((i64)cond << 28) `| 0x0EB70BC0 `| ((i64)dh << 22) `| ((i64)dl << 12) `| ((i64)mh << 5) `| (i64)ml2, 0, -1, 0);
+                };
+                if (a3_eq(t, tl, ".f32.s32\0") | a3_eq(t, tl, ".f32.u32\0") | a3_eq(t, tl, ".f64.s32\0") | a3_eq(t, tl, ".f64.u32\0"))
+                {
+                    sz = 0;
+                    if (t[2] == '6') { sz = 1; };
+                    base = 0x0EB80A40;
+                    if (t[5] == 's') { base = 0x0EB80AC0; };
+                    a3_vf(@o[0], @dh, @dl); a3_vf(@o[1], @mh, @ml2);
+                    -> a3_ins(a, ((i64)cond << 28) `| base `| ((i64)dh << 22) `| ((i64)dl << 12) `| ((i64)sz << 8) `| ((i64)mh << 5) `| (i64)ml2, 0, -1, 0);
+                };
+                if (a3_eq(t, tl, ".s32.f32\0") | a3_eq(t, tl, ".u32.f32\0") | a3_eq(t, tl, ".s32.f64\0") | a3_eq(t, tl, ".u32.f64\0"))
+                {
+                    sz = 0;
+                    if (t[6] == '6') { sz = 1; };
+                    base = 0x0EBC0AC0;
+                    if (t[1] == 's') { base = 0x0EBD0AC0; };
+                    a3_vf(@o[0], @dh, @dl); a3_vf(@o[1], @mh, @ml2);
+                    -> a3_ins(a, ((i64)cond << 28) `| base `| ((i64)dh << 22) `| ((i64)dl << 12) `| ((i64)sz << 8) `| ((i64)mh << 5) `| (i64)ml2, 0, -1, 0);
+                };
+                -> a3_fail(a, "unsupported vcvt\0");
+            };
+            -> a3_fail(a, "unknown instruction\0");
+        };
+
+        // ldr rd, =expr as a movw movt pair or the shortest constant move
+        a3_ldr_pseudo(A3* a, int cond, int rd, A3Op* e) -> bool
+        {
+            i64 v, enc;
+            if (e.k == A3K_SYM)
+            {
+                if (!a3_ins(a, ((i64)cond << 28) `| 0x03000000 `| ((i64)rd << 12), A3R_MOVW, e.sym, e.add)) { -> false; };
+                -> a3_ins(a, ((i64)cond << 28) `| 0x03400000 `| ((i64)rd << 12), A3R_MOVT, e.sym, e.add);
+            };
+            v = e.imm `& 0xFFFFFFFF;
+            if (a3_rotimm(v, @enc)) { -> a3_ins(a, ((i64)cond << 28) `| 0x03A00000 `| ((i64)rd << 12) `| enc, 0, -1, 0); };
+            if (a3_rotimm(v `^| 0xFFFFFFFF, @enc)) { -> a3_ins(a, ((i64)cond << 28) `| 0x03E00000 `| ((i64)rd << 12) `| enc, 0, -1, 0); };
+            if (v <= 0xFFFF) { -> a3_ins(a, ((i64)cond << 28) `| 0x03000000 `| (((v >> 12) `& 15) << 16) `| ((i64)rd << 12) `| (v `& 0xFFF), 0, -1, 0); };
+            if (!a3_ins(a, ((i64)cond << 28) `| 0x03000000 `| ((((v `& 0xFFFF) >> 12) `& 15) << 16) `| ((i64)rd << 12) `| (v `& 0xFFF), 0, -1, 0)) { -> false; };
+            -> a3_ins(a, ((i64)cond << 28) `| 0x03400000 `| ((((v >> 16) >> 12) `& 15) << 16) `| ((i64)rd << 12) `| ((v >> 16) `& 0xFFF), 0, -1, 0);
+        };
+
+        a3_3reg(A3Op* o, int n) -> bool
+        {
+            if (n !== 3) { -> false; };
+            if (o[0].k !== A3K_REG | o[1].k !== A3K_REG | o[2].k !== A3K_REG) { -> false; };
+            -> o[0].cls == 0 & o[1].cls == 0 & o[2].cls == 0;
+        };
+
+        a3_2reg(A3Op* o, int n) -> bool
+        {
+            if (n !== 2) { -> false; };
+            if (o[0].k !== A3K_REG | o[1].k !== A3K_REG) { -> false; };
+            -> o[0].cls == 0 & o[1].cls == 0;
+        };
+
+        // ===== Thumb-2 (T32) =====
+        // Every instruction is emitted in a wide (32 bit) form where one exists, the 16 bit forms are used only where Thumb has no
+        // wide form (bx, blx, svc, nop and the hints, udf, bkpt, IT). The text is the same UAL text the A32 backend emits, a
+        // predicated instruction gets an IT instruction of its own in front of it.
+
+        a3t_16(A3* a, i64 h) -> bool
+        {
+            if (a.cur < 0) { -> a3_fail(a, "instruction outside a section\0"); };
+            a3_put_le(a, h `& 0xFFFF, 2);
+            -> true;
+        };
+
+        a3t_w(A3* a, i64 h1, i64 h2) -> bool
+        {
+            -> a3_ins(a, (h1 << 16) `| (h2 `& 0xFFFF), 0, -1, 0);
+        };
+
+        // IT <cond> for the one instruction that follows
+        a3t_it(A3* a, int cond) -> bool
+        {
+            -> a3t_16(a, 0xBF08 `| ((i64)cond << 4));
+        };
+
+        // ThumbExpandImm: v as the 12 bit i:imm3:imm8 field
+        a3t_modimm(i64 v, i64* out) -> bool
+        {
+            i64 b, x;
+            int rot;
+            v = v `& 0xFFFFFFFF;
+            if (v <= 255) { *out = v; -> true; };
+            b = v `& 255;
+            if (v == b * 0x00010001) { *out = 0x100 `| b; -> true; };
+            if (v == b * 0x01000100) { *out = 0x200 `| b; -> true; };
+            if (v == b * 0x01010101) { *out = 0x300 `| b; -> true; };
+            rot = 8;
+            while (rot < 32)
+            {
+                x = ((v << rot) `| (v >> (32 - rot))) `& 0xFFFFFFFF;
+                if (x >= 128 & x <= 255) { *out = ((i64)rot << 7) `| (x `& 127); -> true; };
+                rot++;
+            };
+            -> false;
+        };
+
+        // data processing with a modified immediate: top is the 4 bit operation field
+        a3t_dpi(A3* a, int top, int sf, int rd, int rn, i64 imm12) -> bool
+        {
+            i64 h1 = 0xF000 `| (((imm12 >> 11) `& 1) << 10) `| ((i64)top << 5) `| ((i64)sf << 4) `| (i64)rn;
+            i64 h2 = (((imm12 >> 8) `& 7) << 12) `| ((i64)rd << 8) `| (imm12 `& 0xFF);
+            -> a3t_w(a, h1, h2);
+        };
+
+        // the operation field of the A32 data processing opcode 0..15, -1 when Thumb has none
+        a3t_top(int opc) -> int
+        {
+            if (opc == 0 | opc == 8) { -> 0; };
+            if (opc == 14) { -> 1; };
+            if (opc == 12 | opc == 13) { -> 2; };
+            if (opc == 15) { -> 3; };
+            if (opc == 1 | opc == 9) { -> 4; };
+            if (opc == 4 | opc == 11) { -> 8; };
+            if (opc == 5) { -> 10; };
+            if (opc == 6) { -> 11; };
+            if (opc == 2 | opc == 10) { -> 13; };
+            if (opc == 3) { -> 14; };
+            -> -1;
+        };
+
+        // a shift operand as the Thumb type and amount, false for a register shift
+        a3t_shift(A3Op* s, int* ty, int* amt) -> bool
+        {
+            int am;
+            if (s.k !== A3K_SHIFT | s.sreg >= 0) { -> false; };
+            if (s.stype == 4) { *ty = 3; *amt = 0; -> true; };
+            am = s.samt;
+            if (s.stype == 0) { if (am < 0 | am > 31) { -> false; }; }
+            elif (s.stype == 3) { if (am < 1 | am > 31) { -> false; }; }
+            else
+            {
+                if (am < 1 | am > 32) { -> false; };
+                if (am == 32) { am = 0; };
+            };
+            *ty = s.stype;
+            *amt = am;
+            -> true;
+        };
+
+        // data processing: A32 opcode order 0..15
+        a3t_dp(A3* a, int opc, int sflag, A3Op* o, int n) -> bool
+        {
+            int rd, rn, idx, top, alt, ty, am, sf;
+            i64 v, nv, enc;
+            if (opc == 7) { -> a3_fail(a, "rsc does not exist in Thumb\0"); };
+            if (n < 2 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+            sf = sflag;
+            if (opc >= 8 & opc <= 11)
+            {
+                rn = o[0].num;
+                rd = 15;
+                sf = 1;
+                idx = 1;
+            }
+            elif (opc == 13 | opc == 15)
+            {
+                rd = o[0].num;
+                rn = 15;
+                idx = 1;
+            }
+            else
+            {
+                rd = o[0].num;
+                if (n == 2 | (n == 3 & o[2].k == A3K_SHIFT))
+                {
+                    rn = rd;
+                    idx = 1;
+                }
+                else
+                {
+                    if (o[1].k !== A3K_REG | o[1].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                    rn = o[1].num;
+                    idx = 2;
+                };
+            };
+            top = a3t_top(opc);
+            if (idx >= n) { -> a3_fail(a, "bad operands\0"); };
+            // add and sub with sp as the destination need sp as the first source in Thumb, anything else is unpredictable
+            if ((opc == 4 | opc == 2) & rd == 13 & rn !== 13) { -> a3_fail(a, "sp as the destination needs sp as the source in Thumb\0"); };
+            if (o[idx].k == A3K_IMM)
+            {
+                v = o[idx].imm `& 0xFFFFFFFF;
+                if (a3t_modimm(v, @enc)) { -> a3t_dpi(a, top, sf, rd, rn, enc); };
+                alt = -1;
+                nv = 0;
+                if (opc == 13) { alt = 3; nv = v `^| 0xFFFFFFFF; }
+                elif (opc == 15) { alt = 2; nv = v `^| 0xFFFFFFFF; }
+                elif (opc == 4) { alt = 13; nv = (0 - v) `& 0xFFFFFFFF; }
+                elif (opc == 2) { alt = 8; nv = (0 - v) `& 0xFFFFFFFF; }
+                elif (opc == 10) { alt = 8; nv = (0 - v) `& 0xFFFFFFFF; }
+                elif (opc == 11) { alt = 13; nv = (0 - v) `& 0xFFFFFFFF; }
+                elif (opc == 0) { alt = 1; nv = v `^| 0xFFFFFFFF; }
+                elif (opc == 14) { alt = 0; nv = v `^| 0xFFFFFFFF; }
+                elif (opc == 5) { alt = 11; nv = v `^| 0xFFFFFFFF; }
+                elif (opc == 6) { alt = 10; nv = v `^| 0xFFFFFFFF; }
+                elif (opc == 12) { alt = 3; nv = v `^| 0xFFFFFFFF; };
+                if (alt >= 0)
+                {
+                    if (a3t_modimm(nv, @enc)) { -> a3t_dpi(a, alt, sf, rd, rn, enc); };
+                };
+                if ((opc == 4 | opc == 2) & sf == 0 & v <= 4095 & rn !== 15)
+                {
+                    // ADDW and SUBW take a plain 12 bit immediate
+                    enc = 0xF200;
+                    if (opc == 2) { enc = 0xF2A0; };
+                    -> a3t_w(a, enc `| (((v >> 11) `& 1) << 10) `| (i64)rn, (((v >> 8) `& 7) << 12) `| ((i64)rd << 8) `| (v `& 0xFF));
+                };
+                if (opc == 13 & sf == 0 & v <= 0xFFFF)
+                {
+                    -> a3t_w(a, 0xF240 `| (((v >> 11) `& 1) << 10) `| ((v >> 12) `& 15), (((v >> 8) `& 7) << 12) `| ((i64)rd << 8) `| (v `& 0xFF));
+                };
+                -> a3_fail(a, "constant cannot be encoded\0");
+            };
+            if (o[idx].k !== A3K_REG | o[idx].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+            ty = 0;
+            am = 0;
+            if (idx + 1 < n)
+            {
+                if (idx + 2 < n) { -> a3_fail(a, "bad operands\0"); };
+                if (!a3t_shift(@o[idx + 1], @ty, @am)) { -> a3_fail(a, "this shift is not available in Thumb\0"); };
+            };
+            -> a3t_w(a, 0xEA00 `| ((i64)top << 5) `| ((i64)sf << 4) `| (i64)rn, (((i64)(am >> 2)) << 12) `| ((i64)rd << 8) `| ((i64)(am `& 3) << 6) `| ((i64)ty << 4) `| (i64)o[idx].num);
+        };
+
+        // lsl lsr asr ror rrx
+        a3t_shiftmov(A3* a, int id, int sflag, A3Op* o, int n) -> bool
+        {
+            int rd, rm, ai, ty, am;
+            if (n < 2 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+            rd = o[0].num;
+            if (id == 20)
+            {
+                if (n !== 2 | o[1].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                -> a3t_w(a, 0xEA4F `| ((i64)sflag << 4), ((i64)rd << 8) `| (3 << 4) `| (i64)o[1].num);
+            };
+            if (n == 2) { rm = rd; ai = 1; }
+            elif (n == 3)
+            {
+                if (o[1].k !== A3K_REG | o[1].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                rm = o[1].num;
+                ai = 2;
+            }
+            else { -> a3_fail(a, "bad operands\0"); };
+            ty = id - 16;
+            if (o[ai].k == A3K_IMM)
+            {
+                am = (int)o[ai].imm;
+                if (id == 16) { if (am < 0 | am > 31) { -> a3_fail(a, "shift amount out of range\0"); }; }
+                elif (id == 19) { if (am < 1 | am > 31) { -> a3_fail(a, "shift amount out of range\0"); }; }
+                else
+                {
+                    if (am < 1 | am > 32) { -> a3_fail(a, "shift amount out of range\0"); };
+                    if (am == 32) { am = 0; };
+                };
+                -> a3t_w(a, 0xEA4F `| ((i64)sflag << 4), (((i64)(am >> 2)) << 12) `| ((i64)rd << 8) `| ((i64)(am `& 3) << 6) `| ((i64)ty << 4) `| (i64)rm);
+            };
+            if (o[ai].k == A3K_REG & o[ai].cls == 0)
+            {
+                -> a3t_w(a, 0xFA00 `| ((i64)ty << 5) `| ((i64)sflag << 4) `| (i64)rm, 0xF000 `| ((i64)rd << 8) `| (i64)o[ai].num);
+            };
+            -> a3_fail(a, "bad operands\0");
+        };
+
+        // ldr str and the byte, half and signed forms, ldrd and strd
+        a3t_ldst(A3* a, int id, A3Op* o, int n) -> bool
+        {
+            int rt, rt2, mi, pi, post, rn, sh, pp, ww;
+            bool up;
+            i64 b12, b8, off, ab;
+            if (n < 2 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+            rt = o[0].num;
+            rt2 = rt + 1;
+            mi = 1;
+            if (id == 50 | id == 54)
+            {
+                if (o[1].k == A3K_REG) { rt2 = o[1].num; mi = 2; };
+            };
+            if (mi >= n) { -> a3_fail(a, "bad operands\0"); };
+            if (o[mi].k !== A3K_MEM) { -> a3_fail(a, "unsupported addressing mode\0"); };
+            rn = o[mi].bnum;
+            post = 0;
+            pi = mi + 1;
+            if (pi < n)
+            {
+                if (o[mi].hasoff | o[mi].wb) { -> a3_fail(a, "bad operands\0"); };
+                post = 1;
+            };
+            b12 = 0; b8 = 0;
+            if (id == 45) { b12 = 0xF8D0; b8 = 0xF850; }
+            elif (id == 46) { b12 = 0xF890; b8 = 0xF810; }
+            elif (id == 47) { b12 = 0xF8B0; b8 = 0xF830; }
+            elif (id == 48) { b12 = 0xF990; b8 = 0xF910; }
+            elif (id == 49) { b12 = 0xF9B0; b8 = 0xF930; }
+            elif (id == 51) { b12 = 0xF8C0; b8 = 0xF840; }
+            elif (id == 52) { b12 = 0xF880; b8 = 0xF800; }
+            elif (id == 53) { b12 = 0xF8A0; b8 = 0xF820; };
+            if (post == 0 & o[mi].mk == 1)
+            {
+                if (id == 50 | id == 54) { -> a3_fail(a, "bad operands\0"); };
+                if (o[mi].wb | o[mi].mneg) { -> a3_fail(a, "this addressing mode is not available in Thumb\0"); };
+                sh = o[mi].msa;
+                if (sh > 3 | (o[mi].mst !== 0 & sh !== 0)) { -> a3_fail(a, "this addressing mode is not available in Thumb\0"); };
+                -> a3t_w(a, b8 `| (i64)rn, ((i64)rt << 12) `| ((i64)sh << 4) `| (i64)o[mi].mrn);
+            };
+            if (post == 1)
+            {
+                if (o[pi].k !== A3K_IMM) { -> a3_fail(a, "register post indexed addressing is not available in Thumb\0"); };
+                off = o[pi].imm;
+            }
+            else { off = o[mi].moff; };
+            up = true;
+            ab = off;
+            if (off < 0) { up = false; ab = 0 - off; };
+            if (id == 50 | id == 54)
+            {
+                if (ab % 4 !== 0 | ab > 1020) { -> a3_fail(a, "offset out of range\0"); };
+                pp = 1; ww = 0;
+                if (post == 1) { pp = 0; ww = 1; }
+                elif (o[mi].wb) { ww = 1; };
+                b8 = 0xE840 `| ((i64)pp << 8) `| ((i64)ww << 5) `| (i64)rn;
+                if (up) { b8 = b8 `| 0x80; };
+                if (id == 50) { b8 = b8 `| 0x10; };
+                -> a3t_w(a, b8, ((i64)rt << 12) `| ((i64)rt2 << 8) `| (ab >> 2));
+            };
+            if (post == 0 & !o[mi].wb & up & ab <= 4095)
+            {
+                -> a3t_w(a, b12 `| (i64)rn, ((i64)rt << 12) `| ab);
+            };
+            if (ab > 255) { -> a3_fail(a, "offset out of range\0"); };
+            pp = 1; ww = 0;
+            if (post == 1) { pp = 0; ww = 1; }
+            elif (o[mi].wb) { ww = 1; };
+            b8 = b8 `| (i64)rn;
+            if (up) { -> a3t_w(a, b8, ((i64)rt << 12) `| 0x800 `| ((i64)pp << 10) `| 0x200 `| ((i64)ww << 8) `| ab); };
+            -> a3t_w(a, b8, ((i64)rt << 12) `| 0x800 `| ((i64)pp << 10) `| ((i64)ww << 8) `| ab);
+        };
+
+        a3t_popcnt(i64 m) -> int
+        {
+            int c;
+            int i;
+            while (i < 16) { if (((m >> i) `& 1) == 1) { c++; }; i++; };
+            -> c;
+        };
+
+        // ldm stm push pop
+        a3t_ldstm(A3* a, int id, A3Op* o, int n) -> bool
+        {
+            int pu, load, k, rt, bc;
+            i64 h1;
+            if (id == 60 | id == 61)
+            {
+                if (n !== 1 | o[0].k !== A3K_LIST | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                bc = a3t_popcnt((i64)o[0].mask);
+                if (bc == 1)
+                {
+                    rt = 0;
+                    while (((o[0].mask >> rt) `& 1) == 0) { rt++; };
+                    if (id == 60) { -> a3t_w(a, 0xF84D, ((i64)rt << 12) `| 0xD04); };
+                    -> a3t_w(a, 0xF85D, ((i64)rt << 12) `| 0xB04);
+                };
+                if (id == 60) { -> a3t_w(a, 0xE92D, (i64)o[0].mask); };
+                -> a3t_w(a, 0xE8BD, (i64)o[0].mask);
+            };
+            if (id >= 100 & id <= 108) { load = 1; k = id - 100; }
+            else { load = 0; k = id - 110; };
+            pu = 1;
+            if (k == 0) { pu = 1; }
+            elif (k == 1) { pu = 3; }
+            elif (k == 2) { pu = 0; }
+            elif (k == 3) { pu = 2; }
+            elif (k == 8) { pu = 1; }
+            elif (load == 1)
+            {
+                if (k == 4) { pu = 1; } elif (k == 5) { pu = 3; } elif (k == 6) { pu = 0; } else { pu = 2; };
+            }
+            else
+            {
+                if (k == 4) { pu = 2; } elif (k == 5) { pu = 0; } elif (k == 6) { pu = 3; } else { pu = 1; };
+            };
+            if (n !== 2 | o[0].k !== A3K_REG | o[0].cls !== 0 | o[1].k !== A3K_LIST | o[1].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+            if (pu !== 1 & pu !== 2) { -> a3_fail(a, "this ldm or stm mode does not exist in Thumb\0"); };
+            bc = a3t_popcnt((i64)o[1].mask);
+            if (bc == 1)
+            {
+                // a one register list is unpredictable as ldm or stm, it is a plain load or store
+                rt = 0;
+                while (((o[1].mask >> rt) `& 1) == 0) { rt++; };
+                if (pu == 1 & !o[0].wb)
+                {
+                    if (load == 1) { -> a3t_w(a, 0xF8D0 `| (i64)o[0].num, (i64)rt << 12); };
+                    -> a3t_w(a, 0xF8C0 `| (i64)o[0].num, (i64)rt << 12);
+                };
+                if (pu == 1 & o[0].wb)
+                {
+                    if (load == 1) { -> a3t_w(a, 0xF850 `| (i64)o[0].num, ((i64)rt << 12) `| 0xB04); };
+                    -> a3t_w(a, 0xF840 `| (i64)o[0].num, ((i64)rt << 12) `| 0xB04);
+                };
+                if (o[0].wb)
+                {
+                    if (load == 1) { -> a3t_w(a, 0xF850 `| (i64)o[0].num, ((i64)rt << 12) `| 0xD04); };
+                    -> a3t_w(a, 0xF840 `| (i64)o[0].num, ((i64)rt << 12) `| 0xD04);
+                };
+                -> a3_fail(a, "bad operands\0");
+            };
+            h1 = 0xE880;
+            if (pu == 2) { h1 = 0xE900; };
+            if (load == 1) { h1 = h1 `| 0x10; };
+            if (o[0].wb) { h1 = h1 `| 0x20; };
+            -> a3t_w(a, h1 `| (i64)o[0].num, (i64)o[1].mask);
+        };
+
+        // movw rd, #v and movt rd, #v
+        a3t_movi(A3* a, int top, int rd, i64 v) -> bool
+        {
+            i64 b = 0xF240;
+            if (top == 1) { b = 0xF2C0; };
+            -> a3t_w(a, b `| (((v >> 11) `& 1) << 10) `| ((v >> 12) `& 15), (((v >> 8) `& 7) << 12) `| ((i64)rd << 8) `| (v `& 0xFF));
+        };
+
+        // ldr rd, =expr as a movw movt pair or the shortest constant move
+        a3t_ldr_pseudo(A3* a, int rd, A3Op* e) -> bool
+        {
+            i64 v, enc;
+            if (e.k == A3K_SYM)
+            {
+                if (!a3_ins(a, ((i64)(0xF240) << 16) `| ((i64)rd << 8), A3R_TMOVW, e.sym, e.add)) { -> false; };
+                -> a3_ins(a, ((i64)(0xF2C0) << 16) `| ((i64)rd << 8), A3R_TMOVT, e.sym, e.add);
+            };
+            v = e.imm `& 0xFFFFFFFF;
+            if (a3t_modimm(v, @enc)) { -> a3t_dpi(a, 2, 0, rd, 15, enc); };
+            if (a3t_modimm(v `^| 0xFFFFFFFF, @enc)) { -> a3t_dpi(a, 3, 0, rd, 15, enc); };
+            if (v <= 0xFFFF) { -> a3t_movi(a, 0, rd, v); };
+            if (!a3t_movi(a, 0, rd, v `& 0xFFFF)) { -> false; };
+            -> a3t_movi(a, 1, rd, (v >> 16) `& 0xFFFF);
+        };
+
+        // ldrex strex and the byte, half and double forms
+        a3t_excl(A3* a, int id, int mi, A3Op* o) -> bool
+        {
+            i64 rn = (i64)o[mi].bnum;
+            i64 rt, rt2, rd;
+            if (id == 70) { -> a3t_w(a, 0xE850 `| rn, ((i64)o[0].num << 12) `| 0xF00); };
+            if (id == 71) { -> a3t_w(a, 0xE840 `| rn, ((i64)o[1].num << 12) `| ((i64)o[0].num << 8)); };
+            if (id == 72) { -> a3t_w(a, 0xE8D0 `| rn, ((i64)o[0].num << 12) `| 0x0F4F); };
+            if (id == 73) { -> a3t_w(a, 0xE8C0 `| rn, ((i64)o[1].num << 12) `| 0x0F40 `| (i64)o[0].num); };
+            if (id == 74) { -> a3t_w(a, 0xE8D0 `| rn, ((i64)o[0].num << 12) `| 0x0F5F); };
+            if (id == 75) { -> a3t_w(a, 0xE8C0 `| rn, ((i64)o[1].num << 12) `| 0x0F50 `| (i64)o[0].num); };
+            if (id == 76) { -> a3t_w(a, 0xE8D0 `| rn, ((i64)o[0].num << 12) `| ((i64)o[1].num << 8) `| 0x7F); };
+            -> a3t_w(a, 0xE8C0 `| rn, ((i64)o[1].num << 12) `| ((i64)o[2].num << 8) `| 0x70 `| (i64)o[0].num);
+        };
+
+        // the instruction ids of a32 that Thumb encodes: cond is the A32 condition, the IT instruction is added here
+        a3t_encode(A3* a, int id, int sflag, int cond, byte* t, int tl, A3Op* o, int n) -> bool
+        {
+            int i, mi, opt, lsb, wd, rt, rt2, rd;
+            i64 w, v, h1, h2;
+            // a conditional branch is a B<c>.W of its own, everything else is predicated by an IT
+            if (cond !== 14 & id !== 55)
+            {
+                if (!a3t_it(a, cond)) { -> false; };
+            };
+            if (id <= 15) { -> a3t_dp(a, id, sflag, o, n); };
+            if (id <= 20) { -> a3t_shiftmov(a, id, sflag, o, n); };
+            if (id >= 21 & id <= 27 & sflag == 1) { -> a3_fail(a, "a flag setting multiply is not available in wide Thumb\0"); };
+            if (id == 21)
+            {
+                if (!a3_3reg(o, n)) { -> a3_fail(a, "bad operands\0"); };
+                -> a3t_w(a, 0xFB00 `| (i64)o[1].num, 0xF000 `| ((i64)o[0].num << 8) `| (i64)o[2].num);
+            };
+            if (id == 22 | id == 23)
+            {
+                if (n !== 4 | o[0].k !== A3K_REG | o[1].k !== A3K_REG | o[2].k !== A3K_REG | o[3].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                h2 = ((i64)o[3].num << 12) `| ((i64)o[0].num << 8) `| (i64)o[2].num;
+                if (id == 23) { h2 = h2 `| 0x10; };
+                -> a3t_w(a, 0xFB00 `| (i64)o[1].num, h2);
+            };
+            if (id >= 24 & id <= 27)
+            {
+                if (n !== 4 | o[0].k !== A3K_REG | o[1].k !== A3K_REG | o[2].k !== A3K_REG | o[3].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                h1 = 0xFBA0;
+                if (id == 25) { h1 = 0xFBE0; };
+                if (id == 26) { h1 = 0xFB80; };
+                if (id == 27) { h1 = 0xFBC0; };
+                -> a3t_w(a, h1 `| (i64)o[2].num, ((i64)o[0].num << 12) `| ((i64)o[1].num << 8) `| (i64)o[3].num);
+            };
+            if (id == 28 | id == 29)
+            {
+                if (!a3_3reg(o, n)) { -> a3_fail(a, "bad operands\0"); };
+                h1 = 0xFB90;
+                if (id == 29) { h1 = 0xFBB0; };
+                -> a3t_w(a, h1 `| (i64)o[1].num, 0xF0F0 `| ((i64)o[0].num << 8) `| (i64)o[2].num);
+            };
+            if (id >= 30 & id <= 38)
+            {
+                if (!a3_2reg(o, n)) { -> a3_fail(a, "bad operands\0"); };
+                rd = o[0].num;
+                i = o[1].num;
+                if (id == 30) { -> a3t_w(a, 0xFAB0 `| (i64)i, 0xF080 `| ((i64)rd << 8) `| (i64)i); };
+                if (id == 31) { -> a3t_w(a, 0xFA90 `| (i64)i, 0xF080 `| ((i64)rd << 8) `| (i64)i); };
+                if (id == 32) { -> a3t_w(a, 0xFA90 `| (i64)i, 0xF090 `| ((i64)rd << 8) `| (i64)i); };
+                if (id == 33) { -> a3t_w(a, 0xFA90 `| (i64)i, 0xF0B0 `| ((i64)rd << 8) `| (i64)i); };
+                if (id == 34) { -> a3t_w(a, 0xFA90 `| (i64)i, 0xF0A0 `| ((i64)rd << 8) `| (i64)i); };
+                h1 = 0xFA5F;
+                if (id == 36) { h1 = 0xFA1F; };
+                if (id == 37) { h1 = 0xFA4F; };
+                if (id == 38) { h1 = 0xFA0F; };
+                -> a3t_w(a, h1, 0xF080 `| ((i64)rd << 8) `| (i64)i);
+            };
+            if (id == 39 | id == 40)
+            {
+                if (n !== 2 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                h1 = 0xF240;
+                if (id == 40) { h1 = 0xF2C0; };
+                if (o[1].k == A3K_SYM)
+                {
+                    if (id == 39) { -> a3_ins(a, (h1 << 16) `| ((i64)o[0].num << 8), A3R_TMOVW, o[1].sym, o[1].add); };
+                    -> a3_ins(a, (h1 << 16) `| ((i64)o[0].num << 8), A3R_TMOVT, o[1].sym, o[1].add);
+                };
+                if (o[1].k !== A3K_IMM | o[1].imm < 0 | o[1].imm > 65535) { -> a3_fail(a, "bad operands\0"); };
+                -> a3t_movi(a, id - 39, o[0].num, o[1].imm);
+            };
+            if (id >= 41 & id <= 44)
+            {
+                if (id == 44)
+                {
+                    if (n !== 3 | o[0].k !== A3K_REG | o[1].k !== A3K_IMM | o[2].k !== A3K_IMM) { -> a3_fail(a, "bad operands\0"); };
+                    mi = 15;
+                    opt = 1;
+                }
+                else
+                {
+                    if (n !== 4 | o[0].k !== A3K_REG | o[1].k !== A3K_REG | o[2].k !== A3K_IMM | o[3].k !== A3K_IMM) { -> a3_fail(a, "bad operands\0"); };
+                    mi = o[1].num;
+                    opt = 2;
+                };
+                lsb = (int)o[opt].imm;
+                wd = (int)o[opt + 1].imm;
+                if (lsb < 0 | lsb > 31 | wd < 1 | lsb + wd > 32) { -> a3_fail(a, "bit field out of range\0"); };
+                h2 = (((i64)(lsb >> 2)) << 12) `| ((i64)o[0].num << 8) `| ((i64)(lsb `& 3) << 6);
+                if (id == 41) { -> a3t_w(a, 0xF3C0 `| (i64)mi, h2 `| (i64)(wd - 1)); };
+                if (id == 42) { -> a3t_w(a, 0xF340 `| (i64)mi, h2 `| (i64)(wd - 1)); };
+                -> a3t_w(a, 0xF360 `| (i64)mi, h2 `| (i64)(lsb + wd - 1));
+            };
+            if (id >= 45 & id <= 54)
+            {
+                if (n == 2 & o[1].mod == 3 & id == 45 & o[0].k == A3K_REG) { -> a3t_ldr_pseudo(a, o[0].num, @o[1]); };
+                -> a3t_ldst(a, id, o, n);
+            };
+            if (id == 55 | id == 56)
+            {
+                if (n !== 1 | o[0].k !== A3K_SYM) { -> a3_fail(a, "bad branch target\0"); };
+                if (id == 56) { -> a3_ins(a, (i64)0xF000D000 << 0, A3R_TCALL, o[0].sym, o[0].add); };
+                if (cond == 14) { -> a3_ins(a, (i64)0xF0009000 << 0, A3R_TJUMP24, o[0].sym, o[0].add); };
+                -> a3_ins(a, (i64)0xF0008000 `| ((i64)cond << 22), A3R_TJUMP19, o[0].sym, o[0].add);
+            };
+            if (id == 57 | id == 58)
+            {
+                if (n !== 1 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                w = 0x4700;
+                if (id == 58) { w = 0x4780; };
+                -> a3t_16(a, w `| ((i64)o[0].num << 3));
+            };
+            if (id == 60 | id == 61) { -> a3t_ldstm(a, id, o, n); };
+            if (id == 62)
+            {
+                if (n !== 1 | o[0].k !== A3K_IMM | o[0].imm < 0 | o[0].imm > 255) { -> a3_fail(a, "bad operands\0"); };
+                -> a3t_16(a, 0xDF00 `| o[0].imm);
+            };
+            if (id == 63) { -> a3t_16(a, 0xBF00); };
+            if (id >= 119 & id <= 122) { -> a3t_16(a, 0xBF00 `| ((i64)(id - 118) << 4)); };
+            if (id == 64 | id == 65)
+            {
+                v = 0;
+                if (n == 1) { if (o[0].k !== A3K_IMM) { -> a3_fail(a, "bad operands\0"); }; v = o[0].imm; };
+                if (v < 0 | v > 255) { -> a3_fail(a, "bad operands\0"); };
+                if (id == 64) { -> a3t_16(a, 0xDE00 `| v); };
+                -> a3t_16(a, 0xBE00 `| v);
+            };
+            if (id >= 66 & id <= 68)
+            {
+                opt = 15;
+                if (n == 1) { opt = a3_barrier(@a.lp[a.ost[0]], a.oen[0] - a.ost[0]); };
+                if (opt < 0) { -> a3_fail(a, "bad barrier option\0"); };
+                w = 0x8F50;
+                if (id == 67) { w = 0x8F40; };
+                if (id == 68) { w = 0x8F60; };
+                -> a3t_w(a, 0xF3BF, w `| (i64)opt);
+            };
+            if (id == 69) { -> a3t_w(a, 0xF3BF, 0x8F2F); };
+            if (id >= 70 & id <= 77)
+            {
+                mi = 1;
+                if (id == 76 | id == 77) { mi = 2; };
+                if (id == 71 | id == 73 | id == 75 | id == 77) { mi = mi + 1; };
+                if (n !== mi + 1 | o[mi].k !== A3K_MEM | o[0].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                if (o[mi].hasoff | o[mi].wb) { -> a3_fail(a, "bad addressing mode\0"); };
+                -> a3t_excl(a, id, mi, o);
+            };
+            if (id == 78 | id == 79)
+            {
+                if (n < 5 | o[0].k !== A3K_REG | o[0].cls !== 3 | o[1].k !== A3K_IMM | o[2].k !== A3K_REG | o[3].k !== A3K_REG | o[4].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                v = 0;
+                if (n == 6) { v = o[5].imm; };
+                w = 0x0E000010;
+                if (id == 78) { w = 0x0E100010; };
+                -> a3_ins(a, 0xE0000000 `| w `| (o[1].imm << 21) `| ((i64)o[3].num << 16) `| ((i64)o[2].num << 12) `| ((i64)o[0].num << 8) `| (v << 5) `| (i64)o[4].num, 0, -1, 0);
+            };
+            if (id >= 80 & id <= 99)
+            {
+                // the Thumb target has the single precision FPv4-SP only, unless dpvfp says the core has the double precision unit
+                i = 0;
+                while (i < n)
+                {
+                    if ((o[i].k == A3K_REG | o[i].k == A3K_LIST) & o[i].cls == 2 & !a.dpvfp) { -> a3_fail(a, "double precision VFP is not available on this Thumb target\0"); };
+                    i++;
+                };
+                i = 0;
+                while (i + 3 < tl)
+                {
+                    if (t[i] == '.' & t[i + 1] == 'f' & t[i + 2] == '6' & t[i + 3] == '4' & !a.dpvfp) { -> a3_fail(a, "double precision VFP is not available on this Thumb target\0"); };
+                    i++;
+                };
+                -> a3_vfp(a, id, 14, t, tl, o, n);
+            };
+            if (id >= 100 & id <= 118) { -> a3t_ldstm(a, id, o, n); };
+            -> a3_fail(a, "unknown instruction\0");
+        };
+
+        a3_encode(A3* a, byte* m, int ml, A3Op* o, int n) -> bool
+        {
+            int id, sflag, cond, dot, hl, i, tl, mi, opt;
+            byte* t;
+            i64 w, v, sbit;
+            dot = -1;
+            while (i < ml) { if (m[i] == '.') { dot = i; break; }; i++; };
+            hl = ml;
+            t = m;
+            if (dot >= 0) { hl = dot; t = @m[dot]; tl = ml - dot; };
+            if (!a3_mnemonic(m, hl, @id, @sflag, @cond)) { -> a3_fail(a, "unknown instruction\0"); };
+            if (a.thumb) { -> a3t_encode(a, id, sflag, cond, t, tl, o, n); };
+            sbit = (i64)sflag << 20;
+            if (id <= 15) { -> a3_dp(a, id, sflag, cond, o, n); };
+            if (id <= 20) { -> a3_shiftmov(a, id, sflag, cond, o, n); };
+            if (id == 21)
+            {
+                if (!a3_3reg(o, n)) { -> a3_fail(a, "bad operands\0"); };
+                -> a3_ins(a, ((i64)cond << 28) `| 0x00000090 `| sbit `| ((i64)o[0].num << 16) `| ((i64)o[2].num << 8) `| (i64)o[1].num, 0, -1, 0);
+            };
+            if (id == 22 | id == 23)
+            {
+                if (n !== 4 | o[0].k !== A3K_REG | o[1].k !== A3K_REG | o[2].k !== A3K_REG | o[3].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                w = 0x00200090;
+                if (id == 23) { w = 0x00600090; };
+                -> a3_ins(a, ((i64)cond << 28) `| w `| sbit `| ((i64)o[0].num << 16) `| ((i64)o[3].num << 12) `| ((i64)o[2].num << 8) `| (i64)o[1].num, 0, -1, 0);
+            };
+            if (id >= 24 & id <= 27)
+            {
+                if (n !== 4 | o[0].k !== A3K_REG | o[1].k !== A3K_REG | o[2].k !== A3K_REG | o[3].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                w = 0x00800090;
+                if (id == 25) { w = 0x00A00090; };
+                if (id == 26) { w = 0x00C00090; };
+                if (id == 27) { w = 0x00E00090; };
+                -> a3_ins(a, ((i64)cond << 28) `| w `| sbit `| ((i64)o[1].num << 16) `| ((i64)o[0].num << 12) `| ((i64)o[3].num << 8) `| (i64)o[2].num, 0, -1, 0);
+            };
+            if (id == 28 | id == 29)
+            {
+                if (!a3_3reg(o, n)) { -> a3_fail(a, "bad operands\0"); };
+                w = 0x0710F010;
+                if (id == 29) { w = 0x0730F010; };
+                -> a3_ins(a, ((i64)cond << 28) `| w `| ((i64)o[0].num << 16) `| ((i64)o[2].num << 8) `| (i64)o[1].num, 0, -1, 0);
+            };
+            if (id >= 30 & id <= 38)
+            {
+                if (!a3_2reg(o, n)) { -> a3_fail(a, "bad operands\0"); };
+                if (id == 30) { w = 0x016F0F10; }
+                elif (id == 31) { w = 0x06BF0F30; }
+                elif (id == 32) { w = 0x06BF0FB0; }
+                elif (id == 33) { w = 0x06FF0FB0; }
+                elif (id == 34) { w = 0x06FF0F30; }
+                elif (id == 35) { w = 0x06EF0070; }
+                elif (id == 36) { w = 0x06FF0070; }
+                elif (id == 37) { w = 0x06AF0070; }
+                else { w = 0x06BF0070; };
+                -> a3_ins(a, ((i64)cond << 28) `| w `| ((i64)o[0].num << 12) `| (i64)o[1].num, 0, -1, 0);
+            };
+            if (id == 39 | id == 40)
+            {
+                if (n !== 2 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                w = 0x03000000;
+                if (id == 40) { w = 0x03400000; };
+                w = ((i64)cond << 28) `| w `| ((i64)o[0].num << 12);
+                if (o[1].k == A3K_SYM)
+                {
+                    if (id == 39) { -> a3_ins(a, w, A3R_MOVW, o[1].sym, o[1].add); };
+                    -> a3_ins(a, w, A3R_MOVT, o[1].sym, o[1].add);
+                };
+                if (o[1].k !== A3K_IMM | o[1].imm < 0 | o[1].imm > 65535) { -> a3_fail(a, "bad operands\0"); };
+                v = o[1].imm;
+                -> a3_ins(a, w `| (((v >> 12) `& 15) << 16) `| (v `& 0xFFF), 0, -1, 0);
+            };
+            if (id >= 41 & id <= 44)
+            {
+                if (id == 44)
+                {
+                    if (n !== 3 | o[0].k !== A3K_REG | o[1].k !== A3K_IMM | o[2].k !== A3K_IMM) { -> a3_fail(a, "bad operands\0"); };
+                    mi = 15;
+                    opt = 1;
+                }
+                else
+                {
+                    if (n !== 4 | o[0].k !== A3K_REG | o[1].k !== A3K_REG | o[2].k !== A3K_IMM | o[3].k !== A3K_IMM) { -> a3_fail(a, "bad operands\0"); };
+                    mi = o[1].num;
+                    opt = 2;
+                };
+                i = (int)o[opt].imm;
+                tl = (int)o[opt + 1].imm;
+                if (i < 0 | i > 31 | tl < 1 | i + tl > 32) { -> a3_fail(a, "bit field out of range\0"); };
+                if (id == 41) { w = 0x07E00050 `| ((i64)(tl - 1) << 16); }
+                elif (id == 42) { w = 0x07A00050 `| ((i64)(tl - 1) << 16); }
+                else { w = 0x07C00010 `| ((i64)(i + tl - 1) << 16); };
+                -> a3_ins(a, ((i64)cond << 28) `| w `| ((i64)o[0].num << 12) `| ((i64)i << 7) `| (i64)mi, 0, -1, 0);
+            };
+            if (id >= 45 & id <= 54)
+            {
+                if (n == 2 & o[1].mod == 3 & id == 45 & o[0].k == A3K_REG) { -> a3_ldr_pseudo(a, cond, o[0].num, @o[1]); };
+                -> a3_ldst(a, id, cond, o, n);
+            };
+            if (id == 55 | id == 56)
+            {
+                if (n !== 1 | o[0].k !== A3K_SYM) { -> a3_fail(a, "bad branch target\0"); };
+                if (id == 56) { -> a3_ins(a, ((i64)cond << 28) `| 0x0B000000, A3R_CALL, o[0].sym, o[0].add); };
+                -> a3_ins(a, ((i64)cond << 28) `| 0x0A000000, A3R_JUMP24, o[0].sym, o[0].add);
+            };
+            if (id == 57 | id == 58)
+            {
+                if (n !== 1 | o[0].k !== A3K_REG | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                w = 0x012FFF10;
+                if (id == 58) { w = 0x012FFF30; };
+                -> a3_ins(a, ((i64)cond << 28) `| w `| (i64)o[0].num, 0, -1, 0);
+            };
+            if (id == 60 | id == 61)
+            {
+                if (n !== 1 | o[0].k !== A3K_LIST | o[0].cls !== 0) { -> a3_fail(a, "bad operands\0"); };
+                w = 0x092D0000;
+                if (id == 61) { w = 0x08BD0000; };
+                -> a3_ins(a, ((i64)cond << 28) `| w `| (i64)o[0].mask, 0, -1, 0);
+            };
+            if (id == 62)
+            {
+                if (n !== 1 | o[0].k !== A3K_IMM) { -> a3_fail(a, "bad operands\0"); };
+                -> a3_ins(a, ((i64)cond << 28) `| 0x0F000000 `| (o[0].imm `& 0xFFFFFF), 0, -1, 0);
+            };
+            if (id == 63) { -> a3_ins(a, ((i64)cond << 28) `| 0x0320F000, 0, -1, 0); };
+            if (id >= 119 & id <= 122)
+            {
+                // hint instructions: yield 1, wfe 2, wfi 3, sev 4
+                -> a3_ins(a, ((i64)cond << 28) `| 0x0320F000 `| (i64)(id - 118), 0, -1, 0);
+            };
+            if (id == 64 | id == 65)
+            {
+                v = 0;
+                if (n == 1) { if (o[0].k !== A3K_IMM) { -> a3_fail(a, "bad operands\0"); }; v = o[0].imm; };
+                w = 0xE7F000F0;
+                if (id == 65) { w = 0xE1200070; };
+                -> a3_ins(a, w `| (((v >> 4) `& 0xFFF) << 8) `| (v `& 15), 0, -1, 0);
+            };
+            if (id >= 66 & id <= 68)
+            {
+                opt = 15;
+                if (n == 1) { opt = a3_barrier(@a.lp[a.ost[0]], a.oen[0] - a.ost[0]); };
+                if (opt < 0) { -> a3_fail(a, "bad barrier option\0"); };
+                w = 0xF57FF050;
+                if (id == 67) { w = 0xF57FF040; };
+                if (id == 68) { w = 0xF57FF060; };
+                -> a3_ins(a, w `| (i64)opt, 0, -1, 0);
+            };
+            if (id == 69) { -> a3_ins(a, 0xF57FF01F, 0, -1, 0); };
+            if (id >= 70 & id <= 77)
+            {
+                mi = 1;
+                if (id == 76 | id == 77) { mi = 2; };
+                if (id == 71 | id == 73 | id == 75 | id == 77) { mi = mi + 1; };
+                if (n !== mi + 1 | o[mi].k !== A3K_MEM | o[0].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                if (o[mi].hasoff | o[mi].wb) { -> a3_fail(a, "bad addressing mode\0"); };
+                if (id == 70) { w = 0x01900F9F; }
+                elif (id == 72) { w = 0x01D00F9F; }
+                elif (id == 74) { w = 0x01F00F9F; }
+                elif (id == 76) { w = 0x01B00F9F; }
+                elif (id == 71) { w = 0x01800F90; }
+                elif (id == 73) { w = 0x01C00F90; }
+                elif (id == 75) { w = 0x01E00F90; }
+                else { w = 0x01A00F90; };
+                w = ((i64)cond << 28) `| w `| ((i64)o[mi].bnum << 16);
+                if (id == 70 | id == 72 | id == 74 | id == 76) { w = w `| ((i64)o[0].num << 12); }
+                else { w = w `| ((i64)o[0].num << 12) `| (i64)o[1].num; };
+                -> a3_ins(a, w, 0, -1, 0);
+            };
+            if (id == 78 | id == 79)
+            {
+                if (n < 5 | o[0].k !== A3K_REG | o[0].cls !== 3 | o[1].k !== A3K_IMM | o[2].k !== A3K_REG | o[3].k !== A3K_REG | o[4].k !== A3K_REG) { -> a3_fail(a, "bad operands\0"); };
+                v = 0;
+                if (n == 6) { v = o[5].imm; };
+                w = 0x0E000010;
+                if (id == 78) { w = 0x0E100010; };
+                -> a3_ins(a, ((i64)cond << 28) `| w `| (o[1].imm << 21) `| ((i64)o[3].num << 16) `| ((i64)o[2].num << 12) `| ((i64)o[0].num << 8) `| (v << 5) `| (i64)o[4].num, 0, -1, 0);
+            };
+            if (id >= 80 & id <= 99) { -> a3_vfp(a, id, cond, t, tl, o, n); };
+            if (id >= 100 & id <= 118) { -> a3_ldstm(a, id, cond, o, n); };
+            -> a3_fail(a, "unknown instruction\0");
+        };
+
+
+        a3_sym_pos(A3* a, int si) -> i64 -> a.syms[si].val;
+
+        a3_define(A3* a, byte* name, int n) -> bool
+        {
+            int e = a3_sym_get(a, name, n);
+            A3Sym* s = @a.syms[e];
+            if (s.isdef) { -> a3_fail(a, "symbol is already defined\0"); };
+            if (s.comm) { -> a3_fail(a, "symbol is already defined\0"); };
+            s.isdef = true;
+            s.sec = a.cur;
+            s.val = a.secs[a.cur].len;
+            -> true;
+        };
+
+        // Parses the next string literal starting at s[i] == '"'. Appends the bytes to the section.
+        a3_string(A3* a, byte* s, int i, int n, bool zero) -> int
+        {
+            byte[1] one;
+            int c, v, k;
+            i++;
+            while (i < n & s[i] !== '"')
+            {
+                c = (int)s[i];
+                if (c == 92 & i + 1 < n)
+                {
+                    i++;
+                    c = (int)s[i];
+                    if (c == 'n') { c = 10; }
+                    elif (c == 't') { c = 9; }
+                    elif (c == 'r') { c = 13; }
+                    elif (c == 'b') { c = 8; }
+                    elif (c == 'f') { c = 12; }
+                    elif (c == 'x')
+                    {
+                        v = 0;
+                        k = 0;
+                        while (k < 2 & i + 1 < n & ia_hexval((int)s[i + 1]) >= 0) { v = v * 16 + ia_hexval((int)s[i + 1]); i++; k++; };
+                        c = v;
+                    }
+                    elif (c >= '0' & c <= '7')
+                    {
+                        v = c - 48;
+                        k = 0;
+                        while (k < 2 & i + 1 < n & s[i + 1] >= '0' & s[i + 1] <= '7') { v = v * 8 + (int)s[i + 1] - 48; i++; k++; };
+                        c = v;
+                    };
+                };
+                one[0] = (byte)c;
+                a3_put_bytes(a, (byte*)one, 1);
+                i++;
+            };
+            if (i >= n) { a3_fail(a, "unterminated string\0"); -> n; };
+            if (zero) { one[0] = 0; a3_put_bytes(a, (byte*)one, 1); };
+            -> i + 1;
+        };
+
+        a3_syms_touch(A3* a, int si) -> void
+        {
+            a.syms[si].used = true;
+            ->;
+        };
+
+        a3_dir_data(A3* a, byte* s, int n, int size) -> bool
+        {
+            int[64] st;
+            int[64] en;
+            int cnt = a3_split(s, n, (int*)st, (int*)en, 64);
+            int i, sa, sb, t;
+            i64 ad;
+            if (cnt < 0) { -> a3_fail(a, "too many values\0"); };
+            while (i < cnt)
+            {
+                if (!a3_expr(a, @s[st[i]], en[i] - st[i], @sa, @sb, @ad)) { -> a3_fail(a, "bad expression\0"); };
+                if (sa < 0 & sb < 0) { a3_put_le(a, ad, size); }
+                elif (sb < 0)
+                {
+                    if (size == 4) { t = A3R_ABS32; }
+                    else { -> a3_fail(a, "relocation does not fit\0"); };
+                    a3_fix_add(a, t, sa, -1, ad);
+                    a3_put_le(a, 0, size);
+                }
+                elif (sa >= 0)
+                {
+                    if (size == 8) { t = A3X_DIFF64; }
+                    elif (size == 4) { t = A3X_DIFF32; }
+                    elif (size == 2) { t = A3X_DIFF16; }
+                    else { t = A3X_DIFF8; };
+                    a3_fix_add(a, t, sa, sb, ad);
+                    a3_syms_touch(a, sb);
+                    a3_put_le(a, 0, size);
+                }
+                else { -> a3_fail(a, "bad expression\0"); };
+                i++;
+            };
+            -> true;
+        };
+
+        // raises the alignment of the current section
+        a3_sec_align_up(A3* a, int al) -> void
+        {
+            ~A3Sec* sec = @a.secs[a.cur];
+            if (al > sec.align) { sec.align = al; };
+            ->;
+        };
+
+        a3_dir_align(A3* a, byte* s, int n, int log2) -> bool
+        {
+            int[4] st;
+            int[4] en;
+            int cnt = a3_split(s, n, (int*)st, (int*)en, 4);
+            i64 al;
+            i64 fill = -1;
+            i64 al2, pad;
+            byte[1] one;
+            int slen, sflags;
+            if (cnt < 1) { -> a3_fail(a, "bad alignment\0"); };
+            if (!a3_const(a, @s[st[0]], en[0] - st[0], @al)) { -> a3_fail(a, "bad alignment\0"); };
+            if (cnt >= 2 & en[1] > st[1])
+            {
+                if (!a3_const(a, @s[st[1]], en[1] - st[1], @fill)) { -> a3_fail(a, "bad fill\0"); };
+            };
+            if (log2!?)
+            {
+                if (al < 0 | al > 20) { -> a3_fail(a, "bad alignment\0"); };
+                al2 = (i64)1 << al;
+            }
+            else { al2 = al; };
+            if (al2 < 1) { -> a3_fail(a, "bad alignment\0"); };
+            a3_sec_align_up(a, (int)al2);
+            slen = a.secs[a.cur].len;
+            sflags = a.secs[a.cur].flags;
+            pad = (al2 - (slen % al2)) % al2;
+            if (pad == 0) { -> true; };
+            if (fill < 0 & (sflags `& 4) !== 0)
+            {
+                while (pad >= 4 & a.secs[a.cur].len % 4 == 0)
+                {
+                    a3_put_le(a, 0x0320F000, 4);
+                    pad = pad - 4;
+                };
+                fill = 0;
+            };
+            if (fill < 0) { fill = 0; };
+            one[0] = (byte)fill;
+            while (pad > 0) { a3_put_bytes(a, (byte*)one, 1); pad--; };
+            -> true;
+        };
+
+        a3_dir_section(A3* a, byte* s, int n) -> bool
+        {
+            int[8] st;
+            int[8] en;
+            int cnt = a3_split(s, n, (int*)st, (int*)en, 8);
+            byte[256] nm;
+            int ln, i, ty;
+            i64 fl;
+            bool isdef;
+            int si;
+            if (cnt < 1) { -> a3_fail(a, "section name expected\0"); };
+            ln = en[0] - st[0];
+            if (ln > 250) { -> a3_fail(a, "section name too long\0"); };
+            i = 0;
+            while (i < ln) { nm[i] = s[st[0] + i]; i++; };
+            nm[ln] = 0;
+            si = a3_sec_find(a, (byte*)nm);
+            if (si >= 0) { a.cur = si; -> true; };
+            ty = 1;
+            // defaults by name
+            if (a3_eq((byte*)nm, 5, ".text\0") | (ln > 5 & nm[0] == '.' & nm[1] == 't' & nm[2] == 'e' & nm[3] == 'x' & nm[4] == 't' & nm[5] == '.')) { fl = 6; isdef = true; }
+            elif (a3_eq((byte*)nm, 5, ".data\0") | (ln > 5 & nm[0] == '.' & nm[1] == 'd' & nm[2] == 'a' & nm[3] == 't' & nm[4] == 'a' & nm[5] == '.')) { fl = 3; isdef = true; }
+            elif (a3_eq((byte*)nm, 4, ".bss\0") | (ln > 4 & nm[0] == '.' & nm[1] == 'b' & nm[2] == 's' & nm[3] == 's' & nm[4] == '.')) { fl = 3; ty = 8; isdef = true; }
+            elif (ln >= 7 & nm[0] == '.' & nm[1] == 'r' & nm[2] == 'o' & nm[3] == 'd' & nm[4] == 'a' & nm[5] == 't' & nm[6] == 'a') { fl = 2; isdef = true; };
+            if (cnt >= 2 & s[st[1]] == '"')
+            {
+                fl = 0;
+                i = st[1] + 1;
+                while (i < en[1] & s[i] !== '"')
+                {
+                    if (s[i] == 'a') { fl = fl `| 2; }
+                    elif (s[i] == 'w') { fl = fl `| 1; }
+                    elif (s[i] == 'x') { fl = fl `| 4; }
+                    elif (s[i] == 'M') { fl = fl `| 16; }
+                    elif (s[i] == 'S') { fl = fl `| 32; }
+                    elif (s[i] == 'T') { fl = fl `| 1024; };
+                    i++;
+                };
+            };
+            if (cnt >= 3)
+            {
+                if (a3_eq(@s[st[2]], en[2] - st[2], "@nobits\0") | a3_eq(@s[st[2]], en[2] - st[2], "%nobits\0")) { ty = 8; }
+                elif (a3_eq(@s[st[2]], en[2] - st[2], "@note\0") | a3_eq(@s[st[2]], en[2] - st[2], "%note\0")) { ty = 7; }
+                elif (a3_eq(@s[st[2]], en[2] - st[2], "@init_array\0")) { ty = 14; }
+                elif (a3_eq(@s[st[2]], en[2] - st[2], "@fini_array\0")) { ty = 15; };
+            };
+            si = a3_sec_get(a, (byte*)nm, ty, fl);
+            if (cnt >= 4 & (fl `& 16) !== 0)
+            {
+                i64 es;
+                if (a3_const(a, @s[st[3]], en[3] - st[3], @es)) { a.secs[si].entsize = es; };
+            };
+            a.cur = si;
+            -> a.ok;
+        };
+
+        a3_dir_type(A3* a, byte* s, int n) -> bool
+        {
+            int[4] st;
+            int[4] en;
+            int cnt = a3_split(s, n, (int*)st, (int*)en, 4);
+            int e, b, ln;
+            if (cnt !== 2) { -> a3_fail(a, "bad .type\0"); };
+            e = a3_sym_get(a, @s[st[0]], en[0] - st[0]);
+            b = st[1];
+            if (s[b] == '@' | s[b] == '%') { b++; };
+            ln = en[1] - b;
+            if (a3_eq(@s[b], ln, "function\0")) { a.syms[e].type = 2; }
+            elif (a3_eq(@s[b], ln, "object\0")) { a.syms[e].type = 1; }
+            elif (a3_eq(@s[b], ln, "tls_object\0")) { a.syms[e].type = 6; }
+            elif (a3_eq(@s[b], ln, "notype\0")) { a.syms[e].type = 0; }
+            else { -> a3_fail(a, "unknown symbol type\0"); };
+            -> true;
+        };
+
+        a3_dir_size(A3* a, byte* s, int n) -> bool
+        {
+            int[4] st;
+            int[4] en;
+            int cnt = a3_split(s, n, (int*)st, (int*)en, 4);
+            int e, sa, sb;
+            i64 ad, v;
+            if (cnt !== 2) { -> a3_fail(a, "bad .size\0"); };
+            e = a3_sym_get(a, @s[st[0]], en[0] - st[0]);
+            if (!a3_expr(a, @s[st[1]], en[1] - st[1], @sa, @sb, @ad)) { -> a3_fail(a, "bad expression\0"); };
+            v = ad;
+            if (sa >= 0)
+            {
+                if (!a.syms[sa].isdef) { -> a3_fail(a, "size expression is not constant\0"); };
+                v = v + a3_sym_pos(a, sa);
+            };
+            if (sb >= 0)
+            {
+                if (!a.syms[sb].isdef) { -> a3_fail(a, "size expression is not constant\0"); };
+                v = v - a3_sym_pos(a, sb);
+            };
+            a.syms[e].size = v;
+            -> true;
+        };
+
+        a3_dir_zero(A3* a, byte* s, int n) -> bool
+        {
+            int[2] st;
+            int[2] en;
+            int cnt = a3_split(s, n, (int*)st, (int*)en, 2);
+            i64 v, f;
+            byte[1] one;
+            i64 i;
+            f = 0;
+            if (cnt < 1) { -> a3_fail(a, "bad size\0"); };
+            if (!a3_const(a, @s[st[0]], en[0] - st[0], @v)) { -> a3_fail(a, "bad size\0"); };
+            if (cnt == 2) { if (!a3_const(a, @s[st[1]], en[1] - st[1], @f)) { -> a3_fail(a, "bad fill\0"); }; };
+            if (f == 0) { a3_put_zero(a, v); -> true; };
+            one[0] = (byte)f;
+            while (i < v) { a3_put_bytes(a, (byte*)one, 1); i++; };
+            -> true;
+        };
+
+        a3_dir_comm(A3* a, byte* s, int n) -> bool
+        {
+            int[4] st;
+            int[4] en;
+            int cnt = a3_split(s, n, (int*)st, (int*)en, 4);
+            int e;
+            i64 sz, al;
+            if (cnt < 2) { -> a3_fail(a, "bad .comm\0"); };
+            e = a3_sym_get(a, @s[st[0]], en[0] - st[0]);
+            if (!a3_const(a, @s[st[1]], en[1] - st[1], @sz)) { -> a3_fail(a, "bad size\0"); };
+            al = 1;
+            if (cnt >= 3) { if (!a3_const(a, @s[st[2]], en[2] - st[2], @al)) { -> a3_fail(a, "bad alignment\0"); }; };
+            a.syms[e].comm = true;
+            a.syms[e].size = sz;
+            a.syms[e].calign = al;
+            a.syms[e].bind = 1;
+            -> true;
+        };
+
+        a3_dir_sym_attr(A3* a, byte* s, int n, int what) -> bool
+        {
+            int[16] st;
+            int[16] en;
+            int cnt = a3_split(s, n, (int*)st, (int*)en, 16);
+            int i, e;
+            if (cnt < 1) { -> a3_fail(a, "symbol expected\0"); };
+            while (i < cnt)
+            {
+                e = a3_sym_get(a, @s[st[i]], en[i] - st[i]);
+                if (what == 0) { a.syms[e].bind = 1; }
+                elif (what == 1) { a.syms[e].bind = 2; }
+                elif (what == 2) { a.syms[e].bind = 0; }
+                elif (what == 3) { a.syms[e].other = 2; }
+                elif (what == 4) { a.syms[e].other = 3; }
+                else { a.syms[e].other = 1; };
+                a.syms[e].used = true;
+                i++;
+            };
+            -> true;
+        };
+
+        a3_directive(A3* a, byte* s, int n) -> bool
+        {
+            int i, j;
+            byte* d;
+            int dl;
+            i64 w;
+            while (i < n & !a3_isspace((int)s[i])) { i++; };
+            d = s;
+            dl = i;
+            j = a3_skip(s, i, n);
+            s = @s[j];
+            n = n - j;
+            if (a3_eq(d, dl, ".text\0")) { a.cur = 0; -> true; };
+            if (a3_eq(d, dl, ".data\0")) { a.cur = 1; -> true; };
+            if (a3_eq(d, dl, ".bss\0")) { a.cur = 2; -> true; };
+            if (a3_eq(d, dl, ".section\0")) { -> a3_dir_section(a, s, n); };
+            if (a3_eq(d, dl, ".globl\0") | a3_eq(d, dl, ".global\0")) { -> a3_dir_sym_attr(a, s, n, 0); };
+            if (a3_eq(d, dl, ".weak\0")) { -> a3_dir_sym_attr(a, s, n, 1); };
+            if (a3_eq(d, dl, ".local\0")) { -> a3_dir_sym_attr(a, s, n, 2); };
+            if (a3_eq(d, dl, ".hidden\0")) { -> a3_dir_sym_attr(a, s, n, 3); };
+            if (a3_eq(d, dl, ".protected\0")) { -> a3_dir_sym_attr(a, s, n, 4); };
+            if (a3_eq(d, dl, ".internal\0")) { -> a3_dir_sym_attr(a, s, n, 5); };
+            if (a3_eq(d, dl, ".type\0")) { -> a3_dir_type(a, s, n); };
+            if (a3_eq(d, dl, ".size\0")) { -> a3_dir_size(a, s, n); };
+            if (a3_eq(d, dl, ".p2align\0") | a3_eq(d, dl, ".align\0")) { -> a3_dir_align(a, s, n, 1); };
+            if (a3_eq(d, dl, ".balign\0")) { -> a3_dir_align(a, s, n, 0); };
+            if (a3_eq(d, dl, ".byte\0")) { -> a3_dir_data(a, s, n, 1); };
+            if (a3_eq(d, dl, ".hword\0") | a3_eq(d, dl, ".short\0") | a3_eq(d, dl, ".2byte\0")) { -> a3_dir_data(a, s, n, 2); };
+            if (a3_eq(d, dl, ".word\0") | a3_eq(d, dl, ".long\0") | a3_eq(d, dl, ".int\0") | a3_eq(d, dl, ".4byte\0")) { -> a3_dir_data(a, s, n, 4); };
+            if (a3_eq(d, dl, ".quad\0") | a3_eq(d, dl, ".xword\0") | a3_eq(d, dl, ".dword\0") | a3_eq(d, dl, ".8byte\0")) { -> a3_dir_data(a, s, n, 8); };
+            if (a3_eq(d, dl, ".zero\0") | a3_eq(d, dl, ".space\0") | a3_eq(d, dl, ".skip\0")) { -> a3_dir_zero(a, s, n); };
+            if (a3_eq(d, dl, ".comm\0")) { -> a3_dir_comm(a, s, n); };
+            if (a3_eq(d, dl, ".inst\0"))
+            {
+                if (!a3_const(a, s, n, @w)) { -> a3_fail(a, "bad .inst\0"); };
+                a3_put_le(a, w, 4);
+                -> true;
+            };
+            if (a3_eq(d, dl, ".ascii\0") | a3_eq(d, dl, ".asciz\0") | a3_eq(d, dl, ".string\0"))
+            {
+                i = 0;
+                while (i < n)
+                {
+                    i = a3_skip(s, i, n);
+                    if (i >= n) { break; };
+                    if (s[i] !== '"') { -> a3_fail(a, "string expected\0"); };
+                    i = a3_string(a, s, i, n, !a3_eq(d, dl, ".ascii\0"));
+                    if (!a.ok) { -> false; };
+                    i = a3_skip(s, i, n);
+                    if (i < n & s[i] == ',') { i++; };
+                };
+                -> true;
+            };
+            if (a3_eq(d, dl, ".file\0"))
+            {
+                // the file name becomes the STT_FILE symbol
+                i = a3_skip(s, 0, n);
+                if (i < n & s[i] == '"')
+                {
+                    j = 0;
+                    i++;
+                    while (i < n & s[i] !== '"' & j < 500) { a.file[j] = s[i]; j++; i++; };
+                    a.file[j] = 0;
+                };
+                -> true;
+            };
+            if (a3_eq(d, dl, ".syntax\0") | a3_eq(d, dl, ".arm\0") | a3_eq(d, dl, ".thumb\0") | a3_eq(d, dl, ".thumb_func\0") | a3_eq(d, dl, ".fpu\0") | a3_eq(d, dl, ".eabi_attribute\0") | a3_eq(d, dl, ".code\0") | a3_eq(d, dl, ".ident\0") | a3_eq(d, dl, ".loc\0") | a3_eq(d, dl, ".arch\0") | a3_eq(d, dl, ".cpu\0") | a3_eq(d, dl, ".ltorg\0") | a3_eq(d, dl, ".pool\0") | a3_eq(d, dl, ".addrsig\0") | a3_eq(d, dl, ".addrsig_sym\0") | a3_eq(d, dl, ".subsections_via_symbols\0")) { -> true; };
+            if (dl > 5 & d[0] == '.' & d[1] == 'c' & d[2] == 'f' & d[3] == 'i' & d[4] == '_') { -> true; };
+            -> a3_fail(a, "unknown directive\0");
+        };
+
+        // One source line
+        a3_line(A3* a, byte* line, int n) -> bool
+        {
+            int i, j, k, c;
+            bool inq;
+            byte[40] mn;
+            int ml;
+            A3Op[8] ops;
+            int[8] st;
+            int[8] en;
+            int cnt, base;
+            // comments
+            while (i < n)
+            {
+                c = (int)line[i];
+                if (c == '"') { inq = !inq; };
+                if (!inq & c == '/' & i + 1 < n & line[i + 1] == '/') { n = i; break; };
+                i++;
+            };
+            while (n > 0 & a3_isspace((int)line[n - 1])) { n--; };
+            i = a3_skip(line, 0, n);
+            if (i >= n) { -> true; };
+            if (line[i] == '#') { -> true; };
+            // labels
+            while (i < n)
+            {
+                j = i;
+                if (line[j] == '"')
+                {
+                    j++;
+                    while (j < n & line[j] !== '"') { j++; };
+                    if (j < n) { j++; };
+                }
+                else
+                {
+                    while (j < n & a3_isid((int)line[j])) { j++; };
+                };
+                if (j > i & j < n & line[j] == ':')
+                {
+                    if (!a3_define(a, @line[i], j - i)) { -> false; };
+                    i = a3_skip(line, j + 1, n);
+                }
+                else { break; };
+            };
+            if (i >= n) { -> true; };
+            if (line[i] == '.') { -> a3_directive(a, @line[i], n - i); };
+            // instruction
+            j = i;
+            while (j < n & !a3_isspace((int)line[j])) { j++; };
+            ml = j - i;
+            if (ml > 30) { -> a3_fail(a, "unknown instruction\0"); };
+            k = 0;
+            while (k < ml) { mn[k] = (byte)a3_lower((int)line[i + k]); k++; };
+            mn[ml] = 0;
+            base = a3_skip(line, j, n);
+            cnt = a3_split(@line[base], n - base, (int*)st, (int*)en, 8);
+            if (cnt < 0) { -> a3_fail(a, "too many operands\0"); };
+            a.lp = line;
+            k = 0;
+            while (k < 8) { a3_op_clear(@ops[k]); k++; };
+            k = 0;
+            while (k < cnt)
+            {
+                a.ost[k] = base + st[k];
+                a.oen[k] = base + en[k];
+                if (!a3_operand(a, @line[base + st[k]], en[k] - st[k], @ops[k])) { -> a3_fail(a, "bad operand\0"); };
+                k++;
+            };
+            if (!a.ok) { -> false; };
+            -> a3_encode(a, (byte*)mn, ml, (A3Op*)ops, cnt);
+        };
+
+        // ===== resolution =====
+
+        a3_get32(A3Sec* s, i64 off) -> i64
+        {
+            i64 v;
+            int k;
+            while (k < 4) { v = v `| ((i64)s.d.m[(int)off + k] << (8 * k)); k++; };
+            -> v;
+        };
+
+        a3_set_le(A3Sec* s, i64 off, i64 v, int size) -> void
+        {
+            int k;
+            while (k < size) { s.d.m[(int)off + k] = (byte)((v >> (8 * k)) `& 255); k++; };
+            ->;
+        };
+
+        a3_pcrel(int type) -> bool
+        {
+            -> type == A3R_CALL | type == A3R_JUMP24 | type == A3R_TCALL | type == A3R_TJUMP24 | type == A3R_TJUMP19;
+        };
+
+        // the section at index sec is reached through the assembler by index so that the
+        // assembler itself stays usable around each tied access
+        a3_get32_at(A3* a, int sec, i64 off) -> i64
+        {
+            const A3Sec* s = @a.secs[sec];
+            -> a3_get32(s, off);
+        };
+
+        a3_set_le_at(A3* a, int sec, i64 off, i64 v, int size) -> void
+        {
+            const A3Sec* s = @a.secs[sec];
+            a3_set_le(s, off, v, size);
+            ->;
+        };
+
+        a3_rel_add_at(A3* a, int sec, i64 off, int type, int sym, i64 add) -> void
+        {
+            const A3Sec* s = @a.secs[sec];
+            a3_rel_add(s, off, type, sym, add);
+            ->;
+        };
+
+        // the halfword layout of a branch of type ty to a target d bytes from the instruction plus 4, d even
+        a3t_brenc(A3* a, int ty, int cond, int link, i64 d, i64* o1, i64* o2) -> bool
+        {
+            i64 im, s, j1, j2, i1, i2;
+            if (ty == A3R_TJUMP19)
+            {
+                if (d < 0 - 1048576 | d >= 1048576) { -> a3_fail(a, "branch target out of range\0"); };
+                im = d `& 0x1FFFFF;
+                s = (im >> 20) `& 1;
+                j2 = (im >> 19) `& 1;
+                j1 = (im >> 18) `& 1;
+                *o1 = 0xF000 `| (s << 10) `| ((i64)cond << 6) `| ((im >> 12) `& 0x3F);
+                *o2 = 0x8000 `| (j1 << 13) `| (j2 << 11) `| ((im >> 1) `& 0x7FF);
+                -> true;
+            };
+            if (d < 0 - 16777216 | d >= 16777216) { -> a3_fail(a, "branch target out of range\0"); };
+            im = d `& 0x1FFFFFF;
+            s = (im >> 24) `& 1;
+            i1 = (im >> 23) `& 1;
+            i2 = (im >> 22) `& 1;
+            j1 = (i1 `^| s) `^| 1;
+            j2 = (i2 `^| s) `^| 1;
+            *o1 = 0xF000 `| (s << 10) `| ((im >> 12) `& 0x3FF);
+            *o2 = 0x9000 `| (j1 << 13) `| (j2 << 11) `| ((im >> 1) `& 0x7FF);
+            if (link == 1) { *o2 = *o2 `| 0x4000; };
+            -> true;
+        };
+
+        // rewrites the branch at off of section sec for the distance d (target minus instruction plus 4)
+        a3t_setbr(A3* a, int sec, i64 off, int ty, i64 d) -> bool
+        {
+            i64 w, h1, h2, n1, n2;
+            int cond, link;
+            if (d % 2 !== 0) { -> a3_fail(a, "unaligned branch target\0"); };
+            w = a3_get32_at(a, sec, off);
+            h1 = w `& 0xFFFF;
+            h2 = (w >> 16) `& 0xFFFF;
+            cond = (int)((h1 >> 6) `& 15);
+            link = (int)((h2 >> 14) `& 1);
+            if (!a3t_brenc(a, ty, cond, link, d, @n1, @n2)) { -> false; };
+            a3_set_le_at(a, sec, off, n1, 2);
+            a3_set_le_at(a, sec, off + 2, n2, 2);
+            -> true;
+        };
+
+        // the 16 bit immediate of movw and movt as the i:imm4:imm3:imm8 fields, OR-ed into the instruction at off
+        a3t_setmov(A3* a, int sec, i64 off, i64 v) -> bool
+        {
+            i64 w, h1, h2;
+            v = v `& 0xFFFF;
+            w = a3_get32_at(a, sec, off);
+            h1 = (w `& 0xFFFF) `| (((v >> 11) `& 1) << 10) `| ((v >> 12) `& 15);
+            h2 = ((w >> 16) `& 0xFFFF) `| (((v >> 8) `& 7) << 12) `| (v `& 0xFF);
+            a3_set_le_at(a, sec, off, h1, 2);
+            a3_set_le_at(a, sec, off + 2, h2, 2);
+            -> true;
+        };
+
+        // Patches a branch with the byte distance v from the instruction address
+        a3_apply(A3* a, int sec, i64 off, int type, i64 v) -> bool
+        {
+            i64 w;
+            i64 d = v - 8;
+            if (type == A3R_TCALL | type == A3R_TJUMP24 | type == A3R_TJUMP19) { -> a3t_setbr(a, sec, off, type, v - 4); };
+            if (d % 4 !== 0 | d < 0 - 33554432 | d >= 33554432) { -> a3_fail(a, "branch target out of range\0"); };
+            w = a3_get32_at(a, sec, off) `| ((d >> 2) `& 0xFFFFFF);
+            a3_set_le_at(a, sec, off, w, 4);
+            -> true;
+        };
+
+        // stores the implicit addend of a REL relocation into the field
+        a3_addend(A3* a, int sec, i64 off, int type, i64 ad) -> bool
+        {
+            i64 w;
+            if (type == A3R_TCALL | type == A3R_TJUMP24 | type == A3R_TJUMP19) { -> a3t_setbr(a, sec, off, type, ad - 4); };
+            if (type == A3R_TMOVW | type == A3R_TMOVT)
+            {
+                if (ad < 0 - 32768 | ad > 32767) { -> a3_fail(a, "address offset out of range\0"); };
+                -> a3t_setmov(a, sec, off, ad);
+            };
+            if (type == A3R_CALL | type == A3R_JUMP24)
+            {
+                if (ad % 4 !== 0) { -> a3_fail(a, "unaligned branch addend\0"); };
+                w = a3_get32_at(a, sec, off) `| (((ad - 8) >> 2) `& 0xFFFFFF);
+                a3_set_le_at(a, sec, off, w, 4);
+                -> true;
+            };
+            if (type == A3R_ABS32 | type == A3R_REL32)
+            {
+                a3_set_le_at(a, sec, off, ad, 4);
+                -> true;
+            };
+            if (type == A3R_MOVW | type == A3R_MOVT)
+            {
+                if (ad < 0 - 32768 | ad > 32767) { -> a3_fail(a, "address offset out of range\0"); };
+                ad = ad `& 0xFFFF;
+                w = a3_get32_at(a, sec, off) `| (((ad >> 12) `& 15) << 16) `| (ad `& 0xFFF);
+                a3_set_le_at(a, sec, off, w, 4);
+                -> true;
+            };
+            -> a3_fail(a, "cannot resolve relocation\0");
+        };
+
+        // one fixup: 0 done, 1 failed (the error is set)
+        a3_fix_one(A3* a, int i) -> int
+        {
+            int fsec = a.fx[i].sec,
+                ftype = a.fx[i].type,
+                fsym = a.fx[i].sym,
+                fsym2 = a.fx[i].sym2;
+            i64 foff = a.fx[i].off,
+                fadd = a.fx[i].add;
+            bool yisdef = a.syms[fsym].isdef,
+                 ytemp = a.syms[fsym].temp;
+            int ysec = a.syms[fsym].sec,
+                ybind = a.syms[fsym].bind;
+            i64 yval = a.syms[fsym].val;
+            i64 v, pb;
+            int rs;
+            i64 ra;
+            a.line = a.fx[i].line;
+            if (ftype >= A3X_DIFF8)
+            {
+                bool y2isdef = a.syms[fsym2].isdef;
+                int y2sec = a.syms[fsym2].sec;
+                i64 y2val = a.syms[fsym2].val;
+                if (!yisdef | !y2isdef) { a3_fail(a, "difference of undefined symbols\0"); -> 1; };
+                if (ysec == y2sec)
+                {
+                    v = yval - y2val + fadd;
+                    if (ftype == A3X_DIFF8) { a3_set_le_at(a, fsec, foff, v, 1); }
+                    elif (ftype == A3X_DIFF16) { a3_set_le_at(a, fsec, foff, v, 2); }
+                    elif (ftype == A3X_DIFF32) { a3_set_le_at(a, fsec, foff, v, 4); }
+                    else { a3_set_le_at(a, fsec, foff, v, 8); };
+                }
+                elif (y2sec == fsec & ftype == A3X_DIFF32)
+                {
+                    // symbol minus a label of this section: a PC relative value
+                    pb = y2val;
+                    if (ytemp) { ra = yval + fadd + foff - pb; a3_rel_add_at(a, fsec, foff, A3R_REL32, 0 - (ysec + 1), ra); }
+                    else { ra = fadd + foff - pb; a3_rel_add_at(a, fsec, foff, A3R_REL32, fsym, ra); };
+                    if (!a3_addend(a, fsec, foff, A3R_REL32, ra)) { -> 1; };
+                }
+                else { a3_fail(a, "difference across sections\0"); -> 1; };
+                -> 0;
+            };
+            if (!yisdef & ytemp) { a3_fail(a, "undefined local label\0"); -> 1; };
+            if (a3_pcrel(ftype) & yisdef & ysec == fsec & ybind == 0)
+            {
+                if (!a3_apply(a, fsec, foff, ftype, yval + fadd - foff)) { -> 1; };
+                -> 0;
+            };
+            if (ytemp & (ftype == A3R_MOVW | ftype == A3R_MOVT | ftype == A3R_TMOVW | ftype == A3R_TMOVT))
+            {
+                // the half word relocations take a symbol, so a local label is kept in the symbol table
+                a.syms[fsym].keep = true;
+                rs = fsym;
+                ra = fadd;
+            }
+            elif (ytemp)
+            {
+                rs = 0 - (ysec + 1);
+                ra = yval + fadd;
+            }
+            else
+            {
+                rs = fsym;
+                ra = fadd;
+            };
+            a3_rel_add_at(a, fsec, foff, ftype, rs, ra);
+            if (!a3_addend(a, fsec, foff, ftype, ra)) { -> 1; };
+            -> 0;
+        };
+
+        a3_finish(A3* a) -> bool
+        {
+            int i;
+            while (i < a.nfx)
+            {
+                if (a3_fix_one(a, i)!?) { -> a.ok; };
+                i++;
+            };
+            -> a.ok;
+        };
+
+        // ===== ELF writer =====
+
+        a3_strtab_add(ElfBuf* t, byte* name) -> int
+        {
+            int off = t.len;
+            eb_put_n(t, name, ia_strlen(name));
+            eb_put8(t, 0);
+            -> off;
+        };
+
+        a3_sym_listed(A3Sym* y) -> bool
+        {
+            if (y.keep & y.isdef) { -> true; };
+            if (y.temp) { -> false; };
+            if (y.name[0] == 0) { -> false; };
+            if (y.comm) { -> true; };
+            if (y.isdef) { -> true; };
+            if (y.used | y.bind!?) { -> true; };
+            -> false;
+        };
+
+        // offset of ".rel" + name in the section name table
+        a3_rel_name(ElfBuf* shs, byte* name) -> int
+        {
+            const byte* rn = ia_cat2(".rel\0", name);
+            int off = a3_strtab_add(shs, rn);
+            ffree(~rn);
+            -> off;
+        };
+
+        a3_image(A3* a, ElfBuf* o) -> bool
+        {
+            ElfBuf str, shs, sym;
+            int i, k, nrela, nuser, symtab, strtab, shstr, nlocal, ns, nsh, sbase, symidx, symnm, strnm, shsnm, bnd;
+            int* sec_name, rela_name, rela_sec;
+            i64* sec_off, rela_off;
+            i64 symoff, stroff, shsoff, shoff;
+            int symshndx;
+            A3Sym* y;
+            A3Rel* r;
+            int ei;
+            i64 info;
+            if (!a3_finish(a)) { -> false; };
+            nuser = a.nsec;
+            nrela = 0;
+            i = 0;
+            while (i < nuser) { if (a.secs[i].nrel > 0) { nrela++; }; i++; };
+            sec_name = (int*)fmalloc(4 * (nuser + 2));
+            rela_name = (int*)fmalloc(4 * (nuser + 2));
+            rela_sec = (int*)fmalloc(4 * (nuser + 2));
+            sec_off = (i64*)fmalloc(8 * (nuser + 2));
+            rela_off = (i64*)fmalloc(8 * (nuser + 2));
+            eb_init(@str);
+            eb_init(@shs);
+            eb_init(@sym);
+            eb_put8(@str, 0);
+            eb_put8(@shs, 0);
+            // section indices
+            i = 0;
+            k = 0;
+            while (i < nuser)
+            {
+                a.secs[i].eidx = i + 1;
+                a.secs[i].ridx = 0;
+                if (a.secs[i].nrel > 0)
+                {
+                    a.secs[i].ridx = 1 + nuser + k;
+                    rela_sec[k] = i;
+                    k++;
+                };
+                i++;
+            };
+            symtab = 1 + nuser + nrela;
+            strtab = symtab + 1;
+            shstr = symtab + 2;
+            nsh = shstr + 1;
+            // symbol numbering: null, file, section symbols, locals, then globals
+            ei = 1;
+            if (a.file[0]!?) { ei = 2; };
+            ei = ei + nuser;
+            i = 0;
+            while (i < a.nsyms)
+            {
+                y = @a.syms[i];
+                y.eidx = 0;
+                if (a3_sym_listed(y) & y.bind == 0 & y.isdef & !y.comm) { y.eidx = ei; ei++; };
+                i++;
+            };
+            nlocal = ei;
+            i = 0;
+            while (i < a.nsyms)
+            {
+                y = @a.syms[i];
+                if (a3_sym_listed(y) & y.eidx == 0) { y.eidx = ei; ei++; };
+                i++;
+            };
+            ns = ei;
+            // symbol table, 16 byte entries
+            k = 0;
+            while (k < 16) { eb_put8(@sym, 0); k++; };
+            if (a.file[0]!?)
+            {
+                eb_put32(@sym, a3_strtab_add(@str, (byte*)a.file));
+                eb_put32(@sym, 0);
+                eb_put32(@sym, 0);
+                eb_put8(@sym, 4);
+                eb_put8(@sym, 0);
+                eb_put16(@sym, 0xFFF1);
+            };
+            i = 0;
+            while (i < nuser)
+            {
+                eb_put32(@sym, 0);
+                eb_put32(@sym, 0);
+                eb_put32(@sym, 0);
+                eb_put8(@sym, 3);
+                eb_put8(@sym, 0);
+                eb_put16(@sym, i + 1);
+                i++;
+            };
+            k = 0;
+            while (k < 2)
+            {
+                i = 0;
+                while (i < a.nsyms)
+                {
+                    y = @a.syms[i];
+                    if (y.eidx!? & ((k == 0 & y.eidx < nlocal) | (k == 1 & y.eidx >= nlocal)))
+                    {
+                        eb_put32(@sym, a3_strtab_add(@str, y.name));
+                        if (y.comm) { eb_put32(@sym, y.calign); }
+                        elif (a.thumb & y.type == 2 & y.isdef) { eb_put32(@sym, y.val `| 1); }
+                        else { eb_put32(@sym, y.val); };
+                        eb_put32(@sym, y.size);
+                        bnd = y.bind;
+                        if (!y.isdef & !y.comm) { bnd = 1; };
+                        eb_put8(@sym, (bnd << 4) `| y.type);
+                        eb_put8(@sym, y.other);
+                        if (y.comm) { symshndx = 0xFFF2; }
+                        elif (y.isdef) { symshndx = y.sec + 1; }
+                        else { symshndx = 0; };
+                        eb_put16(@sym, symshndx);
+                    };
+                    i++;
+                };
+                k++;
+            };
+            // image: header, section data, relocations, tables, section headers
+            eb_init(o);
+            k = 0;
+            while (k < 52) { eb_put8(o, 0); k++; };
+            i = 0;
+            while (i < nuser)
+            {
+                if (a.secs[i].align > 1) { eb_align(o, a.secs[i].align); };
+                sec_off[i] = o.len;
+                if (!a.secs[i].nobits) { eb_put_n(o, a.secs[i].d.m, a.secs[i].d.len); };
+                i++;
+            };
+            sbase = 1;
+            if (a.file[0]!?) { sbase = 2; };
+            k = 0;
+            while (k < nrela)
+            {
+                eb_align(o, 4);
+                rela_off[k] = o.len;
+                i = rela_sec[k];
+                r = a.secs[i].rel;
+                ei = 0;
+                while (ei < a.secs[i].nrel)
+                {
+                    eb_put32(o, r[ei].off);
+                    if (r[ei].sym < 0) { symidx = sbase + (0 - r[ei].sym - 1); }
+                    else { symidx = a.syms[r[ei].sym].eidx; };
+                    info = ((i64)symidx << 8) `| (i64)r[ei].type;
+                    eb_put32(o, info);
+                    ei++;
+                };
+                k++;
+            };
+            eb_align(o, 4);
+            symoff = o.len;
+            eb_put_n(o, sym.m, sym.len);
+            stroff = o.len;
+            eb_put_n(o, str.m, str.len);
+            // section name table
+            i = 0;
+            while (i < nuser)
+            {
+                sec_name[i] = a3_strtab_add(@shs, a.secs[i].name);
+                i++;
+            };
+            k = 0;
+            while (k < nrela)
+            {
+                i = rela_sec[k];
+                rela_name[k] = a3_rel_name(@shs, a.secs[i].name);
+                k++;
+            };
+            symnm = a3_strtab_add(@shs, ".symtab\0");
+            strnm = a3_strtab_add(@shs, ".strtab\0");
+            shsnm = a3_strtab_add(@shs, ".shstrtab\0");
+            shsoff = o.len;
+            eb_put_n(o, shs.m, shs.len);
+            eb_align(o, 4);
+            shoff = o.len;
+            // null section header
+            k = 0;
+            while (k < 40) { eb_put8(o, 0); k++; };
+            i = 0;
+            while (i < nuser)
+            {
+                eb_put32(o, sec_name[i]);
+                eb_put32(o, a.secs[i].stype);
+                eb_put32(o, a.secs[i].flags);
+                eb_put32(o, 0);
+                eb_put32(o, sec_off[i]);
+                eb_put32(o, a.secs[i].len);
+                eb_put32(o, 0);
+                eb_put32(o, 0);
+                eb_put32(o, a.secs[i].align);
+                eb_put32(o, a.secs[i].entsize);
+                i++;
+            };
+            k = 0;
+            while (k < nrela)
+            {
+                i = rela_sec[k];
+                eb_put32(o, rela_name[k]);
+                eb_put32(o, 9);
+                eb_put32(o, 64);
+                eb_put32(o, 0);
+                eb_put32(o, rela_off[k]);
+                eb_put32(o, (i64)a.secs[i].nrel * 8);
+                eb_put32(o, symtab);
+                eb_put32(o, i + 1);
+                eb_put32(o, 4);
+                eb_put32(o, 8);
+                k++;
+            };
+            // .symtab
+            eb_put32(o, symnm);
+            eb_put32(o, 2);
+            eb_put32(o, 0);
+            eb_put32(o, 0);
+            eb_put32(o, symoff);
+            eb_put32(o, sym.len);
+            eb_put32(o, strtab);
+            eb_put32(o, nlocal);
+            eb_put32(o, 4);
+            eb_put32(o, 16);
+            // .strtab
+            eb_put32(o, strnm);
+            eb_put32(o, 3);
+            eb_put32(o, 0);
+            eb_put32(o, 0);
+            eb_put32(o, stroff);
+            eb_put32(o, str.len);
+            eb_put32(o, 0);
+            eb_put32(o, 0);
+            eb_put32(o, 1);
+            eb_put32(o, 0);
+            // .shstrtab
+            eb_put32(o, shsnm);
+            eb_put32(o, 3);
+            eb_put32(o, 0);
+            eb_put32(o, 0);
+            eb_put32(o, shsoff);
+            eb_put32(o, shs.len);
+            eb_put32(o, 0);
+            eb_put32(o, 0);
+            eb_put32(o, 1);
+            eb_put32(o, 0);
+            // file header: ELFCLASS32, little endian, ET_REL, EM_ARM, EABI version 5, soft float ABI
+            eb_patch(o, 0, 0x464C457F, 4);
+            eb_patch(o, 4, 1, 1);
+            eb_patch(o, 5, 1, 1);
+            eb_patch(o, 6, 1, 1);
+            eb_patch(o, 16, 1, 2);
+            eb_patch(o, 18, 40, 2);
+            eb_patch(o, 20, 1, 4);
+            eb_patch(o, 32, shoff, 4);
+            eb_patch(o, 36, 0x05000200, 4);
+            eb_patch(o, 40, 52, 2);
+            eb_patch(o, 46, 40, 2);
+            eb_patch(o, 48, nsh, 2);
+            eb_patch(o, 50, shstr, 2);
+            ffree((byte*)sec_name);
+            ffree((byte*)rela_name);
+            ffree((byte*)rela_sec);
+            ffree((byte*)sec_off);
+            ffree((byte*)rela_off);
+            ffree(str.m);
+            ffree(shs.m);
+            ffree(sym.m);
+            -> o.ok;
+        };
+
+        a3_new() -> A3*
+        {
+            A3* z;
+            A3* a = (A3*)fmalloc((u64)@z[1]);
+            int i;
+            a.nsec = 0;
+            a.cur = 0;
+            a.syms = (A3Sym*)0;
+            a.nsyms = 0;
+            a.scap = 0;
+            a.fx = (A3Fix*)0;
+            a.nfx = 0;
+            a.fxcap = 0;
+            a.dpvfp = false;
+            a.err = (byte*)0;
+            a.line = 0;
+            a.anon = 0;
+            a.ok = true;
+            a.thumb = false;
+            a.file[0] = 0;
+            a.lcap = 1048576;
+            a.lbuf = (byte*)fmalloc((u64)a.lcap);
+            a.hcap = 4096;
+            a.shash = (int*)fmalloc((u64)(4 * a.hcap));
+            while (i < a.hcap) { a.shash[i] = 0; i++; };
+            // llvm-mc order: .text, .data, .bss
+            a3_sec_get(a, ".text\0", 1, 6);
+            a3_sec_get(a, ".data\0", 1, 3);
+            a3_sec_get(a, ".bss\0", 8, 3);
+            a.secs[0].align = 4;
+            a.secs[1].align = 1;
+            a.secs[2].align = 1;
+            -> a;
+        };
+
+        // Assembles len bytes of text. Returns false with a.err and a.line set on the first error.
+        a3_assemble(A3* a, byte* text, int len) -> bool
+        {
+            int i, j, n, k;
+            while (i < len)
+            {
+                j = i;
+                while (j < len & text[j] !== 10) { j++; };
+                n = j - i;
+                a.line++;
+                if (n >= a.lcap) { -> a3_fail(a, "line too long\0"); };
+                {
+                    k = 0;
+                    while (k < n) { a.lbuf[k] = text[i + k]; k++; };
+                    a.lbuf[n] = 0;
+                };
+                if (!a3_line(a, a.lbuf, n)) { if (a.ok) { a3_fail(a, "assembly failed\0"); }; -> false; };
+                i = j + 1;
+            };
+            -> a.ok;
+        };
+
+        a3_write_elf(A3* a, byte* path) -> bool
+        {
+            ElfBuf o;
+            eb_init(@o);
+            defer (void)o;
+            void* f;
+            int wrote;
+            if (!a3_image(a, @o)) { if (a.ok) { a3_fail(a, "cannot build the object\0"); }; -> false; };
+            f = fopen(path, g"wb\0");
+            if (f == (void*)0) { a3_fail(a, "cannot open the output file\0"); -> false; };
+            wrote = fwrite(o.m, 1, o.len, f);
+            fclose(f);
+            if (wrote !== o.len) { a3_fail(a, "short write\0"); -> false; };
+            -> true;
+        };
+    };
+};
+
+#endif;

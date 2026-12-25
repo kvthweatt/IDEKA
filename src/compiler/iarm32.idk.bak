@@ -1,0 +1,3687 @@
+// Author: Karac V. Thweatt
+//
+// iarm32.idk - ARM 32 bit assembly backend (A32 / ARM mode, AAPCS style registers, VFP floats, Linux EABI)
+//
+// Counterpart of ix86_32.idk for 32 bit ARM. It builds the shared code model (imodel.idk) through the target
+// independent part of the SSA code generator (issa.idk), so the front end, the optimizations and the data layout
+// are the ones of the other backends. Everything an instruction set decides lives here.
+//
+// Model of this first version: every SSA value lives in a frame slot (aggregates in a slot of their own size).
+// Integers of 32 bits or less are kept zero extended to 32 bits. Integers of 33 to 64 bits are PAIRS: two 32 bit
+// words, low word first, handled with adds/adc, subs/sbc, umull partial products, conditional shifts, and a
+// runtime helper for division. Pointers are 32 bits. Each instruction loads its operands into scratch registers,
+// computes and stores the result. There is no register allocator yet.
+//
+// Registers: r0 r1 r2 r3 are scratch, r4 and r5 are scratch that the function always saves, r12 (ip) is the
+// scratch of address and immediate construction, r11 is the frame pointer, r13 sp, r14 lr.
+//
+// Frame: the prologue is push {r0-r3}; push {r4,r5,r11,lr}; add r11, sp, #16. So the incoming argument words
+// are one contiguous sequence starting at [r11], r4 is at r11-16, r5 at r11-12, the old r11 at r11-8, lr at
+// r11-4, an 8 byte scratch area at r11-24, value slots below that.
+//
+// Calls: the arguments are one contiguous sequence of 32 bit words (a 64 bit value or double takes two words
+// with no alignment padding, an aggregate its size rounded up to 4). The first four words travel in r0-r3, the
+// rest on the stack. Results come back in r0, r1:r0 for 64 bit integers, r0 for float and r1:r0 for double.
+// An aggregate result goes through a hidden first argument, the address of the result, and that address is also
+// returned in r0. This is not the AAPCS: the compiler's own code calls itself with it. Floats travel in core
+// registers and are moved to VFP registers only to compute.
+//
+#ifndef IDEKA_STANDARD
+#import <standard.idk>;
+#endif;
+
+#ifndef IDEKA_AST
+#import "iast.idk";
+#endif;
+
+#ifndef IDEKA_TYPES
+#import "itypesys.idk";
+#endif;
+
+#ifndef IDEKA_MODEL
+#import "imodel.idk";
+#endif;
+
+#ifndef IDEKA_A32
+#def IDEKA_A32 1;
+
+using IDEKA::ast;
+using IDEKA::preprocessor;
+using IDEKA::types;
+using IDEKA::ir;
+
+namespace IDEKA
+{
+    namespace a32
+    {
+#import "issa.idk:IDEKA_ISSA_TYPES";
+
+#def AR0 0;
+#def AR1 1;
+#def AR2 2;
+#def AR3 3;
+#def AR4 4;
+#def AR5 5;
+#def AR_FP 11;
+#def AR_IP 12;
+#def AR_SP 13;
+#def AR_LR 14;
+
+// Frame: r11-16 saved r4, r11-12 saved r5, r11-8 saved r11, r11-4 saved lr, r11-24..r11-17 scratch, value slots below
+#def AX_SCR 24;
+
+// --thumb: Thumb-2 code (Cortex-M class, FPv4-SP) instead of ARM mode
+bool a32_thumb = false;
+
+a32_set_thumb(bool b) -> void
+{
+    a32_thumb = b;
+    ->;
+};
+
+// Per function state of the backend, GF.tg
+struct A32GF
+{
+    int pad;
+};
+
+object A32Module
+{
+            // state shared with the other backends
+#import "issa.idk:IDEKA_ISSA_STATE";
+
+            // state of the ARM backend
+            int abi;            // 1 for the Windows ARM32 ABI (PE32 objects, Thumb-2 only), else 0
+            int gfn;
+            int nlab;           // local label counter of the function being written
+            int fsz;            // bytes of frame taken by value slots so far, counted from r11
+            int fargs;          // bytes of incoming arguments of the function being written
+            bool hasdyn;        // the function allocates stack dynamically
+            bool needdiv;       // the module uses the division helpers
+            Buf fb;             // body text of the function being written
+            Buf ot;             // text of the last memory operand made by x_mop
+            Buf cb2;            // scratch text
+            Buf eo;
+            byte* am_sym;       // address under construction: symbol (null for none), displacement, register or -1, frame relative
+            i64 am_off;
+            int am_reg;
+            bool am_fp;
+            int bfsh, bfw;      // set by x_gepwalk: bit shift and width of a bit packed member the gep names, 0 width when none
+            byte* nxcc;         // condition of a compare fused into the branch after it, null when none
+            SI* nxsi;           // the compare that was fused
+            i64 scv2;
+
+            __init(byte* name) -> this
+            {
+                this.s_mod_init(name);
+                this.ptrsz = 4;
+                this.scal8 = 1;
+                this.abi = 0;
+                this.gfn = 0;
+                this.nlab = 0;
+                this.fsz = 0;
+                this.fargs = 0;
+                this.hasdyn = false;
+                this.needdiv = false;
+                this.fb.__init();
+                this.ot.__init();
+                this.cb2.__init();
+                this.eo.__init();
+                this.am_sym = (byte*)0;
+                this.am_off = (i64)0;
+                this.am_reg = 0 - 1;
+                this.am_fp = false;
+                this.nxcc = (byte*)0;
+                this.nxsi = (SI*)0;
+                this.ierr_f = (byte*)0;
+                this.ierr_g = (byte*)0;
+                this.ierr_w = (byte*)0;
+                -> this;
+            };
+
+            __expr() -> A32Module* -> this;
+
+            inl_bare(Buf* out, byte* n) -> void
+            {
+                int i, j;
+                while (n[i]!?)
+                {
+                    if (n[i] == '_' & n[i + 1] == '_')
+                    {
+                        j = i + 2;
+                        while (n[j] >= '0' & n[j] <= '9') { j++; };
+                        if (j > i + 2 & n[j] == '_' & n[j + 1] == '_') { out.put_n(n, i); ->; };
+                    };
+                    i++;
+                };
+                out.put_str(n);
+                ->;
+            };
+
+            inline_error(Buf* out) -> bool
+            {
+                if (this.ierr_g == (byte*)0) { -> false; };
+                out.put_str(g"inline function '\0");
+                this.inl_bare(out, this.ierr_g);
+                out.put_str(g"' could not be expanded in '\0");
+                this.inl_bare(out, this.ierr_f);
+                out.put_str(g"': \0");
+                out.put_str(this.ierr_w);
+                -> true;
+            };
+
+            __exit() -> void
+            {
+                this.fb.__exit();
+                this.ot.__exit();
+                this.cb2.__exit();
+                this.eo.__exit();
+                -> this.s_mod_free();
+            };
+
+#import "issa.idk:IDEKA_ISSA_MODULE";
+#import "issa.idk:IDEKA_ISSA_DATA";
+
+            // ----------------------------------------------------------
+            // Builder hooks
+            // ----------------------------------------------------------
+
+            a_win() -> bool -> false;
+
+            a_put_function(Buf* out, IRFunc* f) -> void
+            {
+                if (f.is_decl) { ->; };
+                this.gfn = this.gfn + 1;
+                if (this.s_func(f, out)) { ->; };
+                // the function needs something the code generator cannot do: the output is not assembled
+                this.nunsup++;
+                if (this.gwhys!?) { this.a_note(this.a_sym(f.self.text), this.gwhys); }
+                else { this.a_note(this.a_sym(f.self.text), g"control flow\0"); };
+                out.put_str(f"# unsupported: {this.a_sym(f.self.text)}: \0");
+                if (this.gwhys!?) { out.put_str(this.gwhys); } else { out.put_str(g"control flow\0"); };
+                out.put(10);
+                ->;
+            };
+
+            a_emit(Buf* out) -> void
+            {
+                int i;
+                out.put_str(g"\t.file \0");
+                put_quoted(out, this.mod_name);
+                out.put(10);
+                this.s_inline_all();
+                while (i < this.funcs.len)
+                {
+                    this.a_put_function(out, (IRFunc*)this.funcs.items[i]);
+                    i++;
+                };
+                i = 0;
+                while (i < this.globals.len)
+                {
+                    this.a_put_global(out, (IRGlobal*)this.globals.items[i]);
+                    i++;
+                };
+                out.put_str(this.cdata.mem);
+                if (this.zmax > 0)
+                {
+                    out.put_str(this.a_rodata());
+                    out.put_str(g"\t.p2align 4\n.LZERO:\n\0");
+                    this.a_zero(out, this.zmax);
+                };
+                if (this.needdiv) { this.x_divhelper(out); };
+                ss_emit_lext(out, this.lext_recs, false);
+                this.lext_recs = (PtrVec*)0;
+                out.put_str(g"\t.section .note.GNU-stack,\"\",%progbits\n\0");
+                ->;
+            };
+
+            emit(Buf* out) -> void
+            {
+                this.a_emit(out);
+                ->;
+            };
+
+#import "issa.idk:IDEKA_ISSA";
+
+            // ----------------------------------------------------------
+            // Target interface. The register allocator, the vector and string passes of issa.idk do not exist
+            // on this target.
+            // ----------------------------------------------------------
+
+            s_allocmask(int cls) -> i64 -> (i64)0;
+            s_npref(int cls) -> int -> 0;
+            s_pref(int cls, int k) -> int -> 0;
+            s_cntb() -> bool -> false;
+            s_runb() -> bool -> false;
+            s_strlen() -> bool -> false;
+            s_thread() -> bool -> false;
+            s_fvec_one(GB* hb) -> bool -> false;
+
+            s_tgt_free(GF* g) -> void
+            {
+                ffree((byte*)g.tg);
+                g.tg = (void*)0;
+                ->;
+            };
+
+            s_gf_new(IRFunc* f) -> GF*
+            {
+                GF* g = (GF*)fmalloc((u64)(((sizeof(GF) + 7) / 8) * 2));
+                g.tg = (void*)fmalloc((u64)(((sizeof(A32GF) + 7) / 8) * 2));
+                g.f = f;
+                g.bl = pv_new();
+                g.rpo = (GB**)0;
+                g.nb = 0;
+                g.nvr = 32;
+                g.capvr = 0;
+                g.vcls = (int*)0;
+                g.vwgt = (int*)0;
+                g.vcol = (int*)0;
+                g.vslot = (int*)0;
+                g.vforb = (i64*)0;
+                g.vhint = (int*)0;
+                g.vlnk = (int*)0;
+                g.vdef = (int*)0;
+                g.vglob = (int*)0;
+                g.vuse = (int*)0;
+                g.nglob = 0;
+                g.mlast = 0;
+                g.rcap = 0;
+                g.nl = 0;
+                g.occ = 0;
+                g.lpos = (int*)0;
+                g.llist = (int*)0;
+                g.gv = (int*)0;
+                g.gw = (int*)0;
+                g.cur = (int*)0;
+                -> g;
+            };
+
+            // Compiles f with the SSA code generator. Returns false when the function needs something this
+            // backend cannot do yet.
+            s_func(IRFunc* f, Buf* out) -> bool
+            {
+                bool ok;
+                this.gwhy = 0;
+                this.gwhys = (byte*)0;
+                this.cf = f;
+                if (this.a_naked(f))
+                {
+                    this.x_naked(f, out);
+                    -> this.gwhy == 0;
+                };
+                this.sf = this.s_gf_new(f);
+                ok = this.s_cfg();
+                if (ok)
+                {
+                    this.s_prep();
+                    this.s_promote();
+                    if (SSA_OPT_FOLD == 1) { this.s_opt(); };
+                    this.s_prep();
+                    ok = this.s_recfg();
+                    if (ok & SSA_OPT_MERGE == 1)
+                    {
+                        if (this.s_merge()) { ok = this.s_recfg(); };
+                    };
+                    if (ok & f.nobranch)
+                    {
+                        ok = this.s_nb_prep();
+                        if (ok) { if (this.s_nb_lin()) { ok = this.s_after(true, true); }; };
+                    };
+                    if (ok) { ok = this.s_passes(); };
+                    if (ok)
+                    {
+                        this.s_dce();
+                        this.s_loops();
+                        if (SSA_OPT_SINK == 1) { this.s_sink(); };
+                        this.s_users();
+                        ok = this.x_func(f, out);
+                    };
+                };
+                this.s_gf_free(f);
+                if (this.gwhy!?) { ok = false; };
+                -> ok;
+            };
+
+            // ----------------------------------------------------------
+            // Text helpers: everything is appended to fb, the body of the function being written
+            // ----------------------------------------------------------
+
+            p(byte* s) -> void
+            {
+                this.fb.put_str(s);
+                ->;
+            };
+
+            pn(int n) -> void
+            {
+                this.fb.put_int(n);
+                ->;
+            };
+
+            nl() -> void
+            {
+                this.fb.put(10);
+                ->;
+            };
+
+            // Register name
+            pr(int r) -> void
+            {
+                if (r == 13) { this.fb.put_str(g"sp\0"); ->; };
+                if (r == 14) { this.fb.put_str(g"lr\0"); ->; };
+                this.fb.put(114);
+                this.fb.put_int(r);
+                ->;
+            };
+
+            // New local label number
+            lab() -> int
+            {
+                this.nlab++;
+                -> this.nlab;
+            };
+
+            // Label text .LX<function>_<n> of local label n
+            plab(int n) -> void
+            {
+                this.fb.put_str(g".LX\0");
+                this.fb.put_int(this.gfn);
+                this.fb.put(95);
+                this.fb.put_int(n);
+                ->;
+            };
+
+            // Label text of block gb
+            pblk(GB* gb) -> void
+            {
+                this.fb.put_str(g".LB\0");
+                this.fb.put_int(this.gfn);
+                this.fb.put(95);
+                this.fb.put_int(gb.id);
+                ->;
+            };
+
+            // "\tmn" followed by the condition suffix cc and a space
+            en(byte* mn, byte* cc) -> void
+            {
+                this.fb.put(9);
+                this.fb.put_str(mn);
+                this.fb.put_str(cc);
+                this.fb.put(32);
+                ->;
+            };
+
+            // "\tmn ra, rb\n"
+            r2(byte* mn, int a, int b) -> void
+            {
+                this.en(mn, g"\0");
+                this.pr(a);
+                this.p(g", \0");
+                this.pr(b);
+                this.nl();
+                ->;
+            };
+
+            // "\tmn ra, rb, rc\n"
+            r3(byte* mn, int a, int b, int c) -> void
+            {
+                this.en(mn, g"\0");
+                this.pr(a);
+                this.p(g", \0");
+                this.pr(b);
+                this.p(g", \0");
+                this.pr(c);
+                this.nl();
+                ->;
+            };
+
+            // "\tmn ra, rb, #k\n"
+            ri(byte* mn, int a, int b, int k) -> void
+            {
+                this.en(mn, g"\0");
+                this.pr(a);
+                this.p(g", \0");
+                this.pr(b);
+                this.p(g", #\0");
+                this.pn(k);
+                this.nl();
+                ->;
+            };
+
+            // "\tmn ra, #k\n"
+            r1i(byte* mn, int a, int k) -> void
+            {
+                this.en(mn, g"\0");
+                this.pr(a);
+                this.p(g", #\0");
+                this.pn(k);
+                this.nl();
+                ->;
+            };
+
+            // "\tb<cc> label\n"
+            bcc(byte* cc) -> void
+            {
+                this.en(g"b\0", cc);
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Types
+            // ----------------------------------------------------------
+
+            // Width in bits of a scalar type
+            x_wid(IRType* t) -> int
+            {
+                if (t.kind == LK.INT) { -> t.width; };
+                if (t.kind == LK.FLOAT) { -> 32; };
+                if (t.kind == LK.DOUBLE) { -> 64; };
+                -> 32;
+            };
+
+            // True when t is held as two 32 bit words
+            x_pair(IRType* t) -> bool
+            {
+                if (t.kind == LK.INT) { -> t.width > 32; };
+                -> t.kind == LK.DOUBLE;
+            };
+
+            x_isfp(IRType* t) -> bool -> t.kind == LK.FLOAT | t.kind == LK.DOUBLE;
+
+            // Bytes a value of type t takes in a slot or in the argument area
+            x_slotsz(IRType* t) -> int
+            {
+                int s;
+                if (this.s_isagg(t))
+                {
+                    s = this.a_size(t);
+                    -> (s + 3) / 4 * 4;
+                };
+                if (this.x_pair(t)) { -> 8; };
+                -> 4;
+            };
+
+            // Sign extension of the low w bits of v to 64 bits
+            x_sx(u64 v, int w) -> i64
+            {
+                -> this.s_sx(v, w);
+            };
+
+            // ----------------------------------------------------------
+            // Immediates
+            // ----------------------------------------------------------
+
+            // True when the 32 bit value k is an A32 modified immediate: an 8 bit value rotated right by an even amount
+            x_enc(i64 k) -> bool
+            {
+                i64 v = k `& (i64)4294967295;
+                i64 r;
+                int s = 0;
+                if (a32_thumb)
+                {
+                    // Thumb-2 modified immediate: a byte, a byte repeated in a pattern, or a byte with its top bit set rotated by 8 to 31
+                    i64 b = v `& (i64)255;
+                    if (v <= (i64)255) { -> true; };
+                    if (v == b * (i64)65537 | v == b * (i64)16777472 | v == b * (i64)16843009) { -> true; };
+                    s = 8;
+                    while (s < 32)
+                    {
+                        r = ((v << (i64)s) `| (v >> (i64)(32 - s))) `& (i64)4294967295;
+                        if (r >= (i64)128 & r <= (i64)255) { -> true; };
+                        s++;
+                    };
+                    -> false;
+                };
+                while (s < 32)
+                {
+                    if (s == 0) { r = v; }
+                    else { r = ((v << (i64)s) `| (v >> (i64)(32 - s))) `& (i64)4294967295; };
+                    if (r < (i64)256) { -> true; };
+                    s = s + 2;
+                };
+                -> false;
+            };
+
+            // reg = the 32 bit immediate k
+            x_movi(int reg, i64 k) -> void
+            {
+                i64 v = k `& (i64)4294967295;
+                i64 n = (i64)4294967295 - v;
+                if (this.x_enc(v))
+                {
+                    this.en(g"mov\0", g"\0");
+                    this.pr(reg);
+                    this.p(g", #\0");
+                    put_i64(@this.fb, v);
+                    this.nl();
+                    ->;
+                };
+                if (this.x_enc(n))
+                {
+                    this.en(g"mvn\0", g"\0");
+                    this.pr(reg);
+                    this.p(g", #\0");
+                    put_i64(@this.fb, n);
+                    this.nl();
+                    ->;
+                };
+                this.en(g"movw\0", g"\0");
+                this.pr(reg);
+                this.p(g", #\0");
+                put_i64(@this.fb, v `& (i64)65535);
+                this.nl();
+                if (v > (i64)65535)
+                {
+                    this.en(g"movt\0", g"\0");
+                    this.pr(reg);
+                    this.p(g", #\0");
+                    put_i64(@this.fb, (v >> (i64)16) `& (i64)65535);
+                    this.nl();
+                };
+                ->;
+            };
+
+            // rd = rn + k, k a signed 32 bit amount. r12 is the scratch when k does not encode.
+            x_addi(int rd, int rn, i64 k) -> void
+            {
+                i64 a = k;
+                if (a == (i64)0)
+                {
+                    if (rd !== rn) { this.r2(g"mov\0", rd, rn); };
+                    ->;
+                };
+                if (a > (i64)2147483647) { a = a - (i64)4294967296; };
+                if (a > (i64)0 & this.x_enc(a))
+                {
+                    this.en(g"add\0", g"\0");
+                    this.pr(rd);
+                    this.p(g", \0");
+                    this.pr(rn);
+                    this.p(g", #\0");
+                    put_i64(@this.fb, a);
+                    this.nl();
+                    ->;
+                };
+                if (a < (i64)0 & this.x_enc((i64)0 - a))
+                {
+                    this.en(g"sub\0", g"\0");
+                    this.pr(rd);
+                    this.p(g", \0");
+                    this.pr(rn);
+                    this.p(g", #\0");
+                    put_i64(@this.fb, (i64)0 - a);
+                    this.nl();
+                    ->;
+                };
+                this.x_movi(AR_IP, a `& (i64)4294967295);
+                this.r3(g"add\0", rd, rn, AR_IP);
+                ->;
+            };
+
+            // reg = the address sym + off
+            x_symaddr(int reg, byte* sym, i64 off) -> void
+            {
+                i64 o = off;
+                if (o > (i64)2147483647) { o = o - (i64)4294967296; };
+                if (o > (i64)32767 | o < (i64)0 - (i64)32768)
+                {
+                    this.x_symaddr(reg, sym, (i64)0);
+                    this.x_addi(reg, reg, o);
+                    ->;
+                };
+                this.en(g"movw\0", g"\0");
+                this.pr(reg);
+                this.p(g", #:lower16:\0");
+                this.p(sym);
+                if (o !== (i64)0)
+                {
+                    if (o > (i64)0) { this.fb.put(43); };
+                    put_i64(@this.fb, o);
+                };
+                this.nl();
+                this.en(g"movt\0", g"\0");
+                this.pr(reg);
+                this.p(g", #:upper16:\0");
+                this.p(sym);
+                if (o !== (i64)0)
+                {
+                    if (o > (i64)0) { this.fb.put(43); };
+                    put_i64(@this.fb, o);
+                };
+                this.nl();
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Values: constants, slots, addresses
+            // ----------------------------------------------------------
+
+            // True when p is a constant, kind and payload are in sck, scv, scs
+            x_const(IRValue* p) -> bool
+            {
+                IRValue* v = this.s_res(p);
+                if (v.vr!? | v.fo!?) { -> false; };
+                -> this.s_isc(v);
+            };
+
+            // True when p is the address of a frame object (an alloca)
+            x_isfo(IRValue* p) -> bool
+            {
+                IRValue* v = this.s_res(p);
+                -> v.fo!?;
+            };
+
+            // Word w of the constant value as 32 bits, w 0 low and 1 high. The constant was classified by x_const.
+            x_cw(int w) -> i64
+            {
+                i64 b = this.scv;
+                if (w == 1) { -> (b >> (i64)32) `& (i64)4294967295; };
+                -> b `& (i64)4294967295;
+            };
+
+            // True when o is an immediate offset the load or store takes. lim is the A32 limit, Thumb-2 takes -255 to 4095 for every size.
+            x_inr(i64 o, int lim) -> bool
+            {
+                if (a32_thumb) { -> o >= (i64)0 - (i64)255 & o <= (i64)4095; };
+                -> o >= (i64)0 - (i64)lim & o <= (i64)lim;
+            };
+
+            // The same for a 32 bit offset
+            x_inri(int o, int lim) -> bool
+            {
+                if (a32_thumb) { -> o >= 0 - 255 & o <= 4095; };
+                -> o >= 0 - lim & o <= lim;
+            };
+
+            // Memory access of a 32 bit word, byte or halfword at [r11 + off]: "\tmn reg, [r11, #off]"
+            x_fpmem(byte* mn, int reg, int off, int lim) -> void
+            {
+                if (this.x_inri(off, lim))
+                {
+                    this.en(mn, g"\0");
+                    this.pr(reg);
+                    this.p(g", [r11, #\0");
+                    this.pn(off);
+                    this.p(g"]\n\0");
+                    ->;
+                };
+                this.x_addi(AR_IP, AR_FP, (i64)off);
+                this.en(mn, g"\0");
+                this.pr(reg);
+                this.p(g", [r12]\n\0");
+                ->;
+            };
+
+            // Loads word w of the value p into register reg. A value of 32 bits or less has the high word zero.
+            x_lw(int reg, IRValue* p, int w) -> void
+            {
+                IRValue* v = this.s_res(p);
+                if (this.x_const(v))
+                {
+                    if (this.sck == CK_SYM)
+                    {
+                        if (w == 1) { this.x_movi(reg, (i64)0); ->; };
+                        this.x_symaddr(reg, this.scs, this.scv);
+                        ->;
+                    };
+                    if (this.sck == CK_INT | this.sck == CK_FP)
+                    {
+                        this.x_movi(reg, this.x_cw(w));
+                        ->;
+                    };
+                    if (this.sck == CK_ZERO)
+                    {
+                        this.x_movi(reg, (i64)0);
+                        ->;
+                    };
+                    this.s_fail(g"constant operand\0");
+                    ->;
+                };
+                if (v.fo!?)
+                {
+                    if (w == 1) { this.x_movi(reg, (i64)0); ->; };
+                    this.x_addi(reg, AR_FP, (i64)v.slot);
+                    ->;
+                };
+                if (v.vr == 0)
+                {
+                    this.s_fail(g"operand without definition\0");
+                    ->;
+                };
+                if (w == 1 & !this.x_pair(v.ty))
+                {
+                    this.x_movi(reg, (i64)0);
+                    ->;
+                };
+                this.x_fpmem(g"ldr\0", reg, v.slot + 4 * w, 4095);
+                ->;
+            };
+
+            // Stores register reg to word w of the slot of the result value v
+            x_sw(IRValue* v, int w, int reg) -> void
+            {
+                this.x_fpmem(g"str\0", reg, v.slot + 4 * w, 4095);
+                ->;
+            };
+
+            // Sign extends the low w bits held in reg in place, w below 32
+            x_sext(int reg, int w) -> void
+            {
+                if (w >= 32) { ->; };
+                if (w == 8)
+                {
+                    this.r2(g"sxtb\0", reg, reg);
+                    ->;
+                };
+                if (w == 16)
+                {
+                    this.r2(g"sxth\0", reg, reg);
+                    ->;
+                };
+                this.ri(g"lsl\0", reg, reg, 32 - w);
+                this.ri(g"asr\0", reg, reg, 32 - w);
+                ->;
+            };
+
+            // Clears the bits of reg above w, w below 32
+            x_mask(int reg, int w) -> void
+            {
+                if (w >= 32 | w <= 0) { ->; };
+                if (w == 8)
+                {
+                    this.r2(g"uxtb\0", reg, reg);
+                    ->;
+                };
+                if (w == 16)
+                {
+                    this.r2(g"uxth\0", reg, reg);
+                    ->;
+                };
+                this.en(g"ubfx\0", g"\0");
+                this.pr(reg);
+                this.p(g", \0");
+                this.pr(reg);
+                this.p(g", #0, #\0");
+                this.pn(w);
+                this.nl();
+                ->;
+            };
+
+            // Clears the bits of a pair above w, w from 33 to 63, in the high word held in reg
+            x_maskhi(int reg, int w) -> void
+            {
+                if (w >= 64 | w <= 32) { ->; };
+                this.x_mask(reg, w - 32);
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Addresses of memory operands
+            // ----------------------------------------------------------
+
+            // Sets up the address of pointer value p. A symbol or frame object needs no register; any other value is
+            // loaded into reg.
+            x_addr(IRValue* p, int reg) -> void
+            {
+                IRValue* v = this.s_res(p);
+                this.am_sym = (byte*)0;
+                this.am_off = (i64)0;
+                this.am_reg = 0 - 1;
+                this.am_fp = false;
+                if (this.x_const(v))
+                {
+                    if (this.sck == CK_SYM)
+                    {
+                        this.am_sym = this.scs;
+                        this.am_off = this.scv;
+                        ->;
+                    };
+                    if (this.sck == CK_INT)
+                    {
+                        this.am_off = this.scv `& (i64)4294967295;
+                        ->;
+                    };
+                    this.s_fail(g"address constant\0");
+                    ->;
+                };
+                if (v.fo!?)
+                {
+                    this.am_fp = true;
+                    this.am_off = (i64)v.slot;
+                    ->;
+                };
+                this.x_lw(reg, v, 0);
+                this.am_reg = reg;
+                ->;
+            };
+
+            // Memory instruction "mn rt, [address set up by x_addr + extra]". lim is the largest immediate offset the
+            // instruction takes: 4095 for ldr, str, ldrb, strb, 255 for the halfword forms.
+            x_mop(byte* mn, int rt, int extra, int lim) -> void
+            {
+                i64 o = this.am_off + (i64)extra;
+                int base;
+                if (this.am_sym!?)
+                {
+                    this.x_symaddr(AR_IP, this.am_sym, o);
+                    this.en(mn, g"\0");
+                    this.pr(rt);
+                    this.p(g", [r12]\n\0");
+                    ->;
+                };
+                if (this.am_fp | this.am_reg >= 0)
+                {
+                    base = this.am_reg;
+                    if (this.am_fp) { base = AR_FP; };
+                    if (this.x_inr(o, lim))
+                    {
+                        this.en(mn, g"\0");
+                        this.pr(rt);
+                        this.p(g", [\0");
+                        this.pr(base);
+                        this.p(g", #\0");
+                        put_i64(@this.fb, o);
+                        this.p(g"]\n\0");
+                        ->;
+                    };
+                    this.x_addi(AR_IP, base, o);
+                    this.en(mn, g"\0");
+                    this.pr(rt);
+                    this.p(g", [r12]\n\0");
+                    ->;
+                };
+                this.x_movi(AR_IP, o `& (i64)4294967295);
+                this.en(mn, g"\0");
+                this.pr(rt);
+                this.p(g", [r12]\n\0");
+                ->;
+            };
+
+            // reg = the address set up by x_addr plus extra
+            x_lea(int reg, int extra) -> void
+            {
+                i64 o = this.am_off + (i64)extra;
+                if (this.am_sym!?)
+                {
+                    this.x_symaddr(reg, this.am_sym, o);
+                    ->;
+                };
+                if (this.am_fp)
+                {
+                    this.x_addi(reg, AR_FP, o);
+                    ->;
+                };
+                if (this.am_reg >= 0)
+                {
+                    this.x_addi(reg, this.am_reg, o);
+                    ->;
+                };
+                this.x_movi(reg, o `& (i64)4294967295);
+                ->;
+            };
+
+            // Address of the aggregate value v in reg: its slot, or the zero block for a zero constant
+            x_agg(IRValue* p, int reg) -> void
+            {
+                IRValue* v = this.s_res(p);
+                int n;
+                if (this.x_const(v))
+                {
+                    if (this.sck == CK_ZERO)
+                    {
+                        n = this.a_size(v.ty);
+                        if (n > this.zmax) { this.zmax = n; };
+                        this.x_symaddr(reg, g".LZERO\0", (i64)0);
+                        ->;
+                    };
+                    this.s_fail(g"aggregate constant\0");
+                    ->;
+                };
+                if (v.vr == 0) { this.s_fail(g"aggregate without definition\0"); ->; };
+                this.x_addi(reg, AR_FP, (i64)v.slot);
+                ->;
+            };
+
+            // Copies n bytes from the address in r4 to the address in r5. Uses r0 and r2, advances r4 and r5 in the loop form.
+            x_copy(int n) -> void
+            {
+                int i, l1;
+                if (n <= 32)
+                {
+                    while (i + 4 <= n)
+                    {
+                        this.en(g"ldr\0", g"\0");
+                        this.p(g"r0, [r4, #\0");
+                        this.pn(i);
+                        this.p(g"]\n\0");
+                        this.en(g"str\0", g"\0");
+                        this.p(g"r0, [r5, #\0");
+                        this.pn(i);
+                        this.p(g"]\n\0");
+                        i = i + 4;
+                    };
+                    while (i < n)
+                    {
+                        this.en(g"ldrb\0", g"\0");
+                        this.p(g"r0, [r4, #\0");
+                        this.pn(i);
+                        this.p(g"]\n\0");
+                        this.en(g"strb\0", g"\0");
+                        this.p(g"r0, [r5, #\0");
+                        this.pn(i);
+                        this.p(g"]\n\0");
+                        i++;
+                    };
+                    ->;
+                };
+                if (n / 4 > 0)
+                {
+                    l1 = this.lab();
+                    this.x_movi(AR2, (i64)(n / 4));
+                    this.plab(l1);
+                    this.p(g":\n\tldr r0, [r4], #4\n\tstr r0, [r5], #4\n\tsubs r2, r2, #1\n\0");
+                    this.bcc(g"ne\0");
+                    this.plab(l1);
+                    this.nl();
+                };
+                i = 0;
+                while (i < n % 4)
+                {
+                    this.en(g"ldrb\0", g"\0");
+                    this.p(g"r0, [r4, #\0");
+                    this.pn(i);
+                    this.p(g"]\n\0");
+                    this.en(g"strb\0", g"\0");
+                    this.p(g"r0, [r5, #\0");
+                    this.pn(i);
+                    this.p(g"]\n\0");
+                    i++;
+                };
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Function driver
+            // ----------------------------------------------------------
+
+            // True when the selector can hold a value of type t in a slot
+            x_okty(IRType* t) -> bool
+            {
+                if (t.kind == LK.INT) { -> t.width <= 64; };
+                if (t.kind == LK.PTR | t.kind == LK.FLOAT | t.kind == LK.DOUBLE) { -> true; };
+                -> this.s_isagg(t);
+            };
+
+            // Gives the result of x a place in the frame
+            x_assign(SI* x) -> void
+            {
+                IRValue* r = x.res;
+                int sz, al;
+                if (r == (IRValue*)0) { ->; };
+                if (x.op == SO_ALLOCA)
+                {
+                    sz = this.a_size(x.ty);
+                    if (sz < 1) { sz = 1; };
+                    al = this.a_align(x.ty);
+                    if (al < 4) { al = 4; };
+                    if (this.a_scal8(x.ty) > al) { al = 8; };
+                    this.fsz = (this.fsz + sz + al - 1) / al * al;
+                    r.fo = 1;
+                    r.vr = 0;
+                    r.slot = 0 - this.fsz;
+                    ->;
+                };
+                if (x.op == SO_ALLOCAN | x.op == SO_RETADDR)
+                {
+                    sz = 4;
+                    this.fsz = this.fsz + sz;
+                    r.vr = 1;
+                    r.fo = 0;
+                    r.slot = 0 - this.fsz;
+                    ->;
+                };
+                if (!this.x_okty(r.ty))
+                {
+                    this.s_fail(g"value type\0");
+                    ->;
+                };
+                sz = this.x_slotsz(r.ty);
+                this.fsz = this.fsz + sz;
+                r.vr = 1;
+                r.fo = 0;
+                r.slot = 0 - this.fsz;
+                ->;
+            };
+
+            // The body of a naked function: the inline asm of its blocks exactly as written, no prologue
+            x_naked(IRFunc* f, Buf* out) -> void
+            {
+                IRBlock* bl;
+                SI* x;
+                IRValue* callee;
+                byte* t;
+                int j, k, i, len, bs, bodyend, qs, ce, ls, le, c;
+                byte* nm = this.a_sym(f.self.text);
+                bool islocal, weak;
+                this.gfn = this.gfn + 1;
+                if (f.linkage!?)
+                {
+                    if (this.a_seq(f.linkage, g"internal\0") | this.a_seq(f.linkage, g"private\0")) { islocal = true; };
+                    if (this.a_pre(f.linkage, g"linkonce\0") | this.a_pre(f.linkage, g"weak\0")) { weak = true; };
+                };
+                out.put_str(g"\t.text\n\0");
+                if (weak)
+                {
+                    out.put_str(g"\t.weak \0");
+                    out.put_str(nm);
+                    out.put(10);
+                }
+                elif (!islocal)
+                {
+                    out.put_str(g"\t.globl \0");
+                    out.put_str(nm);
+                    out.put(10);
+                };
+                out.put_str(f"\t.type {nm},%function\n\0");
+                out.put_str(nm);
+                out.put_str(g":\n\0");
+                j = 0;
+                while (j < f.blocks.len)
+                {
+                    bl = (IRBlock*)f.blocks.items[j];
+                    out.put_str(g".LN\0");
+                    out.put_int(this.gfn);
+                    out.put_str(g"_\0");
+                    out.put_int(bl.id);
+                    out.put_str(g":\n\0");
+                    k = 0;
+                    while (bl.insts!? & k < bl.insts.len)
+                    {
+                        x = (SI*)bl.insts.items[k];
+                        k++;
+                        if (x.op == SO_RETV) { out.put_str(g"\tbx lr\n\0"); }
+                        elif (x.op == SO_UNREACH) { out.put_str(g"\tudf #0\n\0"); }
+                        elif (x.op == SO_BR)
+                        {
+                            out.put_str(g"\tb .LN\0");
+                            out.put_int(this.gfn);
+                            out.put_str(g"_\0");
+                            out.put_int(x.t.id);
+                            out.put(10);
+                        }
+                        else
+                        {
+                            callee = x.a;
+                            if (x.op !== SO_CALL | callee == (IRValue*)0) { this.s_fail(g"naked body\0"); ->; };
+                            if (!this.a_pre(callee.text, g"asm\0")) { this.s_fail(g"naked body\0"); ->; };
+                            t = callee.text;
+                            len = 0;
+                            while (t[len]!?) { len++; };
+                            while (len > 0 & t[len - 1] !== 34) { len--; };
+                            ce = len - 1;
+                            qs = ce - 1;
+                            while (qs > 0 & t[qs] !== 34) { qs--; };
+                            bodyend = qs - 3;
+                            bs = 0;
+                            while (t[bs] !== 34) { bs++; };
+                            bs++;
+                            this.cb2.clear();
+                            i = bs;
+                            while (i < bodyend)
+                            {
+                                c = (int)t[i];
+                                if (c == '$')
+                                {
+                                    if (t[i + 1] !== '$') { this.s_fail(g"naked operand\0"); ->; };
+                                    this.cb2.put(36);
+                                    i = i + 2;
+                                }
+                                else { this.cb2.put(c); i++; };
+                            };
+                            // one trimmed line at a time
+                            i = 0;
+                            while (i <= this.cb2.len)
+                            {
+                                ls = i;
+                                while (i < this.cb2.len & this.cb2.mem[i] !== 10) { i++; };
+                                le = i;
+                                while (ls < le & (this.cb2.mem[ls] == ' ' | this.cb2.mem[ls] == 9 | this.cb2.mem[ls] == 13)) { ls++; };
+                                while (le > ls & (this.cb2.mem[le - 1] == ' ' | this.cb2.mem[le - 1] == 9 | this.cb2.mem[le - 1] == 13)) { le--; };
+                                if (le > ls)
+                                {
+                                    out.put(9);
+                                    out.put_n(this.cb2.mem + ls, le - ls);
+                                    out.put(10);
+                                };
+                                i++;
+                            };
+                        };
+                    };
+                    j++;
+                };
+                out.put_str(f"\t.size {nm}, .-\0");
+                out.put_str(nm);
+                out.put(10);
+                ->;
+            };
+
+            // Compiles f: slots, blocks, instructions, then the text of the whole function in out
+            x_func(IRFunc* f, Buf* out) -> bool
+            {
+                GF* g = this.sf;
+                IRType* rt = f.ftype.elem;
+                IRValue* a;
+                GB* gb, nx;
+                SI* x;
+                byte* nm = this.a_sym(f.self.text);
+                bool islocal, weak;
+                int i, j, off, fr;
+                this.fb.clear();
+                this.nlab = 0;
+                this.fsz = AX_SCR;
+                this.hasdyn = false;
+                this.nxcc = (byte*)0;
+                this.nxsi = (SI*)0;
+                if (rt.kind !== LK.VOID & !this.x_okty(rt)) { this.s_fail(g"function return type\0"); -> false; };
+                off = 0;
+                if (this.s_isagg(rt)) { off = 4; };
+                i = 0;
+                while (i < f.nargs)
+                {
+                    a = f.args[i];
+                    if (!this.x_okty(a.ty)) { this.s_fail(g"parameter type\0"); -> false; };
+                    a.slot = off;
+                    a.vr = 1;
+                    a.fo = 0;
+                    off = off + this.x_slotsz(a.ty);
+                    i++;
+                };
+                this.fargs = off;
+                // slots of every result
+                i = 0;
+                while (i < g.nb)
+                {
+                    gb = g.rpo[i];
+                    if (gb.ib.insts!?)
+                    {
+                        j = 0;
+                        while (j < gb.ib.insts.len)
+                        {
+                            x = (SI*)gb.ib.insts.items[j];
+                            this.x_assign(x);
+                            j++;
+                        };
+                    };
+                    i++;
+                };
+                if (this.gwhy!?) { -> false; };
+                if (f.nobranch)
+                {
+                    if (!this.x_nb_check(f)) { -> false; };
+                };
+                // blocks
+                i = 0;
+                while (i < g.nb)
+                {
+                    gb = g.rpo[i];
+                    nx = (GB*)0;
+                    if (i + 1 < g.nb) { nx = g.rpo[i + 1]; };
+                    this.pblk(gb);
+                    this.p(g":\n\0");
+                    if (gb.ib.insts!?)
+                    {
+                        j = 0;
+                        while (j < gb.ib.insts.len)
+                        {
+                            x = (SI*)gb.ib.insts.items[j];
+                            this.x_inst(x, gb, nx, j);
+                            if (this.gwhy!?) { -> false; };
+                            j++;
+                        };
+                    };
+                    i++;
+                };
+                // text of the function
+                if (f.linkage!?)
+                {
+                    if (this.a_seq(f.linkage, g"internal\0") | this.a_seq(f.linkage, g"private\0")) { islocal = true; };
+                    if (this.a_pre(f.linkage, g"linkonce\0") | this.a_pre(f.linkage, g"weak\0")) { weak = true; };
+                };
+                out.put_str(g"\t.text\n\0");
+                if (weak)
+                {
+                    out.put_str(g"\t.weak \0");
+                    out.put_str(nm);
+                    out.put(10);
+                }
+                else
+                {
+                    if (!islocal)
+                    {
+                        out.put_str(g"\t.globl \0");
+                        out.put_str(nm);
+                        out.put(10);
+                    };
+                };
+                out.put_str(f"\t.type {nm},%function\n\0");
+                out.put_str(nm);
+                out.put_str(g":\n\tpush {r0, r1, r2, r3}\n\tpush {r4, r5, r11, lr}\n\tadd r11, sp, #16\n\0");
+                fr = (this.fsz - 16 + 7) / 8 * 8;
+                if (this.abi == 1 & fr >= 4096)
+                {
+                    // Windows grows the stack one guard page at a time: touch every page on the way down
+                    out.put_str(g"\tmovw r0, #\0");
+                    out.put_int(fr `& 65535);
+                    out.put_str(g"\n\tmovt r0, #\0");
+                    out.put_int((fr >> 16) `& 65535);
+                    out.put_str(f"\n.LP{this.gfn}:\n\tcmp r0, #4096\n\tblo .LQ{this.gfn}\n\tsub sp, sp, #4096\n\tldr r1, [sp]\n\tsub r0, r0, #4096\n\tb .LP{this.gfn}\n.LQ{this.gfn}:\n\tsub sp, sp, r0\n\tldr r1, [sp]\n\0");
+                }
+                elif (this.x_enc((i64)fr))
+                {
+                    out.put_str(g"\tsub sp, sp, #\0");
+                    out.put_int(fr);
+                    out.put(10);
+                }
+                else
+                {
+                    out.put_str(g"\tmovw r12, #\0");
+                    out.put_int(fr `& 65535);
+                    out.put_str(g"\n\tmovt r12, #\0");
+                    out.put_int((fr >> 16) `& 65535);
+                    out.put_str(g"\n\tsub sp, sp, r12\n\0");
+                };
+                out.put_n(this.fb.mem, this.fb.len);
+                out.put_str(g".LE\0");
+                out.put_int(this.gfn);
+                if (a32_thumb) { out.put_str(g":\n\tmov sp, r11\n\tsub sp, sp, #16\n\tpop {r4, r5, r11, lr}\n\tadd sp, sp, #16\n\tbx lr\n\0"); }
+                else { out.put_str(g":\n\tsub sp, r11, #16\n\tpop {r4, r5, r11, lr}\n\tadd sp, sp, #16\n\tbx lr\n\0"); };
+                out.put_str(f"\t.size {nm}, .-\0");
+                out.put_str(nm);
+                out.put(10);
+                -> true;
+            };
+
+            // A function that excludes Control.Branch must have no conditional jump left
+            x_nb_check(IRFunc* f) -> bool
+            {
+                GF* g = this.sf;
+                GB* gb;
+                SI* x;
+                int i, j;
+                while (i < g.nb)
+                {
+                    gb = g.rpo[i];
+                    if (gb.ib.insts!?)
+                    {
+                        j = 0;
+                        while (j < gb.ib.insts.len)
+                        {
+                            x = (SI*)gb.ib.insts.items[j];
+                            if (x.op == SO_CBR | x.op == SO_SWITCH)
+                            {
+                                this.s_fail(g"a conditional jump is left in a function that excludes Control.Branch\0");
+                                -> false;
+                            };
+                            j++;
+                        };
+                    };
+                    i++;
+                };
+                -> true;
+            };
+
+            // Jump to block t, unless it is the block that follows
+            x_jmp(IRBlock* t, GB* nx) -> void
+            {
+                GB* tb = this.s_gb(t);
+                if (nx!? & tb == nx) { ->; };
+                this.en(g"b\0", g"\0");
+                this.pblk(tb);
+                this.nl();
+                ->;
+            };
+
+            // True when the block t starts with a phi
+            x_hasphi(IRBlock* t) -> bool
+            {
+                SI* x;
+                if (t.insts == (PtrVec*)0) { -> false; };
+                if (t.insts.len == 0) { -> false; };
+                x = (SI*)t.insts.items[0];
+                -> x.op == SO_PHI;
+            };
+
+            // Copies the values the phis of block t take along the edge from block fb
+            x_edge(GB* fb, IRBlock* t) -> void
+            {
+                SI* x;
+                IRValue* v;
+                int i, k, np;
+                if (!this.x_hasphi(t)) { ->; };
+                np = 0;
+                while (np < t.insts.len)
+                {
+                    x = (SI*)t.insts.items[np];
+                    if (x.op !== SO_PHI) { break; };
+                    np++;
+                };
+                i = 0;
+                while (i < np)
+                {
+                    x = (SI*)t.insts.items[i];
+                    if (this.s_isagg(x.res.ty)) { this.s_fail(g"aggregate phi\0"); ->; };
+                    i++;
+                };
+                i = 0;
+                while (i < np)
+                {
+                    x = (SI*)t.insts.items[i];
+                    k = this.x_phiin(x, fb.ib);
+                    if (k < 0) { this.s_fail(g"phi without a value for an edge\0"); ->; };
+                    v = x.args[k];
+                    if (np == 1)
+                    {
+                        this.x_lw(AR0, v, 0);
+                        this.x_sw(x.res, 0, AR0);
+                        if (this.x_pair(x.res.ty))
+                        {
+                            this.x_lw(AR0, v, 1);
+                            this.x_sw(x.res, 1, AR0);
+                        };
+                    }
+                    else
+                    {
+                        if (this.x_pair(x.res.ty))
+                        {
+                            this.x_lw(AR0, v, 1);
+                            this.p(g"\tpush {r0}\n\0");
+                        };
+                        this.x_lw(AR0, v, 0);
+                        this.p(g"\tpush {r0}\n\0");
+                    };
+                    i++;
+                };
+                if (np > 1)
+                {
+                    i = np - 1;
+                    while (i >= 0)
+                    {
+                        x = (SI*)t.insts.items[i];
+                        this.p(g"\tpop {r0}\n\0");
+                        this.x_sw(x.res, 0, AR0);
+                        if (this.x_pair(x.res.ty))
+                        {
+                            this.p(g"\tpop {r0}\n\0");
+                            this.x_sw(x.res, 1, AR0);
+                        };
+                        i--;
+                    };
+                };
+                ->;
+            };
+
+            // Index of the incoming value of phi x for the predecessor ib, or -1
+            x_phiin(SI* x, IRBlock* ib) -> int
+            {
+                int k;
+                while (k < x.n)
+                {
+                    if (x.blks[k] == ib) { -> k; };
+                    k++;
+                };
+                -> 0 - 1;
+            };
+
+            // ----------------------------------------------------------
+            // Instructions
+            // ----------------------------------------------------------
+
+            x_inst(SI* x, GB* gb, GB* nx, int pos) -> void
+            {
+                int o = x.op;
+                if (o == SO_PHI | o == SO_ALLOCA) { ->; };
+                if (o == SO_BIN) { this.x_bin(x); ->; };
+                if (o == SO_CMP) { this.x_cmp(x, gb, pos); ->; };
+                if (o == SO_CAST) { this.x_cast(x); ->; };
+                if (o == SO_ALLOCAN) { this.x_allocan(x); ->; };
+                if (o == SO_LOAD) { this.x_load(x); ->; };
+                if (o == SO_STORE) { this.x_store(x); ->; };
+                if (o == SO_GEP) { this.x_gep(x); ->; };
+                if (o == SO_CALL) { this.x_call(x); ->; };
+                if (o == SO_SELECT) { this.x_select(x); ->; };
+                if (o == SO_FILL | o == SO_COPY) { this.x_fill(x); ->; };
+                if (o == SO_EXTRACT) { this.x_extract(x); ->; };
+                if (o == SO_INSERT) { this.x_insert(x); ->; };
+                if (o == SO_VAARG) { this.x_vaarg(x); ->; };
+                if (o == SO_RETADDR)
+                {
+                    this.ri(g"sub\0", AR0, AR_FP, 4);
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (o == SO_BR)
+                {
+                    this.x_edge(gb, x.t);
+                    this.x_jmp(x.t, nx);
+                    ->;
+                };
+                if (o == SO_CBR) { this.x_cbr(x, gb, nx); ->; };
+                if (o == SO_SWITCH) { this.x_switch(x, gb, nx); ->; };
+                if (o == SO_RET) { this.x_ret(x); ->; };
+                if (o == SO_RETV)
+                {
+                    this.en(g"b\0", g"\0");
+                    this.p(g".LE\0");
+                    this.pn(this.gfn);
+                    this.nl();
+                    ->;
+                };
+                if (o == SO_UNREACH)
+                {
+                    this.p(g"\tudf #0\n\0");
+                    ->;
+                };
+                this.s_fail(g"instruction\0");
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Integer arithmetic
+            // ----------------------------------------------------------
+
+            x_bin(SI* x) -> void
+            {
+                IRType* t = x.ty;
+                if (this.x_isfp(t)) { this.x_fbin(x); ->; };
+                if (t.kind !== LK.INT | t.width > 64) { this.s_fail(g"binary operation type\0"); ->; };
+                if (t.width > 32) { this.x_bin64(x); ->; };
+                this.x_bin32(x);
+                ->;
+            };
+
+            x_bin32(SI* x) -> void
+            {
+                int w = x.ty.width, k = x.k;
+                IRValue* a = this.s_res(x.a), b = this.s_res(x.b);
+                byte* mn;
+                if (k == SB_ADD | k == SB_SUB | k == SB_AND | k == SB_OR | k == SB_XOR)
+                {
+                    mn = g"add\0";
+                    if (k == SB_SUB) { mn = g"sub\0"; };
+                    if (k == SB_AND) { mn = g"and\0"; };
+                    if (k == SB_OR) { mn = g"orr\0"; };
+                    if (k == SB_XOR) { mn = g"eor\0"; };
+                    this.x_lw(AR0, a, 0);
+                    this.x_lw(AR1, b, 0);
+                    this.r3(mn, AR0, AR0, AR1);
+                    if (k == SB_ADD | k == SB_SUB) { this.x_mask(AR0, w); };
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (k == SB_MUL)
+                {
+                    this.x_lw(AR0, a, 0);
+                    this.x_lw(AR1, b, 0);
+                    this.r3(g"mul\0", AR0, AR0, AR1);
+                    this.x_mask(AR0, w);
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (k == SB_SDIV | k == SB_SREM)
+                {
+                    this.needdiv = true;
+                    this.x_lw(AR0, a, 0);
+                    this.x_sext(AR0, w);
+                    this.x_lw(AR1, b, 0);
+                    this.x_sext(AR1, w);
+                    this.p(g"\tbl __idk_sdivmod32\n\0");
+                    if (k == SB_SREM) { this.r2(g"mov\0", AR0, AR1); };
+                    this.x_mask(AR0, w);
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (k == SB_UDIV | k == SB_UREM)
+                {
+                    this.needdiv = true;
+                    this.x_lw(AR0, a, 0);
+                    this.x_lw(AR1, b, 0);
+                    this.p(g"\tbl __idk_udivmod32\n\0");
+                    if (k == SB_UREM) { this.r2(g"mov\0", AR0, AR1); };
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (k == SB_SHL | k == SB_LSHR | k == SB_ASHR)
+                {
+                    this.x_lw(AR0, a, 0);
+                    if (k == SB_ASHR) { this.x_sext(AR0, w); };
+                    mn = g"lsl\0";
+                    if (k == SB_LSHR) { mn = g"lsr\0"; };
+                    if (k == SB_ASHR) { mn = g"asr\0"; };
+                    if (this.x_const(b))
+                    {
+                        if ((int)(this.scv `& (i64)31) !== 0) { this.ri(mn, AR0, AR0, (int)(this.scv `& (i64)31)); };
+                    }
+                    else
+                    {
+                        this.x_lw(AR1, b, 0);
+                        this.ri(g"and\0", AR1, AR1, 31);
+                        this.r3(mn, AR0, AR0, AR1);
+                    };
+                    this.x_mask(AR0, w);
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                this.s_fail(g"integer operation\0");
+                ->;
+            };
+
+            // Sign extends the pair r1:r0 from w bits, w from 33 to 63
+            x_sextpair(int w) -> void
+            {
+                if (w >= 64) { ->; };
+                this.x_sext(AR1, w - 32);
+                ->;
+            };
+
+            // Stores the pair r1:r0 as the result of x, clearing the bits above w
+            x_stpair(SI* x, int w) -> void
+            {
+                this.x_maskhi(AR1, w);
+                this.x_sw(x.res, 0, AR0);
+                this.x_sw(x.res, 1, AR1);
+                ->;
+            };
+
+            x_bin64(SI* x) -> void
+            {
+                int w = x.ty.width, k = x.k;
+                IRValue* a = this.s_res(x.a), b = this.s_res(x.b);
+                if (k == SB_ADD | k == SB_SUB | k == SB_AND | k == SB_OR | k == SB_XOR)
+                {
+                    this.x_lw(AR0, a, 0);
+                    this.x_lw(AR1, a, 1);
+                    this.x_lw(AR2, b, 0);
+                    this.x_lw(AR3, b, 1);
+                    if (k == SB_ADD)
+                    {
+                        this.r3(g"adds\0", AR0, AR0, AR2);
+                        this.r3(g"adc\0", AR1, AR1, AR3);
+                    };
+                    if (k == SB_SUB)
+                    {
+                        this.r3(g"subs\0", AR0, AR0, AR2);
+                        this.r3(g"sbc\0", AR1, AR1, AR3);
+                    };
+                    if (k == SB_AND)
+                    {
+                        this.r3(g"and\0", AR0, AR0, AR2);
+                        this.r3(g"and\0", AR1, AR1, AR3);
+                    };
+                    if (k == SB_OR)
+                    {
+                        this.r3(g"orr\0", AR0, AR0, AR2);
+                        this.r3(g"orr\0", AR1, AR1, AR3);
+                    };
+                    if (k == SB_XOR)
+                    {
+                        this.r3(g"eor\0", AR0, AR0, AR2);
+                        this.r3(g"eor\0", AR1, AR1, AR3);
+                    };
+                    this.x_stpair(x, w);
+                    ->;
+                };
+                if (k == SB_MUL)
+                {
+                    this.x_lw(AR0, a, 0);
+                    this.x_lw(AR1, a, 1);
+                    this.x_lw(AR2, b, 0);
+                    this.x_lw(AR3, b, 1);
+                    this.p(g"\tumull r4, r5, r0, r2\n\tmla r5, r0, r3, r5\n\tmla r5, r1, r2, r5\n\tmov r0, r4\n\tmov r1, r5\n\0");
+                    this.x_stpair(x, w);
+                    ->;
+                };
+                if (k == SB_SDIV | k == SB_SREM | k == SB_UDIV | k == SB_UREM)
+                {
+                    this.needdiv = true;
+                    this.x_lw(AR0, a, 0);
+                    this.x_lw(AR1, a, 1);
+                    this.x_lw(AR2, b, 0);
+                    this.x_lw(AR3, b, 1);
+                    // signed division works on sign extended operands
+                    if ((k == SB_SDIV | k == SB_SREM) & w < 64)
+                    {
+                        this.x_sext(AR1, w - 32);
+                        this.x_sext(AR3, w - 32);
+                    };
+                    if (k == SB_SDIV | k == SB_SREM) { this.p(g"\tbl __idk_sdivmod64\n\0"); }
+                    else { this.p(g"\tbl __idk_udivmod64\n\0"); };
+                    if (k == SB_SREM | k == SB_UREM)
+                    {
+                        this.r2(g"mov\0", AR0, AR2);
+                        this.r2(g"mov\0", AR1, AR3);
+                    };
+                    this.x_stpair(x, w);
+                    ->;
+                };
+                if (k == SB_SHL | k == SB_LSHR | k == SB_ASHR)
+                {
+                    this.x_lw(AR0, a, 0);
+                    this.x_lw(AR1, a, 1);
+                    if (k == SB_ASHR) { this.x_sextpair(w); };
+                    this.x_lw(AR2, b, 0);
+                    this.ri(g"and\0", AR2, AR2, 63);
+                    this.ri(g"sub\0", AR_IP, AR2, 32);
+                    this.p(g"\trsb r3, r2, #32\n\0");
+                    // Thumb-2 has no register shifted operand of a data processing instruction, r4 takes the shifted half
+                    if (k == SB_SHL)
+                    {
+                        if (a32_thumb) { this.p(g"\tlsl r1, r1, r2\n\tlsl r4, r0, r12\n\torr r1, r1, r4\n\tlsr r4, r0, r3\n\torr r1, r1, r4\n\tlsl r0, r0, r2\n\0"); }
+                        else { this.p(g"\tlsl r1, r1, r2\n\torr r1, r1, r0, lsl r12\n\torr r1, r1, r0, lsr r3\n\tlsl r0, r0, r2\n\0"); };
+                    };
+                    if (k == SB_LSHR)
+                    {
+                        if (a32_thumb) { this.p(g"\tlsr r0, r0, r2\n\tlsr r4, r1, r12\n\torr r0, r0, r4\n\tlsl r4, r1, r3\n\torr r0, r0, r4\n\tlsr r1, r1, r2\n\0"); }
+                        else { this.p(g"\tlsr r0, r0, r2\n\torr r0, r0, r1, lsr r12\n\torr r0, r0, r1, lsl r3\n\tlsr r1, r1, r2\n\0"); };
+                    };
+                    if (k == SB_ASHR)
+                    {
+                        if (a32_thumb) { this.p(g"\tlsr r0, r0, r2\n\tlsl r4, r1, r3\n\torr r0, r0, r4\n\tsubs r12, r2, #32\n\tasr r4, r1, r12\n\torrpl r0, r0, r4\n\tasr r1, r1, r2\n\0"); }
+                        else { this.p(g"\tlsr r0, r0, r2\n\torr r0, r0, r1, lsl r3\n\tsubs r12, r2, #32\n\torrpl r0, r0, r1, asr r12\n\tasr r1, r1, r2\n\0"); };
+                    };
+                    this.x_stpair(x, w);
+                    ->;
+                };
+                this.s_fail(g"64 bit operation\0");
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Floating point
+            // ----------------------------------------------------------
+
+            // Calls a soft double routine (Thumb-2): operands in r0:r1 and r2:r3, the result in r0 or r0:r1
+            x_sfcall(byte* n) -> void
+            {
+                this.p(g"\tbl \0");
+                this.p(n);
+                this.nl();
+                ->;
+            };
+
+            // Loads the float or double value p into VFP register number idx (s0 or d0 for 0, s1 or d1 for 1)
+            x_fld(int idx, IRValue* p) -> void
+            {
+                IRValue* v = this.s_res(p);
+                bool dbl = v.ty.kind == LK.DOUBLE;
+                int lo = 2 * idx;
+                int hi = 2 * idx + 1;
+                this.x_lw(lo, v, 0);
+                if (dbl & a32_thumb)
+                {
+                    // Thumb-2 has no double unit: the pair stays in r0:r1 (idx 0) or r2:r3 (idx 1), the registers of the soft double calls
+                    this.x_lw(hi, v, 1);
+                    ->;
+                };
+                if (dbl)
+                {
+                    this.x_lw(hi, v, 1);
+                    this.p(g"\tvmov d\0");
+                    this.pn(idx);
+                    this.p(g", \0");
+                    this.pr(lo);
+                    this.p(g", \0");
+                    this.pr(hi);
+                    this.nl();
+                    ->;
+                };
+                this.p(g"\tvmov s\0");
+                this.pn(idx);
+                this.p(g", \0");
+                this.pr(lo);
+                this.nl();
+                ->;
+            };
+
+            // Stores d0 or s0 as the float or double result v
+            x_fst(IRValue* v) -> void
+            {
+                if (v.ty.kind == LK.DOUBLE)
+                {
+                    if (!a32_thumb) { this.p(g"\tvmov r0, r1, d0\n\0"); };
+                    this.x_sw(v, 0, AR0);
+                    this.x_sw(v, 1, AR1);
+                    ->;
+                };
+                this.p(g"\tvmov r0, s0\n\0");
+                this.x_sw(v, 0, AR0);
+                ->;
+            };
+
+            x_fbin(SI* x) -> void
+            {
+                bool dbl = x.ty.kind == LK.DOUBLE;
+                int k = x.k;
+                byte* mn;
+                if (k == SB_FREM)
+                {
+                    this.s_fail(g"floating point remainder\0");
+                    ->;
+                };
+                this.x_fld(0, x.a);
+                this.x_fld(1, x.b);
+                if (dbl & a32_thumb)
+                {
+                    if (k == SB_FADD) { this.x_sfcall(g"__aeabi_dadd\0"); };
+                    if (k == SB_FSUB) { this.x_sfcall(g"__aeabi_dsub\0"); };
+                    if (k == SB_FMUL) { this.x_sfcall(g"__aeabi_dmul\0"); };
+                    if (k == SB_FDIV) { this.x_sfcall(g"__aeabi_ddiv\0"); };
+                    this.x_fst(x.res);
+                    ->;
+                };
+                if (k == SB_FADD) { mn = g"vadd\0"; };
+                if (k == SB_FSUB) { mn = g"vsub\0"; };
+                if (k == SB_FMUL) { mn = g"vmul\0"; };
+                if (k == SB_FDIV) { mn = g"vdiv\0"; };
+                this.p(g"\t\0");
+                this.p(mn);
+                if (dbl) { this.p(g".f64 d0, d0, d1\n\0"); } else { this.p(g".f32 s0, s0, s1\n\0"); };
+                this.x_fst(x.res);
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Compare
+            // ----------------------------------------------------------
+
+            // Condition code suffix of an integer predicate
+            x_icc(int k) -> byte*
+            {
+                if (k == SP_EQ) { -> g"eq\0"; };
+                if (k == SP_NE) { -> g"ne\0"; };
+                if (k == SP_ULT) { -> g"lo\0"; };
+                if (k == SP_ULE) { -> g"ls\0"; };
+                if (k == SP_UGT) { -> g"hi\0"; };
+                if (k == SP_UGE) { -> g"hs\0"; };
+                if (k == SP_SLT) { -> g"lt\0"; };
+                if (k == SP_SLE) { -> g"le\0"; };
+                if (k == SP_SGT) { -> g"gt\0"; };
+                -> g"ge\0";
+            };
+
+            // The flags of the integer compare x, returns the condition code suffix that tells a OP b
+            x_icmp(SI* x) -> byte*
+            {
+                IRValue* a = this.s_res(x.a), b = this.s_res(x.b);
+                IRType* t = a.ty;
+                int k = x.k, w = this.x_wid(t);
+                bool sg = k == SP_SLT | k == SP_SLE | k == SP_SGT | k == SP_SGE;
+                IRValue* tmp;
+                if (t.kind == LK.INT & t.width > 64) { this.s_fail(g"compare type\0"); -> g"eq\0"; };
+                if (w <= 32)
+                {
+                    this.x_lw(AR0, a, 0);
+                    this.x_lw(AR1, b, 0);
+                    if (sg & w < 32 & t.kind == LK.INT)
+                    {
+                        this.x_sext(AR0, w);
+                        this.x_sext(AR1, w);
+                    };
+                    this.r2(g"cmp\0", AR0, AR1);
+                    -> this.x_icc(k);
+                };
+                // a pair
+                if (k == SP_EQ | k == SP_NE)
+                {
+                    this.x_lw(AR0, a, 0);
+                    this.x_lw(AR1, a, 1);
+                    this.x_lw(AR2, b, 0);
+                    this.x_lw(AR3, b, 1);
+                    this.r3(g"eor\0", AR0, AR0, AR2);
+                    this.r3(g"eor\0", AR1, AR1, AR3);
+                    this.r3(g"orrs\0", AR0, AR0, AR1);
+                    -> this.x_icc(k);
+                };
+                // ordered compares: a OP b as the borrow of a - b, or of b - a for the other direction
+                if (k == SP_UGT | k == SP_ULE | k == SP_SGT | k == SP_SLE)
+                {
+                    tmp = a;
+                    a = b;
+                    b = tmp;
+                    if (k == SP_UGT) { k = SP_ULT; }
+                    elif (k == SP_ULE) { k = SP_UGE; }
+                    elif (k == SP_SGT) { k = SP_SLT; }
+                    else { k = SP_SGE; };
+                };
+                this.x_lw(AR0, a, 0);
+                this.x_lw(AR1, a, 1);
+                this.x_lw(AR2, b, 0);
+                this.x_lw(AR3, b, 1);
+                if (sg & w < 64)
+                {
+                    this.x_sext(AR1, w - 32);
+                    this.x_sext(AR3, w - 32);
+                };
+                this.r2(g"cmp\0", AR0, AR2);
+                this.r3(g"sbcs\0", AR1, AR1, AR3);
+                -> this.x_icc(k);
+            };
+
+            x_cmp(SI* x, GB* gb, int pos) -> void
+            {
+                SI* nx;
+                byte* cc;
+                if (x.n == 1)
+                {
+                    this.x_fcmp(x);
+                    ->;
+                };
+                cc = this.x_icmp(x);
+                if (this.gwhy!?) { ->; };
+                // a compare that only the branch after it reads is not stored
+                if (pos + 1 < gb.ib.insts.len & x.res.nu == 1)
+                {
+                    nx = (SI*)gb.ib.insts.items[pos + 1];
+                    if (nx.op == SO_CBR & this.s_res(nx.a) == x.res)
+                    {
+                        this.nxcc = cc;
+                        this.nxsi = x;
+                        ->;
+                    };
+                };
+                this.r1i(g"mov\0", AR0, 0);
+                this.en(g"mov\0", cc);
+                this.p(g"r0, #1\n\0");
+                this.x_sw(x.res, 0, AR0);
+                ->;
+            };
+
+            // A double compare through the soft routines. Each routine gives 1 or 0 (false when unordered), so the unordered
+            // forms are the complement of the opposite ordered test.
+            x_dcmp_thumb(SI* x) -> void
+            {
+                int k = x.k;
+                byte* n;
+                bool inv = false;
+                if (k == SP_ONE | k == SP_UEQ)
+                {
+                    // two calls: lt then gt (ordered not equal), or eq then unordered (unordered equal)
+                    this.x_fld(0, x.a);
+                    this.x_fld(1, x.b);
+                    if (k == SP_ONE) { this.x_sfcall(g"__aeabi_dcmplt\0"); } else { this.x_sfcall(g"__aeabi_dcmpeq\0"); };
+                    this.p(g"\tmov r4, r0\n\0");
+                    this.x_fld(0, x.a);
+                    this.x_fld(1, x.b);
+                    if (k == SP_ONE) { this.x_sfcall(g"__aeabi_dcmpgt\0"); } else { this.x_sfcall(g"__aeabi_dcmpun\0"); };
+                    this.p(g"\torr r0, r0, r4\n\0");
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (k == SP_OEQ) { n = g"__aeabi_dcmpeq\0"; }
+                elif (k == SP_OLT) { n = g"__aeabi_dcmplt\0"; }
+                elif (k == SP_OLE) { n = g"__aeabi_dcmple\0"; }
+                elif (k == SP_OGT) { n = g"__aeabi_dcmpgt\0"; }
+                elif (k == SP_OGE) { n = g"__aeabi_dcmpge\0"; }
+                elif (k == SP_UNO) { n = g"__aeabi_dcmpun\0"; }
+                elif (k == SP_ORD) { n = g"__aeabi_dcmpun\0"; inv = true; }
+                elif (k == SP_ULT_F) { n = g"__aeabi_dcmpge\0"; inv = true; }
+                elif (k == SP_ULE_F) { n = g"__aeabi_dcmpgt\0"; inv = true; }
+                elif (k == SP_UGT_F) { n = g"__aeabi_dcmple\0"; inv = true; }
+                elif (k == SP_UGE_F) { n = g"__aeabi_dcmplt\0"; inv = true; }
+                elif (k == SP_UNE) { n = g"__aeabi_dcmpeq\0"; inv = true; }
+                else { this.s_fail(g"float compare predicate\0"); ->; };
+                this.x_fld(0, x.a);
+                this.x_fld(1, x.b);
+                this.x_sfcall(n);
+                if (inv) { this.p(g"\teor r0, r0, #1\n\0"); };
+                this.x_sw(x.res, 0, AR0);
+                ->;
+            };
+
+            x_fcmp(SI* x) -> void
+            {
+                bool dbl = this.s_res(x.a).ty.kind == LK.DOUBLE;
+                int k = x.k;
+                byte* cc;
+                if (k == SP_FALSE | k == SP_TRUE)
+                {
+                    this.x_movi(AR0, (i64)(k == SP_TRUE));
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (k == SP_OEQ) { cc = g"eq\0"; }
+                elif (k == SP_OLT) { cc = g"mi\0"; }
+                elif (k == SP_OLE) { cc = g"ls\0"; }
+                elif (k == SP_OGT) { cc = g"gt\0"; }
+                elif (k == SP_OGE) { cc = g"ge\0"; }
+                elif (k == SP_ORD) { cc = g"vc\0"; }
+                elif (k == SP_UNO) { cc = g"vs\0"; }
+                elif (k == SP_ULT_F) { cc = g"lt\0"; }
+                elif (k == SP_ULE_F) { cc = g"le\0"; }
+                elif (k == SP_UGT_F) { cc = g"hi\0"; }
+                elif (k == SP_UGE_F) { cc = g"cs\0"; }
+                elif (k == SP_UNE) { cc = g"ne\0"; }
+                elif (k == SP_ONE | k == SP_UEQ) { cc = g"mi\0"; }
+                else { this.s_fail(g"float compare predicate\0"); ->; };
+                if (dbl & a32_thumb)
+                {
+                    this.x_dcmp_thumb(x);
+                    ->;
+                };
+                this.x_fld(0, x.a);
+                this.x_fld(1, x.b);
+                if (dbl) { this.p(g"\tvcmp.f64 d0, d1\n\0"); } else { this.p(g"\tvcmp.f32 s0, s1\n\0"); };
+                this.p(g"\tvmrs APSR_nzcv, fpscr\n\0");
+                this.r1i(g"mov\0", AR0, 0);
+                if (k == SP_ONE)
+                {
+                    // mi or gt
+                    this.p(g"\tmovmi r0, #1\n\tmovgt r0, #1\n\0");
+                }
+                elif (k == SP_UEQ)
+                {
+                    // eq or vs
+                    this.p(g"\tmoveq r0, #1\n\tmovvs r0, #1\n\0");
+                }
+                else
+                {
+                    this.en(g"mov\0", cc);
+                    this.p(g"r0, #1\n\0");
+                };
+                this.x_sw(x.res, 0, AR0);
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Casts
+            // ----------------------------------------------------------
+
+            x_cast(SI* x) -> void
+            {
+                IRValue* a = this.s_res(x.a);
+                IRType* ft = a.ty, tt = x.ty;
+                int k = x.k, fw = this.x_wid(ft), tw = this.x_wid(tt);
+                bool tp = this.x_pair(tt), fpair = this.x_pair(ft);
+                if (k == SK_TRUNC)
+                {
+                    this.x_lw(AR0, a, 0);
+                    if (tp)
+                    {
+                        this.x_lw(AR1, a, 1);
+                        this.x_stpair(x, tw);
+                        ->;
+                    };
+                    this.x_mask(AR0, tw);
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (k == SK_ZEXT | k == SK_PTRTOINT | k == SK_INTTOPTR | k == SK_BITCAST)
+                {
+                    if (k == SK_BITCAST & this.s_isagg(tt)) { this.s_fail(g"aggregate bitcast\0"); ->; };
+                    this.x_lw(AR0, a, 0);
+                    if (k == SK_INTTOPTR | (k == SK_BITCAST & !tp))
+                    {
+                        this.x_sw(x.res, 0, AR0);
+                        ->;
+                    };
+                    if (tp)
+                    {
+                        this.x_lw(AR1, a, 1);
+                        this.x_sw(x.res, 0, AR0);
+                        this.x_sw(x.res, 1, AR1);
+                        ->;
+                    };
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (k == SK_SEXT)
+                {
+                    this.x_lw(AR0, a, 0);
+                    if (!fpair)
+                    {
+                        this.x_sext(AR0, fw);
+                        if (!tp)
+                        {
+                            this.x_mask(AR0, tw);
+                            this.x_sw(x.res, 0, AR0);
+                            ->;
+                        };
+                        this.ri(g"asr\0", AR1, AR0, 31);
+                        this.x_stpair(x, tw);
+                        ->;
+                    };
+                    this.x_lw(AR1, a, 1);
+                    this.x_sextpair(fw);
+                    this.x_stpair(x, tw);
+                    ->;
+                };
+                if (k == SK_FPEXT | k == SK_FPTRUNC)
+                {
+                    this.x_fld(0, a);
+                    if (a32_thumb)
+                    {
+                        if (k == SK_FPEXT)
+                        {
+                            this.x_sfcall(g"__aeabi_f2d\0");
+                            this.x_fst(x.res);
+                        }
+                        else
+                        {
+                            this.x_sfcall(g"__aeabi_d2f\0");
+                            this.x_sw(x.res, 0, AR0);
+                        };
+                        ->;
+                    };
+                    if (k == SK_FPEXT) { this.p(g"\tvcvt.f64.f32 d0, s0\n\0"); }
+                    else { this.p(g"\tvcvt.f32.f64 s0, d0\n\0"); };
+                    this.x_fst(x.res);
+                    ->;
+                };
+                if (k == SK_SITOFP | k == SK_UITOFP)
+                {
+                    this.x_itofp(x, a, k == SK_SITOFP);
+                    ->;
+                };
+                if (k == SK_FPTOSI | k == SK_FPTOUI)
+                {
+                    this.x_fptoi(x, a, k == SK_FPTOSI);
+                    ->;
+                };
+                this.s_fail(g"cast\0");
+                ->;
+            };
+
+            x_itofp(SI* x, IRValue* a, bool sg) -> void
+            {
+                int fw = this.x_wid(a.ty);
+                bool dbl = x.ty.kind == LK.DOUBLE;
+                if (fw <= 32)
+                {
+                    this.x_lw(AR0, a, 0);
+                    if (sg) { this.x_sext(AR0, fw); };
+                    if (dbl & a32_thumb)
+                    {
+                        if (sg) { this.x_sfcall(g"__aeabi_i2d\0"); } else { this.x_sfcall(g"__aeabi_ui2d\0"); };
+                        this.x_fst(x.res);
+                        ->;
+                    };
+                    this.p(g"\tvmov s2, r0\n\0");
+                    if (dbl)
+                    {
+                        if (sg) { this.p(g"\tvcvt.f64.s32 d0, s2\n\0"); } else { this.p(g"\tvcvt.f64.u32 d0, s2\n\0"); };
+                    }
+                    else
+                    {
+                        if (sg) { this.p(g"\tvcvt.f32.s32 s0, s2\n\0"); } else { this.p(g"\tvcvt.f32.u32 s0, s2\n\0"); };
+                    };
+                    this.x_fst(x.res);
+                    ->;
+                };
+                // a 64 bit integer: hi * 2^32 + lo in double arithmetic
+                this.x_lw(AR0, a, 0);
+                this.x_lw(AR1, a, 1);
+                if (sg & fw < 64) { this.x_sextpair(fw); };
+                if (a32_thumb)
+                {
+                    if (sg) { this.x_sfcall(g"__aeabi_l2d\0"); } else { this.x_sfcall(g"__aeabi_ul2d\0"); };
+                    if (dbl) { this.x_fst(x.res); }
+                    else
+                    {
+                        this.x_sfcall(g"__aeabi_d2f\0");
+                        this.x_sw(x.res, 0, AR0);
+                    };
+                    ->;
+                };
+                this.p(g"\tvmov s6, r0\n\tvcvt.f64.u32 d1, s6\n\tvmov s6, r1\n\0");
+                if (sg) { this.p(g"\tvcvt.f64.s32 d0, s6\n\0"); } else { this.p(g"\tvcvt.f64.u32 d0, s6\n\0"); };
+                this.p(g"\tmov r2, #0\n\tmovw r3, #0\n\tmovt r3, #16880\n\tvmov d2, r2, r3\n\tvmul.f64 d0, d0, d2\n\tvadd.f64 d0, d0, d1\n\0");
+                if (!dbl) { this.p(g"\tvcvt.f32.f64 s0, d0\n\0"); };
+                this.x_fst(x.res);
+                ->;
+            };
+
+            // float or double to integer without a double unit
+            x_fptoi_thumb(SI* x, IRValue* a, bool sg, int tw, bool tp) -> void
+            {
+                bool dbl = a.ty.kind == LK.DOUBLE;
+                this.x_fld(0, a);
+                if (!tp & !dbl)
+                {
+                    // single precision converts in hardware
+                    if (sg | tw < 32) { this.p(g"\tvcvt.s32.f32 s2, s0\n\0"); }
+                    else { this.p(g"\tvcvt.u32.f32 s2, s0\n\0"); };
+                    this.p(g"\tvmov r0, s2\n\0");
+                    this.x_mask(AR0, tw);
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (!dbl) { this.x_sfcall(g"__aeabi_f2d\0"); };
+                if (!tp)
+                {
+                    if (sg | tw < 32) { this.x_sfcall(g"__aeabi_d2iz\0"); }
+                    else { this.x_sfcall(g"__aeabi_d2uiz\0"); };
+                    this.x_mask(AR0, tw);
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (sg) { this.x_sfcall(g"__aeabi_d2lz\0"); } else { this.x_sfcall(g"__aeabi_d2ulz\0"); };
+                this.x_stpair(x, tw);
+                ->;
+            };
+
+            x_fptoi(SI* x, IRValue* a, bool sg) -> void
+            {
+                int tw = this.x_wid(x.ty);
+                bool tp = this.x_pair(x.ty);
+                int l1;
+                if (a32_thumb)
+                {
+                    this.x_fptoi_thumb(x, a, sg, tw, tp);
+                    ->;
+                };
+                // the source as a double in d0
+                if (a.ty.kind == LK.DOUBLE) { this.x_fld(0, a); }
+                else
+                {
+                    this.x_fld(0, a);
+                    this.p(g"\tvcvt.f64.f32 d0, s0\n\0");
+                };
+                if (!tp)
+                {
+                    if (sg | tw < 32) { this.p(g"\tvcvt.s32.f64 s2, d0\n\0"); }
+                    else { this.p(g"\tvcvt.u32.f64 s2, d0\n\0"); };
+                    this.p(g"\tvmov r0, s2\n\0");
+                    this.x_mask(AR0, tw);
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                // a 64 bit result: hi = trunc(|d| / 2^32), lo = trunc(|d| - hi * 2^32), negated for a negative signed source
+                this.p(g"\tvmov r2, r3, d0\n\0");
+                if (sg) { this.p(g"\tvabs.f64 d0, d0\n\0"); };
+                this.p(g"\tmov r0, #0\n\tmovw r1, #0\n\tmovt r1, #15856\n\tvmov d1, r0, r1\n\tvmul.f64 d2, d0, d1\n\0");
+                this.p(g"\tvcvt.u32.f64 s6, d2\n\tvmov r1, s6\n\tvcvt.f64.u32 d3, s6\n\0");
+                this.p(g"\tmov r0, #0\n\tmovw r2, #0\n\tmovt r2, #16880\n\tvmov d4, r0, r2\n\tvmul.f64 d3, d3, d4\n\tvsub.f64 d0, d0, d3\n\0");
+                this.p(g"\tvcvt.u32.f64 s6, d0\n\tvmov r0, s6\n\0");
+                if (sg)
+                {
+                    l1 = this.lab();
+                    this.r1i(g"cmp\0", AR3, 0);
+                    this.bcc(g"ge\0");
+                    this.plab(l1);
+                    this.nl();
+                    if (a32_thumb) { this.p(g"\trsbs r0, r0, #0\n\tsbc r1, r1, r1, lsl #1\n\0"); }
+                    else { this.p(g"\trsbs r0, r0, #0\n\trsc r1, r1, #0\n\0"); };
+                    this.plab(l1);
+                    this.p(g":\n\0");
+                };
+                this.x_stpair(x, tw);
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Memory
+            // ----------------------------------------------------------
+
+            // True when pointer p is the address of a bit packed member, then bfsh and bfw name the bits
+            x_bfinfo(IRValue* p) -> bool
+            {
+                IRValue* v = this.s_res(p);
+                SI* g;
+                int[1] nv = noinit;
+                this.bfw = 0;
+                this.bfsh = 0;
+                if (v.di!?)
+                {
+                    g = (SI*)v.di;
+                    if (g.op == SO_GEP & g.res == v)
+                    {
+                        nv[0] = 0;
+                        this.x_gepwalk(g, false, @nv[0]);
+                    };
+                };
+                -> this.bfw > 0;
+            };
+
+            // Reads the bit field the address set up by x_addr (base register r3) names. Bit 0 is the most significant
+            // bit of the first byte, so the bytes are read as one big endian number whose top bits are the field.
+            // Result in r0, and r1 when the field is wider than 32 bits.
+            x_bfread(int sh, int w) -> void
+            {
+                int n = (sh + w + 7) / 8;
+                int j, down, nn;
+                // a field of up to 64 bits that starts inside a byte can span nine bytes: the first eight are
+                // read as one number and the ninth is merged in below
+                nn = n;
+                if (n > 8) { nn = 8; };
+                this.p(g"\tmov r0, #0\n\0");
+                if (n > 4) { this.p(g"\tmov r1, #0\n\0"); };
+                while (j < nn)
+                {
+                    if (n > 4) { this.p(g"\tlsl r1, r1, #8\n\torr r1, r1, r0, lsr #24\n\0"); };
+                    this.p(g"\tlsl r0, r0, #8\n\0");
+                    this.x_mop(g"ldrb\0", AR2, j, 4095);
+                    this.p(g"\torr r0, r0, r2\n\0");
+                    j++;
+                };
+                down = 8 * n - sh - w;
+                if (n > 8)
+                {
+                    // down is 1 to 7 here: (A << (8 - down)) | (ninth byte >> down)
+                    this.p(g"\tlsl r1, r1, #\0");
+                    this.pn(8 - down);
+                    this.p(g"\n\torr r1, r1, r0, lsr #\0");
+                    this.pn(32 - (8 - down));
+                    this.p(g"\n\tlsl r0, r0, #\0");
+                    this.pn(8 - down);
+                    this.nl();
+                    this.x_mop(g"ldrb\0", AR2, 8, 4095);
+                    this.p(g"\tlsr r2, r2, #\0");
+                    this.pn(down);
+                    this.p(g"\n\torr r0, r0, r2\n\0");
+                    down = 0;
+                };
+                if (down > 0)
+                {
+                    if (n > 4)
+                    {
+                        this.p(g"\tlsr r0, r0, #\0");
+                        this.pn(down);
+                        this.p(g"\n\torr r0, r0, r1, lsl #\0");
+                        this.pn(32 - down);
+                        this.p(g"\n\tlsr r1, r1, #\0");
+                        this.pn(down);
+                        this.nl();
+                    }
+                    else
+                    {
+                        this.p(g"\tlsr r0, r0, #\0");
+                        this.pn(down);
+                        this.nl();
+                    };
+                };
+                if (w <= 32) { this.x_mask(AR0, w); }
+                else { this.x_maskhi(AR1, w); };
+                ->;
+            };
+
+            // Stores v into the bit field the address set up by x_addr (base register r3) names, the other bits of
+            // those bytes are kept
+            x_bfwrite(IRValue* v, int sh, int w) -> void
+            {
+                int n = (sh + w + 7) / 8;
+                int j, down, k;
+                i64 m, mb, mt;
+                down = 8 * n - sh - w;
+                this.x_lw(AR0, v, 0);
+                if (w > 32) { this.x_lw(AR1, v, 1); }
+                else { this.p(g"\tmov r1, #0\n\0"); };
+                if (w <= 32) { this.x_mask(AR0, w); }
+                else { this.x_maskhi(AR1, w); };
+                if (n > 8)
+                {
+                    // nine bytes: the bits of v above the low 64 after the shift (down is 1 to 7) go to the first byte
+                    this.p(g"\tlsr r2, r1, #\0");
+                    this.pn(32 - down);
+                    this.nl();
+                };
+                if (down > 0)
+                {
+                    this.p(g"\tlsl r1, r1, #\0");
+                    this.pn(down);
+                    this.p(g"\n\torr r1, r1, r0, lsr #\0");
+                    this.pn(32 - down);
+                    this.p(g"\n\tlsl r0, r0, #\0");
+                    this.pn(down);
+                    this.nl();
+                };
+                this.p(g"\tstr r0, [r11, #-24]\n\tstr r1, [r11, #-20]\n\0");
+                m = (i64)0 - (i64)1;
+                if (w < 64) { m = ((i64)1 << (i64)w) - (i64)1; };
+                m = m << (i64)down;
+                while (j < n)
+                {
+                    k = n - 1 - j;
+                    if (n > 8 & j == 0)
+                    {
+                        // the first of nine bytes: the top bits of the field only
+                        if (w < 64) { mt = (((i64)1 << (i64)w) - (i64)1) >> (i64)(64 - down); }
+                        else { mt = ((i64)1 << (i64)down) - (i64)1; };
+                        this.x_mop(g"ldrb\0", AR0, 0, 4095);
+                        this.p(g"\tand r0, r0, #\0");
+                        put_i64(@this.fb, ((i64)255 - mt));
+                        this.p(g"\n\torr r0, r0, r2\n\0");
+                        this.x_mop(g"strb\0", AR0, 0, 4095);
+                        j++;
+                        continue;
+                    };
+                    mb = (m >> (i64)(8 * k)) `& (i64)255;
+                    if (mb == (i64)255)
+                    {
+                        this.p(g"\tldrb r0, [r11, #\0");
+                        this.pn(0 - 24 + k);
+                        this.p(g"]\n\0");
+                    }
+                    else
+                    {
+                        this.x_mop(g"ldrb\0", AR0, j, 4095);
+                        this.p(g"\tand r0, r0, #\0");
+                        put_i64(@this.fb, ((i64)255 - mb));
+                        this.p(g"\n\tldrb r1, [r11, #\0");
+                        this.pn(0 - 24 + k);
+                        this.p(g"]\n\torr r0, r0, r1\n\0");
+                    };
+                    this.x_mop(g"strb\0", AR0, j, 4095);
+                    j++;
+                };
+                ->;
+            };
+
+            x_load(SI* x) -> void
+            {
+                IRType* t = x.ty;
+                IRValue* r = x.res;
+                int sz, w;
+                if (this.s_isagg(t))
+                {
+                    this.x_addr(x.a, AR4);
+                    this.x_lea(AR4, 0);
+                    this.x_addi(AR5, AR_FP, (i64)r.slot);
+                    this.x_copy(this.a_size(t));
+                    ->;
+                };
+                if (!this.x_okty(t)) { this.s_fail(g"load type\0"); ->; };
+                sz = this.a_size(t);
+                w = this.x_wid(t);
+                if (this.x_bfinfo(x.a))
+                {
+                    if ((this.bfsh + this.bfw + 7) / 8 > 9)
+                    {
+                        this.s_fail(g"bit field spans more than 8 bytes\0");
+                        ->;
+                    };
+                    this.x_addr(x.a, AR3);
+                    this.x_bfread(this.bfsh, this.bfw);
+                    this.x_sw(r, 0, AR0);
+                    if (this.bfw > 32) { this.x_sw(r, 1, AR1); };
+                    ->;
+                };
+                this.x_addr(x.a, AR3);
+                if (sz == 8)
+                {
+                    this.x_mop(g"ldr\0", AR0, 0, 4095);
+                    this.x_mop(g"ldr\0", AR1, 4, 4095);
+                    if (t.kind == LK.INT) { this.x_maskhi(AR1, w); };
+                    this.x_sw(r, 0, AR0);
+                    this.x_sw(r, 1, AR1);
+                    ->;
+                };
+                if (sz == 1) { this.x_mop(g"ldrb\0", AR0, 0, 4095); }
+                elif (sz == 2) { this.x_mop(g"ldrh\0", AR0, 0, 255); }
+                else { this.x_mop(g"ldr\0", AR0, 0, 4095); };
+                if (t.kind == LK.INT) { this.x_mask(AR0, w); };
+                this.x_sw(r, 0, AR0);
+                ->;
+            };
+
+            x_store(SI* x) -> void
+            {
+                IRValue* v = this.s_res(x.a);
+                IRType* t = v.ty;
+                int sz;
+                if (this.s_isagg(t))
+                {
+                    this.x_agg(v, AR4);
+                    this.x_addr(x.b, AR5);
+                    this.x_lea(AR5, 0);
+                    this.x_copy(this.a_size(t));
+                    ->;
+                };
+                if (!this.x_okty(t)) { this.s_fail(g"store type\0"); ->; };
+                sz = this.a_size(t);
+                if (this.x_bfinfo(x.b))
+                {
+                    if ((this.bfsh + this.bfw + 7) / 8 > 9)
+                    {
+                        this.s_fail(g"bit field spans more than 8 bytes\0");
+                        ->;
+                    };
+                    this.x_addr(x.b, AR3);
+                    this.x_bfwrite(v, this.bfsh, this.bfw);
+                    ->;
+                };
+                this.x_addr(x.b, AR3);
+                this.x_lw(AR0, v, 0);
+                if (sz == 8) { this.x_lw(AR1, v, 1); };
+                if (sz == 1) { this.x_mop(g"strb\0", AR0, 0, 4095); }
+                elif (sz == 2) { this.x_mop(g"strh\0", AR0, 0, 255); }
+                else { this.x_mop(g"str\0", AR0, 0, 4095); };
+                if (sz == 8) { this.x_mop(g"str\0", AR1, 4, 4095); };
+                ->;
+            };
+
+            // Walks the indices of gep x. With emit false only the constant displacement and the number of variable
+            // terms are found, with emit true the variable terms are added to r0. Returns the displacement.
+            x_gepwalk(SI* x, bool emit, int* nvar) -> i64
+            {
+                IRValue* p = this.s_res(x.a);
+                IRType* cur = p.ty.elem;
+                int n = x.n;
+                int i, k, w, sc;
+                IRValue* ix;
+                i64 disp;
+                this.bfw = 0;
+                this.bfsh = 0;
+                i = 0;
+                while (i < n)
+                {
+                    ix = this.s_res(x.args[i]);
+                    if (i == 0) { sc = this.a_size(cur); }
+                    elif (cur.kind == LK.STRUCT | cur.kind == LK.ISTRUCT) { sc = 0; }
+                    elif (cur.kind == LK.ARRAY) { sc = this.a_size(cur.elem); }
+                    else { this.s_fail(g"gep type\0"); -> disp; };
+                    if (i > 0 & (cur.kind == LK.STRUCT | cur.kind == LK.ISTRUCT))
+                    {
+                        if (!this.x_const(ix)) { this.s_fail(g"struct index\0"); -> disp; };
+                        k = (int)this.scv;
+                        this.bf_ok = true;
+                        disp = disp + (i64)this.a_foff(cur, k);
+                        this.bf_ok = false;
+                        if (cur.lbits > 0 & cur.loff!?)
+                        {
+                            if (this.a_bitw(cur.items[k]) | cur.loff[k] % 8 !== 0)
+                            {
+                                if (cur.items[k].kind == LK.INT & i == n - 1 & cur.items[k].width <= 64)
+                                {
+                                    this.bfsh = cur.loff[k] % 8;
+                                    this.bfw = cur.items[k].width;
+                                }
+                                else
+                                {
+                                    this.s_fail(g"member not on a byte boundary\0");
+                                    -> disp;
+                                };
+                            };
+                        };
+                        cur = cur.items[k];
+                    }
+                    else
+                    {
+                        w = 32;
+                        if (ix.ty.kind == LK.INT) { w = ix.ty.width; };
+                        if (this.x_const(ix))
+                        {
+                            disp = disp + this.x_sx((u64)this.scv, w) * (i64)sc;
+                        }
+                        else
+                        {
+                            nvar[0] = nvar[0] + 1;
+                            if (emit)
+                            {
+                                this.x_lw(AR1, ix, 0);
+                                if (w < 32) { this.x_sext(AR1, w); };
+                                if (sc !== 1)
+                                {
+                                    this.x_movi(AR2, (i64)sc);
+                                    this.r3(g"mul\0", AR1, AR1, AR2);
+                                };
+                                this.r3(g"add\0", AR0, AR0, AR1);
+                            };
+                        };
+                        if (i > 0) { cur = cur.elem; };
+                    };
+                    i++;
+                };
+                -> disp;
+            };
+
+            x_gep(SI* x) -> void
+            {
+                int[1] nv = noinit;
+                i64 disp;
+                nv[0] = 0;
+                disp = this.x_gepwalk(x, false, @nv[0]);
+                if (this.gwhy!?) { ->; };
+                this.x_addr(x.a, AR0);
+                if (nv[0] == 0)
+                {
+                    this.am_off = this.am_off + disp;
+                    this.x_lea(AR0, 0);
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                this.x_lea(AR0, 0);
+                nv[0] = 0;
+                this.x_gepwalk(x, true, @nv[0]);
+                if (disp !== (i64)0) { this.x_addi(AR0, AR0, disp); };
+                this.x_sw(x.res, 0, AR0);
+                ->;
+            };
+
+            // Byte offset of element k of the aggregate type t
+            x_elemoff(IRType* t, int k) -> int
+            {
+                if (t.kind == LK.ARRAY) { -> k * this.a_size(t.elem); };
+                -> this.a_foff(t, k);
+            };
+
+            x_extract(SI* x) -> void
+            {
+                IRValue* a = this.s_res(x.a);
+                IRType* t = a.ty;
+                IRType* et;
+                int off;
+                if (!this.s_isagg(t)) { this.s_fail(g"extractvalue of a scalar\0"); ->; };
+                off = this.x_elemoff(t, x.k);
+                et = this.s_elem(t, x.k);
+                this.x_agg(a, AR4);
+                if (off!?) { this.x_addi(AR4, AR4, (i64)off); };
+                this.x_addi(AR5, AR_FP, (i64)x.res.slot);
+                this.x_copy(this.a_size(et));
+                ->;
+            };
+
+            x_insert(SI* x) -> void
+            {
+                IRValue* a = this.s_res(x.a), v = this.s_res(x.b);
+                IRType* t = x.ty;
+                IRType* et;
+                int off, esz;
+                if (!this.s_isagg(t)) { this.s_fail(g"insertvalue of a scalar\0"); ->; };
+                et = this.s_elem(t, x.k);
+                off = this.x_elemoff(t, x.k);
+                this.x_agg(a, AR4);
+                this.x_addi(AR5, AR_FP, (i64)x.res.slot);
+                this.x_copy(this.a_size(t));
+                if (this.s_isagg(et))
+                {
+                    this.x_agg(v, AR4);
+                    this.x_addi(AR5, AR_FP, (i64)(x.res.slot + off));
+                    this.x_copy(this.a_size(et));
+                    ->;
+                };
+                esz = this.a_size(et);
+                this.x_lw(AR0, v, 0);
+                if (esz == 8) { this.x_lw(AR1, v, 1); };
+                this.am_sym = (byte*)0;
+                this.am_reg = 0 - 1;
+                this.am_fp = true;
+                this.am_off = (i64)(x.res.slot + off);
+                if (esz == 1) { this.x_mop(g"strb\0", AR0, 0, 4095); }
+                elif (esz == 2) { this.x_mop(g"strh\0", AR0, 0, 255); }
+                else { this.x_mop(g"str\0", AR0, 0, 4095); };
+                if (esz == 8) { this.x_mop(g"str\0", AR1, 4, 4095); };
+                ->;
+            };
+
+            // select: the result is b when a holds, c otherwise
+            x_select(SI* x) -> void
+            {
+                IRType* t = x.ty;
+                IRValue* c = this.s_res(x.a);
+                if (this.s_isagg(t)) { this.s_fail(g"select of an aggregate\0"); ->; };
+                this.x_lw(AR0, x.c, 0);
+                this.x_lw(AR1, x.b, 0);
+                this.x_lw(AR2, c, 0);
+                this.r1i(g"cmp\0", AR2, 0);
+                this.p(g"\tmovne r0, r1\n\0");
+                this.x_sw(x.res, 0, AR0);
+                if (this.x_pair(t))
+                {
+                    this.x_lw(AR0, x.c, 1);
+                    this.x_lw(AR1, x.b, 1);
+                    this.r1i(g"cmp\0", AR2, 0);
+                    this.p(g"\tmovne r0, r1\n\0");
+                    this.x_sw(x.res, 1, AR0);
+                };
+                ->;
+            };
+
+            x_allocan(SI* x) -> void
+            {
+                int sz = this.a_size(x.ty);
+                int l1, l2;
+                this.hasdyn = true;
+                this.x_lw(AR0, x.a, 0);
+                if (this.x_wid(this.s_res(x.a).ty) < 32) { this.x_sext(AR0, this.x_wid(this.s_res(x.a).ty)); };
+                if (sz !== 1)
+                {
+                    this.x_movi(AR1, (i64)sz);
+                    this.r3(g"mul\0", AR0, AR0, AR1);
+                };
+                if (this.abi == 1)
+                {
+                    // Windows grows the stack one guard page at a time: touch every page on the way down
+                    l1 = this.lab();
+                    l2 = this.lab();
+                    this.p(g"\tadd r0, r0, #15\n\tbic r0, r0, #15\n\0");
+                    this.plab(l1);
+                    this.p(g":\n\tcmp r0, #4096\n\0");
+                    this.bcc(g"lo\0");
+                    this.plab(l2);
+                    this.p(g"\n\tsub sp, sp, #4096\n\tldr r1, [sp]\n\tsub r0, r0, #4096\n\0");
+                    this.en(g"b\0", g"\0");
+                    this.plab(l1);
+                    this.nl();
+                    this.plab(l2);
+                    this.p(g":\n\tsub sp, sp, r0\n\tldr r1, [sp]\n\tmov r0, sp\n\0");
+                }
+                else { this.p(g"\tadd r0, r0, #15\n\tbic r0, r0, #15\n\tsub sp, sp, r0\n\tmov r0, sp\n\0"); };
+                this.x_sw(x.res, 0, AR0);
+                ->;
+            };
+
+            // SO_FILL and SO_COPY
+            x_fill(SI* x) -> void
+            {
+                IRValue* cv = this.s_res(x.c);
+                int l1, l2, l3;
+                this.x_lw(AR2, cv, 0);
+                if ((x.k `& 1) == 1)
+                {
+                    // a negative count stores nothing
+                    this.p(g"\tcmp r2, #0\n\tmovlt r2, #0\n\0");
+                };
+                if (x.k >= 2)
+                {
+                    // reversed element order: element i of the destination is element n - 1 - i of the source
+                    this.x_addr(x.a, AR0);
+                    this.x_lea(AR0, 0);
+                    this.x_addr(x.b, AR1);
+                    this.x_lea(AR1, 0);
+                    l1 = this.lab();
+                    l2 = this.lab();
+                    this.p(g"\tcmp r2, #0\n\0");
+                    this.bcc(g"eq\0");
+                    this.plab(l2);
+                    this.nl();
+                    this.x_movi(AR4, (i64)x.sz);
+                    this.r3(g"mul\0", AR3, AR2, AR4);
+                    this.r3(g"add\0", AR1, AR1, AR3);
+                    this.x_addi(AR1, AR1, (i64)0 - (i64)x.sz);
+                    this.plab(l1);
+                    this.p(g":\n\0");
+                    l3 = this.lab();
+                    this.x_movi(AR4, (i64)x.sz);
+                    this.plab(l3);
+                    this.p(g":\n\tldrb r5, [r1], #1\n\tstrb r5, [r0], #1\n\tsubs r4, r4, #1\n\0");
+                    this.bcc(g"ne\0");
+                    this.plab(l3);
+                    this.nl();
+                    this.x_addi(AR1, AR1, (i64)0 - (i64)(2 * x.sz));
+                    this.p(g"\tsubs r2, r2, #1\n\0");
+                    this.bcc(g"ne\0");
+                    this.plab(l1);
+                    this.nl();
+                    this.plab(l2);
+                    this.p(g":\n\0");
+                    ->;
+                };
+                if (x.sz !== 1)
+                {
+                    this.x_movi(AR3, (i64)x.sz);
+                    this.r3(g"mul\0", AR2, AR2, AR3);
+                };
+                l1 = this.lab();
+                l2 = this.lab();
+                this.x_addr(x.a, AR0);
+                this.x_lea(AR0, 0);
+                if (x.op == SO_COPY)
+                {
+                    this.x_addr(x.b, AR1);
+                    this.x_lea(AR1, 0);
+                    this.p(g"\tcmp r2, #0\n\0");
+                    this.bcc(g"eq\0");
+                    this.plab(l2);
+                    this.nl();
+                    this.plab(l1);
+                    this.p(g":\n\tldrb r3, [r1], #1\n\tstrb r3, [r0], #1\n\tsubs r2, r2, #1\n\0");
+                    this.bcc(g"ne\0");
+                    this.plab(l1);
+                    this.nl();
+                    this.plab(l2);
+                    this.p(g":\n\0");
+                    ->;
+                };
+                if (x.sz == 1) { this.x_lw(AR1, x.b, 0); } else { this.x_movi(AR1, (i64)0); };
+                this.p(g"\tcmp r2, #0\n\0");
+                this.bcc(g"eq\0");
+                this.plab(l2);
+                this.nl();
+                this.plab(l1);
+                this.p(g":\n\tstrb r1, [r0], #1\n\tsubs r2, r2, #1\n\0");
+                this.bcc(g"ne\0");
+                this.plab(l1);
+                this.nl();
+                this.plab(l2);
+                this.p(g":\n\0");
+                ->;
+            };
+
+            x_vaarg(SI* x) -> void
+            {
+                IRType* t = x.ty;
+                int sz = this.x_slotsz(t);
+                if (this.s_isagg(t)) { this.s_fail(g"va_arg of an aggregate\0"); ->; };
+                this.x_addr(x.a, AR3);
+                this.x_mop(g"ldr\0", AR0, 0, 4095);
+                this.p(g"\tldr r1, [r0]\n\0");
+                this.x_sw(x.res, 0, AR1);
+                if (sz == 8)
+                {
+                    this.p(g"\tldr r1, [r0, #4]\n\0");
+                    this.x_sw(x.res, 1, AR1);
+                };
+                this.x_addi(AR0, AR0, (i64)sz);
+                this.x_mop(g"str\0", AR0, 0, 4095);
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Calls and returns
+            // ----------------------------------------------------------
+
+            // sp = sp - n (add false) or sp + n (add true)
+            x_spadj(int n, bool up) -> void
+            {
+                byte* mn = g"sub\0";
+                if (up) { mn = g"add\0"; };
+                if (n == 0) { ->; };
+                if (this.x_enc((i64)n))
+                {
+                    this.ri(mn, AR_SP, AR_SP, n);
+                    ->;
+                };
+                this.x_movi(AR_IP, (i64)n);
+                this.r3(mn, AR_SP, AR_SP, AR_IP);
+                ->;
+            };
+
+            // str reg, [sp, #off]
+            x_spstore(int reg, int off) -> void
+            {
+                if (off <= 4095)
+                {
+                    this.en(g"str\0", g"\0");
+                    this.pr(reg);
+                    this.p(g", [sp, #\0");
+                    this.pn(off);
+                    this.p(g"]\n\0");
+                    ->;
+                };
+                this.x_addi(AR_IP, AR_SP, (i64)off);
+                this.en(g"str\0", g"\0");
+                this.pr(reg);
+                this.p(g", [r12]\n\0");
+                ->;
+            };
+
+            // "{r0, r1, ...}" of the first k registers
+            x_reglist(int k) -> void
+            {
+                int i;
+                this.p(g"{\0");
+                while (i < k)
+                {
+                    if (i > 0) { this.p(g", \0"); };
+                    this.pr(i);
+                    i++;
+                };
+                this.p(g"}\0");
+                ->;
+            };
+
+            // True when the module declares function sym without defining it (an imported function)
+            x_isext(byte* sym) -> bool
+            {
+                int i = 0;
+                IRFunc* f;
+                while (i < this.funcs.len)
+                {
+                    f = (IRFunc*)this.funcs.items[i];
+                    if (f.is_decl)
+                    {
+                        if (this.a_seq(this.a_sym(f.self.text), sym)) { -> true; };
+                    };
+                    i++;
+                };
+                -> false;
+            };
+
+            x_call(SI* x) -> void
+            {
+                IRValue* callee = this.s_res(x.a);
+                IRValue* a;
+                IRType* fty = callee.ty.elem, rt = x.ty;
+                byte* sym;
+                int i, w, area, o, k, sz, sm, r;
+                int[32] vk, vn;
+                bool direct, sret, ext, vfp;
+                sym = (byte*)0;
+                if (this.a_pre(callee.text, g"asm\0")) { this.x_inline(x, callee); ->; };
+                if (fty.kind !== LK.FUNC) { this.s_fail(g"callee type\0"); ->; };
+                if (rt.kind !== LK.VOID & !this.x_okty(rt)) { this.s_fail(g"call result type\0"); ->; };
+                if (this.x_const(callee))
+                {
+                    if (this.sck == CK_SYM & this.scv == (i64)0)
+                    {
+                        direct = true;
+                        sym = this.scs;
+                    };
+                };
+                if (direct)
+                {
+                    if (this.a_pre(sym, g"llvm.\0") | this.a_pre(sym, g"ideka.\0"))
+                    {
+                        this.x_intrin(x, sym);
+                        ->;
+                    };
+                };
+                sret = this.s_isagg(rt);
+                // Windows ARM32: a call to an imported function follows AAPCS, which starts a 64 bit argument on an
+                // even word. Unless the function is variadic, a float goes in s0-s15, a double in d0-d7 and a float or
+                // double result comes back in s0 or d0 (vk[i] 1 = s register, 2 = d register, vn[i] its number).
+                ext = false;
+                vfp = false;
+                sm = 0;
+                if (this.abi == 1 & direct) { ext = this.x_isext(sym); };
+                if (ext)
+                {
+                    if (!fty.vararg) { vfp = true; };
+                };
+                if (vfp)
+                {
+                    if (x.n > 32) { this.s_fail(g"more than 32 arguments in a call to an imported function (Windows ARM32)\0"); ->; };
+                };
+                // words of the argument sequence
+                w = 0;
+                if (sret) { w = 1; };
+                i = 0;
+                while (i < x.n)
+                {
+                    a = this.s_res(x.args[i]);
+                    if (!this.x_okty(a.ty)) { this.s_fail(g"call argument type\0"); ->; };
+                    if (vfp)
+                    {
+                        vk[i] = 0;
+                        if (a.ty.kind == LK.FLOAT)
+                        {
+                            r = 0;
+                            while (r < 16 & (sm >> r) `& 1 == 1) { r++; };
+                            if (r == 16) { this.s_fail(g"more float arguments than VFP registers (Windows ARM32)\0"); ->; };
+                            sm = sm `| (1 << r);
+                            vk[i] = 1;
+                            vn[i] = r;
+                        };
+                        if (a.ty.kind == LK.DOUBLE)
+                        {
+                            r = 0;
+                            while (r < 16 & ((sm >> r) `& 3) !== 0) { r = r + 2; };
+                            if (r >= 16) { this.s_fail(g"more double arguments than VFP registers (Windows ARM32)\0"); ->; };
+                            sm = sm `| (3 << r);
+                            vk[i] = 2;
+                            vn[i] = r / 2;
+                        };
+                        if (vk[i] !== 0) { i++; continue; };
+                    };
+                    if (ext)
+                    {
+                        if (this.x_pair(a.ty) & w % 2 == 1) { w++; };
+                    };
+                    w = w + this.x_slotsz(a.ty) / 4;
+                    i++;
+                };
+                area = (w * 4 + 7) / 8 * 8;
+                this.x_spadj(area, false);
+                o = 0;
+                if (sret)
+                {
+                    this.x_addi(AR0, AR_FP, (i64)x.res.slot);
+                    this.x_spstore(AR0, o);
+                    o = o + 4;
+                };
+                i = 0;
+                while (i < x.n)
+                {
+                    a = this.s_res(x.args[i]);
+                    sz = this.x_slotsz(a.ty);
+                    if (vfp)
+                    {
+                        if (vk[i] !== 0) { i++; continue; };
+                    };
+                    if (ext)
+                    {
+                        if (this.x_pair(a.ty) & (o / 4) % 2 == 1) { o = o + 4; };
+                    };
+                    if (this.s_isagg(a.ty))
+                    {
+                        this.x_agg(a, AR4);
+                        this.x_addi(AR5, AR_SP, (i64)o);
+                        this.x_copy(this.a_size(a.ty));
+                    }
+                    else
+                    {
+                        this.x_lw(AR0, a, 0);
+                        this.x_spstore(AR0, o);
+                        if (this.x_pair(a.ty))
+                        {
+                            this.x_lw(AR0, a, 1);
+                            this.x_spstore(AR0, o + 4);
+                        };
+                    };
+                    if (this.gwhy!?) { ->; };
+                    o = o + sz;
+                    i++;
+                };
+                if (vfp)
+                {
+                    i = 0;
+                    while (i < x.n)
+                    {
+                        if (vk[i] == 1)
+                        {
+                            this.x_lw(AR0, this.s_res(x.args[i]), 0);
+                            this.p(g"\tvmov s\0");
+                            this.fb.put_int(vn[i]);
+                            this.p(g", r0\n\0");
+                        };
+                        if (vk[i] == 2)
+                        {
+                            a = this.s_res(x.args[i]);
+                            this.x_lw(AR0, a, 0);
+                            this.x_lw(AR1, a, 1);
+                            this.p(g"\tvmov d\0");
+                            this.fb.put_int(vn[i]);
+                            this.p(g", r0, r1\n\0");
+                        };
+                        i++;
+                    };
+                };
+                k = w;
+                if (k > 4) { k = 4; };
+                if (w > 0)
+                {
+                    if (w <= 4)
+                    {
+                        this.p(g"\tldm sp, \0");
+                        this.x_reglist(k);
+                        this.nl();
+                        this.x_spadj(area, true);
+                    }
+                    else
+                    {
+                        this.p(g"\tldm sp!, {r0, r1, r2, r3}\n\0");
+                    };
+                };
+                if (direct)
+                {
+                    this.en(g"bl\0", g"\0");
+                    this.p(sym);
+                    this.nl();
+                }
+                else
+                {
+                    this.x_lw(AR_IP, callee, 0);
+                    this.p(g"\tblx r12\n\0");
+                };
+                if (w > 4) { this.x_spadj(area - 16, true); };
+                if (rt.kind == LK.VOID | sret) { ->; };
+                if (vfp)
+                {
+                    if (rt.kind == LK.FLOAT) { this.p(g"\tvmov r0, s0\n\0"); };
+                    if (rt.kind == LK.DOUBLE) { this.p(g"\tvmov r0, r1, d0\n\0"); };
+                };
+                if (rt.kind == LK.FLOAT)
+                {
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                if (rt.kind == LK.DOUBLE)
+                {
+                    this.x_sw(x.res, 0, AR0);
+                    this.x_sw(x.res, 1, AR1);
+                    ->;
+                };
+                if (this.x_pair(rt))
+                {
+                    this.x_stpair(x, this.x_wid(rt));
+                    ->;
+                };
+                this.x_mask(AR0, this.x_wid(rt));
+                this.x_sw(x.res, 0, AR0);
+                ->;
+            };
+
+            // llvm.* and ideka.* calls
+            x_intrin(SI* x, byte* sym) -> void
+            {
+                IRType* t;
+                int w, l1, l2, l3;
+                IRValue* a0;
+                if (this.a_pre(sym, g"llvm.trap\0") | this.a_pre(sym, g"llvm.debugtrap\0"))
+                {
+                    this.p(g"\tudf #0\n\0");
+                    ->;
+                };
+                if (this.a_pre(sym, g"llvm.va_end\0")) { ->; };
+                if (this.a_pre(sym, g"llvm.va_start\0"))
+                {
+                    this.x_addr(x.args[0], AR3);
+                    this.x_addi(AR0, AR_FP, (i64)this.fargs);
+                    this.x_mop(g"str\0", AR0, 0, 4095);
+                    ->;
+                };
+                if (this.a_pre(sym, g"llvm.va_copy\0"))
+                {
+                    this.x_addr(x.args[1], AR3);
+                    this.x_mop(g"ldr\0", AR0, 0, 4095);
+                    this.x_addr(x.args[0], AR3);
+                    this.x_mop(g"str\0", AR0, 0, 4095);
+                    ->;
+                };
+                if (this.a_pre(sym, g"llvm.bswap.i\0"))
+                {
+                    t = x.ty;
+                    w = t.width;
+                    a0 = this.s_res(x.args[0]);
+                    if (w == 32)
+                    {
+                        this.x_lw(AR0, a0, 0);
+                        this.r2(g"rev\0", AR0, AR0);
+                        this.x_sw(x.res, 0, AR0);
+                        ->;
+                    };
+                    if (w == 16)
+                    {
+                        this.x_lw(AR0, a0, 0);
+                        this.r2(g"rev\0", AR0, AR0);
+                        this.ri(g"lsr\0", AR0, AR0, 16);
+                        this.x_sw(x.res, 0, AR0);
+                        ->;
+                    };
+                    if (w == 64)
+                    {
+                        this.x_lw(AR0, a0, 0);
+                        this.x_lw(AR1, a0, 1);
+                        this.p(g"\trev r2, r0\n\trev r0, r1\n\tmov r1, r2\n\0");
+                        this.x_sw(x.res, 0, AR0);
+                        this.x_sw(x.res, 1, AR1);
+                        ->;
+                    };
+                    this.s_fail(sym);
+                    ->;
+                };
+                if (this.a_pre(sym, g"llvm.memset.\0") | this.a_pre(sym, g"llvm.memcpy.\0") | this.a_pre(sym, g"llvm.memmove.\0"))
+                {
+                    l1 = this.lab();
+                    l2 = this.lab();
+                    this.x_lw(AR2, x.args[2], 0);
+                    this.x_addr(x.args[0], AR0);
+                    this.x_lea(AR0, 0);
+                    if (this.a_pre(sym, g"llvm.memset.\0"))
+                    {
+                        this.x_lw(AR1, x.args[1], 0);
+                        this.p(g"\tcmp r2, #0\n\0");
+                        this.bcc(g"eq\0");
+                        this.plab(l2);
+                        this.nl();
+                        this.plab(l1);
+                        this.p(g":\n\tstrb r1, [r0], #1\n\tsubs r2, r2, #1\n\0");
+                        this.bcc(g"ne\0");
+                        this.plab(l1);
+                        this.nl();
+                        this.plab(l2);
+                        this.p(g":\n\0");
+                        ->;
+                    };
+                    this.x_addr(x.args[1], AR1);
+                    this.x_lea(AR1, 0);
+                    if (this.a_pre(sym, g"llvm.memmove.\0"))
+                    {
+                        // copy backwards when the destination lies above the source
+                        l3 = this.lab();
+                        this.p(g"\tcmp r0, r1\n\0");
+                        this.bcc(g"ls\0");
+                        this.plab(l3);
+                        this.p(g"\n\tcmp r2, #0\n\0");
+                        this.bcc(g"eq\0");
+                        this.plab(l2);
+                        this.p(g"\n\tadd r0, r0, r2\n\tadd r1, r1, r2\n\0");
+                        this.plab(l1);
+                        this.p(g":\n\tldrb r3, [r1, #-1]!\n\tstrb r3, [r0, #-1]!\n\tsubs r2, r2, #1\n\0");
+                        this.bcc(g"ne\0");
+                        this.plab(l1);
+                        this.nl();
+                        this.en(g"b\0", g"\0");
+                        this.plab(l2);
+                        this.nl();
+                        this.plab(l3);
+                        this.p(g":\n\0");
+                        l1 = this.lab();
+                    };
+                    this.p(g"\tcmp r2, #0\n\0");
+                    this.bcc(g"eq\0");
+                    this.plab(l2);
+                    this.nl();
+                    this.plab(l1);
+                    this.p(g":\n\tldrb r3, [r1], #1\n\tstrb r3, [r0], #1\n\tsubs r2, r2, #1\n\0");
+                    this.bcc(g"ne\0");
+                    this.plab(l1);
+                    this.nl();
+                    this.plab(l2);
+                    this.p(g":\n\0");
+                    ->;
+                };
+                if (this.a_pre(sym, g"llvm.ideka.jump\0"))
+                {
+                    this.x_lw(AR0, x.args[0], 0);
+                    if (a32_thumb) { this.p(g"\tmov sp, r11\n\tsub sp, sp, #16\n\tpop {r4, r5, r11, lr}\n\tadd sp, sp, #16\n\tbx r0\n\0"); }
+                    else { this.p(g"\tsub sp, r11, #16\n\tpop {r4, r5, r11, lr}\n\tadd sp, sp, #16\n\tbx r0\n\0"); };
+                    ->;
+                };
+                this.s_fail(sym);
+                ->;
+            };
+
+            x_ret(SI* x) -> void
+            {
+                IRValue* v = this.s_res(x.a);
+                IRType* t = v.ty;
+                if (this.s_isagg(t))
+                {
+                    this.x_agg(v, AR4);
+                    this.p(g"\tldr r5, [r11]\n\0");
+                    this.x_copy(this.a_size(t));
+                    this.p(g"\tldr r0, [r11]\n\0");
+                }
+                elif (!this.x_okty(t)) { this.s_fail(g"return type\0"); ->; }
+                else
+                {
+                    this.x_lw(AR0, v, 0);
+                    if (this.x_pair(t)) { this.x_lw(AR1, v, 1); };
+                };
+                this.en(g"b\0", g"\0");
+                this.p(g".LE\0");
+                this.pn(this.gfn);
+                this.nl();
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Branches
+            // ----------------------------------------------------------
+
+            x_cbr(SI* x, GB* gb, GB* nx) -> void
+            {
+                byte* cc = this.nxcc;
+                int l1;
+                // k is 1 when the branch is taken for a false condition: the arms swap
+                IRBlock* bt = x.t,
+                         bf = x.f;
+                bool tphi;
+                if (x.k == 1)
+                {
+                    bt = x.f;
+                    bf = x.t;
+                };
+                tphi = this.x_hasphi(bt);
+                this.nxcc = (byte*)0;
+                if (cc == (byte*)0)
+                {
+                    this.x_lw(AR0, x.a, 0);
+                    this.p(g"\tcmp r0, #0\n\0");
+                    cc = g"ne\0";
+                };
+                if (!tphi)
+                {
+                    this.bcc(cc);
+                    this.pblk(this.s_gb(bt));
+                    this.nl();
+                    this.x_edge(gb, bf);
+                    this.x_jmp(bf, nx);
+                    ->;
+                };
+                l1 = this.lab();
+                this.bcc(cc);
+                this.plab(l1);
+                this.nl();
+                this.x_edge(gb, bf);
+                this.x_jmp(bf, (GB*)0);
+                this.plab(l1);
+                this.p(g":\n\0");
+                this.x_edge(gb, bt);
+                this.x_jmp(bt, nx);
+                ->;
+            };
+
+            x_switch(SI* x, GB* gb, GB* nx) -> void
+            {
+                IRValue* v = this.s_res(x.a);
+                bool pr = this.x_pair(v.ty);
+                int i, l1;
+                IRValue* cv;
+                PtrVec* tr = pv_new();
+                int* lbl = this.s_iz(x.n + 1);
+                // compare chain
+                i = 0;
+                while (i < x.n)
+                {
+                    cv = this.s_res(x.args[i]);
+                    this.x_lw(AR0, v, 0);
+                    if (pr) { this.x_lw(AR1, v, 1); };
+                    if (!this.x_const(cv)) { this.s_fail(g"switch case\0"); pv_free(tr); this.s_ifree(lbl); ->; };
+                    if (this.x_hasphi(x.blks[i]))
+                    {
+                        lbl[i] = this.lab();
+                        l1 = lbl[i];
+                    }
+                    else { l1 = 0; };
+                    this.x_lw(AR2, cv, 0);
+                    if (pr)
+                    {
+                        this.x_lw(AR3, cv, 1);
+                        this.r3(g"eor\0", AR2, AR0, AR2);
+                        this.r3(g"eor\0", AR3, AR1, AR3);
+                        this.r3(g"orrs\0", AR2, AR2, AR3);
+                    }
+                    else { this.r2(g"cmp\0", AR0, AR2); };
+                    this.bcc(g"eq\0");
+                    if (l1!?) { this.plab(l1); } else { this.pblk(this.s_gb(x.blks[i])); };
+                    this.nl();
+                    i++;
+                };
+                this.x_edge(gb, x.f);
+                this.x_jmp(x.f, (GB*)0);
+                // edges with phis
+                i = 0;
+                while (i < x.n)
+                {
+                    if (lbl[i]!?)
+                    {
+                        this.plab(lbl[i]);
+                        this.p(g":\n\0");
+                        this.x_edge(gb, x.blks[i]);
+                        this.x_jmp(x.blks[i], (GB*)0);
+                    };
+                    i++;
+                };
+                pv_free(tr);
+                this.s_ifree(lbl);
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Inline assembly
+            // ----------------------------------------------------------
+
+            // Register named at t[j] ("r0" ... "r12"), or -1
+            x_regname(byte* t, int j) -> int
+            {
+                int n;
+                if (t[j] !== 'r') { -> 0 - 1; };
+                if (t[j + 1] < 48 | t[j + 1] > 57) { -> 0 - 1; };
+                n = (int)t[j + 1] - 48;
+                if (t[j + 2] >= 48 & t[j + 2] <= 57) { n = n * 10 + ((int)t[j + 2] - 48); };
+                if (n > 12) { -> 0 - 1; };
+                -> n;
+            };
+
+            // First free register of r0 to r5 not in the mask used
+            x_pickreg(int used) -> int
+            {
+                int i;
+                while (i < 6)
+                {
+                    if (!(used `& (1 << i))) { -> i; };
+                    i++;
+                };
+                -> 0 - 1;
+            };
+
+            // Inline assembly. Operands: general registers (r, {r0}), memory (m), constants (i, n) and inputs tied to an
+            // output (a digit). At most one output. The registers r6 to r10 an operand or clobber names are saved
+            // around the body.
+            x_inline(SI* x, IRValue* callee) -> void
+            {
+                byte* t = callee.text;
+                IRType* rt = callee.ty.elem.elem;
+                IRValue* a;
+                int len, i, j, bs, ce, qs, bodyend, no, ni, nop, cb, ce2, k, c, r, sz, used, hi;
+                bool brace;
+                int[12] opk = noinit;
+                int[12] opreg = noinit;
+                int[12] opsz = noinit;
+                int[12] opfp = noinit;
+                int[12] opvn = noinit;
+                int nfp;
+                len = 0;
+                while (t[len]!?) { len++; };
+                while (len > 0 & t[len - 1] !== 34) { len--; };
+                ce = len - 1;
+                qs = ce - 1;
+                while (qs > 0 & t[qs] !== 34) { qs--; };
+                bodyend = qs - 3;
+                bs = 0;
+                while (t[bs] !== 34) { bs++; };
+                bs++;
+                i = qs + 1;
+                while (i < ce)
+                {
+                    cb = i;
+                    while (i < ce & t[i] !== ',') { i++; };
+                    ce2 = i;
+                    if (t[cb] == '~')
+                    {
+                        r = this.x_regname(t, cb + 2);
+                        if (r >= 0) { used = used `| (1 << r); };
+                    }
+                    else
+                    {
+                        if (nop >= 11) { this.s_fail(g"inline asm operands\0"); ->; };
+                        opreg[nop] = 0 - 1;
+                        if (t[cb] == '=')
+                        {
+                            opk[nop] = 1;
+                            j = cb + 1;
+                            while (j < ce2)
+                            {
+                                if (t[j] == '{')
+                                {
+                                    r = this.x_regname(t, j + 1);
+                                    if (r < 0) { this.s_fail(g"inline asm register\0"); ->; };
+                                    opreg[nop] = r;
+                                    used = used `| (1 << r);
+                                };
+                                j++;
+                            };
+                            nop++;
+                            no++;
+                        }
+                        else
+                        {
+                            opk[nop] = 2;
+                            if (t[cb] == 'm') { opk[nop] = 7; };
+                            if (t[cb] >= 48 & t[cb] <= 57)
+                            {
+                                opk[nop] = 4;
+                                opreg[nop] = (int)t[cb] - 48;
+                            };
+                            if (t[cb] == 'i' | t[cb] == 'n') { opk[nop] = 5; };
+                            if (t[cb] == '{')
+                            {
+                                r = this.x_regname(t, cb + 1);
+                                if (r < 0) { this.s_fail(g"inline asm register\0"); ->; };
+                                opreg[nop] = r;
+                                used = used `| (1 << r);
+                            };
+                            nop++;
+                            ni++;
+                        };
+                    };
+                    i = ce2 + 1;
+                };
+                if (x.n !== ni | no > 1) { this.s_fail(g"inline asm operands\0"); ->; };
+                if (no == 1) { opsz[0] = this.a_size(rt); };
+                i = 0;
+                while (i < ni)
+                {
+                    opsz[no + i] = this.a_size(this.s_res(x.args[i]).ty);
+                    i++;
+                };
+                // a float or double operand lives in a VFP register (d0, d1, ... by operand), everything else in a general one
+                i = 0;
+                while (i < 12) { opfp[i] = 0; opvn[i] = 0; i++; };
+                if (no == 1)
+                {
+                    if (rt.kind == LK.FLOAT | rt.kind == LK.DOUBLE) { opfp[0] = 1; opvn[0] = nfp; nfp++; };
+                };
+                i = 0;
+                while (i < ni)
+                {
+                    k = this.s_res(x.args[i]).ty.kind;
+                    if ((k == LK.FLOAT | k == LK.DOUBLE) & opk[no + i] !== 5)
+                    {
+                        opfp[no + i] = 1;
+                        if (opk[no + i] !== 4) { opvn[no + i] = nfp; nfp++; };
+                    };
+                    i++;
+                };
+                if (nfp > 8) { this.s_fail(g"inline asm operands\0"); ->; };
+                // registers for the operands that named none
+                i = 0;
+                while (i < nop)
+                {
+                    if ((opk[i] == 1 | opk[i] == 2) & opreg[i] < 0 & opfp[i] == 0)
+                    {
+                        r = this.x_pickreg(used);
+                        if (r < 0) { this.s_fail(g"inline asm registers\0"); ->; };
+                        opreg[i] = r;
+                        used = used `| (1 << r);
+                    };
+                    i++;
+                };
+                i = no;
+                while (i < nop)
+                {
+                    if (opk[i] == 4)
+                    {
+                        if (opfp[i] !== opfp[opreg[i]]) { this.s_fail(g"inline asm tied operand class\0"); ->; };
+                        opvn[i] = opvn[opreg[i]];
+                        opreg[i] = opreg[opreg[i]];
+                    };
+                    i++;
+                };
+                // r6 to r10 named by the asm are saved on the stack around it
+                hi = used `& 1984;
+                if (hi !== 0)
+                {
+                    this.p(g"\tpush {\0");
+                    j = 0;
+                    k = 0;
+                    while (j < 11)
+                    {
+                        if (j >= 6 & (hi `& (1 << j)) !== 0)
+                        {
+                            if (k > 0) { this.p(g", \0"); };
+                            this.pr(j);
+                            k++;
+                        };
+                        j++;
+                    };
+                    this.p(g"}\n\0");
+                };
+                // float inputs first: loading one uses r0 and r1
+                i = no;
+                while (i < nop)
+                {
+                    if (opfp[i] == 1)
+                    {
+                        a = this.s_res(x.args[i - no]);
+                        this.x_lw(AR0, a, 0);
+                        if (opsz[i] == 8)
+                        {
+                            this.x_lw(AR1, a, 1);
+                            this.p(g"\tvmov d\0");
+                            this.pn(opvn[i]);
+                            this.p(g", r0, r1\n\0");
+                        }
+                        else
+                        {
+                            this.p(g"\tvmov s\0");
+                            this.pn(2 * opvn[i]);
+                            this.p(g", r0\n\0");
+                        };
+                    };
+                    i++;
+                };
+                // inputs
+                i = no;
+                while (i < nop)
+                {
+                    a = this.s_res(x.args[i - no]);
+                    k = opk[i];
+                    if (opfp[i] == 1) { i++; continue; };
+                    if (k == 5)
+                    {
+                        if (!this.x_const(a) | this.sck !== CK_INT) { this.s_fail(g"inline asm constant\0"); ->; };
+                    };
+                    if (k == 2 | k == 4)
+                    {
+                        if (opsz[i] > 4 | opreg[i] < 0) { this.s_fail(g"inline asm 64 bit operand\0"); ->; };
+                        this.x_lw(opreg[i], a, 0);
+                    };
+                    if (k == 7)
+                    {
+                        if (this.x_const(a) | a.fo!? | a.slot == 0) { this.s_fail(g"inline asm memory operand\0"); ->; };
+                    };
+                    i++;
+                };
+                if (this.gwhy!?) { ->; };
+                // body text
+                this.fb.put(9);
+                i = bs;
+                while (i < bodyend)
+                {
+                    c = (int)t[i];
+                    if (c == '$')
+                    {
+                        if (t[i + 1] == '$') { this.fb.put(36); i = i + 2; }
+                        else
+                        {
+                            i++;
+                            brace = false;
+                            if (t[i] == '{') { brace = true; i++; };
+                            k = 0;
+                            while (t[i] >= 48 & t[i] <= 57) { k = k * 10 + ((int)t[i] - 48); i++; };
+                            if (brace)
+                            {
+                                if (t[i] == ':') { i++; i++; };
+                                if (t[i] == '}') { i++; };
+                            };
+                            if (k >= nop) { this.s_fail(g"inline asm operand number\0"); ->; };
+                            sz = opsz[k];
+                            if (opk[k] == 5)
+                            {
+                                this.x_const(this.s_res(x.args[k - no]));
+                                put_i64(@this.fb, this.scv);
+                            }
+                            elif (opk[k] == 7)
+                            {
+                                this.p(g"[r11, #\0");
+                                this.pn(this.s_res(x.args[k - no]).slot);
+                                this.p(g"]\0");
+                            }
+                            elif (opfp[k] == 1)
+                            {
+                                if (opsz[k] == 8) { this.p(g"d\0"); this.pn(opvn[k]); }
+                                else { this.p(g"s\0"); this.pn(2 * opvn[k]); };
+                            }
+                            else { this.pr(opreg[k]); };
+                        };
+                    }
+                    else
+                    {
+                        if (c == 10) { this.fb.put(10); this.fb.put(9); }
+                        else { this.fb.put(c); };
+                        i++;
+                    };
+                };
+                this.nl();
+                // the output
+                if (no == 1)
+                {
+                    if (opfp[0] == 1)
+                    {
+                        if (opsz[0] == 8)
+                        {
+                            this.p(g"\tvmov r0, r1, d\0");
+                            this.pn(opvn[0]);
+                            this.nl();
+                            this.x_sw(x.res, 0, AR0);
+                            this.x_sw(x.res, 1, AR1);
+                        }
+                        else
+                        {
+                            this.p(g"\tvmov r0, s\0");
+                            this.pn(2 * opvn[0]);
+                            this.nl();
+                            this.x_sw(x.res, 0, AR0);
+                        };
+                    }
+                    else
+                    {
+                        if (opsz[0] > 4) { this.s_fail(g"inline asm 64 bit operand\0"); ->; };
+                        if (opsz[0] < 4) { this.x_mask(opreg[0], 8 * opsz[0]); };
+                        this.x_sw(x.res, 0, opreg[0]);
+                    };
+                };
+                if (hi !== 0)
+                {
+                    this.p(g"\tpop {\0");
+                    j = 0;
+                    k = 0;
+                    while (j < 11)
+                    {
+                        if (j >= 6 & (hi `& (1 << j)) !== 0)
+                        {
+                            if (k > 0) { this.p(g", \0"); };
+                            this.pr(j);
+                            k++;
+                        };
+                        j++;
+                    };
+                    this.p(g"}\n\0");
+                };
+                ->;
+            };
+
+            // ----------------------------------------------------------
+            // Division helpers, written once per module. Operands r0 (and r1:r0 pair) and r1 (r3:r2), results quotient
+            // in r0 and remainder in r1 for 32 bit; quotient r1:r0 and remainder r3:r2 for 64 bit. Division by zero
+            // executes an undefined instruction.
+            // ----------------------------------------------------------
+
+            x_divhelper(Buf* o) -> void
+            {
+                o.put_str(g"\t.text\n\0");
+                o.put_str(g"\t.globl __idk_udivmod32\n\t.type __idk_udivmod32,%function\n__idk_udivmod32:\n\0");
+                o.put_str(g"\tcmp r1, #0\n\tbeq .Lidk_dz\n\tmov r2, r1\n\tmov r1, r0\n\tmov r0, #0\n\tmov r3, #1\n\0");
+                o.put_str(g".Lidk_u1:\n\tcmp r2, r1\n\tbhs .Lidk_u2\n\ttst r2, #2147483648\n\tbne .Lidk_u2\n\0");
+                o.put_str(g"\tlsl r2, r2, #1\n\tlsl r3, r3, #1\n\tb .Lidk_u1\n\0");
+                o.put_str(g".Lidk_u2:\n\tcmp r1, r2\n\tblo .Lidk_u3\n\tsub r1, r1, r2\n\torr r0, r0, r3\n\0");
+                o.put_str(g".Lidk_u3:\n\tlsr r2, r2, #1\n\tlsrs r3, r3, #1\n\tbne .Lidk_u2\n\tbx lr\n\0");
+                o.put_str(g".Lidk_dz:\n\tudf #0\n\0");
+                o.put_str(g"\t.size __idk_udivmod32, .-__idk_udivmod32\n\0");
+                o.put_str(g"\t.globl __idk_sdivmod32\n\t.type __idk_sdivmod32,%function\n__idk_sdivmod32:\n\0");
+                o.put_str(g"\tpush {r4, r5, lr}\n\tasr r4, r0, #31\n\teor r5, r0, r1\n\tasr r5, r5, #31\n\0");
+                o.put_str(g"\tcmp r0, #0\n\trsblt r0, r0, #0\n\tcmp r1, #0\n\trsblt r1, r1, #0\n\0");
+                o.put_str(g"\tbl __idk_udivmod32\n\teor r0, r0, r5\n\tsub r0, r0, r5\n\teor r1, r1, r4\n\tsub r1, r1, r4\n\0");
+                o.put_str(g"\tpop {r4, r5, lr}\n\tbx lr\n\0");
+                o.put_str(g"\t.size __idk_sdivmod32, .-__idk_sdivmod32\n\0");
+                o.put_str(g"\t.globl __idk_udivmod64\n\t.type __idk_udivmod64,%function\n__idk_udivmod64:\n\0");
+                o.put_str(g"\tpush {r4, r5, r6, r7, lr}\n\torrs r4, r2, r3\n\tbeq .Lidk_dz64\n\0");
+                o.put_str(g"\tmov r4, #0\n\tmov r5, #0\n\tmov r6, #64\n\0");
+                o.put_str(g".Lidk_l64:\n\tlsls r0, r0, #1\n\tadcs r1, r1, r1\n\tadcs r4, r4, r4\n\tadc r5, r5, r5\n\0");
+                o.put_str(g"\tsubs r7, r4, r2\n\tsbcs r12, r5, r3\n\tblo .Lidk_k64\n\tmov r4, r7\n\tmov r5, r12\n\torr r0, r0, #1\n\0");
+                o.put_str(g".Lidk_k64:\n\tsubs r6, r6, #1\n\tbne .Lidk_l64\n\tmov r2, r4\n\tmov r3, r5\n\0");
+                o.put_str(g"\tpop {r4, r5, r6, r7, lr}\n\tbx lr\n\0");
+                o.put_str(g".Lidk_dz64:\n\tudf #0\n\0");
+                o.put_str(g"\t.size __idk_udivmod64, .-__idk_udivmod64\n\0");
+                o.put_str(g"\t.globl __idk_sdivmod64\n\t.type __idk_sdivmod64,%function\n__idk_sdivmod64:\n\0");
+                o.put_str(g"\tpush {r4, r5, lr}\n\tasr r4, r1, #31\n\teor r5, r1, r3\n\tasr r5, r5, #31\n\0");
+                if (a32_thumb) { o.put_str(g"\tcmp r1, #0\n\tbge .Lidk_s1\n\trsbs r0, r0, #0\n\tsbc r1, r1, r1, lsl #1\n\0"); }
+                else { o.put_str(g"\tcmp r1, #0\n\tbge .Lidk_s1\n\trsbs r0, r0, #0\n\trsc r1, r1, #0\n\0"); };
+                if (a32_thumb) { o.put_str(g".Lidk_s1:\n\tcmp r3, #0\n\tbge .Lidk_s2\n\trsbs r2, r2, #0\n\tsbc r3, r3, r3, lsl #1\n\0"); }
+                else { o.put_str(g".Lidk_s1:\n\tcmp r3, #0\n\tbge .Lidk_s2\n\trsbs r2, r2, #0\n\trsc r3, r3, #0\n\0"); };
+                o.put_str(g".Lidk_s2:\n\tbl __idk_udivmod64\n\0");
+                o.put_str(g"\teor r0, r0, r5\n\teor r1, r1, r5\n\tsubs r0, r0, r5\n\tsbc r1, r1, r5\n\0");
+                o.put_str(g"\teor r2, r2, r4\n\teor r3, r3, r4\n\tsubs r2, r2, r4\n\tsbc r3, r3, r4\n\0");
+                o.put_str(g"\tpop {r4, r5, lr}\n\tbx lr\n\0");
+                o.put_str(g"\t.size __idk_sdivmod64, .-__idk_sdivmod64\n\0");
+                ->;
+            };
+        };
+
+    };
+};
+
+#endif;
