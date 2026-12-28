@@ -551,6 +551,9 @@ namespace IDEKA
             Node* cur_fn;       // function being walked, or null
             TypeSpec* cur_ret;  // its return type
             int typed, untyped;
+            int atomic_depth;   // nesting depth of @for / @while loops being walked: every operation inside is made atomic
+            int atomic_ctx;     // above 0 while an atomic operator is typed through its plain counterpart
+            Node* atomic_seen;  // the atomic loop whose depth was already counted
             int in_defer;       // nesting depth of defer statements being walked; a ~ in one runs at scope end
             bool raw;           // next type_of call skips __expr promotion
             int ov_line;        // line of the call being resolved, 0 when every declaration is visible
@@ -2083,7 +2086,7 @@ namespace IDEKA
                                op == Operator.MOD | op == Operator.POWER | op == Operator.BITAND | op == Operator.BITOR |
                                op == Operator.BITXOR | op == Operator.AND | op == Operator.OR | op == Operator.XOR |
                                op == Operator.BITSHIFT_LEFT | op == Operator.BITSHIFT_RIGHT | op == Operator.BITNAND |
-                               op == Operator.BITNOR | op == Operator.BITXNOR;
+                               op == Operator.BITNOR | op == Operator.BITXNOR | op == Operator.BITXNOT | op == Operator.BITXNAND;
                     };
                 };
             };
@@ -3052,9 +3055,232 @@ namespace IDEKA
                 };
             };
 
+            // ----- atomic operators -----
+
+            is_atomic_ty(TypeSpec* t) -> bool -> t!? & (t.flags `& TS_ATOMIC) !== 0;
+
+            // The same type without the atomic flag: the type of a value read through an atomic operator
+            strip_atomic(TypeSpec* t) -> TypeSpec*
+            {
+                switch (t == (TypeSpec*)0) { case (true) { -> t; } default {}; };
+                switch ((t.flags `& TS_ATOMIC) == 0) { case (true) { -> t; } default {}; };
+                TypeSpec* c = typespec_copy(t);
+                c.flags = c.flags `& (0 - 1 - TS_ATOMIC);
+                -> c;
+            };
+
+            // The plain operator an atomic binary operator stands for, or -1
+            atomic_plain_op(int op) -> int
+            {
+                switch (op)
+                {
+                    case (Operator.ATOMIC_ADD) { -> Operator.ADD; }
+                    case (Operator.ATOMIC_SUB) { -> Operator.SUB; }
+                    case (Operator.ATOMIC_MUL) { -> Operator.MUL; }
+                    case (Operator.ATOMIC_DIV) { -> Operator.DIV; }
+                    case (Operator.ATOMIC_MOD) { -> Operator.MOD; }
+                    case (Operator.ATOMIC_BITAND) { -> Operator.BITAND; }
+                    case (Operator.ATOMIC_BITOR) { -> Operator.BITOR; }
+                    case (Operator.ATOMIC_BITXOR) { -> Operator.BITXOR; }
+                    case (Operator.ATOMIC_BITNAND) { -> Operator.BITNAND; }
+                    case (Operator.ATOMIC_BITNOR) { -> Operator.BITNOR; }
+                    case (Operator.ATOMIC_BITXNOR) { -> Operator.BITXNOR; }
+                    default {};
+                };
+                -> -1;
+            };
+
+            // The atomic operator of a plain binary operator, or -1
+            plain_atomic_op(int op) -> int
+            {
+                switch (op)
+                {
+                    case (Operator.ADD) { -> Operator.ATOMIC_ADD; }
+                    case (Operator.SUB) { -> Operator.ATOMIC_SUB; }
+                    case (Operator.MUL) { -> Operator.ATOMIC_MUL; }
+                    case (Operator.DIV) { -> Operator.ATOMIC_DIV; }
+                    case (Operator.MOD) { -> Operator.ATOMIC_MOD; }
+                    case (Operator.BITAND) { -> Operator.ATOMIC_BITAND; }
+                    case (Operator.BITOR) { -> Operator.ATOMIC_BITOR; }
+                    case (Operator.BITXOR) { -> Operator.ATOMIC_BITXOR; }
+                    case (Operator.BITNAND) { -> Operator.ATOMIC_BITNAND; }
+                    case (Operator.BITNOR) { -> Operator.ATOMIC_BITNOR; }
+                    case (Operator.BITXNOR) { -> Operator.ATOMIC_BITXNOR; }
+                    default {};
+                };
+                -> -1;
+            };
+
+            // Plain operators that act on a value in a way no atomic operator exists for
+            plain_value_op(int op) -> bool
+                -> op == Operator.POWER | op == Operator.BITSHIFT_LEFT | op == Operator.BITSHIFT_RIGHT | op == Operator.BITXNAND;
+
+            // Integers, bool, char, byte, data up to 64 bits and pointers can be accessed atomically
+            atomic_capable(TypeSpec* t) -> bool
+            {
+                int k = this.kind_of(t);
+                -> k == TyKind.INT | k == TyKind.PTR;
+            };
+
+            atomic_report(Node* at) -> void
+            {
+                this.ck.clear_msg();
+                this.ck.mb.put_str(this.ib.mem);
+                this.report(Severity.ERROR, at);
+            };
+
+            atomic_err(Node* at, byte* msg) -> void
+            {
+                this.ib.clear();
+                this.ib.put_str(msg);
+                this.atomic_report(at);
+            };
+
+            // `a @+ b`, `x @><  y` and the others: typed through the plain operator, the value is not atomic
+            t_atomic_binary(Node* n) -> TypeSpec*
+            {
+                int op = n.op;
+                TypeSpec* lt = this.type_of(n.a);
+                TypeSpec* rt = this.type_of(n.b);
+                switch (op == Operator.ATOMIC_SWAP)
+                {
+                    case (true) {
+                    switch (!this.atomic_capable(lt) | !this.atomic_capable(rt))
+                    {
+                        case (true) { this.atomic_err(n, g"'@><' needs integer or pointer operands, a value of this type cannot be swapped atomically\0"); }
+                        default {};
+                    };
+                    -> this.strip_atomic(lt);
+                }
+                    default {};
+                };
+                switch (!this.atomic_capable(lt) | !this.atomic_capable(rt))
+                {
+                    case (true) {
+                    this.ib.clear();
+                    this.ib.put_str(f"'{operator_text(op)}' needs integer or pointer operands, a value of this type cannot be accessed atomically\0");
+                    this.atomic_report(n);
+                    -> this.strip_atomic(lt);
+                }
+                    default {};
+                };
+                n.op = this.atomic_plain_op(op);
+                this.atomic_ctx++;
+                TypeSpec* r = this.t_binary(n);
+                this.atomic_ctx--;
+                n.op = op;
+                -> this.strip_atomic(r);
+            };
+
+            // A plain operator met on an atomic operand, or inside an atomic loop
+            atomic_plain_check(Node* n, TypeSpec* lt, TypeSpec* rt) -> int
+            {
+                int op = n.op;
+                bool la = this.is_atomic_ty(lt), ra = this.is_atomic_ty(rt);
+                switch (this.atomic_depth > 0)
+                {
+                    case (true) {
+                    int ao = this.plain_atomic_op(op);
+                    switch (ao >= 0)
+                    {
+                        case (true) { -> ao; }
+                        default {};
+                    };
+                    switch (this.plain_value_op(op))
+                    {
+                        case (true) {
+                        this.ib.clear();
+                        this.ib.put_str(f"'{operator_text(op)}' inside an atomic loop cannot be made atomic, it has no atomic form\0");
+                        this.atomic_report(n);
+                    }
+                        default {};
+                    };
+                    ->  -1;
+                }
+                    default {};
+                };
+                switch ((la | ra) & (this.plain_atomic_op(op) >= 0 | this.plain_value_op(op)))
+                {
+                    case (true) {
+                    this.ib.clear();
+                    int ao2 = this.plain_atomic_op(op);
+                    switch (ao2 >= 0)
+                    {
+                        case (true) { this.ib.put_str(f"an atomic operand cannot be used with '{operator_text(op)}', use '{operator_text(ao2)}'\0"); }
+                        default { this.ib.put_str(f"an atomic operand cannot be used with '{operator_text(op)}'\0"); };
+                    };
+                    this.atomic_report(n);
+                }
+                    default {};
+                };
+                -> -1;
+            };
+
+            // Compound assignments: `x += 1` on an atomic target is an error, inside an atomic loop it becomes `x @+= 1`
+            atomic_compound(Node* n) -> void
+            {
+                int t = n.op;
+                int at = -1;
+                switch (t)
+                {
+                    case (TokenType.PLUS_ASSIGN) { at = TokenType.ATOMIC_ADD_ASSIGN; }
+                    case (TokenType.MINUS_ASSIGN) { at = TokenType.ATOMIC_SUB_ASSIGN; }
+                    case (TokenType.MULTIPLY_ASSIGN) { at = TokenType.ATOMIC_MUL_ASSIGN; }
+                    case (TokenType.DIVIDE_ASSIGN) { at = TokenType.ATOMIC_DIV_ASSIGN; }
+                    case (TokenType.MODULO_ASSIGN) { at = TokenType.ATOMIC_MOD_ASSIGN; }
+                    case (TokenType.BITAND_ASSIGN) { at = TokenType.ATOMIC_BITAND_ASSIGN; }
+                    case (TokenType.BITOR_ASSIGN) { at = TokenType.ATOMIC_BITOR_ASSIGN; }
+                    case (TokenType.BITXOR_ASSIGN) { at = TokenType.ATOMIC_BITXOR_ASSIGN; }
+                    case (TokenType.BITNAND_ASSIGN) { at = TokenType.ATOMIC_BITNAND_ASSIGN; }
+                    case (TokenType.BITNOR_ASSIGN) { at = TokenType.ATOMIC_BITNOR_ASSIGN; }
+                    case (TokenType.BITXNOR_ASSIGN) { at = TokenType.ATOMIC_BITXNOR_ASSIGN; }
+                    default {};
+                };
+                switch (t >= TokenType.ATOMIC_ADD & t <= TokenType.ATOMIC_BITXNOR_ASSIGN)
+                {
+                    case (true) {
+                    TypeSpec* tt = this.type_of(n.a);
+                    switch (!this.atomic_capable(tt))
+                    {
+                        case (true) { this.atomic_err(n, g"an atomic compound assignment needs an integer or pointer target\0"); }
+                        default {};
+                    };
+                    ->;
+                }
+                    default {};
+                };
+                switch (this.atomic_depth > 0)
+                {
+                    case (true) {
+                    switch (at < 0)
+                    {
+                        case (true) {
+                        this.atomic_err(n, g"this assignment inside an atomic loop cannot be made atomic, it has no atomic form\0");
+                        ->;
+                    }
+                        default {};
+                    };
+                    switch (!this.atomic_capable(this.type_of(n.a)))
+                    {
+                        case (true) { this.atomic_err(n, g"this assignment inside an atomic loop cannot be made atomic, the target is not an integer or pointer\0"); ->; }
+                        default {};
+                    };
+                    n.op = at;
+                    ->;
+                }
+                    default {};
+                };
+                switch (this.is_atomic_ty(this.type_of(n.a)))
+                {
+                    case (true) { this.atomic_err(n, g"an atomic target cannot be changed with a plain compound assignment, use the atomic form such as '@+='\0"); }
+                    default {};
+                };
+            };
+
             t_binary(Node* n) -> TypeSpec*
             {
                 int op = n.op;
+                if (op >= Operator.ATOMIC_ADD & this.atomic_plain_op(op) >= 0 | op == Operator.ATOMIC_SWAP) { -> this.t_atomic_binary(n); };
                 if (op == Operator.EQUAL | op == Operator.NOT_EQUAL) { this.check_typeof_cmp(n); };
                 TypeSpec* lt, rt;
                 Overload* ov;
@@ -3079,6 +3305,18 @@ namespace IDEKA
                     {
                         lt = this.type_of(n.a);
                         rt = this.type_of(n.b);
+                        switch (this.atomic_ctx == 0 & (this.atomic_depth > 0 | this.is_atomic_ty(lt) | this.is_atomic_ty(rt)))
+                        {
+                            case (true) {
+                            int cv = this.atomic_plain_check(n, lt, rt);
+                            switch (cv >= 0)
+                            {
+                                case (true) { n.op = cv; -> this.t_atomic_binary(n); }
+                                default {};
+                            };
+                        }
+                            default {};
+                        };
                         this.check_dict_binary(n, lt, rt);
                         ov = this.binary_overload(op, lt, rt);
                         switch (ov!?)
@@ -3236,7 +3474,7 @@ namespace IDEKA
                                                                     case (true) { -> lt; }
                                                                     default
                                                                     {
-                                                                        switch (op == Operator.BITNAND | op == Operator.BITNOR | op == Operator.BITXNOR)
+                                                                        switch (op == Operator.BITNAND | op == Operator.BITNOR | op == Operator.BITXNOR | op == Operator.BITXNOT | op == Operator.BITXNAND)
                                                                         {
                                                                             case (true) {
                                                                             switch (lk == TyKind.INT)
@@ -3274,6 +3512,42 @@ namespace IDEKA
             {
                 TypeSpec* ot = this.type_of(n.a);
                 int op = n.op;
+                switch (op == Operator.ATOMIC_INC | op == Operator.ATOMIC_DEC)
+                {
+                    case (true) {
+                    switch (!this.atomic_capable(ot)) { case (true) { this.atomic_err(n, g"'@++' and '@--' need an integer or pointer operand\0"); } default {}; };
+                    -> this.strip_atomic(ot);
+                }
+                    default {};
+                };
+                switch (op == Operator.ATOMIC_LOAD)
+                {
+                    case (true) {
+                    switch (this.kind_of(ot) !== TyKind.PTR) { case (true) { this.atomic_err(n, g"'@*' needs a pointer, it loads the value it points to atomically\0"); -> ot; } default {}; };
+                    -> this.strip_atomic(this.elem_of(ot));
+                }
+                    default {};
+                };
+                switch (op == Operator.INCREMENT | op == Operator.DECREMENT)
+                {
+                    case (true) {
+                    switch (this.atomic_depth > 0)
+                    {
+                        case (true) {
+                        switch (this.atomic_capable(ot))
+                        {
+                            case (true) { n.op = op == Operator.INCREMENT ? Operator.ATOMIC_INC : Operator.ATOMIC_DEC; -> this.strip_atomic(ot); }
+                            default { this.atomic_err(n, g"this operation inside an atomic loop cannot be made atomic, the operand is not an integer or pointer\0"); };
+                        };
+                    }
+                        default
+                        {
+                            switch (this.is_atomic_ty(ot)) { case (true) { this.atomic_err(n, g"an atomic variable cannot be changed with a plain '++' or '--', use '@++' or '@--'\0"); } default {}; };
+                        };
+                    };
+                }
+                    default {};
+                };
                 switch (op == Operator.NOT)
                 {
                     case (true) {
@@ -7527,6 +7801,15 @@ if (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS & n !== 
                     default
                     {
                         int k = n.kind;
+                        if ((k == NodeKind.WHILE_LOOP | k == NodeKind.FOR_LOOP) & (n.flags `& NF_ATOMIC_LOOP) !== 0 & n !== this.atomic_seen)
+                        {
+                            this.atomic_seen = n;
+                            this.atomic_depth++;
+                            this.walk(n);
+                            this.atomic_depth--;
+                            ->;
+                        };
+                        if (k == NodeKind.COMPOUND_ASSIGNMENT) { this.atomic_compound(n); };
                         if (k == NodeKind.DEFER_STATEMENT)
                         {
                             this.in_defer++;

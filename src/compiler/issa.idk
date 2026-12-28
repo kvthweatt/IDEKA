@@ -31,6 +31,8 @@
 #def SO_SWITCH 20;
 #def SO_COPY 22;      // a destination ptr, b source ptr, c count: copies count elements of size sz forward, k 1 when the count is signed
 #def SO_RETADDR 23;   // res the address of the slot that holds the return address of the function, no operands
+#def SO_ARMW 35;      // a ptr, b value: one atomic read-modify-write of the value at a. k the Operator (ATOMIC_ADD ... ATOMIC_SWAP), sz the width in bits, flag when the result is the old value (else the new one), n 1 when the operands are unsigned
+#def SO_FENCE 36;     // a full memory barrier, no operands
 #def SO_FILL 21;      // a ptr, b value, c count: stores the value over count elements of size sz from a, k 1 when the count is signed
 
 // Binary operation kinds
@@ -1142,6 +1144,24 @@ struct GF
             };
 
             store(IRValue* v, IRValue* p) -> void -> this.store_ex(v, p, false);
+
+            // One atomic read-modify-write of *p with v. aop is an Operator from ATOMIC_ADD to ATOMIC_SWAP, w the width in
+            // bits. Gives the old value when old is set, else the new one.
+            atomic_rmw(int aop, IRValue* p, IRValue* v, int w, bool old, bool uns) -> IRValue*
+            {
+                bool dead = this.s_dead();
+                IRValue* r = this.n_val(p.ty.elem);
+                if (!dead) { this.s_r_armw(aop, p, v, w, old, uns, r); };
+                -> r;
+            };
+
+            // A full memory barrier
+            fence() -> void
+            {
+                bool dead = this.s_dead();
+                if (!dead) { this.s_r_fence(); };
+                ->;
+            };
 
             // Type reached by indexing t with idx (struct needs a constant)
             index_type(IRType* t, IRValue* idx) -> IRType*
@@ -2258,6 +2278,28 @@ struct GF
                 ->;
             };
 
+            s_r_armw(int aop, IRValue* p, IRValue* v, int w, bool old, bool uns, IRValue* r) -> void
+            {
+                SI* x = this.s_new(SO_ARMW);
+                x.a = p;
+                x.b = v;
+                x.k = aop;
+                x.sz = w;
+                x.flag = old;
+                if (uns) { x.n = 1; };
+                x.res = r;
+                x.ty = r.ty;
+                this.s_push(x);
+                ->;
+            };
+
+            s_r_fence() -> void
+            {
+                SI* x = this.s_new(SO_FENCE);
+                this.s_push(x);
+                ->;
+            };
+
             s_r_gep(IRValue* p, IRValue** idx, int n, IRValue* r) -> void
             {
                 SI* x = this.s_new(SO_GEP);
@@ -2422,6 +2464,7 @@ struct GF
                 if (o == SO_BIN | o == SO_CMP | o == SO_STORE | o == SO_INSERT) { -> 2; };
                 if (o == SO_CAST | o == SO_ALLOCAN | o == SO_LOAD | o == SO_VAARG | o == SO_EXTRACT | o == SO_CBR | o == SO_RET | o == SO_SWITCH) { -> 1; };
                 if (o == SO_SELECT | o == SO_FILL | o == SO_COPY) { -> 3; };
+                if (o == SO_ARMW) { if (x.k == Operator.ATOMIC_LOAD) { -> 1; }; -> 2; };
                 if (o == SO_GEP | o == SO_CALL) { -> 1 + x.n; };
                 if (o == SO_PHI) { -> x.n; };
                 -> 0;
@@ -6861,7 +6904,7 @@ struct GF
                 while (j < nr_ - 1)
                 {
                     x = (SI*)bb.ib.insts.items[j];
-                    if (x.op == SO_PHI | x.op == SO_ALLOCA | x.op == SO_ALLOCAN | x.op == SO_VAARG | x.op == SO_CALL) { -> false; };
+                    if (x.op == SO_PHI | x.op == SO_ALLOCA | x.op == SO_ALLOCAN | x.op == SO_VAARG | x.op == SO_CALL | x.op == SO_ARMW | x.op == SO_FENCE) { -> false; };
                     if (this.s_isterm(x)) { -> false; };
                     j++;
                 };
@@ -7290,7 +7333,7 @@ struct GF
                                                 while (j < b.ib.insts.len)
                                                 {
                                                     ins = (SI*)b.ib.insts.items[j];
-                                                    if (ins.op == SO_STORE | ins.op == SO_CALL | ins.op == SO_COPY | ins.op == SO_FILL | ins.op == SO_VAARG) { loopro = false; };
+                                                    if (ins.op == SO_STORE | ins.op == SO_CALL | ins.op == SO_COPY | ins.op == SO_FILL | ins.op == SO_VAARG | ins.op == SO_ARMW | ins.op == SO_FENCE) { loopro = false; };
                                                     j++;
                                                 };
                                             };
@@ -8467,7 +8510,7 @@ struct GF
                         {
                             y = (SI*)gb.ib.insts.items[k];
                             if (y == ld) { found = true; }
-                            elif (y.op == SO_STORE | y.op == SO_CALL | y.op == SO_FILL | y.op == SO_COPY | y.op == SO_VAARG) { stop = true; };
+                            elif (y.op == SO_STORE | y.op == SO_CALL | y.op == SO_FILL | y.op == SO_COPY | y.op == SO_VAARG | y.op == SO_ARMW | y.op == SO_FENCE) { stop = true; };
                             k--;
                         };
                         if (found)
@@ -8847,7 +8890,7 @@ struct GF
                         while (j >= 0)
                         {
                             x = (SI*)gb.ib.insts.items[j];
-                            if (x.op == SO_STORE | x.op == SO_CALL | x.op == SO_COPY | x.op == SO_FILL | x.op == SO_VAARG | x.op == SO_PHI) { wr = true; }
+                            if (x.op == SO_STORE | x.op == SO_CALL | x.op == SO_COPY | x.op == SO_FILL | x.op == SO_VAARG | x.op == SO_PHI | x.op == SO_ARMW | x.op == SO_FENCE) { wr = true; }
                             elif (x.op == SO_LOAD & x.vol) { wr = true; };
                             if (x.op!? & this.s_sinkable(x) & ((x.op == SO_LOAD) !& wr))
                             {
@@ -9557,7 +9600,7 @@ struct GF
                     if (y.op == SO_CALL) { -> !this.s_nonesc(this.s_root(ad)); };
                     if (y.op == SO_COPY | y.op == SO_FILL) { -> !this.s_noalias(this.s_root(y.a), this.s_root(ad)); };
                 };
-                if (y.op == SO_CALL | y.op == SO_COPY | y.op == SO_FILL | y.op == SO_VAARG) { -> true; };
+                if (y.op == SO_CALL | y.op == SO_COPY | y.op == SO_FILL | y.op == SO_VAARG | y.op == SO_ARMW | y.op == SO_FENCE) { -> true; };
                 -> false;
             };
 
@@ -9737,7 +9780,7 @@ struct GF
                             -> (SI*)0;
                         };
                     };
-                    if (y.op == SO_CALL | y.op == SO_COPY | y.op == SO_FILL | y.op == SO_VAARG) { -> (SI*)0; };
+                    if (y.op == SO_CALL | y.op == SO_COPY | y.op == SO_FILL | y.op == SO_VAARG | y.op == SO_ARMW | y.op == SO_FENCE) { -> (SI*)0; };
                 };
                 -> (SI*)0;
             };

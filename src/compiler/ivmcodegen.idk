@@ -166,9 +166,49 @@ namespace IDEKA
                 case (TokenType.BITAND_ASSIGN) { -> IDKVM_BAND; }
                 case (TokenType.BITOR_ASSIGN) { -> IDKVM_BOR; }
                 case (TokenType.BITXOR_ASSIGN) { -> IDKVM_BXOR; }
+                case (TokenType.BITNAND_ASSIGN) { -> IDKVM_BAND; }
+                case (TokenType.BITNOR_ASSIGN) { -> IDKVM_BOR; }
+                case (TokenType.BITXNOR_ASSIGN) { -> IDKVM_BXOR; }
                 case (TokenType.BITSHIFT_LEFT_ASSIGN) { -> IDKVM_SHL; }
                 case (TokenType.BITSHIFT_RIGHT_ASSIGN) { -> IDKVM_SHR; }
+                // atomic compound forms: the VM runs one thread, so each is its plain operation
+                case (TokenType.ATOMIC_ADD_ASSIGN) { -> IDKVM_ADD; }
+                case (TokenType.ATOMIC_SUB_ASSIGN) { -> IDKVM_SUB; }
+                case (TokenType.ATOMIC_MUL_ASSIGN) { -> IDKVM_MUL; }
+                case (TokenType.ATOMIC_DIV_ASSIGN) { -> IDKVM_DIV; }
+                case (TokenType.ATOMIC_MOD_ASSIGN) { -> IDKVM_MOD; }
+                case (TokenType.ATOMIC_BITAND_ASSIGN) { -> IDKVM_BAND; }
+                case (TokenType.ATOMIC_BITOR_ASSIGN) { -> IDKVM_BOR; }
+                case (TokenType.ATOMIC_BITXOR_ASSIGN) { -> IDKVM_BXOR; }
+                case (TokenType.ATOMIC_BITNAND_ASSIGN) { -> IDKVM_BAND; }
+                case (TokenType.ATOMIC_BITNOR_ASSIGN) { -> IDKVM_BOR; }
+                case (TokenType.ATOMIC_BITXNOR_ASSIGN) { -> IDKVM_BXOR; }
                 default { -> -1; };
+            };
+            -> -1;
+        };
+
+        // true for a compound assignment token that is the inverted form of its base op
+        idkvmcg_inverted_assign(int tok) -> bool
+            -> tok == TokenType.BITNAND_ASSIGN | tok == TokenType.BITNOR_ASSIGN | tok == TokenType.BITXNOR_ASSIGN | tok == TokenType.ATOMIC_BITNAND_ASSIGN | tok == TokenType.ATOMIC_BITNOR_ASSIGN | tok == TokenType.ATOMIC_BITXNOR_ASSIGN;
+
+        // the plain Operator of an atomic binary Operator (mirrors icodegen atom_plain_op), -1 when none
+        idkvmcg_atomic_plain_op(int aop) -> int
+        {
+            switch (aop)
+            {
+                case (Operator.ATOMIC_ADD) { -> Operator.ADD; }
+                case (Operator.ATOMIC_SUB) { -> Operator.SUB; }
+                case (Operator.ATOMIC_MUL) { -> Operator.MUL; }
+                case (Operator.ATOMIC_DIV) { -> Operator.DIV; }
+                case (Operator.ATOMIC_MOD) { -> Operator.MOD; }
+                case (Operator.ATOMIC_BITAND) { -> Operator.BITAND; }
+                case (Operator.ATOMIC_BITOR) { -> Operator.BITOR; }
+                case (Operator.ATOMIC_BITXOR) { -> Operator.BITXOR; }
+                case (Operator.ATOMIC_BITNAND) { -> Operator.BITNAND; }
+                case (Operator.ATOMIC_BITNOR) { -> Operator.BITNOR; }
+                case (Operator.ATOMIC_BITXNOR) { -> Operator.BITXNOR; }
+                default {};
             };
             -> -1;
         };
@@ -212,7 +252,7 @@ namespace IDEKA
                 case (Operator.BITNOR) { -> IDKVM_BOR; }
                 case (Operator.BITXNOT) { -> IDKVM_BXOR; }
                 case (Operator.BITXNAND) { -> IDKVM_BAND; }
-                case (Operator.BITXNOR) { -> IDKVM_BOR; }
+                case (Operator.BITXNOR) { -> IDKVM_BXOR; }
                 default {};
             };
             -> -1;
@@ -2496,11 +2536,71 @@ namespace IDEKA
                 -> false;
             };
 
+            // a @>< b: the value of a, then a takes the value of b and b takes the old value of a.
+            // Like compound assignment and ++/-- in comptime, a must be a simple identifier; b is a
+            // simple identifier (swapped) or any value expression (only a is written).
+            visit_atomic_swap(Node* n) -> bool
+            {
+                Node* a = n.a;
+                Node* b = n.b;
+                switch (a.kind !== NodeKind.IDENTIFIER)
+                {
+                    case (true)
+                    {
+                        this.fail(n, g"idkvmcodegen: @>< only on simple identifiers in comptime\0");
+                        -> false;
+                    }
+                    default {};
+                };
+                switch (b.kind == NodeKind.ARRAY_ACCESS | b.kind == NodeKind.MEMBER_ACCESS | b.kind == NodeKind.POINTER_DEREF)
+                {
+                    case (true)
+                    {
+                        this.fail(n, g"idkvmcodegen: @>< only on simple identifiers in comptime\0");
+                        -> false;
+                    }
+                    default {};
+                };
+                this.check_const_assign(a.text, n, g" with @><\0");
+                this.unary_recv_get(a.text);
+                switch (b.kind == NodeKind.IDENTIFIER)
+                {
+                    case (true)
+                    {
+                        this.check_const_assign(b.text, n, g" with @><\0");
+                        this.unary_recv_get(b.text);
+                        this.write_back(a.text);
+                        this.emit0(IDKVM_DUP);
+                        this.write_back(b.text);
+                    }
+                    default
+                    {
+                        this.visit_expr(b);
+                        this.write_back(a.text);
+                    };
+                };
+                -> true;
+            };
+
             // IDKVMCodegen._visit_binary_op
             visit_binary_op(Node* n) -> bool
             {
                 int op = n.op;
                 int j, vm;
+                bool r;
+                switch (op == Operator.ATOMIC_SWAP) { case (true) { -> this.visit_atomic_swap(n); } default {}; };
+                switch (op >= Operator.ATOMIC_ADD & op <= Operator.ATOMIC_BITXNOR & op !== Operator.ATOMIC_INC & op !== Operator.ATOMIC_DEC & op !== Operator.ATOMIC_LOAD)
+                {
+                    case (true)
+                    {
+                        // the VM runs one thread: an atomic binary operation is its plain operation
+                        n.op = idkvmcg_atomic_plain_op(op);
+                        r = this.visit_binary_op(n);
+                        n.op = op;
+                        -> r;
+                    }
+                    default {};
+                };
                 switch (op == Operator.AND)
                 {
                     case (true)
@@ -2537,6 +2637,17 @@ namespace IDEKA
                     case (true) { this.emit0(vm); -> true; }
                     default {};
                 };
+                // native: not(l and r) xor r, which is l or (not r)
+                switch (op == Operator.BITXNAND)
+                {
+                    case (true)
+                    {
+                        this.emit0(IDKVM_BNOT);
+                        this.emit0(IDKVM_BOR);
+                        -> true;
+                    }
+                    default {};
+                };
                 vm = idkvmcg_binop_composite(op);
                 switch (vm >= 0)
                 {
@@ -2566,22 +2677,27 @@ namespace IDEKA
                 ->;
             };
 
-            // IDKVMCodegen._declared_float_ttag: FLOAT or DOUBLE when ts declares a plain float or
-            // double scalar, else -1. The declared type dictates the representation, whatever
-            // tag the value carries.
-            declared_float_ttag(TypeSpec* ts) -> int
+            // IDKVMCodegen._declared_float_ttag, widened: the tag of a plain integer or floating point
+            // scalar type, else -1. The declared type dictates the representation, whatever tag the
+            // value carries (a long holding an int-tagged literal must not wrap at 32 bits).
+            declared_scalar_ttag(TypeSpec* ts) -> int
             {
                 switch (ts == (TypeSpec*)0) { case (true) { -> -1; } default {}; };
                 switch (this.ts_is_ptr(ts) | (ts.flags `& TS_ARRAY) !== 0 | ts.custom_typename!?) { case (true) { -> -1; } default {}; };
                 switch (ts.base_type == DataType.FLOAT) { case (true) { -> IDKVM_T_FLOAT; } default {}; };
                 switch (ts.base_type == DataType.DOUBLE) { case (true) { -> IDKVM_T_DOUBLE; } default {}; };
+                switch (ts.base_type == DataType.SINT | ts.base_type == DataType.UINT | ts.base_type == DataType.SLONG | ts.base_type == DataType.ULONG | ts.base_type == DataType.BYTE)
+                {
+                    case (true) { -> idkvmcg_datatype_ttag(ts.base_type); }
+                    default {};
+                };
                 -> -1;
             };
 
-            // CAST to the declared float type of ts on the value on top of the stack
-            cast_declared_float(TypeSpec* ts) -> void
+            // CAST to the declared scalar type of ts on the value on top of the stack
+            cast_declared_scalar(TypeSpec* ts) -> void
             {
-                int ft = this.declared_float_ttag(ts);
+                int ft = this.declared_scalar_ttag(ts);
                 switch (ft >= 0) { case (true) { this.emit(IDKVM_CAST, (i64)ft, 0, 0, (byte*)0); } default {}; };
                 ->;
             };
@@ -2813,7 +2929,7 @@ namespace IDEKA
                             default { this.visit_expr(ini); };
                         };
                         // the declared float type dictates the representation of the value
-                        this.cast_declared_float(ts);
+                        this.cast_declared_scalar(ts);
                         // pointer to a named struct: tag the pointer with the struct name
                         switch (ts!?)
                         {
@@ -2984,7 +3100,7 @@ namespace IDEKA
                             case (true)
                             {
                                 this.visit_expr(n.b);
-                                this.cast_declared_float((TypeSpec*)nm_get(this.ltypes, t.text));
+                                this.cast_declared_scalar((TypeSpec*)nm_get(this.ltypes, t.text));
                                 this.emits(IDKVM_GLOBAL_SET, t.text);
                                 -> false;
                             }
@@ -2995,7 +3111,7 @@ namespace IDEKA
                             case (true)
                             {
                                 this.visit_expr(n.b);
-                                this.cast_declared_float((TypeSpec*)nm_get(this.ltypes, t.text));
+                                this.cast_declared_scalar((TypeSpec*)nm_get(this.ltypes, t.text));
                                 slot = this.alloc_local(t.text);
                                 switch (nm_has(this.svars, t.text))
                                 {
@@ -3009,7 +3125,7 @@ namespace IDEKA
                         };
                         this.set_add(this.bglobals, t.text);
                         this.visit_expr(n.b);
-                        this.cast_declared_float((TypeSpec*)nm_get(this.ltypes, t.text));
+                        this.cast_declared_scalar((TypeSpec*)nm_get(this.ltypes, t.text));
                         slot = this.alloc_local(t.text);
                         this.emit0(IDKVM_DUP);
                         this.emit1(IDKVM_LOCAL_SET, (i64)slot);
@@ -4725,7 +4841,7 @@ namespace IDEKA
                         this.emit1(IDKVM_LOCAL_GET, (i64)slot);
                         this.visit_expr(n.b);
                         this.emit_compound_op(n.op, n);
-                        this.cast_declared_float((TypeSpec*)nm_get(this.ltypes, t.text));
+                        this.cast_declared_scalar((TypeSpec*)nm_get(this.ltypes, t.text));
                         this.emit1(IDKVM_LOCAL_SET, (i64)slot);
                         -> false;
                     };
@@ -4999,9 +5115,22 @@ namespace IDEKA
                 int op = n.op;
                 int arith, slot, vm;
                 bool post = (n.flags `& NF_POSTFIX) !== 0;
-                bool bg;
+                bool bg, ur;
                 byte* name;
                 Node* o = n.a;
+                switch (op == Operator.ATOMIC_INC | op == Operator.ATOMIC_DEC)
+                {
+                    case (true)
+                    {
+                        // the VM runs one thread: x @++ is x++ (the old value), @++x is ++x (the new one)
+                        n.op = op == Operator.ATOMIC_INC ? Operator.INCREMENT : Operator.DECREMENT;
+                        ur = this.visit_unary_op(n);
+                        n.op = op;
+                        -> ur;
+                    }
+                    default {};
+                };
+                switch (op == Operator.ATOMIC_LOAD) { case (true) { -> this.visit_pointer_deref(n); } default {}; };
                 switch (op == Operator.INCREMENT | op == Operator.DECREMENT)
                 {
                     case (true)
@@ -5086,6 +5215,7 @@ namespace IDEKA
                                 this.emit_push(IDKVM_T_INT, 1);
                                 this.emit0(arith);
                                 this.emit0(IDKVM_DUP);
+                                switch (bg) { case (true) { this.emit0(IDKVM_DUP); } default {}; };
                                 this.emit1(IDKVM_LOCAL_SET, (i64)slot);
                                 switch (bg) { case (true) { this.emits(IDKVM_GLOBAL_SET, name); } default {}; };
                             };
@@ -8821,7 +8951,11 @@ namespace IDEKA
                 int vm = idkvmcg_compound_op(op_token);
                 switch (vm >= 0)
                 {
-                    case (true) { this.emit0(vm); }
+                    case (true)
+                    {
+                        this.emit0(vm);
+                        switch (idkvmcg_inverted_assign(op_token)) { case (true) { this.emit0(IDKVM_BNOT); } default {}; };
+                    }
                     default { this.fail(n, g"idkvmcodegen: compound assign op not supported\0"); };
                 };
                 ->;

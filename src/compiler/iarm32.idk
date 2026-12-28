@@ -1451,6 +1451,8 @@ object A32Module
                 if (o == SO_CALL) { this.x_call(x); ->; };
                 if (o == SO_SELECT) { this.x_select(x); ->; };
                 if (o == SO_FILL | o == SO_COPY) { this.x_fill(x); ->; };
+                if (o == SO_ARMW) { this.x_armw(x); ->; };
+                if (o == SO_FENCE) { this.p(g"\tdmb ish\n\0"); ->; };
                 if (o == SO_EXTRACT) { this.x_extract(x); ->; };
                 if (o == SO_INSERT) { this.x_insert(x); ->; };
                 if (o == SO_VAARG) { this.x_vaarg(x); ->; };
@@ -2754,6 +2756,90 @@ object A32Module
                 this.nl();
                 this.plab(l2);
                 this.p(g":\n\0");
+                ->;
+            };
+
+            // One atomic read-modify-write at the pointer x.a: a ldrex / strex loop between full barriers. The pointer
+            // is in r1 and the operand in r2, r3 holds the loaded value, r12 the new one and r4 the store status. The old
+            // value comes back in r0 (the new one when x.flag is false). A divide has no instruction here: it calls the
+            // division helper outside the exclusive window and then stores only if the value is still the one it divided.
+            x_armw(SI* x) -> void
+            {
+                int w = x.sz,
+                    k = x.k - Operator.ATOMIC_ADD;
+                bool old = x.flag,
+                     uns = x.n == 1;
+                byte* sfx, opl, rr, ex0, ex1;
+                int l1;
+                if (w == 64) { this.s_fail(g"atomic width\0"); ->; };
+                sfx = g"\0";
+                if (w == 8) { sfx = g"b\0"; };
+                if (w == 16) { sfx = g"h\0"; };
+                this.x_lw(AR1, x.a, 0);
+                if (k == Operator.ATOMIC_LOAD - Operator.ATOMIC_ADD)
+                {
+                    this.p(f"\tdmb ish\n\tldr{sfx} r0, [r1]\n\tdmb ish\n\0");
+                    this.x_sw(x.res, 0, AR0);
+                    ->;
+                };
+                this.x_lw(AR2, x.b, 0);
+                l1 = this.lab();
+                if (k == 3 | k == 4)
+                {
+                    this.needdiv = true;
+                    ex0 = g"\0";
+                    ex1 = g"\0";
+                    if (w == 8)
+                    {
+                        if (uns) { ex0 = g"\tuxtb r0, r0\n\0"; ex1 = g"\tuxtb r1, r1\n\0"; } else { ex0 = g"\tsxtb r0, r0\n\0"; ex1 = g"\tsxtb r1, r1\n\0"; };
+                    }
+                    elif (w == 16)
+                    {
+                        if (uns) { ex0 = g"\tuxth r0, r0\n\0"; ex1 = g"\tuxth r1, r1\n\0"; } else { ex0 = g"\tsxth r0, r0\n\0"; ex1 = g"\tsxth r1, r1\n\0"; };
+                    };
+                    this.p(g"\tdmb ish\n\tpush {r1, r2}\n\0");
+                    this.plab(l1);
+                    this.p(f":\n\tldr r0, [sp]\n\tldr{sfx} r0, [r0]\n\tmov r4, r0\n{ex0}\tldr r1, [sp, #4]\n{ex1}\0");
+                    if (uns) { this.p(g"\tbl __idk_udivmod32\n\0"); } else { this.p(g"\tbl __idk_sdivmod32\n\0"); };
+                    if (k == 4) { this.p(g"\tmov r0, r1\n\0"); };
+                    this.p(f"\tmov r12, r0\n\tldr r0, [sp]\n\tldrex{sfx} r3, [r0]\n\tcmp r3, r4\n\0");
+                    this.p(g"\tbne \0");
+                    this.plab(l1);
+                    this.p(f"\n\tstrex{sfx} r2, r12, [r0]\n\tcmp r2, #0\n\tbne \0");
+                    this.plab(l1);
+                    this.p(g"\n\tadd sp, sp, #8\n\tdmb ish\n\0");
+                    if (old) { this.p(g"\tmov r0, r4\n\0"); } else { this.p(g"\tmov r0, r12\n\0"); };
+                }
+                else
+                {
+                    switch (k)
+                    {
+                        case (11) { opl = g"mov r12, r2\0"; }
+                        case (0) { opl = g"add r12, r3, r2\0"; }
+                        case (1) { opl = g"sub r12, r3, r2\0"; }
+                        case (8) { opl = g"and r12, r3, r2\0"; }
+                        case (9) { opl = g"orr r12, r3, r2\0"; }
+                        case (10) { opl = g"eor r12, r3, r2\0"; }
+                        case (12) { opl = g"and r12, r3, r2\n\tmvn r12, r12\0"; }
+                        case (13) { opl = g"orr r12, r3, r2\n\tmvn r12, r12\0"; }
+                        case (14) { opl = g"eor r12, r3, r2\n\tmvn r12, r12\0"; }
+                        case (2) { opl = g"mul r12, r3, r2\0"; }
+                        default { this.s_fail(g"atomic operator\0"); ->; };
+                    };
+                    rr = g"r12\0";
+                    if (old) { rr = g"r3\0"; };
+                    this.p(g"\tdmb ish\n\0");
+                    this.plab(l1);
+                    this.p(f":\n\tldrex{sfx} r3, [r1]\n\t{opl}\n\tstrex{sfx} r4, r12, [r1]\n\tcmp r4, #0\n\tbne \0");
+                    this.plab(l1);
+                    this.p(f"\n\tdmb ish\n\tmov r0, {rr}\n\0");
+                };
+                if (!old)
+                {
+                    if (w == 8) { this.p(g"\tuxtb r0, r0\n\0"); }
+                    elif (w == 16) { this.p(g"\tuxth r0, r0\n\0"); };
+                };
+                this.x_sw(x.res, 0, AR0);
                 ->;
             };
 

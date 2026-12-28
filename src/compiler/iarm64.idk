@@ -93,6 +93,7 @@ using IDEKA::ir;
 #def A_SWBIN 36;    // search of sorted case values: a is the value, text the values then the block numbers, k their count
 #def A_ASM 37;      // text is written as it is
 #def A_FMSUB 38;    // d = c - a * b on floats
+#def A_ARMW 40;     // atomic read-modify-write, see SO_ARMW: pointer in x0, operand in x1, result in x0, clobbers x2 x3 x16 x17
 #def A_LABEL 39;    // local label number imm
 
 // Kinds of A_ALU
@@ -2995,6 +2996,36 @@ object A64Module
             };
 
             // @->: the link register is saved at [x29, #8], so the function gets a frame even when it is a leaf
+            // One atomic read-modify-write: the pointer goes to x0, the operand to x1, the result comes back in x0
+            s_isel_armw(SI* x) -> void
+            {
+                IRType* t = x.res.ty;
+                int w = x.sz;
+                int ra, rb, d, sz;
+                AI* m;
+                if (t.kind !== LK.INT & t.kind !== LK.PTR) { this.s_fail(g"atomic type\0"); ->; };
+                ra = this.s_vr(x.a);
+                this.s_mov(0, ra, 8);
+                if (x.k !== Operator.ATOMIC_LOAD)
+                {
+                    rb = this.s_vr(x.b);
+                    this.s_mov(1, rb, 8);
+                };
+                m = this.s_mi(A_ARMW, 8);
+                m.k = x.k - Operator.ATOMIC_ADD;
+                m.cc = w;
+                if (x.flag) { m.imm = (i64)1; };
+                if (x.n == 1) { m.imm = m.imm `| (i64)2; };
+                m.iu = (i64)3;
+                m.id = (i64)15;
+                m.clob = (i64)15;
+                d = this.s_def(x.res, 0);
+                sz = 4;
+                if (w == 64) { sz = 8; };
+                this.s_mov(d, 0, sz);
+                ->;
+            };
+
             s_isel_retaddr(SI* x) -> void
             {
                 int d = this.s_def(x.res, 0);
@@ -3458,6 +3489,13 @@ object A64Module
                 if (o == SO_SWITCH) { this.s_isel_switch(x); ->; };
                 if (o == SO_VAARG) { this.s_isel_vaarg(x); ->; };
                 if (o == SO_RETADDR) { this.s_isel_retaddr(x); ->; };
+                if (o == SO_ARMW) { this.s_isel_armw(x); ->; };
+                if (o == SO_FENCE)
+                {
+                    AI* fm = this.s_mi(A_ASM, 8);
+                    fm.text = g"\tdmb ish\0";
+                    ->;
+                };
                 if (o == SO_EXTRACT) { this.s_isel_extract(x); ->; };
                 if (o == SO_INSERT) { this.s_isel_insert(x); ->; };
                 if (o == SO_RET) { this.s_isel_ret(x); ->; };
@@ -5912,6 +5950,76 @@ object A64Module
             };
 
             // Block copy and fill loops over x0 (destination), x1 (source or byte), x2 (bytes), x3 scratch
+            // The text of one atomic read-modify-write. k is the operator index from ATOMIC_ADD, cc the width in bits, bit 0 of imm
+            // when the old value comes back (else the new one), bit 1 for unsigned operands.
+            e_armw(Buf* o, AI* m) -> void
+            {
+                int w = m.cc,
+                    k = m.k;
+                bool old = (m.imm `& (i64)1) !== (i64)0,
+                     uns = (m.imm `& (i64)2) !== (i64)0;
+                byte* R, sfx, opl, ext, dv;
+                int l1;
+                R = g"w\0";
+                if (w == 64) { R = g"x\0"; };
+                sfx = g"\0";
+                if (w == 8) { sfx = g"b\0"; };
+                if (w == 16) { sfx = g"h\0"; };
+                this.nlab++;
+                l1 = this.nlab;
+                if (k == Operator.ATOMIC_LOAD - Operator.ATOMIC_ADD)
+                {
+                    o.put_str(f"\tldar{sfx} {R}0, [x0]\n\0");
+                    ->;
+                };
+                ext = g"\0";
+                switch (k)
+                {
+                    case (0) { opl = f"add {R}17, {R}2, {R}1\0"; }
+                    case (1) { opl = f"sub {R}17, {R}2, {R}1\0"; }
+                    case (2) { opl = f"mul {R}17, {R}2, {R}1\0"; }
+                    case (3)
+                    {
+                        // a divide of a value narrower than 32 bits works on the extended values
+                        if (w == 8) { if (uns) { ext = g"\tuxtb w3, w2\n\tuxtb w1, w1\n\0"; } else { ext = g"\tsxtb w3, w2\n\tsxtb w1, w1\n\0"; }; }
+                        elif (w == 16) { if (uns) { ext = g"\tuxth w3, w2\n\tuxth w1, w1\n\0"; } else { ext = g"\tsxth w3, w2\n\tsxth w1, w1\n\0"; }; }
+                        else { ext = f"\tmov {R}3, {R}2\n\0"; };
+                        dv = g"sdiv\0";
+                        if (uns) { dv = g"udiv\0"; };
+                        opl = f"{dv} {R}17, {R}3, {R}1\0";
+                    }
+                    case (4)
+                    {
+                        if (w == 8) { if (uns) { ext = g"\tuxtb w3, w2\n\tuxtb w1, w1\n\0"; } else { ext = g"\tsxtb w3, w2\n\tsxtb w1, w1\n\0"; }; }
+                        elif (w == 16) { if (uns) { ext = g"\tuxth w3, w2\n\tuxth w1, w1\n\0"; } else { ext = g"\tsxth w3, w2\n\tsxth w1, w1\n\0"; }; }
+                        else { ext = f"\tmov {R}3, {R}2\n\0"; };
+                        dv = g"sdiv\0";
+                        if (uns) { dv = g"udiv\0"; };
+                        opl = f"{dv} {R}17, {R}3, {R}1\n\tmsub {R}17, {R}17, {R}1, {R}3\0";
+                    }
+                    case (8) { opl = f"and {R}17, {R}2, {R}1\0"; }
+                    case (9) { opl = f"orr {R}17, {R}2, {R}1\0"; }
+                    case (10) { opl = f"eor {R}17, {R}2, {R}1\0"; }
+                    case (11) { opl = f"mov {R}17, {R}1\0"; }
+                    case (12) { opl = f"and {R}17, {R}2, {R}1\n\tmvn {R}17, {R}17\0"; }
+                    case (13) { opl = f"orr {R}17, {R}2, {R}1\n\tmvn {R}17, {R}17\0"; }
+                    case (14) { opl = f"eor {R}17, {R}2, {R}1\n\tmvn {R}17, {R}17\0"; }
+                    default { this.s_fail(g"atomic operator\0"); ->; };
+                };
+                this.e_ll(o, l1);
+                o.put_str(f":\n\tldaxr{sfx} {R}2, [x0]\n{ext}\t{opl}\n\tstlxr{sfx} w16, {R}17, [x0]\n\tcbnz w16, \0");
+                this.e_ll(o, l1);
+                o.put(10);
+                if (old) { o.put_str(f"\tmov {R}0, {R}2\n\0"); }
+                else
+                {
+                    if (w == 8) { o.put_str(g"\tuxtb w0, w17\n\0"); }
+                    elif (w == 16) { o.put_str(g"\tuxth w0, w17\n\0"); }
+                    else { o.put_str(f"\tmov {R}0, {R}17\n\0"); };
+                };
+                ->;
+            };
+
             e_mem(Buf* o, AI* m) -> void
             {
                 int l1, l2, l3, l4, l5, sz;
@@ -6366,6 +6474,7 @@ object A64Module
                     -> 0;
                 };
                 if (op == A_MEMCPY | op == A_MEMSET | op == A_MEMMOVE) { this.e_mem(o, m); -> 0; };
+                if (op == A_ARMW) { this.e_armw(o, m); -> 0; };
                 if (op == A_FALU)
                 {
                     if (m.k == FA_ADD) { o.put_str(g"\tfadd \0"); };

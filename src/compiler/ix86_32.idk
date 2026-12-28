@@ -378,12 +378,14 @@ object X32Module
                     case (0) { this.fb.put_str(g"%ax\0"); }
                     case (1) { this.fb.put_str(g"%cx\0"); }
                     case (2) { this.fb.put_str(g"%dx\0"); }
-                    default { this.fb.put_str(g"%bx\0"); };
+                    case (3) { this.fb.put_str(g"%bx\0"); this.usebx = true; }
+                    case (4) { this.fb.put_str(g"%si\0"); this.usesi = true; }
+                    default { this.fb.put_str(g"%di\0"); this.usedi = true; };
                 };
                 ->;
             };
 
-            // Register name of size 1, only eax ecx edx have one
+            // Register name of size 1, eax ecx edx ebx have one
             pr8(int r) -> void
             {
                 switch (r)
@@ -391,7 +393,8 @@ object X32Module
                     case (0) { this.fb.put_str(g"%al\0"); }
                     case (1) { this.fb.put_str(g"%cl\0"); }
                     case (2) { this.fb.put_str(g"%dl\0"); }
-                    default { this.fb.put_str(g"%bl\0"); };
+                    case (3) { this.fb.put_str(g"%bl\0"); this.usebx = true; }
+                    default { this.s_fail(g"byte register of esi or edi\0"); };
                 };
                 ->;
             };
@@ -1418,6 +1421,8 @@ object X32Module
                 if (o == SO_CALL) { this.x_call(x); ->; };
                 if (o == SO_SELECT) { this.x_select(x); ->; };
                 if (o == SO_FILL | o == SO_COPY) { this.x_fill(x); ->; };
+                if (o == SO_ARMW) { this.x_armw(x); ->; };
+                if (o == SO_FENCE) { ->; };
                 if (o == SO_EXTRACT) { this.x_extract(x); ->; };
                 if (o == SO_INSERT) { this.x_insert(x); ->; };
                 if (o == SO_VAARG) { this.x_vaarg(x); ->; };
@@ -2682,6 +2687,116 @@ object X32Module
                 };
                 if (x.sz == 1) { this.x_lw(R_AX, x.b, 0); } else { this.x_movi(R_AX, (i64)0); };
                 this.p(g"\trep stosb\n\0");
+                ->;
+            };
+
+            // One atomic read-modify-write at the pointer x.a. The pointer is in edi and the operand in edx, the old
+            // value comes back in eax (the new one when x.flag is false). A divide keeps the operand in esi and the
+            // value it expects to find in ebx.
+            x_armw(SI* x) -> void
+            {
+                int w = x.sz,
+                    k = x.k - Operator.ATOMIC_ADD;
+                bool old = x.flag,
+                     uns = x.n == 1;
+                byte* S, a, c, d, res, opl, ext, divi;
+                int l1;
+                if (w == 64) { this.s_fail(g"atomic width\0"); ->; };
+                switch (w)
+                {
+                    case (8) { S = g"b\0"; a = g"%al\0"; c = g"%cl\0"; d = g"%dl\0"; }
+                    case (16) { S = g"w\0"; a = g"%ax\0"; c = g"%cx\0"; d = g"%dx\0"; }
+                    default { S = g"l\0"; a = g"%eax\0"; c = g"%ecx\0"; d = g"%edx\0"; };
+                };
+                this.usedi = true;
+                this.x_lw(R_DI, x.a, 0);
+                if (k == Operator.ATOMIC_LOAD - Operator.ATOMIC_ADD)
+                {
+                    this.p(f"\tmov{S} (%edi), {a}\n\0");
+                }
+                else
+                {
+                    this.x_lw(R_DX, x.b, 0);
+                    l1 = this.lab();
+                    if (k == Operator.ATOMIC_SWAP - Operator.ATOMIC_ADD)
+                    {
+                        this.p(f"\tmov{S} {d}, {a}\n\txchg{S} {a}, (%edi)\n\0");
+                        if (!old) { this.p(f"\tmov{S} {d}, {a}\n\0"); };
+                    }
+                    elif (k == 0)
+                    {
+                        this.p(f"\tmov{S} {d}, {a}\n\tlock xadd{S} {a}, (%edi)\n\0");
+                        if (!old) { this.p(f"\tadd{S} {d}, {a}\n\0"); };
+                    }
+                    elif (k == 1)
+                    {
+                        this.p(f"\tmov{S} {d}, {c}\n\tneg{S} {c}\n\tmov{S} {c}, {a}\n\tlock xadd{S} {a}, (%edi)\n\0");
+                        if (!old) { this.p(f"\tadd{S} {c}, {a}\n\0"); };
+                    }
+                    elif (k == 3 | k == 4)
+                    {
+                        // the divide works on 32 bits: narrower values are extended first
+                        this.usesi = true;
+                        this.usebx = true;
+                        ext = g"cltd\0";
+                        divi = g"idivl %esi\0";
+                        if (uns) { ext = g"xorl %edx, %edx\0"; divi = g"divl %esi\0"; };
+                        if (w == 8)
+                        {
+                            if (uns) { this.p(g"\tmovzbl %dl, %esi\n\0"); } else { this.p(g"\tmovsbl %dl, %esi\n\0"); };
+                        }
+                        elif (w == 16)
+                        {
+                            if (uns) { this.p(g"\tmovzwl %dx, %esi\n\0"); } else { this.p(g"\tmovswl %dx, %esi\n\0"); };
+                        }
+                        else { this.p(g"\tmovl %edx, %esi\n\0"); };
+                        if (k == 3) { res = a; } else { res = d; };
+                        this.p(f"\tmov{S} (%edi), {a}\n\0");
+                        this.plab(l1);
+                        this.p(g":\n\tmovl %eax, %ebx\n\0");
+                        if (w == 8)
+                        {
+                            if (uns) { this.p(g"\tmovzbl %al, %eax\n\0"); } else { this.p(g"\tmovsbl %al, %eax\n\0"); };
+                        }
+                        elif (w == 16)
+                        {
+                            if (uns) { this.p(g"\tmovzwl %ax, %eax\n\0"); } else { this.p(g"\tmovswl %ax, %eax\n\0"); };
+                        };
+                        this.p(f"\t{ext}\n\t{divi}\n\tmov{S} {res}, {c}\n\tmovl %ebx, %eax\n\tlock cmpxchg{S} {c}, (%edi)\n\0");
+                        this.ins(g"jne\0");
+                        this.plab(l1);
+                        this.nl();
+                        if (!old) { this.p(f"\tmov{S} {c}, {a}\n\0"); };
+                    }
+                    else
+                    {
+                        switch (k)
+                        {
+                            case (2)
+                            {
+                                // an 8 bit multiply has no two operand form: the 32 bit one has the same low byte
+                                if (w == 8) { opl = g"imull %edx, %ecx\0"; } else { opl = f"imul{S} {d}, {c}\0"; };
+                            }
+                            case (8) { opl = f"and{S} {d}, {c}\0"; }
+                            case (9) { opl = f"or{S} {d}, {c}\0"; }
+                            case (10) { opl = f"xor{S} {d}, {c}\0"; }
+                            case (12) { opl = f"and{S} {d}, {c}\n\tnot{S} {c}\0"; }
+                            case (13) { opl = f"or{S} {d}, {c}\n\tnot{S} {c}\0"; }
+                            case (14) { opl = f"xor{S} {d}, {c}\n\tnot{S} {c}\0"; }
+                            default { this.s_fail(g"atomic operator\0"); ->; };
+                        };
+                        this.p(f"\tmov{S} (%edi), {a}\n\0");
+                        this.plab(l1);
+                        this.p(f":\n\tmov{S} {a}, {c}\n\t{opl}\n\tlock cmpxchg{S} {c}, (%edi)\n\0");
+                        this.ins(g"jne\0");
+                        this.plab(l1);
+                        this.nl();
+                        if (!old) { this.p(f"\tmov{S} {c}, {a}\n\0"); };
+                    };
+                };
+                if (w == 8) { this.p(g"\tmovzbl %al, %eax\n\0"); }
+                elif (w == 16) { this.p(g"\tmovzwl %ax, %eax\n\0"); };
+                this.x_sw(x.res, 0, R_AX);
                 ->;
             };
 

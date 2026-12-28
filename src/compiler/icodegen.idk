@@ -504,6 +504,12 @@ namespace IDEKA
             NameMap* ct_pidx;       // name to FvmCap*
             PtrVec* ct_nodes;       // emitted statements visited in a function body, freed on exit
             int ct_runs;
+            int atom_mode;      // above 0 inside an atomic loop or the atomic copy of a function: plain operations are made atomic
+            Node* atom_skip;    // the operator node whose plain operation is being generated for its atomic form
+            PtrVec* atom_pend;  // functions called from atomic code awaiting their atomic copy: original, copy
+            NameMap* body_ns;   // function name to the namespace its body was generated in
+            NameMap* body_obj;  // function name to the object its body was generated in
+            NameMap* mdefs;     // method name to its definition, for the atomic copies
             bool ct_expanded;       // comptime_expand has run over the program
             int ct_ctx;             // 0 statements, 1 struct, 2 union, 3 object members: what the text of an emitideka is parsed as
             int ct_top_i;           // index of the top level statement holding the running block, -1 when unknown
@@ -598,6 +604,10 @@ namespace IDEKA
                 this.lext_slots = nm_new();
                 this.tf_ast = nm_new();
                 this.tf_pend = pv_new();
+                this.atom_pend = pv_new();
+                this.body_ns = nm_new();
+                this.body_obj = nm_new();
+                this.mdefs = nm_new();
                 this.tf_drain = false;
                 this.unions = nm_new();
                 this.enums = nm_new();
@@ -748,6 +758,10 @@ namespace IDEKA
                 nm_free(this.lext_slots);
                 nm_free(this.tf_ast);
                 pv_free(this.tf_pend);
+                pv_free(this.atom_pend);
+                nm_free(this.body_ns);
+                nm_free(this.body_obj);
+                nm_free(this.mdefs);
                 nm_free(this.structs);
                 nm_free(this.unions);
                 nm_free(this.enums);
@@ -3135,6 +3149,7 @@ namespace IDEKA
                                     default {};
                                 };
                                 nm_put(this.frspec, f.name, (void*)(m.ts));
+                                if (m.a!?) { nm_put(this.mdefs, f.name, (void*)m); };
                                 // Python predeclares a namespaced object's method in the type only pass and
                                 // again in visit_ObjectDef, and once more for each repeated definition
                                 // (prototype and body), and every assignment of a taken name takes the next suffix
@@ -11500,6 +11515,17 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             x_binary(Node* n) -> IRValue*
             {
                 int op = n.op;
+                if (op >= Operator.ATOMIC_ADD & op <= Operator.ATOMIC_BITXNOR & op !== Operator.ATOMIC_INC & op !== Operator.ATOMIC_DEC & op !== Operator.ATOMIC_LOAD) { -> this.x_atomic_binary(n); };
+                if (this.atom_mode > 0 & this.atom_skip !== n)
+                {
+                    int aop0 = this.atom_of_plain(op);
+                    if (aop0 >= 0) { -> this.atom_plain_binary(n, op, aop0); };
+                    if (op == Operator.POWER | op == Operator.BITSHIFT_LEFT | op == Operator.BITSHIFT_RIGHT | op == Operator.BITXNAND)
+                    {
+                        this.unsup(n, g"an operation in atomic code cannot be made atomic, it has no atomic form\0");
+                        -> (IRValue*)0;
+                    };
+                };
                 IRValue* lhs, rhs, r, ovp, pw_rp, pw_bp, pw_ep, pw_e, pw_v, pw_odd, pw_c;
                 IRBlock* pw_hb, pw_bb, pw_mb, pw_nb, pw_db;
                 bool uns, is_cmp, might_ptr, scat, lp, rp, li, ri, lzero, rzero, dhandled, ohandled;
@@ -12707,6 +12733,14 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 Node* fd_e;
                 TypeSpec* rts;
                 int ne_v;
+                if (this.atom_mode > 0 & n.text!?)
+                {
+                    if (this.is_fp_var(n.text) | cstr_eq(n.text, g"__builtin_va_start\0") | cstr_eq(n.text, g"__builtin_va_end\0") | cstr_eq(n.text, g"__builtin_va_copy\0") | (n.text3!? & ends_with(n.text, g".__init\0")))
+                    {
+                        this.unsup(n, g"a call in atomic code that cannot be followed to a function body, it cannot be made atomic\0");
+                        -> (IRValue*)0;
+                    };
+                };
                 switch (n.text!? & n.text3!?)
                 {
                     case (true) {
@@ -12766,6 +12800,11 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         }
                             default
                             {
+                                if (this.atom_mode > 0)
+                                {
+                                    f = this.atom_target(n, f);
+                                    if (f == (IRFunc*)0) { -> (IRValue*)0; };
+                                };
                                 switch (this.is_vapack(f)) { case (true) { -> this.x_vacall(n, f, argc); } default {}; };
                                 ft = f.ftype;
                                 total = argc;
@@ -14330,6 +14369,11 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     case (true) { o = o.a; }
                     default {};
                 };
+                if (this.atom_mode > 0 & n.text3 == (byte*)0)
+                {
+                    this.unsup(n, g"a call in atomic code that cannot be followed to a function body, it cannot be made atomic\0");
+                    -> (IRValue*)0;
+                };
                 switch (n.text3 == (byte*)0)
                 {
                     case (true) { -> this.x_typefunc(n); }
@@ -14413,6 +14457,11 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                         }
                                             default
                                             {
+                                                if (this.atom_mode > 0)
+                                                {
+                                                    f = this.atom_target(n, f);
+                                                    if (f == (IRFunc*)0) { -> (IRValue*)0; };
+                                                };
                                                 ft = f.ftype;
                                                 args = (IRValue**)fmalloc((u64)(8 * (argc + 1)));
                                                 this.keep((void*)args);
@@ -16470,9 +16519,359 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
 
             // handle_compound_assignment: t op= v is t = t op v. For an identifier
             // target with ADD the base evaluates both operands once before that.
+            // ===== atomic operators =====
+            // Atomic operations are emitted as the IR operations SO_ARMW and SO_FENCE. Each backend lowers them to its own
+            // instructions.
+
+            atom_barrier() -> void
+            {
+                this.mod.fence();
+                ->;
+            };
+
+            // Bits of the access, 0 when the type cannot be accessed atomically
+            atom_width(IRType* t) -> int
+            {
+                if (t.kind == LK.PTR) { -> target_bin_bits; };
+                if (t.kind !== LK.INT) { -> 0; };
+                if (t.width == 8 | t.width == 16 | t.width == 32 | t.width == 64) { -> t.width; };
+                -> 0;
+            };
+
+            // Address of an operand, which has to be a variable, element, member or dereference
+            atom_ptr(Node* e) -> IRValue*
+            {
+                Node* ad = node_new(NodeKind.ADDRESS_OF, e.line, e.col);
+                ad.a = e;
+                IRValue* p = this.x_addrof(ad);
+                ad.a = (Node*)0;
+                node_free(ad);
+                -> p;
+            };
+
+            atom_is_lvalue(Node* e) -> bool
+                -> e.kind == NodeKind.IDENTIFIER | e.kind == NodeKind.ARRAY_ACCESS | e.kind == NodeKind.MEMBER_ACCESS | e.kind == NodeKind.POINTER_DEREF;
+
+            atom_plain_op(int aop) -> int
+            {
+                switch (aop)
+                {
+                    case (Operator.ATOMIC_ADD) { -> Operator.ADD; }
+                    case (Operator.ATOMIC_SUB) { -> Operator.SUB; }
+                    case (Operator.ATOMIC_MUL) { -> Operator.MUL; }
+                    case (Operator.ATOMIC_DIV) { -> Operator.DIV; }
+                    case (Operator.ATOMIC_MOD) { -> Operator.MOD; }
+                    case (Operator.ATOMIC_BITAND) { -> Operator.BITAND; }
+                    case (Operator.ATOMIC_BITOR) { -> Operator.BITOR; }
+                    case (Operator.ATOMIC_BITXOR) { -> Operator.BITXOR; }
+                    case (Operator.ATOMIC_BITNAND) { -> Operator.BITNAND; }
+                    case (Operator.ATOMIC_BITNOR) { -> Operator.BITNOR; }
+                    case (Operator.ATOMIC_BITXNOR) { -> Operator.BITXNOR; }
+                    default {};
+                };
+                -> -1;
+            };
+
+            // The atomic operator of an atomic compound assignment token, or -1
+            atom_assign_op(int tok) -> int
+            {
+                switch (tok)
+                {
+                    case (TokenType.ATOMIC_ADD_ASSIGN) { -> Operator.ATOMIC_ADD; }
+                    case (TokenType.ATOMIC_SUB_ASSIGN) { -> Operator.ATOMIC_SUB; }
+                    case (TokenType.ATOMIC_MUL_ASSIGN) { -> Operator.ATOMIC_MUL; }
+                    case (TokenType.ATOMIC_DIV_ASSIGN) { -> Operator.ATOMIC_DIV; }
+                    case (TokenType.ATOMIC_MOD_ASSIGN) { -> Operator.ATOMIC_MOD; }
+                    case (TokenType.ATOMIC_BITAND_ASSIGN) { -> Operator.ATOMIC_BITAND; }
+                    case (TokenType.ATOMIC_BITOR_ASSIGN) { -> Operator.ATOMIC_BITOR; }
+                    case (TokenType.ATOMIC_BITXOR_ASSIGN) { -> Operator.ATOMIC_BITXOR; }
+                    case (TokenType.ATOMIC_BITNAND_ASSIGN) { -> Operator.ATOMIC_BITNAND; }
+                    case (TokenType.ATOMIC_BITNOR_ASSIGN) { -> Operator.ATOMIC_BITNOR; }
+                    case (TokenType.ATOMIC_BITXNOR_ASSIGN) { -> Operator.ATOMIC_BITXNOR; }
+                    default {};
+                };
+                -> -1;
+            };
+
+            atom_uns(Node* e) -> bool
+            {
+                TypeSpec* t = (TypeSpec*)e.ety;
+                if (t == (TypeSpec*)0) { -> false; };
+                if (t.base_type == DataType.UINT | t.base_type == DataType.ULONG | t.base_type == DataType.BYTE) { -> true; };
+                if (t.base_type == DataType.DATA) { -> (t.flags `& TS_SIGNED) == 0; };
+                -> false;
+            };
+
+            // One locked read-modify-write of *ptr with val. Returns the old value when ret_old, else the new one.
+            atom_rmw(Node* site, int aop, IRValue* ptr, IRValue* val, bool uns, bool ret_old) -> IRValue*
+            {
+                IRType* pt = ptr.ty.elem;
+                int w = this.atom_width(pt);
+                if (w == 0) { this.unsup(site, g"an atomic operation on this type\0"); -> (IRValue*)0; };
+                if (pt.kind == LK.PTR & val.ty.kind == LK.INT)
+                {
+                    // pointer arithmetic: the operand counts elements, so it is scaled by the element size
+                    IRType* wt = this.mod.t_int(w);
+                    int esz = pt.elem == (IRType*)0 ? 1 : mem_size(pt.elem);
+                    if (esz < 1) { esz = 1; };
+                    if (val.ty.width > w) { val = this.mod.cast(g"trunc\0", val, wt, (byte*)0); }
+                    elif (val.ty.width < w) { val = this.mod.cast(uns ? g"zext\0" : g"sext\0", val, wt, (byte*)0); };
+                    if ((aop == Operator.ATOMIC_ADD | aop == Operator.ATOMIC_SUB) & esz > 1) { val = this.mod.binop(g"mul\0", val, this.mod.c_int(wt, (i64)esz), (byte*)0); };
+                };
+                if (val.ty.kind == LK.PTR & pt.kind == LK.INT) { val = this.mod.cast(g"ptrtoint\0", val, pt, (byte*)0); };
+                if (pt.kind == LK.INT & val.ty.kind == LK.INT & val.ty.width !== pt.width)
+                {
+                    if (val.ty.width > pt.width) { val = this.mod.cast(g"trunc\0", val, pt, (byte*)0); }
+                    else { val = this.mod.cast(uns ? g"zext\0" : g"sext\0", val, pt, (byte*)0); };
+                };
+                -> this.mod.atomic_rmw(aop, ptr, val, w, ret_old, uns);
+            };
+
+            // The atomic operator of a plain binary operator, or -1
+            atom_of_plain(int op) -> int
+            {
+                switch (op)
+                {
+                    case (Operator.ADD) { -> Operator.ATOMIC_ADD; }
+                    case (Operator.SUB) { -> Operator.ATOMIC_SUB; }
+                    case (Operator.MUL) { -> Operator.ATOMIC_MUL; }
+                    case (Operator.DIV) { -> Operator.ATOMIC_DIV; }
+                    case (Operator.MOD) { -> Operator.ATOMIC_MOD; }
+                    case (Operator.BITAND) { -> Operator.ATOMIC_BITAND; }
+                    case (Operator.BITOR) { -> Operator.ATOMIC_BITOR; }
+                    case (Operator.BITXOR) { -> Operator.ATOMIC_BITXOR; }
+                    case (Operator.BITNAND) { -> Operator.ATOMIC_BITNAND; }
+                    case (Operator.BITNOR) { -> Operator.ATOMIC_BITNOR; }
+                    case (Operator.BITXNOR) { -> Operator.ATOMIC_BITXNOR; }
+                    default {};
+                };
+                -> -1;
+            };
+
+            // An operand an atomic operation can work on: an integer type or a pointer
+            atom_cap(Node* e) -> bool
+            {
+                TypeSpec* t = (TypeSpec*)e.ety;
+                if (t == (TypeSpec*)0) { -> true; };
+                if (t.pointer_depth > 0) { -> true; };
+                if (ts_is_array(t)) { -> false; };
+                -> t.base_type == DataType.SINT | t.base_type == DataType.UINT | t.base_type == DataType.SLONG | t.base_type == DataType.ULONG | t.base_type == DataType.CHAR | t.base_type == DataType.BOOL | t.base_type == DataType.BYTE | t.base_type == DataType.DATA | t.base_type == DataType.ENUM;
+            };
+
+            atom_loop_enter(Node* n) -> void
+            {
+                if ((n.flags `& NF_ATOMIC_LOOP) !== 0) { this.atom_mode++; };
+            };
+
+            atom_loop_leave(Node* n) -> void
+            {
+                if ((n.flags `& NF_ATOMIC_LOOP) !== 0) { this.atom_mode--; };
+            };
+
+            // A plain binary operation met in atomic code, made atomic
+            atom_plain_binary(Node* n, int op, int aop) -> IRValue*
+            {
+                IRValue* r;
+                switch (!this.atom_cap(n.a) | !this.atom_cap(n.b))
+                {
+                    case (true) {
+                    this.unsup(n, g"an operation in atomic code cannot be made atomic, the operand is not an integer or pointer\0");
+                    -> (IRValue*)0;
+                }
+                    default {};
+                };
+                n.op = aop;
+                r = this.x_atomic_binary(n);
+                n.op = op;
+                -> r;
+            };
+
+            // The atomic copy of the function f called from atomic code, created on first use. Its body is generated
+            // with every plain operation made atomic, the calls inside it go to atomic copies in turn.
+            atom_target(Node* site, IRFunc* f) -> IRFunc*
+            {
+                Node* fd = this.atom_fdef(f.name);
+                IRFunc* c;
+                byte* cn;
+                switch (fd == (Node*)0)
+                {
+                    case (true) {
+                    this.unsup(site, g"a call in atomic code to a function with no body, it cannot be made atomic\0");
+                    -> (IRFunc*)0;
+                }
+                    default {};
+                };
+                switch (f.ftype.vararg | this.is_vapack(f))
+                {
+                    case (true) {
+                    this.unsup(site, g"a call in atomic code to a variadic function, it cannot be made atomic\0");
+                    -> (IRFunc*)0;
+                }
+                    default {};
+                };
+                cn = join3(f.name, g"__atomic\0", g"\0");
+                c = this.mod.find_function(cn);
+                switch (c == (IRFunc*)0)
+                {
+                    case (true) {
+                    c = this.mod.add_function(f.ftype, cn);
+                    c.cconv = f.cconv;
+                    switch (nm_get(this.fdefs, f.name)!?)
+                    {
+                        case (true) { nm_put(this.fdefs, c.name, (void*)fd); }
+                        default { nm_put(this.mdefs, c.name, (void*)fd); };
+                    };
+                    nm_put(this.frspec, c.name, (void*)(fd.ts));
+                    pv_push(this.atom_pend, (void*)f);
+                    pv_push(this.atom_pend, (void*)c);
+                }
+                    default {};
+                };
+                ffree(cn);
+                -> c;
+            };
+
+            // The definition of a function or method by its name
+            atom_fdef(byte* name) -> Node*
+            {
+                Node* d = (Node*)nm_get(this.fdefs, name);
+                if (d == (Node*)0) { d = (Node*)nm_get(this.mdefs, name); };
+                -> d;
+            };
+
+            // Generates the atomic copies requested while the bodies were generated
+            atom_drain() -> void
+            {
+                int i;
+                IRFunc* o, c;
+                Node* fd;
+                while (i < this.atom_pend.len)
+                {
+                    o = (IRFunc*)this.atom_pend.items[i];
+                    c = (IRFunc*)this.atom_pend.items[i + 1];
+                    i = i + 2;
+                    fd = this.atom_fdef(o.name);
+                    this.atom_mode = 1;
+                    this.run_body(fd, c, (byte*)nm_get(this.body_ns, o.name), (byte*)nm_get(this.body_obj, o.name));
+                    this.atom_mode = 0;
+                };
+                this.atom_pend.len = 0;
+            };
+
+            // a @+ b and the other binary forms: both operands are read atomically, the plain operation follows
+            x_atomic_binary(Node* n) -> IRValue*
+            {
+                int op = n.op;
+                IRValue* pa, pb, yv, old, r;
+                bool uns = this.atom_uns(n.a);
+                switch (op == Operator.ATOMIC_SWAP)
+                {
+                    case (true) {
+                    pa = this.atom_ptr(n.a);
+                    switch (this.bad | pa == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                    switch (this.atom_is_lvalue(n.b))
+                    {
+                        case (true) {
+                        pb = this.atom_ptr(n.b);
+                        switch (this.bad | pb == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                        this.atom_barrier();
+                        yv = this.mod.load(pb, (byte*)0);
+                        this.atom_barrier();
+                    }
+                        default
+                        {
+                            yv = this.visit(n.b);
+                            switch (this.bad | yv == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                        };
+                    };
+                    old = this.atom_rmw(n, Operator.ATOMIC_SWAP, pa, yv, uns, true);
+                    switch (old == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                    switch (pb!?) { case (true) { this.atom_rmw(n, Operator.ATOMIC_SWAP, pb, old, uns, true); } default {}; };
+                    -> old;
+                }
+                    default {};
+                };
+                this.atom_barrier();
+                n.op = this.atom_plain_op(op);
+                this.atom_skip = n;
+                r = this.x_binary(n);
+                this.atom_skip = (Node*)0;
+                n.op = op;
+                this.atom_barrier();
+                -> r;
+            };
+
+            // x @++, @--x and the others
+            x_atomic_incdec(Node* n) -> IRValue*
+            {
+                bool post = (n.flags `& NF_POSTFIX) !== 0;
+                IRValue* p = this.atom_ptr(n.a);
+                switch (this.bad | p == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                IRType* pt = p.ty.elem,
+                        one = pt;
+                switch (pt.kind !== LK.INT & pt.kind !== LK.PTR)
+                {
+                    case (true) {
+                    this.unsup(n, g"an atomic increment of this type\0");
+                    -> (IRValue*)0;
+                }
+                    default {};
+                };
+                if (pt.kind == LK.PTR) { one = this.mod.t_int(this.atom_width(pt)); };
+                -> this.atom_rmw(n, n.op == Operator.ATOMIC_INC ? Operator.ATOMIC_ADD : Operator.ATOMIC_SUB, p, this.mod.c_int(one, (i64)1), false, post);
+            };
+
+            // @*p: the value p points to, read atomically
+            x_atomic_load(Node* n) -> IRValue*
+            {
+                IRValue* p = this.visit(n.a);
+                switch (this.bad | p == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                switch (p.ty.kind !== LK.PTR)
+                {
+                    case (true) {
+                    this.unsup(n, g"an atomic load through a non-pointer\0");
+                    -> (IRValue*)0;
+                }
+                    default {};
+                };
+                int lw = this.atom_width(p.ty.elem);
+                switch (lw == 0)
+                {
+                    case (true) {
+                    this.unsup(n, g"an atomic load of this type\0");
+                    -> (IRValue*)0;
+                }
+                    default {};
+                };
+                -> this.mod.atomic_rmw(Operator.ATOMIC_LOAD, p, (IRValue*)0, lw, true, false);
+            };
+
+            // x @+= v and the other compound forms, the value is the new one
+            x_atomic_compound(Node* n, int aop) -> IRValue*
+            {
+                IRValue* p = this.atom_ptr(n.a);
+                switch (this.bad | p == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                IRValue* v = this.visit(n.b);
+                switch (this.bad | v == (IRValue*)0) { case (true) { -> (IRValue*)0; } default {}; };
+                -> this.atom_rmw(n, aop, p, v, this.atom_uns(n.a), false);
+            };
+
+
             x_compound(Node* n) -> IRValue*
             {
+                int aop = this.atom_assign_op(n.op);
+                if (aop >= 0) { -> this.x_atomic_compound(n, aop); };
                 int op = this.compound_op(n.op);
+                if (this.atom_mode > 0 & op >= 0)
+                {
+                    int aop2 = this.atom_of_plain(op);
+                    if (aop2 < 0 | !this.atom_cap(n.a) | !this.atom_cap(n.b))
+                    {
+                        this.unsup(n, g"an assignment in atomic code cannot be made atomic\0");
+                        -> (IRValue*)0;
+                    };
+                    -> this.x_atomic_compound(n, aop2);
+                };
                 Node* bin, asg;
                 IRValue* pre, r;
                 switch (op < 0)
@@ -21855,6 +22254,21 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
             {
                 int op = n.op;
                 Node* opd = n.a;
+                if (op == Operator.ATOMIC_INC | op == Operator.ATOMIC_DEC) { -> this.x_atomic_incdec(n); };
+                if (op == Operator.ATOMIC_LOAD) { -> this.x_atomic_load(n); };
+                if (this.atom_mode > 0 & (op == Operator.INCREMENT | op == Operator.DECREMENT))
+                {
+                    if (!this.atom_cap(opd))
+                    {
+                        this.unsup(n, g"an operation in atomic code cannot be made atomic, the operand is not an integer or pointer\0");
+                        -> (IRValue*)0;
+                    };
+                    IRValue* ar;
+                    n.op = op == Operator.INCREMENT ? Operator.ATOMIC_INC : Operator.ATOMIC_DEC;
+                    ar = this.x_atomic_incdec(n);
+                    n.op = op;
+                    -> ar;
+                };
                 IRValue* v, nv, off, mpv;
                 LVar* lv;
                 bool post = (n.flags `& NF_POSTFIX) !== 0,
@@ -27791,7 +28205,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                                                                                                                                                                                                                                                                                                     {
                                                                                                                                                                                                                                                                                                                                                         switch (k == NodeKind.WHILE_LOOP)
                                                                                                                                                                                                                                                                                                                                                         {
-                                                                                                                                                                                                                                                                                                                                                            case (true) { this.s_while(n); -> (IRValue*)0; }
+                                                                                                                                                                                                                                                                                                                                                            case (true) { this.atom_loop_enter(n); this.s_while(n); this.atom_loop_leave(n); -> (IRValue*)0; }
                                                                                                                                                                                                                                                                                                                                                             default
                                                                                                                                                                                                                                                                                                                                                             {
                                                                                                                                                                                                                                                                                                                                                                 switch (k == NodeKind.DO_LOOP)
@@ -27806,7 +28220,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                                                                                                                                                                                                                                                                                                                                                                             {
                                                                                                                                                                                                                                                                                                                                                                                 switch (k == NodeKind.FOR_LOOP)
                                                                                                                                                                                                                                                                                                                                                                                 {
-                                                                                                                                                                                                                                                                                                                                                                                    case (true) { this.s_for(n); -> (IRValue*)0; }
+                                                                                                                                                                                                                                                                                                                                                                                    case (true) { this.atom_loop_enter(n); this.s_for(n); this.atom_loop_leave(n); -> (IRValue*)0; }
                                                                                                                                                                                                                                                                                                                                                                                     default
                                                                                                                                                                                                                                                                                                                                                                                     {
                                                                                                                                                                                                                                                                                                                                                                                         switch (k == NodeKind.THROW_STATEMENT)
@@ -28404,6 +28818,14 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     case (true) { this.cur_obj = this.mod.own(obj); }
                     default {};
                 };
+                switch (this.atom_mode == 0)
+                {
+                    case (true) {
+                    nm_put(this.body_ns, f.name, (void*)this.mod.own(ns));
+                    if (obj!?) { nm_put(this.body_obj, f.name, (void*)this.mod.own(obj)); };
+                }
+                    default {};
+                };
                 pfd = this.cur_fd;
                 this.cur_fd = fd;
                 this.gen_body(fd, f, obj);
@@ -28423,6 +28845,8 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 {
                     case (true) {
                     this.tf_drain = true;
+                    int saved_atom = this.atom_mode;
+                    this.atom_mode = 0;
                     i = 0;
                     Node* sfd;
                     while (i < this.tf_pend.len)
@@ -28434,6 +28858,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     };
                     this.tf_pend.len = 0;
                     this.tf_drain = false;
+                    this.atom_mode = saved_atom;
                 }
                     default {};
                 };
@@ -31076,6 +31501,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     i++;
                 };
                 ffree(root);
+                this.atom_drain();
                 standard::io::console::println(g"[AST] Pass 4: Re-emitting pending bodies...\0");
                 standard::io::console::flush();
                 this.ct_finish();
