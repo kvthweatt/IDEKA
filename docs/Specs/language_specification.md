@@ -6085,9 +6085,33 @@ foo(@int, @byte) -> @int;
 @int* p = @counter;
 ```
 
-`@x` followed by a name stays address-of. `@` is only read as a type prefix when a built-in type keyword (`int`, `long`, `byte`, `signed`, `unsigned`, ...) follows it.
+`@` followed by a variable is still address-of (`@x`). `@` followed by a type is the atomic prefix: a built-in type (`int`, `long`, `byte`, `signed`, `unsigned`, ...) or a struct type (`@P p;`).
 
-Integers, `bool`, `char`, `byte`, `data` up to 64 bits and pointers can be atomic. Floats, structs, arrays and other types cannot be accessed atomically: an atomic operator on one of them is an error.
+Integers, `bool`, `char`, `byte`, `data` up to 64 bits, pointers, arrays of these and structs can be atomic. There is no atomic `float` or `double`: `@float x;` is an error.
+
+### Atomic structs
+
+`@` in front of a struct type makes the variable atomic, and `@struct` declares a struct whose members are all atomic:
+
+```
+struct P { int x; long y; };
+@struct Q { int a; long b; };
+
+@P p;             // every member of p is atomic
+p.x @+= 3;        // fine
+Q q;              // members of Q are always atomic
+q.a @+= 5;
+long old = q.b @>< p.y;
+// p.x += 1;      // error, p.x is atomic, use @+=
+// p.x + 1;       // error, use @+
+// q.a++;         // error, use q.a @++
+```
+
+An atomic struct is atomic per member: each member access is one atomic operation of the member's width, and the struct as a whole is not read or written as one unit. Every operation on a member follows the rules for atomic values below. Members that are structs or arrays are atomic in turn, down to their integer and pointer elements. There is no atomic float, so using a `float` or `double` member of an atomic struct is an error.
+
+### Atomic arrays
+
+`@int[8] a;` is an array whose elements are atomic. Element operations such as `a[i] @+= 1` are atomic. The array as a whole is not one atomic unit: `b = a` is a plain copy of the elements.
 
 ### Rules for atomic values
 
@@ -6157,6 +6181,8 @@ int x = 5, y = 10;
 int z = x @>< y;    // z == 5, x == 10, y == 5
 ```
 
+Both operands of `@><` must have the same bit width: swapping an `@int` with an `@long` is an error.
+
 `@><` binds looser than every other binary operator. It is two atomic exchanges, one on each operand, not one step on both. Another thread can see the moment between them. If `y` is not a variable (a literal or an expression) only `x` is written.
 
 ### Atomic load
@@ -6168,7 +6194,8 @@ Prefix `@*p` loads the value `p` points to atomically. `a @* b` with a left oper
 | Case | Result |
 |---|---|
 | `^` (power), `<<`, `>>`, `` `^\|!& `` | no atomic form, error inside atomic code |
-| float, struct, array operands | error, only integers and pointers can be made atomic |
+| float or double operands, `@float`, `@double`, a float member of an atomic struct | error, there is no atomic float |
+| a plain operator on an atomic struct member (`p.x += 1`, `q.a * 2`) | error, use the atomic form |
 
 Everything else works the same on x86_64, i386, ARM64, ARM32 and Thumb-2. The atomic operations are lowered by each target's backend: lock prefixed instructions and compare exchange loops on x86, load acquire / store release exclusive loops on ARM64, load / store exclusive loops between full barriers on ARM32 and Thumb-2. Atomic accesses are as wide as the type, and a pointer is as wide as the target's pointer.
 

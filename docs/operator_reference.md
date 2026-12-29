@@ -1,7 +1,7 @@
 # IDEKA Operator Reference
 
 This document covers every operator available in IDEKA, organized by category.
-For keyword operators (`and`, `or`, `not`, `is`, `xor`), see also the [Keyword Reference](https://idekaspl.org/docs/keyword_reference.html).
+For keyword operators (`and`, `or`, `not`, `is`, `xor`), see also the [Keyword Reference](https://fluxspl.org/docs/keyword_reference.html).
 
 ---
 
@@ -316,13 +316,15 @@ x `^!|= y;
 
 ## Atomic
 
-Atomic operators are sequentially consistent. See the [Atomic Operators](https://idekaspl.org/docs/language_specification.html#atomic-operators) section of the language specification for the rules.
+Atomic operators are sequentially consistent. See the [Atomic Operators](https://fluxspl.org/docs/language_specification.html#atomic-operators) section of the language specification for the rules.
 
 **`@type`** - Atomic type
 ```
 @int counter = 0;
 @int* p = @counter;     // atomic pointer to atomic int, pointer operations must be atomic
 ```
+
+`@` also works on a struct type: `@P p;` makes every member of `p` atomic, and `@struct Q { int a; long b; };` declares a struct whose members are all atomic. Atomic is per member, and there is no atomic `float` or `double`.
 
 **`@+` `@-` `@*` `@/` `@%`** - Atomic arithmetic. Both operands are read atomically, the result is a plain value.
 ```
