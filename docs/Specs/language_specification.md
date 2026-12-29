@@ -160,6 +160,10 @@
     - [Dumping the VM and running it again: `idkvm`](#idkvm-blocks)
   - [You can also use in-line assembly directly](#you-can-also-use-inline-assembly-directly)
     - [`volatile asm`](#volatile-asm)
+  - [Atomic Operators](#atomic-operators)
+    - [Atomic types](#atomic-types)
+    - [Operators](#atomic-ops-list)
+    - [Atomic loops](#atomic-loops)
   - [Async Functions](#async-functions)
     - [When a call launches a task](#when-a-call-launches-a-task)
     - [When an Async Task is Joined](#when-an-async-task-is-joined)
@@ -231,6 +235,7 @@
     - [Comparison operators](#operators-comparison)
     - [Logical operators](#operators-logical)
     - [Bitwise operators](#operators-bitwise)
+    - [Atomic operators](#operators-atomic)
     - [Shift operators](#operators-shift)
     - [Assignment operators](#operators-assignment)
     - [Pointer operators](#operators-pointer)
@@ -6064,6 +6069,154 @@ def main() -> int
 
 ---
 
+<a id="atomic-operators"></a>
+# Atomic Operators
+
+Atomic operators read and write memory as one indivisible step, so several threads can use the same variable without a lock. Every atomic operation is sequentially consistent. Atomic operators are spelled with `@`, the bitwise ones with a backtick first and then `@`, exactly like the plain bitwise operators start with a backtick.
+
+<a id="atomic-types"></a>
+## Atomic types
+
+`@` in front of a built-in type makes it atomic. It works anywhere a type works: variables, parameters, return types, pointers.
+
+```
+@int counter = 0;
+foo(@int, @byte) -> @int;
+@int* p = @counter;
+```
+
+`@x` followed by a name stays address-of. `@` is only read as a type prefix when a built-in type keyword (`int`, `long`, `byte`, `signed`, `unsigned`, ...) follows it.
+
+Integers, `bool`, `char`, `byte`, `data` up to 64 bits and pointers can be atomic. Floats, structs, arrays and other types cannot be accessed atomically: an atomic operator on one of them is an error.
+
+### Rules for atomic values
+
+| Code | Result |
+|---|---|
+| `int y = 10 @+ x;` | fine, the result of an atomic operator is a plain `int` |
+| `int y = 10 + x;` | error, `x` is atomic, use `@+` |
+| `x += 1;` / `x++;` | error, use `x @+= 1;` / `x @++;` |
+| `x = 5;`, `int y = x;` | plain store and read of an atomic variable, allowed |
+| `x == 5`, `x < y` | comparisons are allowed |
+
+A plain read or store of an atomic variable is a single aligned access and is allowed. Only the operators that read, change and write back (`+`, `-`, `++`, compound assignment, the bitwise forms) are refused on an atomic operand.
+
+### Atomic pointers
+
+`@int* p` is an atomic integer pointer. The pointer and the integer it points to are both atomic, and every operation on the pointer has to be atomic:
+
+```
+@int  v = 7;
+@int* p = @v;
+p @+= 1;        // atomic pointer arithmetic, steps by sizeof(int)
+p = p @+ 2;     // fine
+int* q = p;     // reading the pointer is fine
+// p++;         // error, use p @++
+// *p += 1;     // error, use *p @+= 1
+// p + 1        // error, use p @+ 1
+```
+
+Atomic pointer arithmetic counts elements, like plain pointer arithmetic, so `p @+ 2` moves by `2 * sizeof(int)` bytes.
+
+<a id="atomic-ops-list"></a>
+## Operators
+
+### Arithmetic
+
+| Operator | Meaning | Plain equivalent |
+|---|---|---|
+| `a @+ b` `a @- b` `a @* b` `a @/ b` `a @% b` | atomic arithmetic | `+ - * / %` |
+| `x @++` `x @--` | atomic increment and decrement, postfix gives the old value | `++ --` |
+| `@++x` `@--x` | prefix gives the new value | |
+| `x @+= v` `x @-= v` `x @*= v` `x @/= v` `x @%= v` | atomic in place, gives the new value | `+= -= *= /= %=` |
+
+`a @+ b` reads both operands atomically and then adds. It does not write anything. `x @+= v` is one locked read-modify-write of `x`.
+
+`@+ @-` bind like `+ -`, `@* @/ @%` bind like `* / %`.
+
+### Bitwise
+
+| Operator | Meaning |
+|---|---|
+| `` a `@& b `` | atomic bitwise and |
+| `` a `@\| b `` | atomic bitwise or |
+| `` a `@^\| b `` | atomic bitwise xor |
+| `` a `@!& b `` | atomic bitwise nand |
+| `` a `@!\| b `` | atomic bitwise nor |
+| `` a `@^!\| b `` | atomic bitwise xnor |
+| `` x `@&= v `` and the other five with `=` | atomic in place |
+
+The bitwise atomic operators bind like their plain counterparts.
+
+### Swap
+
+`x @>< y` swaps `x` and `y` and gives the old value of `x`:
+
+```
+int x = 5, y = 10;
+int z = x @>< y;    // z == 5, x == 10, y == 5
+```
+
+`@><` binds looser than every other binary operator. It is two atomic exchanges, one on each operand, not one step on both. Another thread can see the moment between them. If `y` is not a variable (a literal or an expression) only `x` is written.
+
+### Atomic load
+
+Prefix `@*p` loads the value `p` points to atomically. `a @* b` with a left operand is multiplication, `@*p` with nothing on the left is the load. Taking the address of a dereference is redundant, so `@*p` is never address-of.
+
+### Where atomic operators cannot be used
+
+| Case | Result |
+|---|---|
+| `^` (power), `<<`, `>>`, `` `^\|!& `` | no atomic form, error inside atomic code |
+| float, struct, array operands | error, only integers and pointers can be made atomic |
+
+Everything else works the same on x86_64, i386, ARM64, ARM32 and Thumb-2. The atomic operations are lowered by each target's backend: lock prefixed instructions and compare exchange loops on x86, load acquire / store release exclusive loops on ARM64, load / store exclusive loops between full barriers on ARM32 and Thumb-2. Atomic accesses are as wide as the type, and a pointer is as wide as the target's pointer.
+
+<a id="atomic-loops"></a>
+## Atomic loops
+
+`@for`, `@while` and `@do` are loops where every operation is made atomic by the compiler, so the loop body is written with plain operators. `@do` takes both `do` forms, `@do { ... };` and `@do { ... } while (cond);`:
+
+```
+@int total = 0;
+@for (int i = 0; i < 1000000; i++)
+{
+    total += i;           // total @+= i
+};
+```
+
+Inside an atomic loop each `+ - * / %` and bitwise operator becomes its atomic operator, `++` and `--` become `@++` and `@--`, and compound assignments become their atomic compound form. Comparisons, plain stores and plain reads stay as they are. If an operation cannot be made atomic the compiler reports an error: `^`, shifts, `` `^|!& ``, and operands that are not integers or pointers.
+
+### Calls inside atomic loops
+
+A call inside an atomic loop is atomic all the way down. The compiler generates an atomic copy of the called function, named `<function>__atomic`, in which every operation is atomic, and the loop calls that copy. Calls inside the copy go to atomic copies of their callees in turn, so any depth of calls is covered. The original function is not changed and other callers still use it.
+
+```
+bump() -> void { counter += 1; };
+step() -> void { bump(); bump(); };
+
+@for (int i = 0; i < 1000000; i++) { step(); };    // counter gains 2000000 atomically
+```
+
+It is an error to call, inside atomic code, anything that has no body the compiler can follow:
+
+- a function pointer
+- an `extern` function or other prototype without a body
+- a variadic function
+- a constructor call, a type function call or a compiler built-in
+
+Recursive functions are fine, the atomic copy calls itself.
+
+## Effects
+
+Using an atomic operator, an atomic compound assignment, `@for`, `@while` or `@do` introduces [`Sync.Atomic`](#effects) in the function that contains it. A function that calls such a function inherits the effect, so `# effect {!Sync.Atomic}` rejects both.
+
+## Comptime
+
+The IDKVM runs one thread, so inside `comptime` every atomic operator runs as its plain operator. `@><` swaps simple variables, the same restriction as compound assignment and `++` in comptime.
+
+---
+
 <a id="async-functions"></a>
 # Async Functions
 
@@ -7360,9 +7513,9 @@ bool r8 = not t;         // false
 | `` `! `` | bitwise not | prefix, flips every bit |
 | `` `!& `` | bitwise nand | `` `!(a `& b) `` |
 | `` `!\| `` | bitwise nor | `` `!(a `\| b) `` |
-| `` `^\|!\| `` | bitwise xnor | `` `!(a `^\| b) ``, each result bit is 1 when the bits are equal |
+| `` `^!\| `` | bitwise xnor | `` `!(a `^\| b) ``, each result bit is 1 when the bits are equal |
 | `` `^\|! `` | bitwise xnot | `` `!(a `^\| b) ``, xor then not. Same result as xnor |
-| `` `^\|!& `` | bitwise xnand | member of the bitwise set, listed in the [Operator list](#operator-list) |
+| `` `^\|!& `` | bitwise xnand | `` `!(a `& b) `^\| b ``, nand then xor with the right operand |
 
 ```
 int a = 12, b = 10;
@@ -7372,8 +7525,14 @@ int r3 = a `^| b;    // 6
 int r4 = `!a;        // -13
 int r5 = a `!& b;    // -9
 int r6 = a `!| b;    // -15
-int r7 = a `^|!| b;  // -7
+int r7 = a `^!| b;   // -7
+int r8 = a `^|!& b;  // -3
 ```
+
+<a id="operators-atomic"></a>
+## Atomic operators
+
+`@+ @- @* @/ @%`, `@++ @--`, `@+= @-= @*= @/= @%=`, the backtick forms `` `@& `@| `@^| `@!& `@!| `@^!| `` with their `=` forms, the swap `@><` and the atomic load `@*p`. Full description in [Atomic Operators](#atomic-operators).
 
 <a id="operators-shift"></a>
 ## Shift operators
@@ -7400,7 +7559,7 @@ int s2 = a >> 1;   // 6
 | `+=` `-=` `*=` `/=` `%=` `^=` | arithmetic compound | `x op= y` is `x = x op y` |
 | `&=` `\|=` `^\|=` | logical compound | `x op= y` is `x = x op y` for the logical operator |
 | `` `&= `` `` `\|= `` `` `^\|= `` | bitwise compound | `x op= y` is `x = x op y` for the bitwise operator |
-| `` `!&= `` `` `!\|= `` `` `^\|!\|= `` | bitwise negated compound | nand, nor and xnor forms of the bitwise compound |
+| `` `!&= `` `` `!\|= `` `` `^!\|= `` | bitwise negated compound | nand, nor and xnor forms of the bitwise compound |
 | `<<=` `>>=` | shift compound | `x <<= n`, `x >>= n` |
 | `@=` | address-assign | rebinds a pointer, see [Pointer operators](#operators-pointer) |
 | `?=` | assign if null | stores the right value only when the left operand is null (zero) |
@@ -7592,6 +7751,32 @@ BITXOR = "`^|"
 BITXNOT = "`^|!"
 BITXNAND = "`^|!&"
 BITXNOR = "`^!|"
+# Atomic
+ATOMIC_ADD = "@+"
+ATOMIC_SUB = "@-"
+ATOMIC_MUL = "@*"
+ATOMIC_DIV = "@/"
+ATOMIC_MOD = "@%"
+ATOMIC_INC = "@++"
+ATOMIC_DEC = "@--"
+ATOMIC_SWAP = "@><"
+ATOMIC_BITAND = "`@&"
+ATOMIC_BITOR = "`@|"
+ATOMIC_BITXOR = "`@^|"
+ATOMIC_BITNAND = "`@!&"
+ATOMIC_BITNOR = "`@!|"
+ATOMIC_BITXNOR = "`@^!|"
+ATOMIC_ADD_ASSIGN = "@+="
+ATOMIC_SUB_ASSIGN = "@-="
+ATOMIC_MUL_ASSIGN = "@*="
+ATOMIC_DIV_ASSIGN = "@/="
+ATOMIC_MOD_ASSIGN = "@%="
+ATOMIC_BITAND_ASSIGN = "`@&="
+ATOMIC_BITOR_ASSIGN = "`@|="
+ATOMIC_BITXOR_ASSIGN = "`@^|="
+ATOMIC_BITNAND_ASSIGN = "`@!&="
+ATOMIC_BITNOR_ASSIGN = "`@!|="
+ATOMIC_BITXNOR_ASSIGN = "`@^!|="
 # Assignment
 AND_ASSIGN = "&="
 OR_ASSIGN = "|="
@@ -7655,7 +7840,7 @@ IDEKA's operators bind in the following order, from **loosest** (evaluated last)
 
 | Level | Operators | Associativity |
 |---|---|---|
-| 1 | `=` `+=` `-=` `*=` `/=` `%=` `^=` `&=` `\|=` `!=` `^\|=` `` `&= `` `` `\|= `` `` `!&= `` `` `!\|= `` `` `^\|!= `` `<<=` `>>=` `@=` `?=` | right |
+| 1 | `=` `+=` `-=` `*=` `/=` `%=` `^=` `&=` `\|=` `!=` `^\|=` `` `&= `` `` `\|= `` `` `!&= `` `` `!\|= `` `` `^\|!= `` `<<=` `>>=` `@=` `?=` `@+=` `@-=` `@*=` `@/=` `@%=` and the `` `@&= `` family | right |
 | 2 | `?:` (ternary) | right |
 | 3 | `??` (null-coalesce) | right |
 | 4 | `or` / `\|` | left |
@@ -7663,7 +7848,7 @@ IDEKA's operators bind in the following order, from **loosest** (evaluated last)
 | 6 | `xor` / `^\|` (logical xor) | left |
 | 7 | `` `\| `` `` `!\| `` (bitwise or / nor) | left |
 | 8 | `` `& `` `` `!& `` (bitwise and / nand) | left |
-| 9 | `` `^\| ``, `` `^\|! `` and `` `^\|!\| `` (bitwise xor / xnot / xnor) | left |
+| 9 | `` `^\| ``, `` `^\|! ``, `` `^\|!& `` and `` `^!\| `` (bitwise xor / xnot / xnand / xnor) | left |
 | 10 | `==` `!==` `is` `in` | left |
 | 11 | `<-` (chain arrow) | right |
 | 12 | `<` `<=` `>` `>=` | left |
@@ -7679,6 +7864,9 @@ IDEKA's operators bind in the following order, from **loosest** (evaluated last)
 A few rules worth calling out individually, since they differ from the C-family languages IDEKA
 otherwise resembles:
 
+- **Atomic operators bind like the plain operator they match** (`@+` like `+`, `@*` like `*`,
+  `` `@& `` like `` `& ``). `@><` is the loosest binary operator, looser than `or` and `|`. See
+  [Atomic Operators](#atomic-operators).
 - **`^` is the power operator, and it binds at the same precedence as `*`, `/`, and `%`,
   evaluated left to right.** `2 * 3 ^ 2` is `(2 * 3) ^ 2`, not `2 * (3 ^ 2)`. If you want
   exponentiation to bind tighter than multiplication, parenthesize explicitly.

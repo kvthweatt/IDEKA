@@ -1,7 +1,7 @@
 # IDEKA Operator Reference
 
 This document covers every operator available in IDEKA, organized by category.
-For keyword operators (`and`, `or`, `not`, `is`, `xor`), see also the [Keyword Reference](https://fluxspl.org/docs/keyword_reference.html).
+For keyword operators (`and`, `or`, `not`, `is`, `xor`), see also the [Keyword Reference](https://idekaspl.org/docs/keyword_reference.html).
 
 ---
 
@@ -316,7 +316,7 @@ x `^!|= y;
 
 ## Atomic
 
-Atomic operators are sequentially consistent. See the [Atomic Operators](https://fluxspl.org/docs/language_specification.html#atomic-operators) section of the language specification for the rules.
+Atomic operators are sequentially consistent. See the [Atomic Operators](https://idekaspl.org/docs/language_specification.html#atomic-operators) section of the language specification for the rules.
 
 **`@type`** - Atomic type
 ```
@@ -356,9 +356,10 @@ int z = x @>< y;    // z == 5, x == 10, y == 5
 int v = @*p;
 ```
 
-**`@for` `@while`** - Atomic loops. Every operation in the body, and in every function it calls, is made atomic.
+**`@for` `@while` `@do`** - Atomic loops. Every operation in the body, and in every function it calls, is made atomic.
 ```
 @for (int i = 0; i < n; i++) { total += i; };
+@do { total += i; i++; } while (i < n);
 ```
 
 ---
@@ -854,7 +855,7 @@ Atomic operators bind like the plain operator they match (`@+` like `+`, `` `@& 
 | `` `@&= `` `` `@\|= `` `` `@^|= `` `` `@!&= `` `` `@!\|= `` `` `@^!\|= `` | Atomic | Atomic bitwise compound assignment |
 | `@><` | Atomic | Atomic swap, gives the old left value |
 | `@*` (unary) | Atomic | Atomic load through a pointer |
-| `@for` `@while` | Atomic | Loops where every operation is atomic |
+| `@for` `@while` `@do` | Atomic | Loops where every operation is atomic |
 | `@` | Pointer | Address-of |
 | `*` (unary) | Pointer | Dereference |
 | `(@)` | Pointer | Integer-to-pointer cast |

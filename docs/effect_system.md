@@ -135,6 +135,8 @@ Sync.Signal     -- signals or events
 Sync.Wait       -- blocking wait
 ```
 
+`Sync.Atomic` is inferred. A function that uses an atomic operator (`@+`, `@++`, `@+=`, `` `@& ``, `@><` and the others), or contains an `@for`, `@while` or `@do` loop, introduces `Sync.Atomic`. Callers inherit it through the call graph, so `# effect {!Sync.Atomic}` rejects the function and everything that calls it.
+
 <a id="crypto-family"></a>
 ### Crypto Family
 
