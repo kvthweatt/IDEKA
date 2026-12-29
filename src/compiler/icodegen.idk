@@ -503,12 +503,12 @@ namespace IDEKA
             NameMap* ct_pidx;       // name to FvmCap*
             PtrVec* ct_nodes;       // emitted statements visited in a function body, freed on exit
             int ct_runs;
-            int atom_mode;      // above 0 inside an atomic loop or the atomic copy of a function: plain operations are made atomic
+            int atom_mode;      // above 0 inside an atomic loop: plain operations are made atomic
             Node* atom_skip;    // the operator node whose plain operation is being generated for its atomic form
-            PtrVec* atom_pend;  // functions called from atomic code awaiting their atomic copy: original, copy
+            NameMap* atom_seen; // functions called from atomic code that were already checked to hold only atomic operations
             NameMap* body_ns;   // function name to the namespace its body was generated in
             NameMap* body_obj;  // function name to the object its body was generated in
-            NameMap* mdefs;     // method name to its definition, for the atomic copies
+            NameMap* mdefs;     // method name to its definition, for the atomic call check
             bool ct_expanded;       // comptime_expand has run over the program
             int ct_ctx;             // 0 statements, 1 struct, 2 union, 3 object members: what the text of an emitideka is parsed as
             int ct_top_i;           // index of the top level statement holding the running block, -1 when unknown
@@ -603,7 +603,7 @@ namespace IDEKA
                 this.lext_slots = nm_new();
                 this.tf_ast = nm_new();
                 this.tf_pend = pv_new();
-                this.atom_pend = pv_new();
+                this.atom_seen = nm_new();
                 this.body_ns = nm_new();
                 this.body_obj = nm_new();
                 this.mdefs = nm_new();
@@ -757,7 +757,7 @@ namespace IDEKA
                 nm_free(this.lext_slots);
                 nm_free(this.tf_ast);
                 pv_free(this.tf_pend);
-                pv_free(this.atom_pend);
+                nm_free(this.atom_seen);
                 nm_free(this.body_ns);
                 nm_free(this.body_obj);
                 nm_free(this.mdefs);
@@ -16691,17 +16691,15 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 -> r;
             };
 
-            // The atomic copy of the function f called from atomic code, created on first use. Its body is generated
-            // with every plain operation made atomic, the calls inside it go to atomic copies in turn.
+            // A call in atomic code: the function called must already be atomic. Nothing is generated for it, its body
+            // and the bodies it calls are checked and any plain operation is an error.
             atom_target(Node* site, IRFunc* f) -> IRFunc*
             {
                 Node* fd = this.atom_fdef(f.name);
-                IRFunc* c;
-                byte* cn;
                 switch (fd == (Node*)0)
                 {
                     case (true) {
-                    this.unsup(site, g"a call in atomic code to a function with no body, it cannot be made atomic\0");
+                    this.unsup(site, g"a call in atomic code to a function with no body, it cannot be checked for atomicity\0");
                     -> (IRFunc*)0;
                 }
                     default {};
@@ -16709,31 +16707,96 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 switch (f.ftype.vararg | this.is_vapack(f))
                 {
                     case (true) {
-                    this.unsup(site, g"a call in atomic code to a variadic function, it cannot be made atomic\0");
+                    this.unsup(site, g"a call in atomic code to a variadic function, it cannot be checked for atomicity\0");
                     -> (IRFunc*)0;
                 }
                     default {};
                 };
-                cn = join3(f.name, g"__atomic\0", g"\0");
-                c = this.mod.find_function(cn);
-                switch (c == (IRFunc*)0)
+                switch (nm_has(this.atom_seen, f.name))
                 {
-                    case (true) {
-                    c = this.mod.add_function(f.ftype, cn);
-                    c.cconv = f.cconv;
-                    switch (nm_get(this.fdefs, f.name)!?)
-                    {
-                        case (true) { nm_put(this.fdefs, c.name, (void*)fd); }
-                        default { nm_put(this.mdefs, c.name, (void*)fd); };
-                    };
-                    nm_put(this.frspec, c.name, (void*)(fd.ts));
-                    pv_push(this.atom_pend, (void*)f);
-                    pv_push(this.atom_pend, (void*)c);
-                }
+                    case (true) { -> f; }
                     default {};
                 };
-                ffree(cn);
-                -> c;
+                nm_put(this.atom_seen, this.mod.own(f.name), (void*)fd);
+                switch (this.atom_walk(fd, false))
+                {
+                    case (true) { -> f; }
+                    default {};
+                };
+                -> (IRFunc*)0;
+            };
+
+            // True when everything under n is atomic: no plain arithmetic, bitwise, increment or compound assignment
+            // outside an atomic loop, and every call goes to a function that is atomic in turn. ok is true inside
+            // an atomic loop, where plain operations are made atomic by the loop itself.
+            atom_walk(Node* n, bool ok) -> bool
+            {
+                int i, k, op;
+                Node* t;
+                IRFunc* f;
+                Node* fd;
+                if (n == (Node*)0) { -> true; };
+                k = n.kind;
+                op = n.op;
+                if (is_loop(k) & (n.flags `& NF_ATOMIC_LOOP) !== 0) { ok = true; };
+                if (!ok)
+                {
+                    if (k == NodeKind.BINARY_OP & (this.atom_of_plain(op) >= 0 | op == Operator.POWER | op == Operator.BITSHIFT_LEFT | op == Operator.BITSHIFT_RIGHT | op == Operator.BITXNAND))
+                    {
+                        this.unsup(n, g"a function called from atomic code must be atomic, this is a plain operation, use its atomic form\0");
+                        -> false;
+                    };
+                    if (k == NodeKind.UNARY_OP & (op == Operator.INCREMENT | op == Operator.DECREMENT))
+                    {
+                        this.unsup(n, g"a function called from atomic code must be atomic, this is a plain increment or decrement, use @++ or @--\0");
+                        -> false;
+                    };
+                    if (k == NodeKind.COMPOUND_ASSIGNMENT & this.atom_assign_op(op) < 0 & this.compound_op(op) >= 0)
+                    {
+                        this.unsup(n, g"a function called from atomic code must be atomic, this is a plain compound assignment, use its atomic form\0");
+                        -> false;
+                    };
+                };
+                if (k == NodeKind.FUNCTION_CALL | k == NodeKind.METHOD_CALL)
+                {
+                    if (n.text3 == (byte*)0)
+                    {
+                        this.unsup(n, g"a call in atomic code that cannot be followed to a function body, it cannot be checked for atomicity\0");
+                        -> false;
+                    };
+                    f = this.mod.find_function(n.text3);
+                    if (f == (IRFunc*)0 & n.text!?) { f = this.mod.find_function(n.text); };
+                    if (f == (IRFunc*)0)
+                    {
+                        this.unsup(n, g"call target not declared\0");
+                        -> false;
+                    };
+                    if (!nm_has(this.atom_seen, f.name))
+                    {
+                        fd = this.atom_fdef(f.name);
+                        if (fd == (Node*)0 | f.ftype.vararg | this.is_vapack(f))
+                        {
+                            this.unsup(n, g"a call in atomic code to a function with no body or a variadic function, it cannot be checked for atomicity\0");
+                            -> false;
+                        };
+                        nm_put(this.atom_seen, this.mod.own(f.name), (void*)fd);
+                        if (!this.atom_walk(fd, false)) { -> false; };
+                    };
+                };
+                if (!this.atom_walk(n.a, ok) | !this.atom_walk(n.b, ok) | !this.atom_walk(n.c, ok) | !this.atom_walk(n.d, ok) | !this.atom_walk(n.e, ok)) { -> false; };
+                i = 0;
+                while (i < node_count(n, 0)) { if (!this.atom_walk(node_child(n, 0, i), ok)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 1)) { if (!this.atom_walk(node_child(n, 1, i), ok)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 2)) { if (!this.atom_walk(node_child(n, 2, i), ok)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 3)) { if (!this.atom_walk(node_child(n, 3, i), ok)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 4)) { if (!this.atom_walk(node_child(n, 4, i), ok)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 5)) { if (!this.atom_walk(node_child(n, 5, i), ok)) { -> false; }; i++; };
+                -> true;
             };
 
             // The definition of a function or method by its name
@@ -16742,25 +16805,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 Node* d = (Node*)nm_get(this.fdefs, name);
                 if (d == (Node*)0) { d = (Node*)nm_get(this.mdefs, name); };
                 -> d;
-            };
-
-            // Generates the atomic copies requested while the bodies were generated
-            atom_drain() -> void
-            {
-                int i;
-                IRFunc* o, c;
-                Node* fd;
-                while (i < this.atom_pend.len)
-                {
-                    o = (IRFunc*)this.atom_pend.items[i];
-                    c = (IRFunc*)this.atom_pend.items[i + 1];
-                    i = i + 2;
-                    fd = this.atom_fdef(o.name);
-                    this.atom_mode = 1;
-                    this.run_body(fd, c, (byte*)nm_get(this.body_ns, o.name), (byte*)nm_get(this.body_obj, o.name));
-                    this.atom_mode = 0;
-                };
-                this.atom_pend.len = 0;
             };
 
             // a @+ b and the other binary forms: both operands are read atomically, the plain operation follows
@@ -31492,7 +31536,6 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     i++;
                 };
                 ffree(root);
-                this.atom_drain();
                 standard::io::console::println(g"[AST] Pass 4: Re-emitting pending bodies...\0");
                 standard::io::console::flush();
                 this.ct_finish();

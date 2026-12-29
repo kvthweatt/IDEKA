@@ -6234,13 +6234,17 @@ Inside an atomic loop each `+ - * / %` and bitwise operator becomes its atomic o
 
 ### Calls inside atomic loops
 
-A call inside an atomic loop is atomic all the way down. The compiler generates an atomic copy of the called function, named `<function>__atomic`, in which every operation is atomic, and the loop calls that copy. Calls inside the copy go to atomic copies of their callees in turn, so any depth of calls is covered. The original function is not changed and other callers still use it.
+A function called from an atomic loop must already be atomic, all the way down. The compiler does not rewrite it and generates nothing for it. It checks the body of the called function and of every function that one calls in turn, and any plain operation in them is an error: `+ - * / %` and the bitwise operators, `++` and `--`, and compound assignments. They have to be written in their atomic forms. Comparisons, plain stores and plain reads are fine, and so is everything inside an `@for`, `@while` or `@do` in the callee.
 
 ```
-bump() -> void { counter += 1; };
+bump() -> void { counter @+= 1; };
 step() -> void { bump(); bump(); };
 
 @for (int i = 0; i < 1000000; i++) { step(); };    // counter gains 2000000 atomically
+```
+
+```
+bump() -> void { counter += 1; };                   // error when called from an atomic loop, use @+=
 ```
 
 It is an error to call, inside atomic code, anything that has no body the compiler can follow:
@@ -6250,7 +6254,7 @@ It is an error to call, inside atomic code, anything that has no body the compil
 - a variadic function
 - a constructor call, a type function call or a compiler built-in
 
-Recursive functions are fine, the atomic copy calls itself.
+Recursive functions are fine, each function is checked once.
 
 ## Effects
 
