@@ -6256,6 +6256,8 @@ It is an error to call, inside atomic code, anything that has no body the compil
 
 Recursive functions are fine, each function is checked once.
 
+Inside `comptime` the same rules are checked by the IDKVM code generator, which runs atomic code as its plain operations on its one thread. Plain operations in a function called from an atomic loop are an error there too, and so is an `@><` on a tied value.
+
 ## Effects
 
 Using an atomic operator, an atomic compound assignment, `@for`, `@while` or `@do` introduces [`Sync.Atomic`](#effects) in the function that contains it. A function that calls such a function inherits the effect, so `# effect {!Sync.Atomic}` rejects both.

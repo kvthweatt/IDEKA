@@ -410,6 +410,7 @@ namespace IDEKA
             NameMap* oglobals;  // outer globals (_outer_globals)
             NameMap* lvars;     // local storage class names (_local_vars)
             NameMap* ltypes;    // name to TypeSpec* (_local_typespecs)
+            NameMap* acseen;    // functions already checked to be atomic when called from an atomic loop
             NameMap* vafn;      // variadic functions of the block (root only): name to i64* count of fixed parameters
             PtrVec* brks;       // break patch lists, one PtrVec* per loop (entries are index + 1)
             PtrVec* conts;      // continue patch lists
@@ -482,6 +483,7 @@ namespace IDEKA
                 this.lvars = nm_new();
                 this.ltypes = nm_new();
                 this.vafn = nm_new();
+                this.acseen = (NameMap*)0;
                 this.brks = pv_new();
                 this.bsw = pv_new();
                 this.conts = pv_new();
@@ -632,6 +634,7 @@ namespace IDEKA
                 nm_free(this.lvars);
                 nm_free(this.ltypes);
                 nm_free(this.vafn);
+                if (this.acseen!?) { nm_free(this.acseen); };
                 this.code.__exit();
                 this.errb.__exit();
                 ->;
@@ -1866,6 +1869,9 @@ namespace IDEKA
                 Node* st;
                 FvmCap* cp;
                 this.strict = true;
+                if (n.kind == NodeKind.COMPTIME_BLOCK) { this.cbody = n.l0; };
+                if (this.acseen == (NameMap*)0) { this.acseen = nm_new(); };
+                if (!this.atom_scan(n, 0)) { -> false; };
                 this.seed_program_structs();
                 // captured scope: read only locals set from the enclosing scope
                 while (i < this.caps.len)
@@ -2556,10 +2562,141 @@ namespace IDEKA
             // a @>< b: the value of a, then a takes the value of b and b takes the old value of a.
             // Like compound assignment and ++/-- in comptime, a must be a simple identifier; b is a
             // simple identifier (swapped) or any value expression (only a is written).
+            // The definition of a function of the block or of the program before it, by its name
+            atom_find_def(byte* name) -> Node*
+            {
+                int i;
+                Node* s;
+                if (name == (byte*)0) { -> (Node*)0; };
+                while (this.cbody!? & i < this.cbody.len)
+                {
+                    s = this.cbody.items[i];
+                    if (s.kind == NodeKind.FUNCTION_DEF_STATEMENT) { s = s.a; };
+                    if (s.kind == NodeKind.FUNCTION_DEF & s.text!? & idkvm_streq(s.text, name)) { -> s; };
+                    i++;
+                };
+                i = 0;
+                while (this.pstmts!? & i < this.pstmts.len)
+                {
+                    if (this.pbound >= 0 & i >= this.pbound) { break; };
+                    s = this.pstmts.items[i];
+                    if (s.kind == NodeKind.FUNCTION_DEF_STATEMENT) { s = s.a; };
+                    if (s.kind == NodeKind.FUNCTION_DEF & s.text!? & idkvm_streq(s.text, name)) { -> s; };
+                    i++;
+                };
+                -> (Node*)0;
+            };
+
+            // Mirrors ityper ac_walk and icodegen: a function called from an atomic loop must be atomic all the way down.
+            // ctx 0 is ordinary code, 1 the inside of an atomic loop, 2 the body of a function called from one, 3 an atomic
+            // loop inside such a body. Plain operations are errors only in ctx 2, calls are checked in every ctx but 0.
+            atom_scan(Node* n, int ctx) -> bool
+            {
+                int i, k, op;
+                Node* fd;
+                if (n == (Node*)0) { -> true; };
+                k = n.kind;
+                op = n.op;
+                if (is_loop(k) & (n.flags `& NF_ATOMIC_LOOP) !== 0)
+                {
+                    if (ctx == 0 | ctx == 1) { ctx = 1; } else { ctx = 3; };
+                };
+                if (ctx == 2)
+                {
+                    if (k == NodeKind.BINARY_OP & (op == Operator.ADD | op == Operator.SUB | op == Operator.MUL | op == Operator.DIV | op == Operator.MOD | op == Operator.BITAND | op == Operator.BITOR | op == Operator.BITXOR | op == Operator.BITNAND | op == Operator.BITNOR | op == Operator.BITXNOR | op == Operator.POWER | op == Operator.BITSHIFT_LEFT | op == Operator.BITSHIFT_RIGHT | op == Operator.BITXNAND))
+                    {
+                        this.fail(n, g"a function called from atomic code must be atomic, this is a plain operation, use its atomic form\0");
+                        -> false;
+                    };
+                    if (k == NodeKind.UNARY_OP & (op == Operator.INCREMENT | op == Operator.DECREMENT))
+                    {
+                        this.fail(n, g"a function called from atomic code must be atomic, this is a plain increment or decrement, use @++ or @--\0");
+                        -> false;
+                    };
+                    if (k == NodeKind.COMPOUND_ASSIGNMENT & !(op >= TokenType.ATOMIC_ADD & op <= TokenType.ATOMIC_BITXNOR_ASSIGN))
+                    {
+                        this.fail(n, g"a function called from atomic code must be atomic, this is a plain compound assignment, use its atomic form\0");
+                        -> false;
+                    };
+                };
+                if (ctx !== 0 & (k == NodeKind.FUNCTION_CALL | k == NodeKind.METHOD_CALL))
+                {
+                    fd = (Node*)0;
+                    if (k == NodeKind.FUNCTION_CALL) { fd = this.atom_find_def(n.text); };
+                    if (fd == (Node*)0 | fd.a == (Node*)0 | (fd.flags `& NF_PROTOTYPE) !== 0 | (fd.flags `& NF_VARIADIC) !== 0)
+                    {
+                        this.fail(n, g"a call in atomic code that cannot be followed to a function body, it cannot be checked for atomicity\0");
+                        -> false;
+                    };
+                    if (!nm_has(this.acseen, fd.text))
+                    {
+                        nm_put(this.acseen, fd.text, (void*)fd);
+                        if (!this.atom_scan(fd.a, 2)) { -> false; };
+                    };
+                };
+                if (!this.atom_scan(n.a, ctx) | !this.atom_scan(n.b, ctx) | !this.atom_scan(n.c, ctx) | !this.atom_scan(n.d, ctx) | !this.atom_scan(n.e, ctx)) { -> false; };
+                i = 0;
+                while (i < node_count(n, 0)) { if (!this.atom_scan(node_child(n, 0, i), ctx)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 1)) { if (!this.atom_scan(node_child(n, 1, i), ctx)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 2)) { if (!this.atom_scan(node_child(n, 2, i), ctx)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 3)) { if (!this.atom_scan(node_child(n, 3, i), ctx)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 4)) { if (!this.atom_scan(node_child(n, 4, i), ctx)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 5)) { if (!this.atom_scan(node_child(n, 5, i), ctx)) { -> false; }; i++; };
+                -> true;
+            };
+
             visit_atomic_swap(Node* n) -> bool
             {
                 Node* a = n.a;
                 Node* b = n.b;
+                TypeSpec* tsa;
+                TypeSpec* tsb;
+                // mirrors ityper: a tied value cannot be swapped, the old value would leave two copies of it
+                switch (a.kind == NodeKind.IDENTIFIER)
+                {
+                    case (true)
+                    {
+                        tsa = (TypeSpec*)nm_get(this.ltypes, a.text);
+                        switch (tsa!?)
+                        {
+                            case (true)
+                            {
+                                switch ((tsa.flags `& TS_TIED) !== 0)
+                                {
+                                    case (true) { this.fail(n, g"'@><' cannot swap a tied value, the old value would leave two copies of the data\0"); -> false; }
+                                    default {};
+                                };
+                            }
+                            default {};
+                        };
+                    }
+                    default {};
+                };
+                switch (b.kind == NodeKind.IDENTIFIER)
+                {
+                    case (true)
+                    {
+                        tsb = (TypeSpec*)nm_get(this.ltypes, b.text);
+                        switch (tsb!?)
+                        {
+                            case (true)
+                            {
+                                switch ((tsb.flags `& TS_TIED) !== 0)
+                                {
+                                    case (true) { this.fail(n, g"'@><' cannot swap a tied value, the old value would leave two copies of the data\0"); -> false; }
+                                    default {};
+                                };
+                            }
+                            default {};
+                        };
+                    }
+                    default {};
+                };
                 switch (a.kind !== NodeKind.IDENTIFIER)
                 {
                     case (true)

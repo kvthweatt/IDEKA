@@ -554,6 +554,9 @@ namespace IDEKA
             int atomic_depth;   // nesting depth of @for / @while / @do loops being walked: every operation inside is made atomic
             int atomic_ctx;     // above 0 while an atomic operator is typed through its plain counterpart
             Node* atomic_seen;  // the atomic loop whose depth was already counted
+            PtrVec* ac_sites;   // calls met inside atomic loops, checked once every function is typed
+            NameMap* ac_fn;     // mangled function name to its definition
+            NameMap* ac_seen;   // mangled names of the functions already checked to be atomic
             int in_defer;       // nesting depth of defer statements being walked; a ~ in one runs at scope end
             bool raw;           // next type_of call skips __expr promotion
             int ov_line;        // line of the call being resolved, 0 when every declaration is visible
@@ -631,6 +634,7 @@ namespace IDEKA
             {
                 int i;
                 NodeVec* sh;
+                if (this.ac_fn!?) { nm_free(this.ac_fn); nm_free(this.ac_seen); pv_free(this.ac_sites); };
                 while (i < this.arena.len)
                 {
                     ffree((byte*)this.arena.items[i]);
@@ -5349,6 +5353,7 @@ namespace IDEKA
                             this.implicit_untie(o, n.l0);
                             this.conv_args(o, n.l0);
                             n.text3 = o.mangled;
+                            this.ac_note(n, o);
                             this.check_volatile_call(n, o);
                             // A constructor used as a value is the object it builds
                             switch (ends_with(n.text, g".__init\0"))
@@ -5377,6 +5382,7 @@ namespace IDEKA
                                 {
                                     case (true) {
                                     n.text3 = o.mangled;
+                                    this.ac_note(n, o);
                                     -> o.ret;
                                 }
                                     default
@@ -5547,6 +5553,7 @@ namespace IDEKA
                                             this.implicit_untie(o, n.l0);
                                             this.conv_args(o, n.l0);
                                             n.text3 = o.mangled;
+                                            this.ac_note(n, o);
                                             this.check_volatile_call(n, o);
                                             lai = 0;
                                             while (lai < node_count(n, 0)) { this.local_leave_check(n, node_child(n, 0, lai), g"method call\0"); lai++; };
@@ -8167,10 +8174,104 @@ if (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS & n !== 
             };
 
             // Types every expression of a parsed program
+            // A resolved call: remember the definition of its target, and the call itself when it is inside an atomic loop
+            ac_note(Node* n, Overload* o) -> void
+            {
+                if (this.ac_fn == (NameMap*)0)
+                {
+                    this.ac_fn = nm_new();
+                    this.ac_seen = nm_new();
+                    this.ac_sites = pv_new();
+                };
+                if (o.func!? & o.mangled!?) { nm_put(this.ac_fn, o.mangled, (void*)o.func); };
+                if (this.atomic_depth > 0) { pv_push(this.ac_sites, (void*)n); };
+            };
+
+            // True when everything under n is atomic: no plain arithmetic, bitwise, increment or compound assignment
+            // outside an atomic loop, and every call goes to a function that is atomic in turn. ok is true inside an
+            // atomic loop, where plain operations are made atomic by the loop itself.
+            ac_walk(Node* n, bool ok) -> bool
+            {
+                int i, k, op;
+                if (n == (Node*)0) { -> true; };
+                k = n.kind;
+                op = n.op;
+                if (is_loop(k) & (n.flags `& NF_ATOMIC_LOOP) !== 0) { ok = true; };
+                if (!ok)
+                {
+                    if (k == NodeKind.BINARY_OP & (this.plain_atomic_op(op) >= 0 | this.plain_value_op(op)))
+                    {
+                        this.atomic_err(n, g"a function called from atomic code must be atomic, this is a plain operation, use its atomic form\0");
+                        -> false;
+                    };
+                    if (k == NodeKind.UNARY_OP & (op == Operator.INCREMENT | op == Operator.DECREMENT))
+                    {
+                        this.atomic_err(n, g"a function called from atomic code must be atomic, this is a plain increment or decrement, use @++ or @--\0");
+                        -> false;
+                    };
+                    if (k == NodeKind.COMPOUND_ASSIGNMENT & !(op >= TokenType.ATOMIC_ADD & op <= TokenType.ATOMIC_BITXNOR_ASSIGN))
+                    {
+                        this.atomic_err(n, g"a function called from atomic code must be atomic, this is a plain compound assignment, use its atomic form\0");
+                        -> false;
+                    };
+                };
+                if (k == NodeKind.FUNCTION_CALL | k == NodeKind.METHOD_CALL)
+                {
+                    if (!this.ac_call(n)) { -> false; };
+                };
+                if (!this.ac_walk(n.a, ok) | !this.ac_walk(n.b, ok) | !this.ac_walk(n.c, ok) | !this.ac_walk(n.d, ok) | !this.ac_walk(n.e, ok)) { -> false; };
+                i = 0;
+                while (i < node_count(n, 0)) { if (!this.ac_walk(node_child(n, 0, i), ok)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 1)) { if (!this.ac_walk(node_child(n, 1, i), ok)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 2)) { if (!this.ac_walk(node_child(n, 2, i), ok)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 3)) { if (!this.ac_walk(node_child(n, 3, i), ok)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 4)) { if (!this.ac_walk(node_child(n, 4, i), ok)) { -> false; }; i++; };
+                i = 0;
+                while (i < node_count(n, 5)) { if (!this.ac_walk(node_child(n, 5, i), ok)) { -> false; }; i++; };
+                -> true;
+            };
+
+            // A call in atomic code: the function it calls must have a body that is atomic, all the way down
+            ac_call(Node* n) -> bool
+            {
+                Node* fd;
+                if (n.text3 == (byte*)0)
+                {
+                    this.atomic_err(n, g"a call in atomic code that cannot be followed to a function body, it cannot be checked for atomicity\0");
+                    -> false;
+                };
+                fd = (Node*)nm_get(this.ac_fn, n.text3);
+                if (fd == (Node*)0 | (fd.flags `& NF_PROTOTYPE) !== 0 | (fd.flags `& NF_VARIADIC) !== 0 | fd.a == (Node*)0)
+                {
+                    this.atomic_err(n, g"a call in atomic code to a function with no body or a variadic function, it cannot be checked for atomicity\0");
+                    -> false;
+                };
+                if (nm_has(this.ac_seen, n.text3)) { -> true; };
+                nm_put(this.ac_seen, n.text3, (void*)fd);
+                -> this.ac_walk(fd.a, false);
+            };
+
+            // Once every function is typed: each call made inside an atomic loop is checked
+            atomic_calls_check() -> void
+            {
+                int i;
+                if (this.ac_sites == (PtrVec*)0) { ->; };
+                while (i < this.ac_sites.len)
+                {
+                    this.ac_call((Node*)this.ac_sites.items[i]);
+                    i++;
+                };
+            };
+
             walk_program(Node* prog) -> void
             {
                 this.build_interfaces(prog);
-                -> this.walk_list(prog, 0);
+                this.walk_list(prog, 0);
+                -> this.atomic_calls_check();
             };
 
             // Prints up to limit expressions that stayed untyped
