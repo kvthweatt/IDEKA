@@ -347,6 +347,12 @@ x @+= 5;
 flags `@|= 4;
 ```
 
+**`~@`** - Tied atomic type. One token, the tie always comes first (`@~` is an error). `~x` on a tied atomic moves the value out with an atomic exchange. `@><` cannot take a tied operand.
+```
+~@int x = 5;
+int r = take(~x);
+```
+
 **`@><`** - Atomic swap. Gives the old value of the left operand, loosest binary operator.
 ```
 int x = 5, y = 10;

@@ -162,6 +162,7 @@
     - [`volatile asm`](#volatile-asm)
   - [Atomic Operators](#atomic-operators)
     - [Atomic types](#atomic-types)
+    - [Tied atomic types](#tied-atomic-types)
     - [Operators](#atomic-ops-list)
     - [Atomic loops](#atomic-loops)
   - [Async Functions](#async-functions)
@@ -6172,6 +6173,23 @@ Atomic pointer arithmetic counts elements, like plain pointer arithmetic, so `p 
 
 The bitwise atomic operators bind like their plain counterparts.
 
+<a id="tied-atomic-types"></a>
+### Tied atomic types
+
+`~@int x;` is a tied atomic `int`: the value is owned by `x` (see [Ownership with the tie operator `~`](#ownership-with-the-tie-operator)) and every operation on it is atomic. `~@` is one token, the tie always comes first and the order is never `@~`:
+
+```
+~@int x = 5;
+int r = take(~x);     // moves the value out
+// @~int y = 5;       // error, the tie goes first, write ~@int
+```
+
+`@~int` is an error and the diagnostic shows `~@int` as the fix.
+
+Untying a tied atomic, `~x`, moves the value out with one atomic exchange that leaves zero in `x`, so two threads can never both take the value. Like any moved value, `x` cannot be used afterwards.
+
+An atomic swap cannot involve a tied value. In `~@int z = x @>< y;` where `x` and `y` are tied, `z` would get the old value of `x` while `y` also holds it, which is two copies of one owned value, so `@><` with a tied operand is an error.
+
 ### Swap
 
 `x @>< y` swaps `x` and `y` and gives the old value of `x`:
@@ -7717,6 +7735,7 @@ int top = big[28``31];                      // 15, the low four bits of a 32 bit
 | `(Type)` | cast | converts the value after it to `Type`, see [Casting](#casting) |
 | `(void)` | void cast | discards a value, see [`void` semantics](#void-semantics) |
 | `~` | tie | transfers ownership, see [Ownership with the tie operator `~`](#ownership-with-the-tie-operator) |
+| `~@` | tied atomic | one token, `~@int x;` is a tied atomic `int`, see [Tied atomic types](#tied-atomic-types) |
 | `!!` | no-mangle | written between `def` and a function name, prevents the compiler from mangling it, see [External Functions (FFI)](#external-functions-ffi) |
 | `{}*` | function pointer | marks a function pointer type, `def{}* p(int)->int`, see [Function pointers](#function-pointers) |
 | `...` | variadic | marks a variadic parameter list, see [Variadic functions](#variadic-functions) |
