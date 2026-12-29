@@ -263,9 +263,9 @@ int result = a `^|! b;
 int result = a `^|!& b;
 ```
 
-**`` `^|!| ``** - Bitwise XNOR
+**`` `^!| ``** - Bitwise XNOR
 ```
-int result = a `^|!| b;
+int result = a `^!| b;
 ```
 
 ---
@@ -307,9 +307,58 @@ x `^|!= y;
 x `^|!&= y;
 ```
 
-**`` `^|!|= ``** - Bitwise XNOR and assign
+**`` `^!|= ``** - Bitwise XNOR and assign
 ```
-x `^|!|= y;
+x `^!|= y;
+```
+
+---
+
+## Atomic
+
+Atomic operators are sequentially consistent. See the [Atomic Operators](https://fluxspl.org/docs/language_specification.html#atomic-operators) section of the language specification for the rules.
+
+**`@type`** - Atomic type
+```
+@int counter = 0;
+@int* p = @counter;     // atomic pointer to atomic int, pointer operations must be atomic
+```
+
+**`@+` `@-` `@*` `@/` `@%`** - Atomic arithmetic. Both operands are read atomically, the result is a plain value.
+```
+int y = 10 @+ x;
+```
+
+**`@++` `@--`** - Atomic increment and decrement (prefix and postfix)
+```
+x @++;      // gives the old value
+@++x;       // gives the new value
+```
+
+**`@+=` `@-=` `@*=` `@/=` `@%=`** - Atomic in place, one locked read-modify-write
+```
+x @+= 5;
+```
+
+**`` `@& `` `` `@| `` `` `@^| `` `` `@!& `` `` `@!| `` `` `@^!| ``** - Atomic bitwise and, or, xor, nand, nor, xnor. Each has an `=` form (`` `@&= `` ...).
+```
+flags `@|= 4;
+```
+
+**`@><`** - Atomic swap. Gives the old value of the left operand, loosest binary operator.
+```
+int x = 5, y = 10;
+int z = x @>< y;    // z == 5, x == 10, y == 5
+```
+
+**`@*p`** - Atomic load through a pointer
+```
+int v = @*p;
+```
+
+**`@for` `@while`** - Atomic loops. Every operation in the body, and in every function it calls, is made atomic.
+```
+@for (int i = 0; i < n; i++) { total += i; };
 ```
 
 ---
@@ -581,7 +630,7 @@ def is_float(float x) -> bool
 ```
 The compile-time execution looks like:
 ```
-[INFO] [codegen] ► LLVM IR code generation
+[INFO] [codegen] ► x86_64 assembly generation
 [AST] Begining codegen for IDEKA program ...
 [AST] Total statements in AST: 81
 [AST] Namespace definitions: 11
@@ -755,6 +804,7 @@ operator (int L, BigInt R) [+] -> BigInt
 ## Operator Precedence
 
 Higher rows bind more tightly. Within a row, associativity is left-to-right unless noted.
+Atomic operators bind like the plain operator they match (`@+` like `+`, `` `@& `` like `` `& ``). `@><` is looser than every other binary operator.
 
 | Precedence | Operators | Notes |
 |---|---|---|
@@ -764,7 +814,7 @@ Higher rows bind more tightly. Within a row, associativity is left-to-right unle
 | | `*` `/` `%` | Multiplicative |
 | | `+` `-` | Additive |
 | | `<<` `>>` | Shift |
-| | `` `& `` `` `| `` `` `^| `` `` `!& `` `` `!| `` `` `^|! `` `` `^|!& `` `` `^|!| `` | Bitwise |
+| | `` `& `` `` `| `` `` `^| `` `` `!& `` `` `!| `` `` `^|! `` `` `^|!& `` `` `^!| `` | Bitwise |
 | | `<` `<=` `>` `>=` | Relational |
 | | `==` `!=` `is` | Equality |
 | | `&` `!&` | Logical AND / NAND |
@@ -773,7 +823,7 @@ Higher rows bind more tightly. Within a row, associativity is left-to-right unle
 | | `??` | Null coalesce |
 | | `? :` | Ternary conditional |
 | | `<-` | Chain arrow |
-| Lowest | `=` `+=` `-=` `*=` `/=` `%=` `^=` `?=` `&=` `|=` `^|=` `` `&= `` `` `|= `` `` `^|= `` `` `!&= `` `` `!|= `` `` `^|!= `` `` `^|!&= `` `` `^|!|= `` `<<=` `>>=` | Assignment (right-associative) |
+| Lowest | `=` `+=` `-=` `*=` `/=` `%=` `^=` `?=` `&=` `|=` `^|=` `` `&= `` `` `|= `` `` `^|= `` `` `!&= `` `` `!|= `` `` `^|!= `` `` `^|!&= `` `` `^!|= `` `<<=` `>>=` | Assignment (right-associative) |
 
 ---
 
@@ -793,9 +843,18 @@ Higher rows bind more tightly. Within a row, associativity is left-to-right unle
 | `and` `or` `not` | Logical | Keyword aliases |
 | `xor` | Logical/Bitwise | XOR (keyword form) |
 | `&=` `\\|=` `^|=` | Logical assignment | Compound logical assignment |
-| `` `! `` `` `& `` `` `\\| `` `` `!& `` `` `!\\| `` `` `^| `` `` `^|! `` `` `^|!& `` `` `^|!\\| `` | Bitwise | Bit-level logic |
-| `` `&= `` `` `\\|= `` `` `^|= `` `` `!&= `` `` `!\\|= `` `` `^|!= `` `` `^|!&= `` `` `^|!\\|= `` | Bitwise assignment | Compound bitwise assignment |
+| `` `! `` `` `& `` `` `\\| `` `` `!& `` `` `!\\| `` `` `^| `` `` `^|! `` `` `^|!& `` `` `^!\\| `` | Bitwise | Bit-level logic |
+| `` `&= `` `` `\\|= `` `` `^|= `` `` `!&= `` `` `!\\|= `` `` `^|!= `` `` `^|!&= `` `` `^!\\|= `` | Bitwise assignment | Compound bitwise assignment |
 | `<<` `>>` `<<=` `>>=` | Shift | Bit shift |
+| `@type` | Atomic | Atomic type (`@int`, `@byte`) |
+| `@+` `@-` `@*` `@/` `@%` | Atomic | Atomic arithmetic, plain result |
+| `@++` `@--` | Atomic | Atomic increment / decrement (prefix and postfix) |
+| `@+=` `@-=` `@*=` `@/=` `@%=` | Atomic | Atomic compound assignment, one read-modify-write |
+| `` `@& `` `` `@\| `` `` `@^| `` `` `@!& `` `` `@!\| `` `` `@^!\| `` | Atomic | Atomic bitwise and, or, xor, nand, nor, xnor |
+| `` `@&= `` `` `@\|= `` `` `@^|= `` `` `@!&= `` `` `@!\|= `` `` `@^!\|= `` | Atomic | Atomic bitwise compound assignment |
+| `@><` | Atomic | Atomic swap, gives the old left value |
+| `@*` (unary) | Atomic | Atomic load through a pointer |
+| `@for` `@while` | Atomic | Loops where every operation is atomic |
 | `@` | Pointer | Address-of |
 | `*` (unary) | Pointer | Dereference |
 | `(@)` | Pointer | Integer-to-pointer cast |

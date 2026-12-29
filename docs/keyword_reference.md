@@ -948,7 +948,7 @@ int x = noinit;
 ---
 
 **`noreturn`**
-Marks a point in code as unreachable. Emits LLVM `unreachable`.
+Marks a point in code as unreachable. Emits an unreachable marker.
 ```
 noreturn;
 ```

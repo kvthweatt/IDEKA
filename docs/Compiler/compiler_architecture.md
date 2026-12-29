@@ -50,7 +50,7 @@ Target in future post-bootstrap:
 - `compile_bootloader()` → 512-byte boot sector
 
 **Process:**
-1. Initialize LLVM module
+1. Initialize the code generation module
 2. Map types (int→i32/i64, byte→i8, bool→i1, data{N}→iN)
 3. Forward-declare functions/objects
 4. Generate function body IR
@@ -89,7 +89,7 @@ lib /OUT:program.lib build/program.o   # Windows
 build/
   tmp.idk                 # Preprocessor output
   <program>/
-    <program>.ll         # LLVM IR
+    <program>.s          # Assembly
     <program>.o          # Object file
     <program>            # Binary (Windows .exe appended)
 
@@ -199,8 +199,8 @@ python idkc.py <input.idk> [options]
 
 ### Backend
 
-**IR Generation:** LLVM failure, invalid operation, undefined reference  
-**Clang:** invalid IR, unsupported target  
+**IR Generation:** invalid operation, undefined reference  
+**Assembler:** invalid instruction, unsupported target  
 **Linker:** undefined symbol, multiple definitions, missing library
 
 **Format:** `[ERROR] <file>:<line>:<col>: <message>`
@@ -218,7 +218,7 @@ python idkc.py <input.idk> [options]
 
 ### Functions
 
-1. Allocate LLVM function
+1. Allocate the function
 2. Create entry basic block
 3. Generate parameters
 4. Generate body IR
@@ -250,9 +250,7 @@ python idkc.py <input.idk> [options]
 
 ## Platform Linking
 
-**Windows:** LLVM `lld-link.exe`, fallback to Clang  
-**Linux:** `lld`, fallback to Clang  
-**macOS:** ld64 via Clang driver
+The native linker writes the executable directly (ELF, PE, PE32+) with no system linker.
 
 **System libraries auto-linked:**
 - Windows: Windows SDK, UCRT

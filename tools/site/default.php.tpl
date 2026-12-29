@@ -143,7 +143,7 @@ $js_current_share   = $current_share_id ? json_encode($current_share_id) : 'null
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="icon" type="image/x-icon" href="/favicon.ico">
-<meta name="keywords" content="IDEKA, IDEKA programming language, systems programming language, compiled language, LLVM, low level programming, native code, stack allocated, systems programming, IDEKALang, IDEKA compiler, fxc, open source language, inline assembly, FFI, C alternative, fast compiled language, new programming language, IDEKASPL, Karac, Karac Thweatt, online compiler, IDEKA online compiler, online ide">
+<meta name="keywords" content="IDEKA, IDEKA programming language, systems programming language, compiled language, low level programming, native code, stack allocated, systems programming, IDEKALang, IDEKA compiler, fxc, open source language, inline assembly, FFI, C alternative, fast compiled language, new programming language, IDEKASPL, Karac, Karac Thweatt, online compiler, IDEKA online compiler, online ide">
 <meta name="description" content="IDEKA is a new general purpose systems language designed to be powerful and easy to write. Try the online compiler!">
 <meta property="og:title" content="IDEKA Online Compiler">
 <meta property="og:description" content="IDEKA is a new general purpose systems language designed to be powerful and easy to write. Try the online compiler!">

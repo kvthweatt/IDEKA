@@ -26,7 +26,6 @@ module IDEKA_MEP
     #import "src/compiler/itypesys.idk";
     #import "src/compiler/icheck.idk";
     #import "src/compiler/ityper.idk";
-    #import "src/compiler/i_llvmir.idk";
     #import "src/compiler/icodegen.idk";
     #import "src/compiler/idce.idk";
     #import "src/compiler/itypetrait.idk";
@@ -76,7 +75,7 @@ module IDEKA_MEP
         print_version();
         println("Usage: idkc <input.idk> [options]\0");
         println("\0");
-        println("  (no stage)        Full chain: write build/<name>/<name>.ll, LLVM IR to .o, then link\n\0");
+        println("  (no stage)        Full chain: write build/<name>/<name>.s, assemble to .o, then link\n\0");
         println("Options:\0");
         println("  -o <output>       Output binary name (second positional argument also works)\0");
         println("  -E, --preprocess  Run the preprocessor and print the result\0");
@@ -84,12 +83,11 @@ module IDEKA_MEP
         println("  --parse           Preprocess, lex, then run the bootstrap parser\0");
         println("  --dump            Parse, then print the syntax tree\0");
         println("  --check           Parse, then declare symbols and run the type check pass\0");
-        println("  --emit-ll         Parse, declare symbols, then print LLVM IR (types and declarations)\0");
         println("  -v, --verbose     Show detailed token information\0");
         println("  -c, --count       Show token count summary\0");
         println("  --warn-as-error   Treat all warnings as errors\0");
-        println("  --asm-only        Emit only the AT&T assembly (llc -filetype=asm) instead of an object file\0");
-        println("  --backend <name>  Code generator backend: x64 (native x86_64 assembly, iasm and ilink, the default) llvm (LLVM IR, llc and a system linker) or a64 (AArch64 assembly, system as and ld)\0");
+        println("  --asm-only        Emit only the assembly instead of an object file\0");
+        println("  --backend <name>  Code generator backend: x64 (native x86_64 assembly, iasm and ilink, the default) or a64 (AArch64 assembly, system as and ld)\0");
         println("  --arch <name>     Target processor: x86_64, arm64, x86_32 or arm32 (A32, Linux EABI), default is the host. Another processor than the host's also implies the portable baseline instruction set\0");
         println("  --portable        Restrict the generated code to the baseline instruction set of the target instead of what this processor has\0");
         println("  --thumb           with --arch arm32: Thumb-2 code (Cortex-M class cores)\0");
@@ -816,47 +814,6 @@ module IDEKA_MEP
         -> r;
     };
 
-    // Appends the path of an LLVM tool to out, resolved as ic.py's resolve_llvm_tool does on
-    // Windows: llvm_path from the config, then PATH, then the default install directory.
-    // Returns false when the tool cannot be found.
-    resolve_tool(Buf* out, byte* name) -> bool
-    {
-        #ifdef __WINDOWS__
-        byte* dir = cfg_get("llvm_path\0");
-        Buf t, probe;
-        t.__init();
-        probe.__init();
-        defer t.__exit();
-        defer probe.__exit();
-        if (!is_none(dir))
-        {
-            t.put_str(dir);
-            t.put_str(f"\\{name}.exe\0");
-            if (can_open(t.mem))
-            {
-                out.put_str(f"\"{t.mem}\"\0");
-                -> true;
-            };
-        };
-        probe.put_str(f"where {name} >nul 2>&1\0");
-        if (run_cmd(probe.mem) == 0)
-        {
-            out.put_str(name);
-            -> true;
-        };
-        t.clear();
-        t.put_str(f"C:\\Program Files\\LLVM\\bin\\{name}.exe\0");
-        if (can_open(t.mem))
-        {
-            out.put_str(f"\"{t.mem}\"\0");
-            -> true;
-        };
-        -> false;
-        #else
-        out.put_str(name);
-        -> true;
-        #endif;
-    };
 
     // Appends a flag when the config integer key equals 1
     flag_if(Buf* cmd, byte* key, byte* flag) -> void
@@ -904,7 +861,7 @@ module IDEKA_MEP
         ->;
     };
 
-    // Source -> build/<stem>/<stem>.ll -> (opt) -> llc -> object -> linked executable, as ic.py does
+    // Source -> build/<stem>/<stem>.s -> object -> linked executable
     // Set once a module's '#[test] = { #[expect_build_fail] }' is known: a failing build is then the expected result
     bool BUILD_EXPECT_FAIL;
     // '#[bin_mode]' of the module being built: the bit width of the data model, 64 by default
@@ -914,10 +871,9 @@ module IDEKA_MEP
     byte* BM_ENTRY_SYM;     // the mangled symbol of '#[entrypoint_function]', null: the first main
     byte* BM_ENTRY_NAME;    // its plain function name, the DCE root
     i64 BM_FLASH, BM_RAM, BM_RAMSIZE, BM_STACK;
-    // --asm-only: llc writes AT&T assembly to the output path and the chain stops before linking
+    // --asm-only: the assembly is left in build/<stem>/<stem>.s and the chain stops before linking
     bool ASM_ONLY;
     bool SHARED_OUT;    // --shared: the output is a shared library, every global symbol is exported and nothing is dead code
-    bool X64_BACKEND;      // --backend x64: x86_64 assembly through iasm instead of LLVM IR through llc
 
     // True when text[st..en) is a function label: starts in column 0 with a name and ends with ':' (not .L locals or directives)
     iasm_is_func_label(byte* t, int st, int en) -> bool
@@ -1629,11 +1585,9 @@ module IDEKA_MEP
     {
         byte* stem = path_stem(path),
               ostem = stem;
-        byte* tmp, march, mcpu;
-        Buf cmd, ll, optll, obj, exe, tool, errp, msg;
+        Buf cmd, asmf, obj, exe, errp, msg;
         void* f;
-        int len, rc, k;
-        bool opt_ok;
+        int len, rc;
         if (outname!?) { ostem = path_stem(outname); };
         // A module build keeps every file in build/<name>/<Platform>/<Release|Debug>, named after the module
         byte* bd_s = stem,
@@ -1645,37 +1599,31 @@ module IDEKA_MEP
             stem = ostem;
         };
         cmd.__init();
-        ll.__init();
-        optll.__init();
+        asmf.__init();
         obj.__init();
         exe.__init();
-        tool.__init();
         errp.__init();
         msg.__init();
         defer cmd.__exit();
-        defer ll.__exit();
-        defer optll.__exit();
+        defer asmf.__exit();
         defer obj.__exit();
         defer exe.__exit();
-        defer tool.__exit();
         defer errp.__exit();
         defer msg.__exit();
 
         #ifdef __WINDOWS__
-        ll.put_str(f"build\\{bd_s}\\\0");
-        ll.put_str(stem);
-        if (X64_BACKEND) { ll.put_str(".s\0"); } else { ll.put_str(".ll\0"); };
-        optll.put_str(f"build\\{bd_s}\\{stem}.opt.ll\0");
+        asmf.put_str(f"build\\{bd_s}\\\0");
+        asmf.put_str(stem);
+        asmf.put_str(".s\0");
         obj.put_str(f"build\\{bd_s}\\{stem}.obj\0");
         exe.put_str(f"build\\{ed_s}\\{ostem}.exe\0");
         errp.put_str(f"build\\{ed_s}\\{ostem}.link.err\0");
         cmd.put_str(f"if not exist build\\{bd_s} mkdir build\\\0");
         cmd.put_str(bd_s);
         #else
-        ll.put_str(f"build/{bd_s}/\0");
-        ll.put_str(stem);
-        if (X64_BACKEND) { ll.put_str(".s\0"); } else { ll.put_str(".ll\0"); };
-        optll.put_str(f"build/{bd_s}/{stem}.opt.ll\0");
+        asmf.put_str(f"build/{bd_s}/\0");
+        asmf.put_str(stem);
+        asmf.put_str(".s\0");
         obj.put_str(f"build/{bd_s}/{stem}.o\0");
         exe.put_str(f"build/{ed_s}/\0");
         exe.put_str(ostem);
@@ -1698,11 +1646,11 @@ module IDEKA_MEP
             run_cmd(cmd.mem);
         };
 
-        f = fopen(ll.mem, "wb\0");
+        f = fopen(asmf.mem, "wb\0");
         if (f == (void*)0)
         {
             print("Cannot write \0");
-            println(ll.mem);
+            println(asmf.mem);
             ffree(stem);
             -> false;
         };
@@ -1721,160 +1669,33 @@ module IDEKA_MEP
         else { log_step("compiler\0", "Compiling to object file (Linux)\0"); };
         #endif;
 
-        if (X64_BACKEND)
+        if (ASM_ONLY)
         {
-            if (ASM_ONLY)
-            {
-                log_success("Assembly emitted\0");
-                ffree(stem);
-                -> true;
-            };
-            if (X32_BACKEND)
-            {
-                log_step("assembler\0", "Assembling with iasm (i386)\0");
-                if (!iasm_object32(ir_text, len, obj.mem)) { ffree(stem); -> false; };
-            }
-            elif (A32_BACKEND)
-            {
-                log_step("assembler\0", "Assembling with iasm (ARM)\0");
-                if (!iasm_object_a32(ir_text, len, obj.mem)) { ffree(stem); -> false; };
-            }
-            elif (A64_BACKEND)
-            {
-                log_step("assembler\0", "Assembling with iasm\0");
-                if (!iasm_object_a64(ir_text, len, obj.mem)) { ffree(stem); -> false; };
-            }
-            else
-            {
+            log_success("Assembly emitted\0");
+            ffree(stem);
+            -> true;
+        };
+        if (X32_BACKEND)
+        {
+            log_step("assembler\0", "Assembling with iasm (i386)\0");
+            if (!iasm_object32(ir_text, len, obj.mem)) { ffree(stem); -> false; };
+        }
+        elif (A32_BACKEND)
+        {
+            log_step("assembler\0", "Assembling with iasm (ARM)\0");
+            if (!iasm_object_a32(ir_text, len, obj.mem)) { ffree(stem); -> false; };
+        }
+        elif (A64_BACKEND)
+        {
             log_step("assembler\0", "Assembling with iasm\0");
-            if (!iasm_object(ir_text, len, obj.mem)) { ffree(stem); -> false; };
-            };
-        };
-        if (!X64_BACKEND)
+            if (!iasm_object_a64(ir_text, len, obj.mem)) { ffree(stem); -> false; };
+        }
+        else
         {
-            // opt cleans the IR before llc: first available of opt-21, opt-20, opt-19, opt-18, opt
-            tmp = (byte*)ll.mem;
-            k = 0;
-            while (k < 5 & !opt_ok)
-            {
-                tool.clear();
-                if (k == 0) { opt_ok = resolve_tool(@tool, "opt-21\0"); };
-                if (k == 1) { opt_ok = resolve_tool(@tool, "opt-20\0"); };
-                if (k == 2) { opt_ok = resolve_tool(@tool, "opt-19\0"); };
-                if (k == 3) { opt_ok = resolve_tool(@tool, "opt-18\0"); };
-                if (k == 4) { opt_ok = resolve_tool(@tool, "opt\0"); };
-                #ifndef __WINDOWS__
-                if (opt_ok)
-                {
-                    // PATH probe, as `which` does in ic.py
-                    cmd.clear();
-                    cmd.put_str(f"which {tool.mem} >/dev/null 2>&1\0");
-                    opt_ok = run_cmd(cmd.mem) == 0;
-                };
-                #endif;
-                if (!opt_ok) { k++; };
-            };
-            switch (opt_ok)
-            {
-                case (true) {
-                cmd.clear();
-                cmd.put_str(tool.mem);
-                cmd.put_str(f" -passes=mem2reg,sroa,dce,simplifycfg -S {ll.mem} -o \0");
-                cmd.put_str(optll.mem);
-                switch (run_cmd(cmd.mem) == 0)
-                {
-                    case (true) {
-                    tmp = (byte*)optll.mem;
-                    log_info("llc\0", "opt IR optimization pass complete\0");
-                }
-                    default { log_warn("llc\0", "opt pass failed, continuing with the unoptimized IR\0"); };
-                };
-            }
-                default { log_warn("llc\0", "opt pass skipped (not available)\0"); };
-            };
-
-            // llc
-            tool.clear();
-            if (!resolve_tool(@tool, "llc\0"))
-            {
-                println("Cannot find llc. Set llvm_path in config/IDEKA_config.cfg or add LLVM to PATH.\0");
-                ffree(stem);
-                -> false;
-            };
-            cmd.clear();
-            cmd.put_str(tool.mem);
-            if (ASM_ONLY) { cmd.put_str(" -O3 -filetype=asm\0"); }
-            else { cmd.put_str(" -O3 -filetype=obj\0"); };
-            #ifdef __WINDOWS__
-            cmd.put_str(" -mtriple=x86_64-pc-windows-msvc\0");
-            #endif;
-            march = cfg_get("architecture\0");
-            mcpu = cfg_get("cpu\0");
-            #ifndef __WINDOWS__
-            if (is_none(march)) { march = "x86-64\0"; };
-            if (is_none(mcpu)) { mcpu = "native\0"; };
-            #endif;
-            if (!is_none(march))
-            {
-                cmd.put_str(" -march=\0");
-                cmd.put_str(march);
-            };
-            if (!is_none(mcpu))
-            {
-                cmd.put_str(" -mcpu=\0");
-                cmd.put_str(mcpu);
-            };
-            cmd.put_str(" -enable-misched -enable-tail-merge -optimize-regalloc -relocation-model=pic -tail-dup-size=3 -tailcallopt -no-x86-call-frame-opt -x86-use-base-pointer -disable-verify \0");
-            #ifdef __WINDOWS__
-            if (!ASM_ONLY) { cmd.put_str("-x86-asm-syntax=intel \0"); };
-            #endif;
-            cmd.put_str(tmp);
-            cmd.put_str(" -o \0");
-            if (ASM_ONLY)
-            {
-                if (layout!?)
-                {
-                    // Module build: the assembly sits with the other build files, as <stem>.s
-                    msg.clear();
-                    #ifdef __WINDOWS__
-                    msg.put_str(f"build\\{bd_s}\\\0");
-                    #else
-                    msg.put_str(f"build/{bd_s}/\0");
-                    #endif;
-                    msg.put_str(stem);
-                    msg.put_str(".s\0");
-                    cmd.put_str(msg.mem);
-                }
-                else
-                {
-                    if (outname!?) { cmd.put_str(outname); }
-                    else
-                    {
-                        cmd.put_str(stem);
-                        cmd.put_str(".s\0");
-                    };
-                };
-            }
-            else { cmd.put_str(obj.mem); };
-            rc = run_cmd(cmd.mem);
-            if (rc!?)
-            {
-                msg.put_str("llc failed with code \0");
-                msg.put_int(rc);
-                msg.put(0);
-                log_error("llc\0", msg.mem);
-                ffree(stem);
-                -> false;
-            };
-
-            if (ASM_ONLY)
-            {
-                log_success("Assembly emitted\0");
-                ffree(stem);
-                -> true;
-            };
-
+        log_step("assembler\0", "Assembling with iasm\0");
+        if (!iasm_object(ir_text, len, obj.mem)) { ffree(stem); -> false; };
         };
+    
 
         // Link
         msg.clear();
@@ -1900,78 +1721,10 @@ module IDEKA_MEP
             // native linker: static ARM64 Linux executable
             native_link_elf_a64(obj.mem, exe.mem, errp.mem, @rc);
         }
-        elif (X64_BACKEND)
+        else
         {
             // an ARM64 COFF object is recognized by its machine field
             native_link_pe(obj.mem, exe.mem, @rc);
-        }
-        else
-        {
-        tool.clear();
-        if (!resolve_tool(@tool, cfg_str("linker\0", "lld-link\0")))
-        {
-            println("Cannot find the linker. Set llvm_path in config/IDEKA_config.cfg or add LLVM to PATH.\0");
-            ffree(stem);
-            -> false;
-        };
-        cmd.put_str(tool.mem);
-        cmd.put_str(" /entry:\0");
-        cmd.put_str(cfg_str("entrypoint\0", "FRTStartup\0"));
-        cmd.put_str(" /stack:67108864\0");
-        if (cfg_int("no_default_libraries\0", 0) == 1) { cmd.put_str(" /nodefaultlib\0"); };
-        cmd.put_str(" /subsystem:\0");
-        cmd.put_str(build_subsystem());
-        flag_if(@cmd, "remove_unused_funcs\0", "/opt:ref\0");
-        flag_if(@cmd, "comdat_folding\0", "/opt:icf\0");
-        cmd.put_str(" /section:.text,ERW\0");
-        flag_if(@cmd, "marge_data_and_code\0", "/merge:.data=.text\0");
-        if (cfg_int("memory_alignment\0", 0)!?)
-        {
-            cmd.put_str(" /align:\0");
-            cmd.put_int(cfg_int("memory_alignment\0", 0));
-        };
-        if (cfg_int("bin_disk_alignment\0", 0)!?)
-        {
-            cmd.put_str(" /filealign:\0");
-            cmd.put_int(cfg_int("bin_disk_alignment\0", 0));
-        };
-        flag_if(@cmd, "driver_mode\0", "/driver\0");
-        cmd.put_str(" /\0");
-        cmd.put_str(cfg_str("mode\0", "release\0"));
-        flag_if(@cmd, "fixed_base_address\0", "/fixed\0");
-        flag_if(@cmd, "incremental_linking\0", "/incremental:no\0");
-        flag_if(@cmd, "strip_executable\0", "/strip\0");
-        flag_if(@cmd, "control_flow_guard\0", "/guard:no\0");
-        flag_if(@cmd, "aslr\0", "/dynamicbase:no\0");
-        flag_if(@cmd, "dep_compatibility\0", "/nxcompat:no\0");
-        cmd.put_str(" /opt:lldlto=\0");
-        cmd.put_int(cfg_int("lto_optimization_level\0", 3));
-        flag_if(@cmd, "all_cores_for_lto\0", "/opt:lldltojobs=all\0");
-        cmd.put_str(" \0");
-        cmd.put_str(obj.mem);
-        put_win_libs(@cmd);
-        // iasm objects carry no default library directives, so the native runtime imports (__chkstk, Rtl*) are named here
-        if (X64_BACKEND) { cmd.put_str(" ntdll.lib\0"); };
-        cmd.put_str(f" /out:{exe.mem} 2>\0");
-        cmd.put_str(errp.mem);
-        rc = run_cmd(cmd.mem);
-        report_link(errp.mem, rc);
-        if (rc!?)
-        {
-            log_step("linker\0", "Falling back to clang...\0");
-            tool.clear();
-            if (resolve_tool(@tool, "clang\0"))
-            {
-                cmd.clear();
-                cmd.put_str(tool.mem);
-                cmd.put_str(f" {obj.mem} -o {exe.mem} -fuse-ld=lld-link -Os -flto -fvisibility=hidden -fmerge-all-constants -fno-unwind-tables -fno-asynchronous-unwind-tables -nodefaultlibs -Wl,/OPT:REF -Wl,/OPT:ICF -Wl,/DEBUG:NONE -Wl,/INCREMENTAL:NO -Wl,/LTCG -Wl,/MERGE:.rdata=.text -Wl,/ENTRY:\0");
-                cmd.put_str(cfg_str("entrypoint\0", "FRTStartup\0"));
-                cmd.put_str(" -Wl,/SUBSYSTEM:\0");
-                cmd.put_str((BUILD_SUBSYSTEM!? & lk_streq(BUILD_SUBSYSTEM, "windows\0")) ? "WINDOWS\0" : "CONSOLE\0");
-                cmd.put_str(" -Wl,/STACK:67108864 -lkernel32 -lntdll -ldwmapi -lucrt -lWs2_32 -luser32 -lgdi32 -lopengl32 -lcomdlg32 -lole32 -lmmdevapi -ld2d1 -ldwrite -lmsvcrt -lsecur32 -lcrypt32 -lbcrypt -lncrypt -llegacy_stdio_definitions\0");
-                rc = run_cmd(cmd.mem);
-            };
-        };
         };
         #else
         if (A32_BACKEND)
@@ -2007,20 +1760,10 @@ module IDEKA_MEP
                 native_link_elf_a64(obj.mem, exe.mem, errp.mem, @rc);
             };
         }
-        elif (X64_BACKEND)
+        else
         {
             // native linker: the objects iasm wrote become an executable with no system linker
             native_link_elf(obj.mem, exe.mem, errp.mem, @rc);
-        }
-        else
-        {
-        cmd.put_str(f"ld --gc-sections --as-needed --strip-all --build-id=none --no-eh-frame-hdr --no-ld-generated-unwind-info -z noseparate-code -z norelro -z now -z noexecstack -z max-page-size=0x1000 -z common-page-size=0x1000 -z defs --hash-style=gnu --sort-section=alignment --compress-debug-sections=none --fatal-warnings -Map {exe.mem}.map --orphan-handling=place -Ttext-segment=0x400000 \0");
-        // the llvm layout pins sections 1MB apart; native x64 code is larger than that, so ld places them
-        if (!X64_BACKEND) { cmd.put_str("--section-start .rodata=0x500000 --section-start .data=0x600000 --section-start .bss=0x700000 \0"); };
-        cmd.put_str(f"-dynamic-linker /lib64/ld-linux-x86-64.so.2 -e _start {obj.mem} -L/usr/lib/x86_64-linux-gnu -L/usr/lib -L/lib/x86_64-linux-gnu -L/lib --start-group -lc --end-group -o {exe.mem} 2>\0");
-        cmd.put_str(errp.mem);
-        rc = run_cmd(cmd.mem);
-        report_link(errp.mem, rc);
         };
         #endif;
         if (rc!?)
@@ -2447,22 +2190,17 @@ module IDEKA_MEP
         // the native x86-64 pipeline is the default where it exists: source -> asm -> iasm -> ilink
         #ifdef __ARCH_X86_64__
         #ifdef __LINUX__
-        X64_BACKEND = true;
         #endif;
         #ifdef __WINDOWS__
-        X64_BACKEND = true;
         #endif;
         #ifdef __MACOS__
-        X64_BACKEND = true;
         #endif;
         #endif;
         #ifdef __ARCH_ARM64__
         #ifdef __LINUX__
-        X64_BACKEND = true;
         A64_BACKEND = true;
         #endif;
         #ifdef __MACOS__
-        X64_BACKEND = true;
         A64_BACKEND = true;
         #endif;
         #endif;
@@ -2472,7 +2210,6 @@ module IDEKA_MEP
         // a compiler running on a 32 bit x86 host makes 32 bit code unless told otherwise
         #ifdef __ARCH_X86__
         #ifndef IDEKA_NO_X32
-        X64_BACKEND = true;
         A64_BACKEND = false;
         X32_BACKEND = true;
         #endif;
@@ -2492,16 +2229,14 @@ module IDEKA_MEP
             if (arg_eq(a, "--backend", 9))
             {
                 i++;
-                if (i >= argc) { println("--backend needs a name: llvm or x64\0"); usage(); -> 1; };
-                if (arg_eq(argv[i], "x64", 3)) { X64_BACKEND = true; A64_BACKEND = false; A32_BACKEND = false; i++; continue; };
-                if (arg_eq(argv[i], "llvm", 4)) { X64_BACKEND = false; A64_BACKEND = false; A32_BACKEND = false; i++; continue; };
+                if (i >= argc) { println("--backend needs a name: x64, a64, x32 or a32\0"); usage(); -> 1; };
+                if (arg_eq(argv[i], "x64", 3)) { A64_BACKEND = false; A32_BACKEND = false; i++; continue; };
                 if (arg_eq(argv[i], "a64", 3))
                 {
                     #ifdef IDEKA_NO_A64
                     println("This compiler was built without the a64 backend\0");
                     -> 1;
                     #endif;
-                    X64_BACKEND = true;
                     A64_BACKEND = true;
                     A32_BACKEND = false;
                     i++;
@@ -2531,7 +2266,6 @@ module IDEKA_MEP
                     println("This compiler was built without the i386 backend\0");
                     -> 1;
                     #endif;
-                    X64_BACKEND = true;
                     A64_BACKEND = false;
                     A32_BACKEND = false;
                     X64_TARGET = false;
@@ -2550,7 +2284,6 @@ module IDEKA_MEP
                         println("--arch arm32 makes Linux EABI programs, or Windows ARM32 programs with --abi win32: --abi win64 is not supported for it\0");
                         -> 1;
                     };
-                    X64_BACKEND = true;
                     A64_BACKEND = false;
                     X32_BACKEND = false;
                     A32_BACKEND = true;
@@ -2580,7 +2313,6 @@ module IDEKA_MEP
                     println("This compiler was built without the a64 backend\0");
                     -> 1;
                     #endif;
-                    X64_BACKEND = true;
                     A64_BACKEND = true;
                     A32_BACKEND = false;
                     X64_TARGET = false;
@@ -2591,7 +2323,6 @@ module IDEKA_MEP
                     println("This compiler was built without the x64 backend\0");
                     -> 1;
                     #endif;
-                    X64_BACKEND = true;
                     A64_BACKEND = false;
                     A32_BACKEND = false;
                     X64_TARGET = true;
@@ -2702,13 +2433,6 @@ module IDEKA_MEP
                 parse_mode = true;
             }
                                         default {
-                                            switch (arg_eq(a, "--emit-ll", 9))
-                                            {
-                                                case (true) {
-                emit_mode = true;
-                parse_mode = true;
-            }
-                                                default {
                                                     switch (arg_eq(a, "-E", 2) | arg_eq(a, "--preprocess", 12))
                                                     {
                                                         case (true) {
@@ -2771,8 +2495,8 @@ module IDEKA_MEP
                                                             };
                                                         };
                                                     };
-                                                };
-                                            };
+                                                
+
                                         };
                                     };
                                 };
@@ -2792,7 +2516,7 @@ module IDEKA_MEP
 
         if (!lex_mode & !pp_mode & !parse_mode)
         {
-            // No stage selected: run the full chain (source -> build/<name>/<name>.ll -> llc -> .o)
+            // No stage selected: run the full chain (source -> assembly -> object -> executable)
             full_mode = true;
             emit_mode = true;
             parse_mode = true;
@@ -3535,12 +3259,12 @@ module IDEKA_MEP
                 if (A32_BACKEND) { log_step("codegen\0", "ARM assembly generation\0"); }
                 elif (X32_BACKEND) { log_step("codegen\0", "i386 assembly generation\0"); }
                 elif (A64_BACKEND) { log_step("codegen\0", "AArch64 assembly generation\0"); }
-                elif (X64_BACKEND) { log_step("codegen\0", "x86_64 assembly generation\0"); }
-                else { log_step("codegen\0", "LLVM IR code generation\0"); };
+                else { log_step("codegen\0", "x86_64 assembly generation\0"); };
                 IDKC_SYMTABLE* est = st_new();
                 defer st_free(est);
                 #ifndef IDEKA_NO_X64
-                if (X64_BACKEND) { set_target(BK.X64); set_abi(X64_ABI); };
+                set_target(BK.X64);
+                set_abi(X64_ABI);
                 #endif;
                 #ifndef IDEKA_NO_A64
                 if (A64_BACKEND) { set_target(BK.A64); };
@@ -3627,7 +3351,7 @@ module IDEKA_MEP
                         node_free(prog);
                         -> 1;
                     };
-                    if (X64_BACKEND & cg.mod.unsupported() > 0)
+                    if (cg.mod.unsupported() > 0)
                     {
                         int uk;
                         PtrVec* ul = cg.mod.unsupported_log();
@@ -3653,55 +3377,6 @@ module IDEKA_MEP
                     if (!build_output(path, ob.mem, build_name, layout)) { node_free(prog); -> 1; };
                     node_free(prog);
                     -> 0;
-                };
-                if (X64_BACKEND)
-                {
-                    println(ob.mem);
-                    print("# unsupported: \0");
-                    println(cg.mod.unsupported());
-                    print("# bodies generated: \0");
-                    println(cg.nbodies);
-                    print("# skipped: \0");
-                    println(cg.nskipped);
-                    if (cg.nerrors > 0)
-                    {
-                        print("# codegen errors: \0");
-                        println(cg.nerrors);
-                        print("# first: \0");
-                        println(cg.err_msg);
-                    };
-                    node_free(prog);
-                    -> 0;
-                };
-                println(ob.mem);
-                print("; Bodies generated: \0");
-                print(cg.nbodies);
-                print(", left as declarations: \0");
-                println(cg.nskipped);
-                int sk;
-                while (sk < cg.skip_log.len)
-                {
-                    print("; left as declaration: \0");
-                    println((byte*)cg.skip_log.items[sk]);
-                    sk++;
-                };
-                int ui;
-                while (ui < cg.ucounts.count)
-                {
-                    print("; not generated yet: \0");
-                    print((byte*)cg.ucounts.keys[ui]);
-                    print(" x \0");
-                    println((int)*(i64*)cg.ucounts.vals[ui]);
-                    ui++;
-                };
-                if (cg.nerrors > 0)
-                {
-                    print("Codegen errors: \0");
-                    print(cg.nerrors);
-                    print(", first at line \0");
-                    print(cg.err_line);
-                    print(": \0");
-                    println(cg.err_msg);
                 };
             };
             node_free(prog);
