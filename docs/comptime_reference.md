@@ -471,6 +471,8 @@ struct IDKC_TYPESYS
     bool   is_volatile;
     bool   is_tied;
     bool   is_pointer;
+    bool   atomic_val;       // the value is atomic: @T, or for a pointer type its pointee, @T*
+    bool   atomic_ptr;       // the pointer itself is atomic: T@*
     int    pointer_depth;
     bool   is_array;
     int    array_size;       // 0 if not array or dynamic

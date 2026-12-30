@@ -11,6 +11,10 @@
 //   Windows  user environment variable (setx)
 //   Linux    a block in the shell rc file (~/.zshrc for zsh, ~/.bashrc otherwise)
 // The layout follows the size of the window, nothing on a page is placed from a fixed window size.
+//
+// With --cli the installer runs in the terminal instead of opening a window, on Windows and on Linux. It asks the same
+// things in the same order (license, install directory, components, review) and installs the same way. It reads its answers
+// from a terminal and refuses piped or redirected input. --dir and --comp set the directory and the components up front, see --help.
 
 module IDEKA_Installer
 {
@@ -31,14 +35,20 @@ extern
 #else
     def !!
 #endif;
-        GetModuleFileNameA(void*, byte*, u32) -> u32;
+        GetModuleFileNameA(void*, byte*, u32) -> u32,
+        AttachConsole(u32) -> i32,
+        AllocConsole() -> i32,
+        SetStdHandle(u32, void*) -> i32,
+        CreateFileA(byte*, u32, u32, void*, u32, u32, void*) -> void*,
+        GetFileType(FSH) -> u32;
 };
 #else
 extern
 {
     def !!
         readlink(byte*, byte*, u64) -> i64,
-        chmod(byte*, u32) -> int;
+        chmod(byte*, u32) -> int,
+        isatty(int) -> int;
 };
 #endif;
 
@@ -844,6 +854,26 @@ def dir_trim() -> void
     if (dir_cur > dir_len) { dir_cur = dir_len; };
 };
 
+// Closes the package, sets IDEKA_SRCDIR and prepares the closing messages
+def finish_install() -> void
+{
+    pkg_close(@rd);
+    rd_open = false;
+    cat(@done_msg[0], 1100, "Installed to \0", @dir[0]);
+    done_msg2[0] = (byte)0;
+    if (!set_env_var())
+    {
+        cat(@done_msg2[0], 1100, "IDEKA_SRCDIR could not be set. Set it to the install directory yourself.\0", "\0");
+    }
+    else
+    {
+        #ifdef __WINDOWS__
+        cat(@done_msg2[0], 1100, "IDEKA_SRCDIR is set for your account. Open a new terminal to use it.\0", "\0");
+        #endif;
+    };
+    page = P_DONE;
+};
+
 def start_install() -> void
 {
     if (payload == (byte*)0) { set_fail("This installer carries no package. Build it with ship.\0"); ->; };
@@ -1074,21 +1104,7 @@ def page_work() -> void
         else
         {
             if (done_n < total) { set_fail("The package is cut short.\0"); ->; };
-            pkg_close(@rd);
-            rd_open = false;
-            cat(@done_msg[0], 1100, "Installed to \0", @dir[0]);
-            done_msg2[0] = (byte)0;
-            if (!set_env_var())
-            {
-                cat(@done_msg2[0], 1100, "IDEKA_SRCDIR could not be set. Set it to the install directory yourself.\0", "\0");
-            }
-            else
-            {
-                #ifdef __WINDOWS__
-                cat(@done_msg2[0], 1100, "IDEKA_SRCDIR is set for your account. Open a new terminal to use it.\0", "\0");
-                #endif;
-            };
-            page = P_DONE;
+            finish_install();
         };
         n++;
     };
@@ -1137,9 +1153,395 @@ def page_fail() -> void
     if (button(SW - 40 - 140 - 12 - 120, SH - 70, 120, 40, "BACK\0", false, true)) { page = P_DIR; };
 };
 
+// ================================================================
+// COMMAND LINE MODE (--cli)
+// ================================================================
+
+#ifdef __WINDOWS__
+// The program is a windows program and has no console of its own. Takes the console of the terminal that started it, or
+// makes one when there is none. A standard handle that already exists (a redirection) is left as it is.
+// Returns true when a console was made, which closes with the program.
+def cli_console() -> bool
+{
+    bool made;
+    FSH h;
+    if (AttachConsole((u32)0xFFFFFFFF) == 0)
+    {
+        if (AllocConsole() == 0) { -> false; };
+        made = true;
+    };
+    h = GetStdHandle((u32)0xFFFFFFF5);
+    if (h == (FSH)0 | h == (FSH)(0 - 1))
+    {
+        SetStdHandle((u32)0xFFFFFFF5, CreateFileA("CONOUT$\0", (u32)0xC0000000, (u32)3, (void*)0, (u32)3, (u32)0, (void*)0));
+    };
+    h = GetStdHandle((u32)0xFFFFFFF4);
+    if (h == (FSH)0 | h == (FSH)(0 - 1))
+    {
+        SetStdHandle((u32)0xFFFFFFF4, CreateFileA("CONOUT$\0", (u32)0xC0000000, (u32)3, (void*)0, (u32)3, (u32)0, (void*)0));
+    };
+    h = GetStdHandle((u32)0xFFFFFFF6);
+    if (h == (FSH)0 | h == (FSH)(0 - 1))
+    {
+        SetStdHandle((u32)0xFFFFFFF6, CreateFileA("CONIN$\0", (u32)0xC0000000, (u32)3, (void*)0, (u32)3, (u32)0, (void*)0));
+    };
+    -> made;
+};
+#endif;
+
+bool cli_lf;             // the last line ended in a character that a line feed can follow (Windows, carriage return)
+
+// Reads a line without its line end into buf. One byte is read at a time, so the lines of redirected input are not read in a lump.
+def cli_read(byte* buf, int cap) -> int
+{
+    byte[2] c;
+    int n, r;
+    bool first = true;
+    while (true)
+    {
+        c[0] = (byte)0;
+        r = input(@c[0], 1);
+        #ifdef __WINDOWS__
+        // the console input of Windows reports a line end, and the end of the input, as no byte
+        if (r <= 0)
+        {
+            if (first & cli_lf) { cli_lf = false; first = false; continue; };
+            cli_lf = true;
+            break;
+        };
+        cli_lf = false;
+        #else
+        // no byte is the end of the input
+        if (r <= 0) { break; };
+        if (c[0] == (byte)10) { break; };
+        #endif;
+        first = false;
+        if (c[0] == (byte)13) { continue; };
+        if (n + 1 < cap) { buf[n] = c[0]; n++; };
+    };
+    buf[n] = (byte)0;
+    -> n;
+};
+
+// Asks a yes or no question. An empty answer, or the end of the input, is the default.
+def cli_yes(byte* q, bool def_yes) -> bool
+{
+    byte[64] a;
+    byte[1200] line;
+    cat(@line[0], 1200, q, def_yes ? " [Y/n] \0" : " [y/N] \0");
+    print(@line[0]);
+    if (cli_read(@a[0], 64) == 0) { -> def_yes; };
+    if (a[0] == (byte)'y' | a[0] == (byte)'Y') { -> true; };
+    if (a[0] == (byte)'n' | a[0] == (byte)'N') { -> false; };
+    -> def_yes;
+};
+
+def cli_install() -> int
+{
+    byte[1200] line;
+    byte[600] ans;
+    byte[32] sz;
+    byte[32] num;
+    byte[64] cap;
+    int c, n, i, k;
+    PkgEntry e;
+    println("IDEKA Setup\0");
+    println("\0");
+    if (payload == (byte*)0)
+    {
+        println("This installer carries no package. Build it with ship.\0");
+        -> 1;
+    };
+
+    // the license, which must be accepted
+    if (lic_len > 0)
+    {
+        println("LICENSE\0");
+        println(lic);
+        println("\0");
+    };
+    if (!cli_yes("Do you accept the terms of the license agreement?\0", false))
+    {
+        println("The license was not accepted. Nothing was installed.\0");
+        -> 1;
+    };
+
+    // the install directory, --dir has set it already
+    if (!a_dir_set)
+    {
+        cat(@line[0], 1200, "Install directory [\0", @dir[0]);
+        cat(@line[0], 1200, @line[0], "]: \0");
+        print(@line[0]);
+        n = cli_read(@ans[0], 600);
+        if (n > 0)
+        {
+            for (i = 0; i < n & i < 1090; i++) { dir[i] = ans[i]; };
+            dir[i] = (byte)0;
+            dir_len = i;
+            dir_cur = i;
+        };
+    };
+    dir_trim();
+    k = dir_check();
+    if (k == 1) { println("Enter the directory to install into.\0"); -> 1; };
+    if (k == 2) { println("The directory cannot contain a semicolon or a quote.\0"); -> 1; };
+    if (k == 3) { println("Enter the full path of the directory, starting from the root of a drive.\0"); -> 1; };
+
+    // the components, the compiler and the standard library are always installed
+    println("\0");
+    println("COMPONENTS\0");
+    for (c = 0; c < NCOMP; c++)
+    {
+        if (comp_n[c] == 0) { comp_on[c] = false; continue; };
+        comp_name(c, @cap[0]);
+        if (c == K_COMPILER | c == K_STDLIB)
+        {
+            cat(@line[0], 1200, "  \0", @cap[0]);
+            cat(@line[0], 1200, @line[0], " (always installed)\0");
+            println(@line[0]);
+        }
+        elif (a_comp_set)
+        {
+            // --comp names the optional components that are installed
+            comp_on[c] = comp_pre[c];
+            if (comp_on[c])
+            {
+                cat(@line[0], 1200, "  \0", @cap[0]);
+                println(@line[0]);
+            };
+        }
+        else
+        {
+            cat(@line[0], 1200, "Install \0", @cap[0]);
+            comp_on[c] = cli_yes(@line[0], true);
+        };
+    };
+
+    // the review
+    println("\0");
+    cat(@line[0], 1200, "Install directory: \0", @dir[0]);
+    println(@line[0]);
+    size_text(@sz[0]);
+    num_str(sel_files(), @num[0]);
+    cat(@line[0], 1200, "To install: \0", @num[0]);
+    cat(@line[0], 1200, @line[0], " files, \0");
+    cat(@line[0], 1200, @line[0], @sz[0]);
+    println(@line[0]);
+    if (!cli_yes("Install now?\0", true))
+    {
+        println("Nothing was installed.\0");
+        -> 1;
+    };
+
+    // the installation
+    println("\0");
+    start_install();
+    if (page == P_FAIL)
+    {
+        println(@fail_msg[0]);
+        -> 1;
+    };
+    while (page == P_WORK)
+    {
+        if (pkg_next(@rd, @e))
+        {
+            if (!comp_on[comp_of(@e)]) { continue; };
+            if (!extract(@e))
+            {
+                cat(@line[0], 1200, "Cannot write \0", @e.name[0]);
+                println(@line[0]);
+                pkg_close(@rd);
+                rd_open = false;
+                -> 1;
+            };
+            cat(@line[0], 1200, "  \0", @e.name[0]);
+            println(@line[0]);
+            done_n++;
+            bytes_done = bytes_done + e.size;
+        }
+        else
+        {
+            if (done_n < total)
+            {
+                println("The package is cut short.\0");
+                pkg_close(@rd);
+                rd_open = false;
+                -> 1;
+            };
+            finish_install();
+        };
+    };
+    println("\0");
+    println(@done_msg[0]);
+    if (done_msg2[0]!?) { println(@done_msg2[0]); };
+    if (comp_on[K_IDE]) { println("Run idkc or Praetor from the install directory. To run them from any directory, add the install directory to your PATH.\0"); }
+    else { println("Run idkc from the install directory. To run it from any directory, add the install directory to your PATH.\0"); };
+    -> 0;
+};
+
+bool a_cli, a_help, a_dir_set, a_comp_set;   // what the command line asked for
+byte* a_dir_arg;         // the value of --dir
+byte* a_comp_arg;        // the value of --comp
+byte[300] a_err;         // the first problem of the command line, empty when there is none
+bool[8] comp_pre;        // the optional components --comp named
+
+def set_err(byte* m, byte* more) -> void
+{
+    if (a_err[0]!?) { ->; };
+    cat(@a_err[0], 300, m, more);
+};
+
+// Reads the letters of --comp: VM, R, A, L, D. False when a letter is not one of them.
+def parse_comp(byte* t) -> bool
+{
+    int i;
+    byte ch;
+    while (t[i]!?)
+    {
+        ch = t[i];
+        if (ch >= (byte)'a' & ch <= (byte)'z') { ch = ch - (byte)32; };
+        if (ch == (byte)'V' & (t[i + 1] == (byte)'M' | t[i + 1] == (byte)'m')) { comp_pre[K_VM] = true; i++; }
+        elif (ch == (byte)'R') { comp_pre[K_REPL] = true; }
+        elif (ch == (byte)'A') { comp_pre[K_ASM] = true; }
+        elif (ch == (byte)'L') { comp_pre[K_LINK] = true; }
+        elif (ch == (byte)'D') { comp_pre[K_DOCS] = true; }
+        else { -> false; };
+        i++;
+    };
+    -> true;
+};
+
+// True when the input is a terminal
+def cli_tty() -> bool
+{
+    #ifdef __WINDOWS__
+    -> GetFileType(GetStdHandle((u32)0xFFFFFFF6)) == (u32)2;
+    #else
+    -> isatty(0) !== 0;
+    #endif;
+};
+
+def cli_help() -> void
+{
+    println("IDEKA Setup\0");
+    println("\0");
+    println("Usage: IDEKA_Installer [options]\0");
+    println("\0");
+    println("With no options the installer opens its window.\0");
+    println("\0");
+    println("  --cli          install from the terminal, without a window. The questions are answered on\0");
+    println("                 the terminal, input from a pipe or a file is refused.\0");
+    println("  --dir PATH     the install directory, which IDEKA_SRCDIR is set to. The question for it is\0");
+    println("                 skipped. Needs --cli.\0");
+    println("  --comp LETTERS the optional components to install, the questions for them are skipped and\0");
+    println("                 what is not named is not installed. Needs --cli. The letters:\0");
+    println("                     VM  virtual machine (idkvm)\0");
+    println("                     R   REPL (irepl)\0");
+    println("                     A   assembler (iasm)\0");
+    println("                     L   linker (ilink)\0");
+    println("                     D   documentation\0");
+    println("                 For example --comp VMRAL installs everything but the documentation.\0");
+    println("                 The compiler and the standard library are always installed.\0");
+    println("  --help, -h     show this text\0");
+    println("\0");
+    println("Example: IDEKA_Installer --cli --dir /opt/ideka --comp VMRAL\0");
+};
+
+def cli_run() -> int
+{
+    int step, rc, i;
+    if (a_err[0]!?)
+    {
+        println(@a_err[0]);
+        println("Use --help to see the options.\0");
+        -> 1;
+    };
+    if (a_help) { cli_help(); -> 0; };
+    if (!cli_tty())
+    {
+        println("--cli reads its answers from a terminal and does not work with piped or redirected input.\0");
+        println("Run it from a terminal, and use --dir and --comp to choose the directory and the components.\0");
+        -> 1;
+    };
+    default_dir();
+    if (a_dir_set)
+    {
+        for (i = 0; a_dir_arg[i]!? & i < 1090; i++) { dir[i] = a_dir_arg[i]; };
+        dir[i] = (byte)0;
+        dir_len = i;
+        dir_cur = i;
+    };
+    for (step = 0; step < NCOMP; step++) { comp_on[step] = true; };
+    if (!find_payload()) { payload = (byte*)0; };
+    scan_package();
+    rc = cli_install();
+    if (rd_open) { pkg_close(@rd); };
+    if (lic!?) { ffree(lic); };
+    -> rc;
+};
+
+// True when the argument is the text lit
+def arg_is(byte* a, byte* lit) -> bool
+{
+    int i;
+    while (lit[i]!?)
+    {
+        if (a[i] !== lit[i]) { -> false; };
+        i++;
+    };
+    -> a[i] == (byte)0;
+};
+
 def main(int argc, byte** argv) -> int
 {
-    int step;
+    int step, ai, rc;
+    bool made;
+    byte[8] pause;
+    for (ai = 1; ai < argc; ai++)
+    {
+        if (arg_is(argv[ai], "--cli\0")) { a_cli = true; }
+        elif (arg_is(argv[ai], "--help\0") | arg_is(argv[ai], "-h\0")) { a_help = true; }
+        elif (arg_is(argv[ai], "--dir\0"))
+        {
+            if (ai + 1 >= argc) { set_err("--dir needs the install directory.\0", "\0"); }
+            else
+            {
+                ai++;
+                a_dir_arg = argv[ai];
+                a_dir_set = true;
+            };
+        }
+        elif (arg_is(argv[ai], "--comp\0"))
+        {
+            if (ai + 1 >= argc) { set_err("--comp needs the letters of the components, for example VMRAL.\0", "\0"); }
+            else
+            {
+                ai++;
+                a_comp_arg = argv[ai];
+                a_comp_set = true;
+                if (!parse_comp(a_comp_arg)) { set_err("--comp takes the letters VM, R, A, L and D, for example VMRAL.\0", "\0"); };
+            };
+        }
+        else { set_err("Unknown option: \0", argv[ai]); };
+    };
+    if ((a_dir_set | a_comp_set) & !a_cli) { set_err("--dir and --comp are used together with --cli.\0", "\0"); };
+    if (a_cli | a_help | a_err[0]!?)
+    {
+        #ifdef __WINDOWS__
+        made = cli_console();
+        #endif;
+        rc = cli_run();
+        #ifdef __WINDOWS__
+        // a console made for this run closes with the program, keep it open until the output was read
+        if (made)
+        {
+            println("\0");
+            println("Press Enter to close.\0");
+            if (cli_tty()) { cli_read(@pause[0], 8); };
+        };
+        #endif;
+        -> rc;
+    };
     const GuiWindow* owner = (GuiWindow*)fmalloc(sizeof(GuiWindow) / 8);
     defer ffree((byte*)owner);
     GuiWindow* win = owner;

@@ -6083,7 +6083,7 @@ Atomic operators read and write memory as one indivisible step, so several threa
 ```
 @int counter = 0;
 foo(@int, @byte) -> @int;
-@int* p = @counter;
+@int* p = @counter;    // pointer to an atomic int, see Atomic pointers
 ```
 
 `@` followed by a variable is still address-of (`@x`). `@` followed by a type is the atomic prefix: a built-in type (`int`, `long`, `byte`, `signed`, `unsigned`, ...) or a struct type (`@P p;`).
@@ -6128,18 +6128,35 @@ A plain read or store of an atomic variable is a single aligned access and is al
 
 ### Atomic pointers
 
-`@int* p` is an atomic integer pointer. The pointer and the integer it points to are both atomic, and every operation on the pointer has to be atomic:
+A pointer type has two places that can be atomic, the value it points to and the pointer itself, and each has its own mark:
+
+| Type | The pointee | The pointer |
+|---|---|---|
+| `int* p` | plain | plain |
+| `@int* p` | atomic | plain |
+| `int@* p` | plain | atomic |
+| `@int@* p` | atomic | atomic |
+
+`@T*` is a pointer to an atomic `T`. The pointer is an ordinary pointer, so it can be changed with plain operators, and every operation through it on the `T` has to be atomic. `T@*` is an atomic pointer: every operation on the pointer itself has to be atomic. `@T@*` is both. The `@` before `*` is the same symbol as the atomic load operator `@*`, so `@*` right after a type is read as the atomic pointer mark.
 
 ```
 @int  v = 7;
-@int* p = @v;
-p @+= 1;        // atomic pointer arithmetic, steps by sizeof(int)
-p = p @+ 2;     // fine
-int* q = p;     // reading the pointer is fine
-// p++;         // error, use p @++
-// *p += 1;     // error, use *p @+= 1
-// p + 1        // error, use p @+ 1
+@int* p = @v;       // pointer to atomic int
+p++;                // fine, the pointer is plain
+*p @+= 1;           // the int is atomic
+// *p += 1;         // error, use *p @+= 1
+
+@int@* q = @v;      // atomic pointer to atomic int
+q @+= 1;            // atomic pointer arithmetic, steps by sizeof(int)
+q = q @+ 2;         // fine
+int* r = q;         // reading the pointer is fine
+// q++;             // error, use q @++
+// q + 1            // error, use q @+ 1
 ```
+
+The mark belongs to the type, so `@int@* t, u;` declares two atomic pointers to atomic ints. Every pointer of a type can carry its own mark: `@int@*@* pp` is an atomic pointer to an atomic pointer to an atomic int, `@int*@* p` is an atomic pointer to a plain pointer to an atomic int. The marks follow the type, so `@*pp` yields an `@int@*` and `@*@*pp` yields the `int`. Taking the address of a variable of type `@int@*` gives a pointer to an atomic pointer. There is no atomic `float` or `double`, so `@float* p` is an error, and `float@* p` is an atomic pointer to a plain float.
+
+The reflection record of a type (`IDKC_TYPESYS`) has `atomic_val`, set when the value or the pointee is atomic (`@T`, `@T*`), and `atomic_ptr`, set when the pointer itself is atomic (`T@*`). `atomic_ptr` describes the outermost pointer.
 
 Atomic pointer arithmetic counts elements, like plain pointer arithmetic, so `p @+ 2` moves by `2 * sizeof(int)` bytes.
 
@@ -6205,7 +6222,9 @@ Both operands of `@><` must have the same bit width: swapping an `@int` with an 
 
 ### Atomic load
 
-Prefix `@*p` loads the value `p` points to atomically. `a @* b` with a left operand is multiplication, `@*p` with nothing on the left is the load. Taking the address of a dereference is redundant, so `@*p` is never address-of.
+Prefix `@*p` loads the value `p` points to atomically, and loads chain: `@*@*pp` loads the pointer `pp` points to and then loads the value that pointer points to, which is how a lock-free list is walked from an `@Node@*@* head`. `a @* b` with a left operand is multiplication, `@*p` with nothing on the left is the load. Taking the address of a dereference is redundant, so `@*p` is never address-of.
+
+**An integer is an address.** `*x` and `@*x` also work on an integer: the integer is the address, and the value read there has the integer's own type, so `*0xFFFFFFFF` reads a `uint` at that address and `@*@*x` on a `ulong` reads a `ulong` at the address `x` holds and then a `ulong` at the address that value holds. Whether the address is valid is the programmer's concern. An integer narrower than a pointer is zero extended.
 
 ### Where atomic operators cannot be used
 
@@ -7742,6 +7761,7 @@ int top = big[28``31];                      // 15, the low four bits of a 32 bit
 | `(void)` | void cast | discards a value, see [`void` semantics](#void-semantics) |
 | `~` | tie | transfers ownership, see [Ownership with the tie operator `~`](#ownership-with-the-tie-operator) |
 | `~@` | tied atomic | one token, `~@int x;` is a tied atomic `int`, see [Tied atomic types](#tied-atomic-types) |
+| `T@*` | atomic pointer | `@*` right after a type makes the pointer atomic, `@int*` is a pointer to an atomic `int`, `@int@*` is both, see [Atomic pointers](#atomic-pointers) |
 | `!!` | no-mangle | written between `def` and a function name, prevents the compiler from mangling it, see [External Functions (FFI)](#external-functions-ffi) |
 | `{}*` | function pointer | marks a function pointer type, `def{}* p(int)->int`, see [Function pointers](#function-pointers) |
 | `...` | variadic | marks a variadic parameter list, see [Variadic functions](#variadic-functions) |

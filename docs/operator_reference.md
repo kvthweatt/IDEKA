@@ -321,8 +321,11 @@ Atomic operators are sequentially consistent. See the [Atomic Operators](https:/
 **`@type`** - Atomic type
 ```
 @int counter = 0;
-@int* p = @counter;     // atomic pointer to atomic int, pointer operations must be atomic
+@int* p = @counter;     // pointer to an atomic int, the pointer is plain
+@int@* q = @counter;    // atomic pointer to an atomic int, pointer operations must be atomic
 ```
+
+`@T*` makes the pointee atomic, `T@*` makes the pointer itself atomic and `@T@*` makes both. Every pointer of a type can carry its own `@*` mark, so `@T@*@*` is an atomic pointer to an atomic pointer to an atomic `T`.
 
 `@` also works on a struct type: `@P p;` makes every member of `p` atomic, and `@struct Q { int a; long b; };` declares a struct whose members are all atomic. Atomic is per member, and there is no atomic `float` or `double`.
 
@@ -359,7 +362,7 @@ int x = 5, y = 10;
 int z = x @>< y;    // z == 5, x == 10, y == 5
 ```
 
-**`@*p`** - Atomic load through a pointer
+**`@*p`** - Atomic load through a pointer, or through an integer used as an address (the value read has the integer's own type). Loads chain: `@*@*pp`.
 ```
 int v = @*p;
 ```
@@ -489,6 +492,10 @@ Used as part of `def{}*` to declare a function pointer variable. The calling con
 def{}* pfoo(int) -> int = @foo;
 vectorcall{}* some_simd_fn() -> u64*;
 ```
+
+
+**`{}@*`** - Atomic function pointer type marker (token `ATOMIC_FUNC_PTR`)
+Same as `{}*`, and the function pointer itself is atomic. `{}@* fp(int) -> int = @foo;`. A call through it, `fp(1)`, dereferences it automatically.
 
 **`...`** - Variadic parameter / ellipsis
 Declares that a function accepts a variable number of arguments. Arguments are accessed by indexing `...`.
