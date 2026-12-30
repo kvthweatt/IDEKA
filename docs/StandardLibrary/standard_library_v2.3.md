@@ -66,6 +66,7 @@ Date: June 2026
    - [filesystem.idk](#filesystemidk), [streams.idk](#streamsidk), [file_object_raw.idk](#builtinsfile_object_rawidk)
    - [argparse.idk](#argparseidk), [regex.idk](#regexidk), [toml.idk](#tomlidk), [containers.idk](#containersidk), [search.idk](#searchidk), [sorting.idk](#sortingidk), [rle.idk](#rleidk), [gzip.idk](#gzipgzipidk)
    - [concurrency.idk](#concurrencyidk), [eventloop.idk](#eventloopidk), [watchdog.idk](#watchdogidk)
+   - [testing.idk](#testingidk)
    - [net_linux.idk](#net_linuxidk), [tls.idk](#tlsidk), [webclient.idk](#webclientidk), [discord.idk](#discordidk)
    - [idkgui.idk](#idkguiidk), [x11.idk](#x11idk), [wayland.idk](#platformwaylandidk), [directx.idk](#directxidk), [vulkan.idk](#vulkanidk), [d2d_graphing.idk](#d2d_graphingidk)
    - [neuralnet.idk](#neuralnetidk), [autograd_vis.idk](#autograd_visidk), [neuralnet_vis.idk](#neuralnet_visidk)
@@ -159,6 +160,7 @@ stdlib/
   `----/ concurrency.idk          # Channels and thread pool
   `----/ eventloop.idk            # poll-based event loop with timers
   `----/ watchdog.idk             # Execution time watchdog
+  `----/ testing.idk              # Test runner and assertions
   `----/ net_linux.idk            # Linux socket primitives
   `----/ tls.idk, webclient.idk   # TLS 1.3, HTTP and WebSocket client
   `----/ discord.idk              # Discord bot library
@@ -4460,6 +4462,32 @@ Byte RLE in PackBits framing: `rle_encode`, `rle_decode`, with `rle_encode_size`
 **Namespace**: `standard::watchdog`
 
 `Watchdog wd(); wd.configure(seconds, ticks_between_clock_reads); wd.arm();` then call `wd.tick()` in the loop; it returns true once the limit is exceeded. `wd.elapsed_sec()` and `wd.count` report how far it got.
+
+---
+
+### Testing
+
+### testing.idk
+
+**Purpose**: Test runner and assertions for IDEKA programs.
+
+**Namespace**: `standard::testing`
+
+`test_init(suite)` starts a suite and resets the counters, `test_run(name, fn)` runs one test (`fn` is `def() -> void`, passed as `@fn`), and `test_summary()` prints the totals and returns the number of failed tests, so `return test_summary();` makes the exit code report failures. Assertions never stop a test: every failed check is printed under the test that made it and counted. They are `expect`, `expect_true`, `expect_false`, `expect_eq<T>`, `expect_ne<T>`, `expect_lt<T>`, `expect_le<T>`, `expect_gt<T>`, `expect_ge<T>` (both operands must have the same type, so write `expect_eq<i64>(...)` when mixing a variable and a literal), `expect_str_eq`, `expect_bytes_eq`, `expect_near(actual, expected, eps, msg)`, `expect_null` and `expect_not_null`, plus `test_fail(msg)` for an explicit failure. Names and messages are null terminated strings. The counters are in the global `test_state`.
+
+```
+#import <standard.idk>, <testing.idk>;
+using standard::testing;
+
+def t_add() -> void { expect_eq<int>(1 + 1, 2, "one plus one\0"); };
+
+def main() -> int
+{
+    test_init("math\0");
+    test_run("add\0", @t_add);
+    return test_summary();
+};
+```
 
 ---
 

@@ -6224,7 +6224,7 @@ Both operands of `@><` must have the same bit width: swapping an `@int` with an 
 
 Prefix `@*p` loads the value `p` points to atomically, and loads chain: `@*@*pp` loads the pointer `pp` points to and then loads the value that pointer points to, which is how a lock-free list is walked from an `@Node@*@* head`. `a @* b` with a left operand is multiplication, `@*p` with nothing on the left is the load. Taking the address of a dereference is redundant, so `@*p` is never address-of.
 
-**An integer is an address.** `*x` and `@*x` also work on an integer: the integer is the address, and the value read there has the integer's own type, so `*0xFFFFFFFF` reads a `uint` at that address and `@*@*x` on a `ulong` reads a `ulong` at the address `x` holds and then a `ulong` at the address that value holds. Whether the address is valid is the programmer's concern. An integer narrower than a pointer is zero extended.
+**An integer is an address.** `*x` and `@*x` also work on an integer: the integer is the address, and the value read there has the integer's own type, so `*0xFFFFFFFF` reads a `uint` at that address and `@*@*x` on a `ulong` reads a `ulong` at the address `x` holds and then a `ulong` at the address that value holds. Every scalar type except `float` and `double` can be dereferenced this way (integers, `byte`, `char`, `bool`, `data{N}`, enums). A `float` or `double` is not an address, so `*f` and `@*f` are compile errors. Whether the address is valid is the programmer's concern. A value narrower than a pointer is zero extended.
 
 ### Where atomic operators cannot be used
 
@@ -7336,6 +7336,15 @@ A naked function is emitted without the compiler's prologue and epilogue: no sta
 ## `# EnumName` on a union
 
 Placing an enum's name after a union gives each member of the union one value of the enum. The union then remembers which member was written last, and `x.#` reads that value. Switching on `x.#` must cover every enum value and must not have a `default`, see [Tagged unions](#tagged-unions).
+
+Writing a member sets the tag, so the written member is the active one. Reading a member that is not the active one is a compile error. The compiler follows the member each tagged union variable was last written with through the code: a branch that leaves it different on two paths, a loop, a `try`, a label, a whole-union assignment and `@x.member` all make it unknown. Where the active member is not known (a parameter, the result of a call, a variable that was never written), a member can only be read inside a case of a switch on `x.#` for that member. Only a plain variable is followed, a member read through a pointer, a struct field or an array element is not checked.
+
+```
+Bits b;
+b.f = 1.0f;
+println(b.f);      // fine, f is active
+println(b.i);      // error: 'i' is not active here, 'f' is
+```
 
 ```
 #import <standard.idk>;

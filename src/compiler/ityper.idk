@@ -554,6 +554,10 @@ namespace IDEKA
             int atomic_depth;   // nesting depth of @for / @while / @do loops being walked: every operation inside is made atomic
             int atomic_ctx;     // above 0 while an atomic operator is typed through its plain counterpart
             Node* atomic_seen;  // the atomic loop whose depth was already counted
+            PtrVec* tg_n;       // tagged union variables whose active member is known here
+            PtrVec* tg_m;       // the active member of each, in step with tg_n
+            Node* tg_seen;      // the loop whose entry already cleared what is known about the active members
+            Node* tg_try;       // the same for a try block
             PtrVec* ac_sites;   // calls met inside atomic loops, checked once every function is typed
             NameMap* ac_fn;     // mangled function name to its definition
             NameMap* ac_seen;   // mangled names of the functions already checked to be atomic
@@ -611,6 +615,8 @@ namespace IDEKA
                 this.mv = nm_new();
                 this.mv_log = pv_new();
                 this.mv_jumps = 0;
+                this.tg_n = pv_new();
+                this.tg_m = pv_new();
                 this.redef_phase = 0;
                 this.mac_fail = false;
                 this.mac_depth = 0;
@@ -3594,6 +3600,7 @@ namespace IDEKA
                     case (true) {
                     // An integer is an address, the value there has the integer's own type
                     switch (this.kind_of(ot) == TyKind.INT) { case (true) { -> this.strip_atomic(ot); } default {}; };
+                    switch (this.is_fkind(this.kind_of(ot))) { case (true) { this.atomic_err(n, g"a float or double cannot be dereferenced, it is not an address\0"); -> ot; } default {}; };
                     switch (this.kind_of(ot) !== TyKind.PTR) { case (true) { this.atomic_err(n, g"'@*' needs a pointer or an integer address, it loads the value there atomically\0"); -> ot; } default {}; };
                     -> this.strip_atomic(this.elem_of(ot));
                 }
@@ -3963,28 +3970,325 @@ namespace IDEKA
                 -> false;
             };
 
+            // ---- the active member of a tagged union ----
+            // Writing a member of a tagged union sets its tag. Reading another member is an error, so the typer follows the
+            // member each tagged union variable was last written with. A variable that is not in the list has no known member.
+
+            tg_eq(byte* a, byte* b) -> bool
+            {
+                int i;
+                while (a[i] !== (byte)0 & b[i] !== (byte)0 & a[i] == b[i]) { i++; };
+                -> a[i] == b[i];
+            };
+
+            tg_find(byte* name) -> int
+            {
+                int i;
+                while (i < this.tg_n.len)
+                {
+                    if (this.tg_eq((byte*)this.tg_n.items[i], name)) { -> i; };
+                    i++;
+                };
+                -> 0 - 1;
+            };
+
+            // The member that was written last, 0 when it is not known
+            tg_get(byte* name) -> byte*
+            {
+                int i = this.tg_find(name);
+                if (i < 0) { -> (byte*)0; };
+                -> (byte*)this.tg_m.items[i];
+            };
+
+            // Records the member as the active one of the variable, a member of 0 makes it unknown
+            tg_set(byte* name, byte* m) -> void
+            {
+                int i = this.tg_find(name);
+                if (name == (byte*)0) { ->; };
+                if (m == (byte*)0)
+                {
+                    if (i < 0) { ->; };
+                    while (i + 1 < this.tg_n.len)
+                    {
+                        this.tg_n.items[i] = this.tg_n.items[i + 1];
+                        this.tg_m.items[i] = this.tg_m.items[i + 1];
+                        i++;
+                    };
+                    this.tg_n.len--;
+                    this.tg_m.len--;
+                    ->;
+                };
+                if (i >= 0) { this.tg_m.items[i] = (void*)m; ->; };
+                pv_push(this.tg_n, (void*)name);
+                pv_push(this.tg_m, (void*)m);
+            };
+
+            tg_clear() -> void
+            {
+                this.tg_n.len = 0;
+                this.tg_m.len = 0;
+            };
+
+            // What is known now, name and member in turn
+            tg_snap() -> PtrVec*
+            {
+                int i;
+                PtrVec* r = pv_new();
+                while (i < this.tg_n.len)
+                {
+                    pv_push(r, this.tg_n.items[i]);
+                    pv_push(r, this.tg_m.items[i]);
+                    i++;
+                };
+                -> r;
+            };
+
+            tg_load(PtrVec* sn) -> void
+            {
+                int i;
+                this.tg_clear();
+                while (i + 1 < sn.len)
+                {
+                    pv_push(this.tg_n, sn.items[i]);
+                    pv_push(this.tg_m, sn.items[i + 1]);
+                    i = i + 2;
+                };
+            };
+
+            // What both snapshots know and agree on
+            tg_join(PtrVec* a, PtrVec* b) -> PtrVec*
+            {
+                int i, j;
+                PtrVec* r = pv_new();
+                while (i + 1 < a.len)
+                {
+                    j = 0;
+                    while (j + 1 < b.len)
+                    {
+                        if (this.tg_eq((byte*)a.items[i], (byte*)b.items[j]) & this.tg_eq((byte*)a.items[i + 1], (byte*)b.items[j + 1]))
+                        {
+                            pv_push(r, a.items[i]);
+                            pv_push(r, a.items[i + 1]);
+                        };
+                        j = j + 2;
+                    };
+                    i = i + 2;
+                };
+                -> r;
+            };
+
+            // The end of a branch arm: adds what the arm knows to acc when control leaves the arm to the code after the branch
+            tg_arm_end(Node* arm, int jumps, PtrVec* acc) -> PtrVec*
+            {
+                PtrVec* e = this.tg_snap();
+                PtrVec* j;
+                if (this.stmt_ends(arm) & this.mv_jumps == jumps) { pv_free(e); -> acc; };
+                if (acc == (PtrVec*)0) { -> e; };
+                j = this.tg_join(acc, e);
+                pv_free(acc);
+                pv_free(e);
+                -> j;
+            };
+
+            // The definition of the tagged union a variable is, 0 when the node is not such a variable
+            tg_union(Node* v) -> Node*
+            {
+                IDKC_SYMENTRY* e;
+                IDKC_SYMENTRY* ue;
+                TypeSpec* ts;
+                Node* ud;
+                if (v == (Node*)0) { -> (Node*)0; };
+                if (v.kind !== NodeKind.IDENTIFIER | v.text == (byte*)0) { -> (Node*)0; };
+                e = st_lookup_any(this.st, v.text, (byte*)0);
+                if (e == (IDKC_SYMENTRY*)0) { -> (Node*)0; };
+                if (e.kind_id !== SymbolKind.VARIABLE) { -> (Node*)0; };
+                ts = (TypeSpec*)e.ts;
+                if (ts == (TypeSpec*)0) { -> (Node*)0; };
+                if (ts.pointer_depth !== 0) { -> (Node*)0; };
+                ue = this.type_entry(ts);
+                if (ue == (IDKC_SYMENTRY*)0) { -> (Node*)0; };
+                if (ue.kind_id !== SymbolKind.UNION | ue.node == (void*)0) { -> (Node*)0; };
+                ud = (Node*)ue.node;
+                if (ud.text2 == (byte*)0) { -> (Node*)0; };
+                -> ud;
+            };
+
+            // The index of a member in the union definition, -1 when it has none of that name
+            tg_member_index(Node* ud, byte* name) -> int
+            {
+                int i;
+                int n = node_count(ud, 0);
+                while (i < n)
+                {
+                    if (node_child(ud, 0, i).text!? & this.tg_eq(node_child(ud, 0, i).text, name)) { -> i; };
+                    i++;
+                };
+                -> 0 - 1;
+            };
+
+            // x.# : the tag of a tagged union variable, the node of the variable or 0
+            tg_is_tag(Node* n) -> bool
+            {
+                if (n == (Node*)0) { -> false; };
+                if (n.kind !== NodeKind.MEMBER_ACCESS | n.text == (byte*)0 | n.a == (Node*)0) { -> false; };
+                -> n.text[0] == '#' & n.text[1] == (byte)0;
+            };
+
+            // A read of member n.text of the tagged union variable n.a
+            tg_read(Node* n, Node* ud) -> void
+            {
+                byte* cur = this.tg_get(n.a.text);
+                if (this.tg_member_index(ud, n.text) < 0) { ->; };
+                if (cur!? & this.tg_eq(cur, n.text)) { ->; };
+                this.ib.clear();
+                if (cur!?)
+                {
+                    this.ib.put_str(f"Member '{n.text}' of the tagged union '{n.a.text}' is not active here, '{cur}' is. A tagged union is read through the member that was written last.\0");
+                }
+                else
+                {
+                    this.ib.put_str(f"The active member of the tagged union '{n.a.text}' is not known here, so '{n.text}' cannot be read. Write the member first, or read it inside a case of a switch on '{n.a.text}.#' for that member.\0");
+                };
+                this.ifc_err(n, this.ib.mem);
+            };
+
+            // The target of an assignment. Writing a member of a tagged union makes it the active one.
+            tg_target(Node* t, bool compound) -> void
+            {
+                Node* ud;
+                if (t == (Node*)0) { ->; };
+                if (t.kind == NodeKind.MEMBER_ACCESS & t.a!? & t.text!?)
+                {
+                    ud = this.tg_union(t.a);
+                    if (ud!?)
+                    {
+                        if (this.tg_is_tag(t)) { this.tg_set(t.a.text, (byte*)0); ->; };
+                        if (compound) { this.tg_read(t, ud); };
+                        this.tg_set(t.a.text, t.text);
+                        ->;
+                    };
+                };
+                // the whole union is written, which tag it has depends on the value
+                if (t.kind == NodeKind.IDENTIFIER & this.tg_union(t)!?) { this.tg_set(t.text, (byte*)0); ->; };
+                this.tg_expr(t);
+            };
+
+            // The reads and writes of tagged union members in an expression, in the order they happen
+            tg_expr(Node* n) -> void
+            {
+                int l, i, k;
+                Node* ud;
+                Node* r;
+                if (n == (Node*)0) { ->; };
+                k = n.kind;
+                if (k == NodeKind.MEMBER_ACCESS)
+                {
+                    if (n.a!? & n.text!? & !this.tg_is_tag(n))
+                    {
+                        ud = this.tg_union(n.a);
+                        if (ud!?) { this.tg_read(n, ud); };
+                    };
+                    this.tg_expr(n.a);
+                    ->;
+                };
+                if (k == NodeKind.ASSIGNMENT | k == NodeKind.COMPOUND_ASSIGNMENT)
+                {
+                    this.tg_expr(n.b);
+                    this.tg_target(n.a, k == NodeKind.COMPOUND_ASSIGNMENT);
+                    ->;
+                };
+                if (k == NodeKind.ADDRESS_OF)
+                {
+                    // a pointer into the union can write any member without the tag following
+                    r = n.a;
+                    while (r!? & (r.kind == NodeKind.MEMBER_ACCESS | r.kind == NodeKind.ARRAY_ACCESS)) { r = r.a; };
+                    if (r!? & this.tg_union(r)!?) { this.tg_set(r.text, (byte*)0); };
+                    ->;
+                };
+                this.tg_expr(n.a);
+                this.tg_expr(n.b);
+                this.tg_expr(n.c);
+                this.tg_expr(n.d);
+                this.tg_expr(n.e);
+                while (l < 6)
+                {
+                    i = 0;
+                    while (i < node_count(n, l))
+                    {
+                        this.tg_expr(node_child(n, l, i));
+                        i++;
+                    };
+                    l++;
+                };
+            };
+
+            // A case of a switch on x.# makes the member of that tag the active one inside the case
+            tg_case(Node* sw, Node* c) -> void
+            {
+                Node* ud;
+                IDKC_SYMENTRY* ee;
+                Node* ep;
+                int i, idx, n;
+                if (!this.tg_is_tag(sw.a)) { ->; };
+                ud = this.tg_union(sw.a.a);
+                if (ud == (Node*)0) { ->; };
+                if (c.a == (Node*)0) { ->; };
+                if (!(c.a.kind == NodeKind.MEMBER_ACCESS | c.a.kind == NodeKind.ENUM_DOT) | c.a.text == (byte*)0) { ->; };
+                ee = st_lookup_type(this.st, ud.text2, (byte*)0);
+                if (ee == (IDKC_SYMENTRY*)0) { ->; };
+                if (ee.kind_id !== SymbolKind.ENUM | ee.node == (void*)0) { ->; };
+                ep = (Node*)ee.node;
+                n = node_count(ep, 0);
+                idx = 0 - 1;
+                while (i < n)
+                {
+                    if (node_child(ep, 0, i).text!? & this.tg_eq(node_child(ep, 0, i).text, c.a.text)) { idx = i; };
+                    i++;
+                };
+                if (idx < 0 | idx >= node_count(ud, 0)) { ->; };
+                this.tg_set(sw.a.a.text, node_child(ud, 0, idx).text);
+            };
+
             walk_if(Node* n) -> void
             {
                 int i, ne;
                 int tb = this.mv_log.len,
                     tj = this.mv_jumps;
                 PtrVec* ta = pv_new();
+                PtrVec* s0;
+                PtrVec* tg_acc = (PtrVec*)0;
+                PtrVec* tg_j;
                 this.walk(n.a);
+                s0 = this.tg_snap();
                 this.walk(n.b);
                 this.mv_arm_end(n.b, tb, ta, tj);
+                tg_acc = this.tg_arm_end(n.b, tj, tg_acc);
                 ne = node_count(n, 0);
                 while (i < ne)
                 {
+                    this.tg_load(s0);
                     this.walk(node_child(n, 0, i));
                     this.walk(node_child(n, 1, i));
                     this.mv_arm_end(node_child(n, 1, i), tb, ta, tj);
+                    tg_acc = this.tg_arm_end(node_child(n, 1, i), tj, tg_acc);
                     i++;
                 };
                 if (n.c!?)
                 {
+                    this.tg_load(s0);
                     this.walk(n.c);
                     this.mv_arm_end(n.c, tb, ta, tj);
+                    tg_acc = this.tg_arm_end(n.c, tj, tg_acc);
+                }
+                else
+                {
+                    // no else: the condition can be false and the code after the branch is reached with what was known before
+                    if (tg_acc == (PtrVec*)0) { this.tg_load(s0); tg_acc = this.tg_snap(); }
+                    else { tg_j = this.tg_join(tg_acc, s0); pv_free(tg_acc); tg_acc = tg_j; };
                 };
+                if (tg_acc!?) { this.tg_load(tg_acc); pv_free(tg_acc); }
+                else { this.tg_load(s0); };
+                pv_free(s0);
                 this.mv_merge(ta);
             };
 
@@ -4123,20 +4427,40 @@ namespace IDEKA
                 int tb = this.mv_log.len,
                     tj = this.mv_jumps;
                 PtrVec* ta = pv_new();
+                PtrVec* s0;
+                PtrVec* tg_acc = (PtrVec*)0;
+                PtrVec* tg_j;
+                bool has_dflt, brk;
                 Node* c;
                 this.walk(n.a);
+                s0 = this.tg_snap();
                 this.check_tag_cover(n);
                 this.check_typeof_cases(n);
                 nc = node_count(n, 0);
                 while (i < nc)
                 {
                     c = node_child(n, 0, i);
+                    this.tg_load(s0);
                     if (n.a!? & n.a.text!?) { if (n.a.text[0] == '#') { this.dot_ok = c.a; }; };
                     this.walk(c.a);
+                    this.tg_case(n, c);
                     this.walk(c.b);
                     this.mv_arm_end(c.b, tb, ta, tj);
+                    if (c.a == (Node*)0) { has_dflt = true; };
+                    if (this.has_break(c.b)) { brk = true; };
+                    tg_acc = this.tg_arm_end(c.b, tj, tg_acc);
                     i++;
                 };
+                if (!has_dflt)
+                {
+                    if (tg_acc == (PtrVec*)0) { this.tg_load(s0); tg_acc = this.tg_snap(); }
+                    else { tg_j = this.tg_join(tg_acc, s0); pv_free(tg_acc); tg_acc = tg_j; };
+                };
+                // a break leaves a case with what it knew there, which is not what the end of the case knows
+                if (brk) { this.tg_clear(); if (tg_acc!?) { pv_free(tg_acc); }; }
+                elif (tg_acc!?) { this.tg_load(tg_acc); pv_free(tg_acc); }
+                else { this.tg_load(s0); };
+                pv_free(s0);
                 this.mv_merge(ta);
             };
 
@@ -6055,8 +6379,9 @@ namespace IDEKA
                                                                                                                                                                 case (true) { -> t; }
                                                                                                                                                                 default {};
                                                                                                                                                             };
-                                                                                                                                                            // An integer is an address, the value there has the integer's own type
+                                                                                                                                                            // An integer is an address, the value there has the integer's own type. A float or double is not an address.
                                                                                                                                                             switch (this.kind_of(t) == TyKind.INT) { case (true) { -> t; } default {}; };
+                                                                                                                                                            switch (this.is_fkind(this.kind_of(t))) { case (true) { this.atomic_err(n, g"a float or double cannot be dereferenced, it is not an address\0"); } default {}; };
                                                                                                                                                             -> (TypeSpec*)0;
                                                                                                                                                         }
                                                                                                                                                             default
@@ -7431,6 +7756,7 @@ if (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS & n !== 
                                 nm_free(this.mv);
                                 this.mv = nm_new();
                                 this.mv_log.len = 0;
+                                this.tg_clear();
                                 this.check_ts(fn.ts, fn);
                                 this.check_fn_end(fn);
                                 st_enter_scope(this.st);
@@ -7639,6 +7965,8 @@ if (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS & n !== 
                 TypeSpec* it;
                 TypeSpec* ts = n.ts;
                 bool chk;
+                this.tg_expr(n.a);
+                this.tg_set(n.text, (byte*)0);
                 switch (n.a!?)
                 {
                     case (true) { it = this.type_of(n.a); }
@@ -7862,6 +8190,7 @@ if (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS & n !== 
                         case (true) { this.def_var(cc.text, cc.ts, cc); }
                         default {};
                     };
+                    this.tg_clear();
                     this.walk(cc.a);
                     st_exit_scope(this.st);
                     i++;
@@ -7898,6 +8227,23 @@ if (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS & n !== 
                     default
                     {
                         int k = n.kind;
+                        // what is known about the active members is not known at the top of a loop or in a catch, nor after them
+                        if ((k == NodeKind.WHILE_LOOP | k == NodeKind.FOR_LOOP | k == NodeKind.DO_LOOP | k == NodeKind.DO_WHILE_LOOP | k == NodeKind.FOR_IN_LOOP | k == NodeKind.SWITCH_LOOP) & n !== this.tg_seen)
+                        {
+                            this.tg_seen = n;
+                            this.tg_clear();
+                            this.walk(n);
+                            this.tg_clear();
+                            ->;
+                        };
+                        if (k == NodeKind.TRY_BLOCK & n !== this.tg_try)
+                        {
+                            this.tg_try = n;
+                            this.walk(n);
+                            this.tg_clear();
+                            ->;
+                        };
+                        if (k == NodeKind.LABEL_STATEMENT) { this.tg_clear(); };
                         if ((k == NodeKind.WHILE_LOOP | k == NodeKind.FOR_LOOP | k == NodeKind.DO_LOOP | k == NodeKind.DO_WHILE_LOOP) & (n.flags `& NF_ATOMIC_LOOP) !== 0 & n !== this.atomic_seen)
                         {
                             this.atomic_seen = n;
@@ -7949,6 +8295,7 @@ if (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS & n !== 
                         switch (is_expr_kind(k))
                         {
                             case (true) {
+                            this.tg_expr(n);
                             this.type_of(n);
                             ->;
                         }
@@ -7973,6 +8320,7 @@ if (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS & n !== 
                                                 switch (k == NodeKind.ASSIGNMENT | k == NodeKind.COMPOUND_ASSIGNMENT | k == NodeKind.TERNARY_ASSIGN)
                                                 {
                                                     case (true) {
+                                                    this.tg_expr(n);
                                                     this.type_raw(n.a);
                                                     this.type_of(n.b);
                                                     switch (k == NodeKind.ASSIGNMENT | k == NodeKind.TERNARY_ASSIGN)
@@ -7993,6 +8341,7 @@ if (n.ts == (TypeSpec*)0 & n.a!? & n.a.kind == NodeKind.VARIADIC_ACCESS & n !== 
                                                         switch (k == NodeKind.RETURN_STATEMENT)
                                                         {
                                                             case (true) {
+                                                            this.tg_expr(n.a);
                                                             // A function returning an aggregate gets the value itself, not its __expr
                                                             switch (this.kind_of(this.cur_ret) == TyKind.AGG)
                                                             {
