@@ -23,6 +23,7 @@
 #import <filesystem.idk>;
 #import "../compiler/ilexer.idk";
 #import "../compiler/ipreprocess.idk";
+#import "../compiler/iloader.idk";
 #import "../compiler/iconfig.idk";
 #import "../compiler/ierrors.idk";
 #import "../compiler/iast.idk";
@@ -38,6 +39,7 @@
 
 using IDEKA::lexer;
 using IDEKA::preprocessor;
+using IDEKA::loader;
 using IDEKA::config;
 using IDEKA::errors;
 using IDEKA::ast;
@@ -382,7 +384,7 @@ namespace IDEKA
         {
             LspResult* r;
             PtrVec* mr;      // LspModRange*, the modules of the program
-            Preprocessor* pp;
+            IDEKA::srcmap::SrcMap* sm;
             byte* ns,        // current namespace "a::b"
                   owner,     // current owner type
                   src,       // the path the preprocessor read the text from
@@ -442,12 +444,12 @@ namespace IDEKA
         def lsp_where(LspCtx* c, Node* n, int* line, int* col, byte** file) -> bool
         {
             int ln = n.line;
-            if (ln < 1 | ln > c.pp.map_line.len) { -> false; };
-            *line = c.pp.map_line.arr[ln - 1] - 1;
+            if (!IDEKA::srcmap::srcmap_valid(c.sm, ln)) { -> false; };
+            *line = IDEKA::srcmap::srcmap_line(c.sm, ln) - 1;
             if (*line < 0) { *line = 0; };
             *col = n.col - 1;
             if (*col < 0) { *col = 0; };
-            *file = c.pp.map_path(ln - 1);
+            *file = IDEKA::srcmap::srcmap_path(c.sm, ln);
             -> true;
         };
 
@@ -591,8 +593,8 @@ namespace IDEKA
         // The file local line of a preprocessed line, zero based
         def lsp_file_line(LspCtx* c, int ln) -> int
         {
-            if (ln < 1 | ln > c.pp.map_line.len) { -> 0; };
-            -> c.pp.map_line.arr[ln - 1] - 1;
+            if (!IDEKA::srcmap::srcmap_valid(c.sm, ln)) { -> 0; };
+            -> IDEKA::srcmap::srcmap_line(c.sm, ln) - 1;
         };
 
         // ---------------------------------------------------------------------------------------
@@ -1288,10 +1290,10 @@ namespace IDEKA
         // ---------------------------------------------------------------------------------------
 
         // The file local position of a front end error line in the preprocessed stream
-        def lsp_err_pos(Preprocessor* pp, int line, int col, int* oline, int* ocol) -> void
+        def lsp_err_pos(IDEKA::srcmap::SrcMap* sm, int line, int col, int* oline, int* ocol) -> void
         {
             *oline = 0;
-            if (line >= 1 & line <= pp.map_line.len) { *oline = pp.map_line.arr[line - 1] - 1; };
+            if (IDEKA::srcmap::srcmap_valid(sm, line)) { *oline = IDEKA::srcmap::srcmap_line(sm, line) - 1; };
             if (*oline < 0) { *oline = 0; };
             *ocol = col - 1;
             if (*ocol < 0) { *ocol = 0; };
@@ -1333,27 +1335,31 @@ namespace IDEKA
             byte* srcdir = lsp_srcdir();
             if (srcdir!?) { pp.set_srcdir(srcdir); };
 
-            if (!pp.process())
+            Loader ld;
+            ld.__init(@pp);
+            defer ld.__exit();
+            if (!ld.load(r.path))
             {
-                lsp_add_diag(r, 0, 0, 1, pp.err_text());
+                if (ld.err_kind == LoadError.LEX)
+                {
+                    int ll, lc;
+                    IDEKA::srcmap::SrcMap lsm;
+                    ld.srcmap(@lsm);
+                    lsp_err_pos(@lsm, ld.lex_line, ld.lex_col, @ll, @lc);
+                    lsp_add_diag(r, ll, lc, 1, error_message(ld.lex_code));
+                    -> r;
+                };
+                lsp_add_diag(r, 0, 0, 1, ld.err_text());
                 -> r;
             };
 
-            Lexer lx(pp.text_ptr(), pp.text_len());
+            Lexer lx("\0", 0);
             defer lx.__exit();
-            if (!lx.tokenize())
-            {
-                int ll, lc;
-                lsp_err_pos(@pp, lx.err_line, lx.err_col, @ll, @lc);
-                lsp_add_diag(r, ll, lc, 1, error_message(lx.err_code));
-                -> r;
-            };
+            ld.give(@lx);
 
             Parser ps(@lx);
             defer ps.__exit();
-            ps.lmap = pp.map_line.arr;
-            ps.lmapn = pp.map_line.len;
-            ps.lfiles = pp.line_files();
+            ld.srcmap(@ps.sm);
             IDEKA::errors::DIAG_COLOR_ON = false;
             ps.diag_color = false;
             ps.st = st_new();
@@ -1362,7 +1368,7 @@ namespace IDEKA
             if (ps.failed)
             {
                 int pl2, pc2;
-                lsp_err_pos(@pp, ps.err_line, ps.err_col, @pl2, @pc2);
+                lsp_err_pos(@ps.sm, ps.err_line, ps.err_col, @pl2, @pc2);
                 if (ps.err_msg!?) { lsp_add_diag(r, pl2, pc2, 1, ps.err_msg); }
                 else { lsp_add_diag(r, pl2, pc2, 1, "syntax error\0"); };
                 -> r;
@@ -1377,8 +1383,8 @@ namespace IDEKA
             Buf csrc;
             csrc.__init();
             defer csrc.__exit();
-            byte* mtext = pp.text_ptr();
-            int mtextlen = pp.text_len();
+            byte* mtext = ld.text_ptr();
+            int mtextlen = ld.text_len();
             if (mu_has_modules(prog))
             {
                 munit = mu_load(prog, r.path, LSP_SELECT, "main\0", srcdir);
@@ -1397,7 +1403,7 @@ namespace IDEKA
                     pv_push(r.progs, (void*)lsp_dup((byte*)munit.programs.items[pk]));
                     pk++;
                 };
-                mu_register(munit, r.path, ps.lx.src, ps.lx.length, ps.lmap, ps.lmapn, ps.lfiles);
+                mu_register(munit, r.path, ps.lx.src, ps.lx.length, @ps.sm);
                 #ifdef __WINDOWS__
                 byte* plat_name = "Windows\0";
                 #elif __MACOS__
@@ -1435,10 +1441,8 @@ namespace IDEKA
                 if (munit.an > 0)
                 {
                     // the lines of the module files follow the root file's, with their text
-                    pp.append_map(munit.amap, munit.afiles, munit.an);
-                    ps.lmap = pp.map_line.arr;
-                    ps.lmapn = pp.map_line.len;
-                    ps.lfiles = pp.line_files();
+                    ld.append_map(munit.amap, munit.afiles, munit.an);
+                    ld.srcmap(@ps.sm);
                     csrc.put_n(ps.lx.src, ps.lx.length);
                     csrc.put(10);
                     csrc.put_n(munit.asrc, munit.asrclen);
@@ -1449,7 +1453,7 @@ namespace IDEKA
 
             cx.r = r;
             cx.mr = mranges;
-            cx.pp = @pp;
+            cx.sm = @ps.sm;
             cx.ns = "\0";
             cx.owner = "\0";
             cx.fn = (LspSym*)0;
@@ -1459,7 +1463,7 @@ namespace IDEKA
             cx.src = pp.pool.mem + pp.files.arr[0];
             cx.tp = mtext;
             cx.tl = mtextlen;
-            cx.nls = pp.map_line.len;
+            cx.nls = ps.sm.n;
             cx.ls = (int*)fmalloc((u64)((cx.nls + 1) * 4));
             defer ffree((byte*)cx.ls);
             int lo, lk = 1;
@@ -1532,10 +1536,10 @@ namespace IDEKA
             {
                 cd = (Diag*)ck.diags.items[di];
                 di++;
-                if (cd.line < 1 | cd.line > pp.map_line.len) { continue; };
-                df = pp.map_path(cd.line - 1);
+                if (!IDEKA::srcmap::srcmap_valid(@ps.sm, cd.line)) { continue; };
+                df = IDEKA::srcmap::srcmap_path(@ps.sm, cd.line);
                 if (!cstr_eq(df, cx.src)) { continue; };
-                lsp_err_pos(@pp, cd.line, cd.col, @dl, @dc);
+                lsp_err_pos(@ps.sm, cd.line, cd.col, @dl, @dc);
                 if (cd.severity == Severity.ERROR) { lsp_add_diag(r, dl, dc, 1, cd.msg); }
                 else { lsp_add_diag(r, dl, dc, 2, cd.msg); };
             };
@@ -1551,11 +1555,11 @@ namespace IDEKA
                 vi.fn = lsp_dup(nt.fn);
                 vi.msg = lsp_dup(nt.msg);
                 pv_push(r.viol, (void*)vi);
-                if (nt.line >= 1 & nt.line <= pp.map_line.len)
+                if (IDEKA::srcmap::srcmap_valid(@ps.sm, nt.line))
                 {
-                    if (cstr_eq(pp.map_path(nt.line - 1), cx.src))
+                    if (cstr_eq(IDEKA::srcmap::srcmap_path(@ps.sm, nt.line), cx.src))
                     {
-                        lsp_err_pos(@pp, nt.line, nt.col, @dl, @dc);
+                        lsp_err_pos(@ps.sm, nt.line, nt.col, @dl, @dc);
                         lsp_add_diag(r, dl, dc, 1, nt.msg);
                     };
                 };
@@ -1571,21 +1575,19 @@ namespace IDEKA
             FuEnt* ue;
             PtrVec* uv;
             int ui, uc;
-            us.src = pp.text_ptr();
-            us.n = pp.text_len();
-            us.lmap = pp.map_line.arr;
-            us.lmapn = pp.map_line.len;
-            us.lfiles = ps.lfiles;
+            us.src = ld.text_ptr();
+            us.n = ld.text_len();
+            us.sm = ps.sm;
             us.color = false;
             uv = unused_find(@us, prog);
             while (ui < uv.len)
             {
                 ue = (FuEnt*)uv.items[ui];
                 ui++;
-                if (ue.node.line < 1 | ue.node.line > pp.map_line.len) { continue; };
-                if (!cstr_eq(pp.map_path(ue.node.line - 1), cx.src)) { continue; };
+                if (!IDEKA::srcmap::srcmap_valid(@ps.sm, ue.node.line)) { continue; };
+                if (!cstr_eq(IDEKA::srcmap::srcmap_path(@ps.sm, ue.node.line), cx.src)) { continue; };
                 uc = fu_name_col(@us, ue.node.line, ue.node.col, ue.name);
-                lsp_err_pos(@pp, ue.node.line, uc, @dl, @dc);
+                lsp_err_pos(@ps.sm, ue.node.line, uc, @dl, @dc);
                 um.__init();
                 um.put_str("unused variable '\0");
                 um.put_str(ue.name);

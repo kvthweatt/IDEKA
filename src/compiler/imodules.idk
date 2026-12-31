@@ -66,6 +66,7 @@
 
 #ifndef IDEKA_PREPROCESSOR
 #import "ipreprocess.idk";
+#import "iloader.idk";
 #endif;
 
 #ifndef IDEKA_AST
@@ -85,6 +86,7 @@
 
 using IDEKA::lexer;
 using IDEKA::preprocessor;
+using IDEKA::loader;
 using IDEKA::ast;
 using IDEKA::parser;
 using IDEKA::types;
@@ -121,8 +123,7 @@ namespace IDEKA
         {
             byte* path, src;
             int srclen, n;      // n lines, src holds exactly n lines
-            int* lmap;          // local line number per line
-            byte** lfiles;      // file path per line
+            IDEKA::srcmap::SrcMap sm;   // file and local line of every location
         };
 
         struct ModUnit
@@ -302,15 +303,14 @@ namespace IDEKA
 
         // Records the line map and text of a preprocessed file. The arrays and the text belong to
         // the caller and must outlive the flattening.
-        mu_register(ModUnit* u, byte* path, byte* src, int srclen, int* lmap, int n, byte** lfiles) -> void
+        mu_register(ModUnit* u, byte* path, byte* src, int srclen, IDEKA::srcmap::SrcMap* sm) -> void
         {
             FileMap* fm = (FileMap*)fmalloc((u64)((sizeof(FileMap) + 7) / 8));
             fm.path = path;
             fm.src = src;
             fm.srclen = srclen;
-            fm.n = n;
-            fm.lmap = lmap;
-            fm.lfiles = lfiles;
+            fm.n = sm.n;
+            fm.sm = *sm;
             pv_push(u.fmaps, (void*)fm);
             ->;
         };
@@ -338,23 +338,22 @@ namespace IDEKA
             pp.verbose = false;
             if (srcdir!?) { pp.set_srcdir(srcdir); };
             pp.add_default_macros();
-            if (!pp.process())
+            // the loader and what it hands over are never freed: the nodes borrow from them
+            Loader* ld = (Loader*)fmalloc((u64)((sizeof(Loader) + 7) / 8));
+            ld.__init(@pp);
+            if (!ld.load(path))
             {
-                -> join3_f(g"from \"\0", path, join3(g"\": preprocessor error: \0", pp.err_text(), g"\0"), 4);
+                if (ld.err_kind == LoadError.LEX) { -> join3(g"from \"\0", path, g"\": lexer error\0"); };
+                -> join3_f(g"from \"\0", path, join3(g"\": preprocessor error: \0", ld.err_text(), g"\0"), 4);
             };
-            byte* src = pp.text_ptr();
-            int len = pp.text_len();
-            Lexer lx(src, len);
-            if (!lx.tokenize())
-            {
-                -> join3(g"from \"\0", path, g"\": lexer error\0");
-            };
+            byte* src = ld.text_ptr();
+            int len = ld.text_len();
+            Lexer lx("\0", 0);
+            ld.give(@lx);
             Parser ps(@lx);
             ps.st = st_new();
             defer st_free(ps.st);
-            ps.lmap = pp.map_line.arr;
-            ps.lmapn = pp.map_line.len;
-            ps.lfiles = pp.line_files();
+            ld.srcmap(@ps.sm);
             prog = ps.parse();
             if (ps.failed)
             {
@@ -364,7 +363,7 @@ namespace IDEKA
                 perr.__exit();
                 -> join3(g"from \"\0", path, g"\": parse error\0");
             };
-            mu_register(u, path, src, len, pp.map_line.arr, pp.map_line.len, pp.line_files());
+            mu_register(u, path, src, len, @ps.sm);
             u.parsed = prog;
             -> (byte*)0;
         };
@@ -1163,9 +1162,9 @@ namespace IDEKA
             if (ln < 1 | ln > fm.n) { -> (byte*)0; };
             b.__init();
             defer b.__exit();
-            b.put_str(fm.lfiles[ln - 1]);
+            b.put_str(IDEKA::srcmap::srcmap_path(@fm.sm, ln));
             b.put(58);
-            b.put_int(fm.lmap[ln - 1]);
+            b.put_int(IDEKA::srcmap::srcmap_line(@fm.sm, ln));
             b.put(58);
             b.put_int(s.col);
             b.put(58);
@@ -1303,8 +1302,8 @@ namespace IDEKA
                     j = mn;
                     while (j <= mx)
                     {
-                        amap.push(fm.lmap[j - 1]);
-                        pv_push(afiles, (void*)fm.lfiles[j - 1]);
+                        amap.push(IDEKA::srcmap::srcmap_line(@fm.sm, j));
+                        pv_push(afiles, (void*)IDEKA::srcmap::srcmap_path(@fm.sm, j));
                         j++;
                     };
                     if (asrc.len > 0) { asrc.put(10); };

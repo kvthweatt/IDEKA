@@ -1,0 +1,269 @@
+// ipm_fetch.idk - downloads from a package source over HTTP or HTTPS
+//
+//   ipm::url_parse(url, @src)                      "https://packages.idekaspl.org" or "http://localhost:8080/ipm"
+//   ipm::fetch_open(cacert_pem_path)               the fetcher, with the root certificates loaded; null on failure
+//   ipm::fetch_get(f, @src, rel, out, cap, @len, @status)   GET <source>/<rel> into out; gives FetchError
+//   ipm::fetch_post(f, @src, rel, headers, body, len, out, cap, @outlen, @status)   POST, 201 is OK
+//   ipm::fetch_index(f, @src, out, cap, @len)      GET <source>/index
+//   ipm::fetch_package(f, @src, name, version, out, cap, @len)   GET <source>/p/<name>/<version>.ipk
+//   ipm::fetch_close(f)
+//
+// Every HTTPS connection verifies the server certificate against the roots. A response is refused when it is
+// bigger than cap (nothing is cut short), when the status is not 200 (the status is in *status), and redirects are
+// not followed. One connection per request. What is downloaded is checked afterwards by the caller: the index by
+// its registry signature, a package by its size, hash and publisher signature (ipm_verify.idk).
+
+#ifndef IDEKA_IPM_FETCH
+#def IDEKA_IPM_FETCH 1;
+
+#import <standard.idk>, <socket_object_raw.idk>, <ffifio.idk>, <datetime.idk>, <cryptography.idk>, <tls.idk>, <webclient.idk>;
+#import <filesystem.idk>;
+#import "ipm_version.idk";
+
+#def IPM_MAX_ROOTS 256;
+
+namespace ipm
+{
+    enum FetchError
+    {
+        OK,
+        BAD_URL,
+        CONNECT,        // no connection
+        TLS,            // the TLS handshake or the certificate check failed
+        STATUS,         // the server answered with something other than 200
+        TOO_BIG,
+        IO,
+        OOM
+    };
+
+    struct Source
+    {
+        byte[256] host;
+        int port,
+            tls;
+        byte[256] base;         // path prefix with no trailing slash, may be empty
+    };
+
+    struct Fetcher
+    {
+        standard::web::WEB_STREAM stream;
+        standard::tls13::TLS13_CONN tls;
+        standard::crypto::X509::X509_CERT* roots;
+        int   nroots;
+        byte* der;
+    };
+
+    // scheme://host[:port][/base]
+    def url_parse(byte* url, Source* s) -> bool
+    {
+        int p, n, port;
+
+        p = 0;
+        if (url[0] == (byte)104 & url[1] == (byte)116 & url[2] == (byte)116 & url[3] == (byte)112 & url[4] == (byte)115 & url[5] == (byte)58 & url[6] == (byte)47 & url[7] == (byte)47)
+        {
+            s.tls = 1;
+            s.port = 443;
+            p = 8;
+        }
+        elif (url[0] == (byte)104 & url[1] == (byte)116 & url[2] == (byte)116 & url[3] == (byte)112 & url[4] == (byte)58 & url[5] == (byte)47 & url[6] == (byte)47)
+        {
+            s.tls = 0;
+            s.port = 80;
+            p = 7;
+        }
+        else
+        {
+            return false;
+        };
+
+        n = 0;
+        while (url[p] !== (byte)0 & url[p] !== (byte)47 & url[p] !== (byte)58)
+        {
+            if (n >= 255) { return false; };
+            s.host[n] = url[p];
+            n++;
+            p++;
+        };
+        s.host[n] = (byte)0;
+        if (n == 0) { return false; };
+
+        if (url[p] == (byte)58)
+        {
+            p++;
+            port = 0;
+            n = 0;
+            while (is_digit(url[p]))
+            {
+                port = port * 10 + ((int)url[p] - 48);
+                if (port > 65535) { return false; };
+                p++;
+                n++;
+            };
+            if (n == 0 | port == 0) { return false; };
+            s.port = port;
+        };
+
+        n = 0;
+        while (url[p] !== (byte)0)
+        {
+            if (n >= 255) { return false; };
+            s.base[n] = url[p];
+            n++;
+            p++;
+        };
+        while (n > 0 & s.base[n - 1] == (byte)47) { n--; };
+        s.base[n] = (byte)0;
+        return true;
+    };
+
+    def fetch_open(byte* cacert_path) -> Fetcher*
+    {
+        Fetcher* f;
+        byte* pem;
+        i64 pem_len;
+
+        f = (Fetcher*)fmalloc((size_t)sizeof(Fetcher) / (size_t)8);
+        if (f == (Fetcher*)0) { return (Fetcher*)0; };
+        f.roots = (standard::crypto::X509::X509_CERT*)0;
+        f.nroots = 0;
+        f.der = (byte*)0;
+
+        pem = standard::fs::fs_read_all(cacert_path, @pem_len);
+        if (pem == (byte*)0) { ffree((u64)f); return (Fetcher*)0; };
+        f.der = (byte*)fmalloc((size_t)pem_len);
+        f.roots = (standard::crypto::X509::X509_CERT*)fmalloc((size_t)IPM_MAX_ROOTS * (size_t)sizeof(standard::crypto::X509::X509_CERT) / (size_t)8);
+        if (f.der == (byte*)0 | f.roots == (standard::crypto::X509::X509_CERT*)0)
+        {
+            ffree((u64)pem);
+            if (f.der!?) { ffree((u64)f.der); };
+            if (f.roots!?) { ffree((u64)f.roots); };
+            ffree((u64)f);
+            return (Fetcher*)0;
+        };
+        f.nroots = standard::crypto::X509::x509_load_pem_bundle(pem, (int)pem_len, f.der, (int)pem_len, f.roots, IPM_MAX_ROOTS);
+        ffree((u64)pem);
+        if (f.nroots <= 0)
+        {
+            ffree((u64)f.der);
+            ffree((u64)f.roots);
+            ffree((u64)f);
+            return (Fetcher*)0;
+        };
+        standard::sockets::init();
+        return f;
+    };
+
+    def fetch_close(Fetcher* f) -> void
+    {
+        if (f == (Fetcher*)0) { return; };
+        ffree((u64)f.der);
+        ffree((u64)f.roots);
+        ffree((u64)f);
+    };
+
+    // GET <source>/<rel>. rel has no leading slash.
+    def fetch_get(Fetcher* f, Source* s, byte* rel, byte* out, int cap, int* out_len, int* status) -> FetchError
+    {
+        FetchError errs;
+        standard::datetime::DateTime utc;
+        byte[600] path;
+        int rc, n, i, p;
+
+        *out_len = 0;
+        *status = 0;
+
+        p = 0;
+        for (i = 0; s.base[i] !== (byte)0 & p < 590; i++) { path[p] = s.base[i]; p++; };
+        path[p] = (byte)47;
+        p++;
+        for (i = 0; rel[i] !== (byte)0; i++)
+        {
+            if (p >= 599) { return errs.BAD_URL; };
+            path[p] = rel[i];
+            p++;
+        };
+        path[p] = (byte)0;
+
+        utc = standard::datetime::dt_now_utc();
+        rc = standard::web::web_connect(@f.stream, @f.tls, (byte*)@s.host, (u16)s.port, s.tls, f.roots, f.nroots, 1, standard::datetime::dt_to_unix_sec(@utc));
+        if (rc == 1) { return errs.CONNECT; };
+        if (rc!?) { return errs.TLS; };
+
+        // one byte more than allowed: if it is used, the body was too big
+        n = standard::web::http_request(@f.stream, "GET\0", (byte*)@s.host, (byte*)@path, (byte*)0, (byte*)0, 0, out, cap + 1, status);
+        standard::web::web_close(@f.stream);
+
+        if (n < 0) { return errs.IO; };
+        if (*status !== 200) { return errs.STATUS; };
+        if (n > cap) { return errs.TOO_BIG; };
+        *out_len = n;
+        return errs.OK;
+    };
+
+    // POST body to <source>/<rel>. headers is "Name: value\r\n" lines or null. A 201 answer is OK; any other status gives
+    // STATUS, and the text the server sent back is still in out (so it can be shown).
+    def fetch_post(Fetcher* f, Source* s, byte* rel, byte* headers, byte* body, int body_len, byte* out, int cap, int* out_len, int* status) -> FetchError
+    {
+        FetchError errs;
+        standard::datetime::DateTime utc;
+        byte[600] path;
+        int rc, n, i, p;
+
+        *out_len = 0;
+        *status = 0;
+        p = 0;
+        for (i = 0; s.base[i] !== (byte)0 & p < 590; i++) { path[p] = s.base[i]; p++; };
+        path[p] = (byte)47;
+        p++;
+        for (i = 0; rel[i] !== (byte)0; i++)
+        {
+            if (p >= 599) { return errs.BAD_URL; };
+            path[p] = rel[i];
+            p++;
+        };
+        path[p] = (byte)0;
+
+        utc = standard::datetime::dt_now_utc();
+        rc = standard::web::web_connect(@f.stream, @f.tls, (byte*)@s.host, (u16)s.port, s.tls, f.roots, f.nroots, 1, standard::datetime::dt_to_unix_sec(@utc));
+        if (rc == 1) { return errs.CONNECT; };
+        if (rc!?) { return errs.TLS; };
+
+        n = standard::web::http_request(@f.stream, "POST\0", (byte*)@s.host, (byte*)@path, headers, body, body_len, out, cap, status);
+        standard::web::web_close(@f.stream);
+
+        if (n < 0) { return errs.IO; };
+        *out_len = n;
+        if (*status !== 201) { return errs.STATUS; };
+        return errs.OK;
+    };
+
+    def fetch_index(Fetcher* f, Source* s, byte* out, int cap, int* out_len) -> FetchError
+    {
+        int status;
+        return fetch_get(f, s, "index\0", out, cap, out_len, @status);
+    };
+
+    def fetch_package(Fetcher* f, Source* s, byte* name, byte* version, byte* out, int cap, int* out_len) -> FetchError
+    {
+        FetchError errs;
+        byte[200] rel;
+        int status, p, i;
+
+        if (!name_valid(name)) { return errs.BAD_URL; };
+        p = 0;
+        for (i = 0; "p/\0"[i] !== (byte)0; i++) { rel[p] = "p/\0"[i]; p++; };
+        for (i = 0; name[i] !== (byte)0; i++) { rel[p] = name[i]; p++; };
+        rel[p] = (byte)47; p++;
+        for (i = 0; version[i] !== (byte)0; i++)
+        {
+            if (is_digit(version[i]) !| (version[i] == (byte)46)) { return errs.BAD_URL; };
+            if (p >= 190) { return errs.BAD_URL; };
+            rel[p] = version[i];
+            p++;
+        };
+        rel[p] = (byte)46; rel[p + 1] = (byte)105; rel[p + 2] = (byte)112; rel[p + 3] = (byte)107; rel[p + 4] = (byte)0;     // .ipk
+        return fetch_get(f, s, (byte*)@rel, out, cap, out_len, @status);
+    };
+};
+
+#endif;

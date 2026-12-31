@@ -616,9 +616,12 @@ namespace IDEKA
             int count, pos;
             int* feat_hits;
             int stub_total, stub_features, err_kind, err_expected, err_got, err_line, err_col, err_prev_line, err_got_len, err_charfix, err_tiefix;
-            int* lmap;              // merged line to file local line map, for diagnostics
-            byte** lfiles;          // merged line to file path, for diagnostics
-            int lmapn;
+            IDEKA::srcmap::SrcMap sm;   // where each location came from, for diagnostics
+            bool keep_imports;      // leave IMPORT_FILE nodes in the tree instead of flattening them into their parent list
+            int unit_depth;         // how many imported files deep the object body being parsed is
+            Token*[64] ust;         // token arrays to return to when an import spliced into a member list ends
+            int[64] usc, usp;       // their counts and positions
+            int usn;                // how many are open
             bool diag_color;
             byte* err_msg;
             byte* eof_msg;          // text for EOF inside a statement list, null for the generic error
@@ -682,6 +685,9 @@ namespace IDEKA
             {
                 int z;
                 this.lx = lexer;
+                this.keep_imports = false;
+                this.unit_depth = 0;
+                this.usn = 0;
                 this.toks = (Token*)0;
                 this.count = 0;
                 this.pos = 0;
@@ -696,9 +702,7 @@ namespace IDEKA
                 this.err_got_len = 0;
                 this.err_charfix = 0;
                 this.err_tiefix = 0;
-                this.lmap = (int*)0;
-                this.lfiles = (byte**)0;
-                this.lmapn = 0;
+                IDEKA::srcmap::srcmap_clear(@this.sm);
                 this.diag_color = IDEKA::errors::DIAG_COLOR_ON;
                 this.err_msg = (byte*)0;
                 this.fp_name = (byte*)0;
@@ -909,7 +913,7 @@ namespace IDEKA
             cur_col() -> int -> this.toks[this.pos].column;
 
             // Value of the current token (null terminated)
-            cur_value() -> byte* -> this.lx.token_value(this.pos);
+            cur_value() -> byte* -> this.lx.arena + this.toks[this.pos].voff;
 
             cur_value_len() -> int -> this.toks[this.pos].vlen;
 
@@ -1122,7 +1126,7 @@ namespace IDEKA
                 };
                 IDEKA::errors::DIAG_CHAR_FIX_COL = this.err_charfix;
                 IDEKA::errors::DIAG_TIE_FIX_COL = this.err_tiefix;
-                -> IDEKA::errors::render(out, this.diag_color, IDEKA::errors::SEV_ERROR, this.error_text(), this.err_line, this.err_col, this.lx.src, this.lx.length, this.lmap, this.lmapn, this.lfiles, exp, this.err_got, this.err_got_len, this.err_prev_line, (byte*)0);
+                -> IDEKA::errors::render(out, this.diag_color, IDEKA::errors::SEV_ERROR, this.error_text(), this.err_line, this.err_col, this.lx.src, this.lx.length, @this.sm, exp, this.err_got, this.err_got_len, this.err_prev_line, (byte*)0);
             };
 
             // Skips to just after the next statement boundary
@@ -9681,8 +9685,7 @@ namespace IDEKA
                                                     default {};
                                                 };
 
-                                                int pdepth;
-                                                int starm;
+                                                int pdepth, starm;
                                                 while (this.expect2(TokenType.MULTIPLY, TokenType.ATOMIC_MUL))
                                                 {
                                                     this.atomic_ptr_mark(@starm, pdepth);
@@ -13642,7 +13645,7 @@ namespace IDEKA
                 defer mb.__exit();
                 mb.put_str(g"Warning: \0");
                 mb.put_str(msg);
-                IDEKA::errors::render(@wb, this.diag_color, IDEKA::errors::SEV_WARNING, mb.mem, this.cur_line(), this.cur_col(), this.lx.src, this.lx.length, this.lmap, this.lmapn, this.lfiles, -1, 0, 0, 0, (byte*)0);
+                IDEKA::errors::render(@wb, this.diag_color, IDEKA::errors::SEV_WARNING, mb.mem, this.cur_line(), this.cur_col(), this.lx.src, this.lx.length, @this.sm, -1, 0, 0, 0, (byte*)0);
                 -> IDEKA::errors::diag_out(wb.mem);
             };
 
@@ -20794,6 +20797,7 @@ namespace IDEKA
                     {
                         while (!this.failed & !this.expect(TokenType.RIGHT_BRACE))
                         {
+                            if (this.unit_step()) { continue; };
                             switch (this.expect(TokenType.EOF))
                             {
                                 case (true) {
@@ -20983,6 +20987,7 @@ namespace IDEKA
                                                         Node* cb;
                                                         while (!this.failed & !this.expect(TokenType.RIGHT_BRACE))
                                                         {
+                                                            if (this.unit_step()) { continue; };
                                                             switch (this.expect(TokenType.EOF))
                                                             {
                                                                 case (true) {
@@ -21625,6 +21630,46 @@ namespace IDEKA
                 ->;
             };
 
+            // A file imported inside a namespace body: its items are the namespace's own, sorted into its lists like any other
+            ns_unit(Node* n) -> void
+            {
+                Token* st = this.toks;
+                int sc = this.count,
+                    sp = this.pos,
+                    idx = this.toks[this.pos].numeric_char;
+                LexUnit* u;
+                if (!this.lx.units!? | idx < 0 | idx >= this.lx.unit_count)
+                {
+                    this.error(g"import of a file the loader does not have\0");
+                    ->;
+                };
+                u = @this.lx.units[idx];
+                // the namespace keeps a record of the file in e (a NODE_LIST of IMPORT_FILE nodes with no children),
+                // the items themselves are sorted into its lists
+                Node* imp = node_new(NodeKind.IMPORT_FILE, this.toks[this.pos].line, this.toks[this.pos].column);
+                if (imp == (Node*)0)
+                {
+                    this.fail_alloc();
+                    ->;
+                };
+                imp.text = u.path;
+                imp.ival = (i64)idx;
+                if (n.e == (Node*)0) { n.e = node_new(NodeKind.NODE_LIST, imp.line, imp.col); };
+                node_push(n.e, 0, imp);
+                this.toks = u.toks;
+                this.count = u.count;
+                this.pos = 0;
+                while (!this.failed & !this.expect(TokenType.EOF))
+                {
+                    if (this.expect(TokenType.PP_UNIT)) { this.ns_unit(n); }
+                    else { this.ns_item(n); };
+                };
+                this.toks = st;
+                this.count = sc;
+                this.pos = sp + 1;
+                ->;
+            };
+
             // namespace_def -> 'namespace' IDENTIFIER (':' IDENTIFIER (',' IDENTIFIER)*)? '{' namespace_item* '}' ';'
             namespace_def() -> Node*
             {
@@ -21708,7 +21753,8 @@ namespace IDEKA
                                     }
                                         default
                                         {
-                                            this.ns_item(n);
+                                            if (this.expect(TokenType.PP_UNIT)) { this.ns_unit(n); }
+                                            else { this.ns_item(n); };
                                         };
                                     };
                                 };
@@ -21880,6 +21926,7 @@ namespace IDEKA
                                                                                 Node* item;
                                                                                 while (!this.failed & !this.expect(TokenType.RIGHT_BRACE))
                                                                                 {
+                                                                                    if (this.unit_step()) { continue; };
                                                                                     switch (this.expect(TokenType.EOF))
                                                                                     {
                                                                                         case (true) {
@@ -21930,7 +21977,7 @@ namespace IDEKA
                                                                                                             {
                                                                                                                 case (true) { this.advance(); }
                                                                                                                 default {
-                                                                                                                    switch (!this.expect(TokenType.RIGHT_BRACE))
+                                                                                                                    switch (!this.expect(TokenType.RIGHT_BRACE) & ((this.usn > 0) !& this.expect(TokenType.EOF)))
                                                                                                                     {
                                                                                                                         case (true) {
                                                                                                                 this.error_exp(g"Expected ',' or '}' in enum definition\0", TokenType.COMMA);
@@ -22119,6 +22166,7 @@ namespace IDEKA
                                                     {
                                                         while (!this.failed & !this.expect(TokenType.RIGHT_BRACE))
                                                         {
+                                                            if (this.unit_step()) { continue; };
                                                             switch (this.expect(TokenType.EOF))
                                                             {
                                                                 case (true) {
@@ -22585,6 +22633,73 @@ namespace IDEKA
                 ->;
             };
 
+            // In a member list that is not parsed by recursion (struct, union): enters the file a PP_UNIT stands for, and
+            // returns to the importing file when that file ends. True when it did one of the two, the caller starts its
+            // loop again.
+            unit_step() -> bool
+            {
+                int idx;
+                LexUnit* u;
+                if (this.expect(TokenType.PP_UNIT))
+                {
+                    idx = this.toks[this.pos].numeric_char;
+                    if (!this.lx.units!? | idx < 0 | idx >= this.lx.unit_count)
+                    {
+                        this.error(g"import of a file the loader does not have\0");
+                        -> true;
+                    };
+                    if (this.usn >= 64)
+                    {
+                        this.error(g"imports nested too deeply\0");
+                        -> true;
+                    };
+                    u = @this.lx.units[idx];
+                    this.ust[this.usn] = this.toks;
+                    this.usc[this.usn] = this.count;
+                    this.usp[this.usn] = this.pos + 1;
+                    this.usn++;
+                    this.toks = u.toks;
+                    this.count = u.count;
+                    this.pos = 0;
+                    -> true;
+                };
+                if (this.usn > 0 & this.expect(TokenType.EOF))
+                {
+                    this.usn--;
+                    this.toks = this.ust[this.usn];
+                    this.count = this.usc[this.usn];
+                    this.pos = this.usp[this.usn];
+                    -> true;
+                };
+                -> false;
+            };
+
+            // The members an imported file brings into an object body
+            object_unit(Node* o) -> void
+            {
+                Token* st = this.toks;
+                int sc = this.count,
+                    sp = this.pos,
+                    idx = this.toks[this.pos].numeric_char;
+                LexUnit* u;
+                if (!this.lx.units!? | idx < 0 | idx >= this.lx.unit_count)
+                {
+                    this.error(g"import of a file the loader does not have\0");
+                    ->;
+                };
+                u = @this.lx.units[idx];
+                this.toks = u.toks;
+                this.count = u.count;
+                this.pos = 0;
+                this.unit_depth++;
+                this.object_body(o);
+                this.unit_depth--;
+                this.toks = st;
+                this.count = sc;
+                this.pos = sp + 1;
+                ->;
+            };
+
             // Members of an object up to (not including) the closing '}'
             object_body(Node* o) -> void
             {
@@ -22592,6 +22707,16 @@ namespace IDEKA
                 byte* friend_name;
                 while (!this.failed & !this.expect(TokenType.RIGHT_BRACE))
                 {
+                    if (this.expect(TokenType.PP_UNIT))
+                    {
+                        this.object_unit(o);
+                        continue;
+                    };
+                    if (this.expect(TokenType.EOF))
+                    {
+                        // the end of an imported file ends its members
+                        if (this.unit_depth > 0) { ->; };
+                    };
                     switch (this.expect(TokenType.EOF))
                     {
                         case (true) {
@@ -24369,7 +24494,7 @@ namespace IDEKA
             };
 
             // Value text of the token at offset off
-            val_at(int off) -> byte* -> this.lx.token_value(this.pos + off);
+            val_at(int off) -> byte* -> this.lx.arena + this.toks[this.pos + off].voff;
 
             // True when the tokens at the cursor are exactly the symbol s
             opsym_match(OpSym* s) -> bool
@@ -27547,6 +27672,73 @@ namespace IDEKA
 
             // statement -> declaration | definition | control statement | expression statement.
             // Returns null for empty statements.
+            // A PP_UNIT token stands for a file the loader brought in. Its tokens are parsed as the statements of
+            // an IMPORT_FILE node, in the context the import was written in.
+            import_unit(bool at_top) -> Node*
+            {
+                Token* st = this.toks;
+                int sc = this.count,
+                    sp = this.pos;
+                LexUnit* u;
+                Node* imp, stmt;
+                int k;
+                int idx = this.toks[this.pos].numeric_char;
+                if (!this.lx.units!? | idx < 0 | idx >= this.lx.unit_count)
+                {
+                    this.error(g"import of a file the loader does not have\0");
+                    -> (Node*)0;
+                };
+                u = @this.lx.units[idx];
+                imp = node_new(NodeKind.IMPORT_FILE, this.toks[this.pos].line, this.toks[this.pos].column);
+                if (imp == (Node*)0)
+                {
+                    this.fail_alloc();
+                    -> imp;
+                };
+                imp.text = u.path;
+                imp.ival = (i64)idx;
+                this.toks = u.toks;
+                this.count = u.count;
+                this.pos = 0;
+                while (!this.expect(TokenType.EOF))
+                {
+                    this.top_stmt = at_top;
+                    stmt = this.statement();
+                    if (this.failed) { break; };
+                    if (stmt!?)
+                    {
+                        node_push(imp, 0, stmt);
+                        this.last_stmt = stmt;
+                    };
+                    k = 0;
+                    while (k < this.pending.len)
+                    {
+                        node_push(imp, 0, this.pending.items[k]);
+                        k++;
+                    };
+                    if (this.pending.len > 0) { this.last_stmt = this.pending.items[this.pending.len - 1]; };
+                    this.pending.len = 0;
+                };
+                this.toks = st;
+                this.count = sc;
+                this.pos = sp + 1;
+                // inside a body the statements of the file simply continue the body's list
+                if (!at_top & !this.keep_imports & !this.failed)
+                {
+                    NodeVec* lv = node_vec_of(imp, 0);
+                    if (lv == (NodeVec*)0) { -> (Node*)0; };
+                    if (lv.len == 0) { -> (Node*)0; };
+                    k = 1;
+                    while (k < lv.len)
+                    {
+                        nv_push(this.pending, (Node*)lv.items[k]);
+                        k++;
+                    };
+                    -> (Node*)lv.items[0];
+                };
+                -> imp;
+            };
+
             statement() -> Node*
             {
                 int sc = -1;
@@ -27554,6 +27746,7 @@ namespace IDEKA
                 bool is_asm, is_func, is_volatile;
                 bool at_top = this.top_stmt;
                 this.top_stmt = false;
+                if (this.cur() == TokenType.PP_UNIT) { -> this.import_unit(at_top); };
                 if (!at_top & this.is_module_def())
                 {
                     this.error(g"A module can only be declared at the top level, not inside a function, namespace, or another module\0");
@@ -28117,7 +28310,7 @@ namespace IDEKA
    {
        Buf eb;
        eb.__init();
-       IDEKA::errors::render(@eb, this.diag_color, IDEKA::errors::SEV_ERROR, msg, line, col, this.lx.src, this.lx.length, this.lmap, this.lmapn, this.lfiles, -1, 0, 0, 0, (byte*)0);
+       IDEKA::errors::render(@eb, this.diag_color, IDEKA::errors::SEV_ERROR, msg, line, col, this.lx.src, this.lx.length, @this.sm, -1, 0, 0, 0, (byte*)0);
        println(eb.mem);
        eb.__exit();
        this.async_errs++;
@@ -28335,6 +28528,7 @@ namespace IDEKA
                                                 this.tinst_s.len = 0;
                                                 this.tinst_o.len = 0;
                                                 this.tinst_f.len = 0;
+                                                if (!this.keep_imports) { node_flatten_imports(prog); };
                                                 this.validate_async(prog); switch (this.async_errs > 0) { case (true) { this.failed = true; this.err_kind = ParseErr.SILENT; } default {}; }; -> prog;
                                             };
                                         };

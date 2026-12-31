@@ -1,0 +1,155 @@
+// Tests ipm_verify.idk and ipm_index.idk
+#import <standard.idk>, <testing.idk>, <cryptography.idk>, <ipm/ipm_index.idk>;
+
+using standard::io::console,
+      standard::testing,
+      standard::crypto::Ed25519;
+
+global byte[4096] g_idx;
+global int g_len;
+global byte[65] g_reg_pub;
+global byte[65] g_pub;
+global byte[65] g_sha;
+global byte[129] g_sig;
+global byte[32] g_seed, g_rseed;
+
+def app(byte* s) -> void
+{
+    int i;
+    while (s[i] !== (byte)0) { g_idx[g_len] = s[i]; g_len++; i++; };
+};
+
+def build(byte* version, byte* reqs) -> void
+{
+    byte[32] pub, rpub;
+    byte[64] sig, rsig;
+    byte[256] msg;
+    byte[129] sighex;
+    int n, i;
+
+    for (i = 0; i < 32; i++) { g_seed[i] = (byte)(i + 1); g_rseed[i] = (byte)(100 + i); };
+    Ed25519::ed25519_publickey((byte*)@g_seed, (byte*)@pub);
+    Ed25519::ed25519_publickey((byte*)@g_rseed, (byte*)@rpub);
+    ipm::hex_encode((byte*)@pub, 32, (byte*)@g_pub);
+    ipm::hex_encode((byte*)@rpub, 32, (byte*)@g_reg_pub);
+    ipm::sha256_hex("hello archive\0", (ulong)13, (byte*)@g_sha);
+
+    n = ipm::pkg_message("super-types\0", version, (byte*)@g_sha, (byte*)@msg, 256);
+    Ed25519::ed25519_sign((byte*)@g_seed, (byte*)@msg, n, (byte*)@sig);
+    ipm::hex_encode((byte*)@sig, 64, (byte*)@g_sig);
+
+    g_len = 0;
+    app("ipm-index 1\npkg\tsuper-types\t\0");
+    app(version);
+    app("\t13\t\0");
+    app((byte*)@g_sha);
+    app("\t\0");
+    app((byte*)@g_pub);
+    app("\t\0");
+    app((byte*)@g_sig);
+    app("\t\0");
+    app(reqs);
+    app("\n\0");
+    Ed25519::ed25519_sign((byte*)@g_rseed, (byte*)@g_idx, g_len, (byte*)@rsig);
+    ipm::hex_encode((byte*)@rsig, 64, (byte*)@sighex);
+    app("sig\t\0");
+    app((byte*)@sighex);
+    app("\n\0");
+    g_idx[g_len] = (byte)0;
+};
+
+def t_hex() -> void
+{
+    byte[8] raw;
+    byte[17] hex;
+    byte[8] back;
+    int i;
+    for (i = 0; i < 8; i++) { raw[i] = (byte)(i * 37); };
+    ipm::hex_encode((byte*)@raw, 8, (byte*)@hex);
+    expect_str_eq((byte*)@hex, "00254a6f94b9de03\0", "encode\0");
+    expect_true(ipm::hex_decode((byte*)@hex, (byte*)@back, 8), "decode\0");
+    expect_bytes_eq((byte*)@raw, (byte*)@back, 8, "round trip\0");
+    expect_true(ipm::hex_decode("00254A6F94B9DE03\0", (byte*)@back, 8), "uppercase\0");
+    expect_false(ipm::hex_decode("00255a7f94b9ded\0", (byte*)@back, 8), "odd length\0");
+    expect_false(ipm::hex_decode("00254a6f94b9de0g\0", (byte*)@back, 8), "bad digit\0");
+    expect_false(ipm::hex_decode("00254a6f94b9de03ff\0", (byte*)@back, 8), "too long\0");
+};
+
+def t_sha() -> void
+{
+    byte[65] h;
+    ipm::sha256_hex("abc\0", (ulong)3, (byte*)@h);
+    expect_str_eq((byte*)@h, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\0", "sha256 abc\0");
+    expect_true(ipm::archive_check("abc\0", (ulong)3, (ulong)3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\0"), "archive ok\0");
+    expect_false(ipm::archive_check("abc\0", (ulong)3, (ulong)4, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\0"), "size differs\0");
+    expect_false(ipm::archive_check("abd\0", (ulong)3, (ulong)3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\0"), "content differs\0");
+};
+
+def t_pkg_sig() -> void
+{
+    build("1.2.0\0", "\0");
+    expect_true(ipm::pkg_verify("super-types\0", "1.2.0\0", (byte*)@g_sha, (byte*)@g_pub, (byte*)@g_sig), "valid\0");
+    expect_false(ipm::pkg_verify("super-types\0", "1.2.1\0", (byte*)@g_sha, (byte*)@g_pub, (byte*)@g_sig), "other version\0");
+    expect_false(ipm::pkg_verify("other-name\0", "1.2.0\0", (byte*)@g_sha, (byte*)@g_pub, (byte*)@g_sig), "other name\0");
+    expect_false(ipm::pkg_verify("super-types\0", "1.2.0\0", (byte*)@g_sha, (byte*)@g_reg_pub, (byte*)@g_sig), "other key\0");
+    g_sha[0] = (byte)(g_sha[0] == (byte)48 ? 49 : 48);
+    expect_false(ipm::pkg_verify("super-types\0", "1.2.0\0", (byte*)@g_sha, (byte*)@g_pub, (byte*)@g_sig), "other hash\0");
+};
+
+def t_index() -> void
+{
+    ipm::Index ix;
+    ipm::IndexError errs;
+    ipm::IndexEntry* e;
+
+    build("1.2.0\0", "boost >= 1.0.0,other\0");
+    expect_true(ipm::index_init(@ix, 16), "init\0");
+    expect_eq<int>((int)ipm::index_load((byte*)@g_idx, (size_t)g_len, (byte*)@g_reg_pub, @ix), (int)errs.OK, "loads\0");
+    expect_eq<int>(ix.n, 1, "one entry\0");
+    e = ipm::index_find(@ix, "super-types\0", "1.2.0\0");
+    expect_not_null((void*)e, "found\0");
+    expect_eq<int>((int)e.size, 13, "size\0");
+    expect_eq<int>(e.ver.minor, 2, "version parsed\0");
+    expect_str_eq((byte*)@e.requires, "boost >= 1.0.0,other\0", "requirements\0");
+    expect_null((void*)ipm::index_find(@ix, "super-types\0", "1.2.1\0"), "other version absent\0");
+
+    // the registry key decides
+    expect_eq<int>((int)ipm::index_load((byte*)@g_idx, (size_t)g_len, (byte*)@g_pub, @ix), (int)errs.BAD_SIG, "wrong registry key\0");
+
+    // any changed byte breaks the signature
+    g_idx[40] = (byte)(g_idx[40] == (byte)97 ? 98 : 97);
+    expect_eq<int>((int)ipm::index_load((byte*)@g_idx, (size_t)g_len, (byte*)@g_reg_pub, @ix), (int)errs.BAD_SIG, "tampered body\0");
+    ipm::index_free(@ix);
+};
+
+def t_index_shape() -> void
+{
+    ipm::Index ix;
+    ipm::IndexError errs;
+    build("1.2.0\0", "\0");
+    ipm::index_init(@ix, 16);
+
+    g_idx[0] = (byte)71;
+    expect_eq<int>((int)ipm::index_load((byte*)@g_idx, (size_t)g_len, (byte*)@g_reg_pub, @ix), (int)errs.NO_HEADER, "no header\0");
+    g_idx[0] = (byte)105;
+
+    expect_eq<int>((int)ipm::index_load((byte*)@g_idx, (size_t)(g_len - 20), (byte*)@g_reg_pub, @ix), (int)errs.NO_SIG, "cut signature\0");
+    expect_eq<int>((int)ipm::index_load("ipm-index 1\npkg\tx\n\0", (size_t)19, (byte*)@g_reg_pub, @ix), (int)errs.NO_SIG, "no sig line\0");
+    ipm::index_free(@ix);
+
+    ipm::index_init(@ix, 0);
+    build("1.2.0\0", "\0");
+    expect_eq<int>((int)ipm::index_load((byte*)@g_idx, (size_t)g_len, (byte*)@g_reg_pub, @ix), (int)errs.TOO_MANY, "capacity\0");
+    ipm::index_free(@ix);
+};
+
+def main() -> int
+{
+    test_init("ipm_verify.idk, ipm_index.idk\0");
+    test_run("hex\0", @t_hex);
+    test_run("sha256 and archive check\0", @t_sha);
+    test_run("package signature\0", @t_pkg_sig);
+    test_run("index\0", @t_index);
+    test_run("index shape\0", @t_index_shape);
+    return test_summary();
+};

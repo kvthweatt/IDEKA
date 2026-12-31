@@ -64,7 +64,7 @@ Date: June 2026
    - [encodings.idk](#encodingsfx)
 9. [Additional Libraries](#additional-libraries)
    - [filesystem.idk](#filesystemidk), [streams.idk](#streamsidk), [file_object_raw.idk](#builtinsfile_object_rawidk)
-   - [argparse.idk](#argparseidk), [regex.idk](#regexidk), [toml.idk](#tomlidk), [containers.idk](#containersidk), [search.idk](#searchidk), [sorting.idk](#sortingidk), [rle.idk](#rleidk), [gzip.idk](#gzipgzipidk)
+   - [argparse.idk](#argparseidk), [regex.idk](#regexidk), [toml.idk](#tomlidk), [containers.idk](#containersidk), [search.idk](#searchidk), [sorting.idk](#sortingidk), [rle.idk](#rleidk), [gzip.idk](#gzipgzipidk), [tar.idk](#taridk)
    - [concurrency.idk](#concurrencyidk), [eventloop.idk](#eventloopidk), [watchdog.idk](#watchdogidk)
    - [testing.idk](#testingidk)
    - [net_linux.idk](#net_linuxidk), [tls.idk](#tlsidk), [webclient.idk](#webclientidk), [discord.idk](#discordidk)
@@ -160,6 +160,7 @@ stdlib/
   `----/ concurrency.idk          # Channels and thread pool
   `----/ eventloop.idk            # poll-based event loop with timers
   `----/ watchdog.idk             # Execution time watchdog
+  `----/ tar.idk                  # tar archives (ustar), in memory
   `----/ testing.idk              # Test runner and assertions
   `----/ net_linux.idk            # Linux socket primitives
   `----/ tls.idk, webclient.idk   # TLS 1.3, HTTP and WebSocket client
@@ -4467,6 +4468,16 @@ Byte RLE in PackBits framing: `rle_encode`, `rle_decode`, with `rle_encode_size`
 
 ### Testing
 
+### tar.idk
+
+**Purpose**: Read and write tar archives (POSIX ustar) in memory. Combined with `gzip.idk` it handles `.tar.gz`.
+
+**Namespace**: `tar`
+
+Reading: `reader_init(@r, buf, len)`, then `reader_next(@r, @e)` until it returns `TarError.END`. The entry `e` holds `name`, `size`, `mode`, `mtime`, `type` (`'0'` file, `'5'` directory) and `data_off`; the data is `buf + e.data_off`. Bad headers give `BAD_CHECKSUM` or `TRUNCATED`. Writing: `writer_init(@w)`, `add_file(@w, name, body, size, mode, mtime)`, `add_dir(@w, name, mode, mtime)`, then `writer_finish(@w, @out, @out_len)` gives a buffer to `ffree`. Names over 100 bytes are split into the ustar prefix and name (255 at most, `NAME_TOO_LONG` otherwise). `name_safe(name)` is false for absolute names, drive letters and `..` parts and must be checked before unpacking. Modes are plain integers, so write `0x1ED` for 0755. Output is read by GNU tar and GNU tar archives are read back.
+
+---
+
 ### testing.idk
 
 **Purpose**: Test runner and assertions for IDEKA programs.
@@ -5206,3 +5217,10 @@ This documentation describes the IDEKA Standard Library as part of the IDEKA pro
 ---
 
 *This documentation reflects the IDEKA standard library as of v2.3, June 2026. For the most up-to-date information, refer to the official IDEKA language repository and Discord community.*
+### ipm (src/stdlib/ipm)
+
+The libraries behind the `ipm` package manager, see `docs/ipm.md`. `ipm_version.idk` (versions and requirements),
+`ipm_manifest.idk` (package.idk), `ipm_verify.idk` (hashes and Ed25519 signatures), `ipm_index.idk` (the signed
+index), `ipm_resolve.idk` (picks versions), `ipm_store.idk` (unpacking, installed records, publisher keys, lock file),
+`ipm_fetch.idk` (HTTP and HTTPS downloads), `ipm_ops.idk` (the operations the CLI and the IDE call),
+`ipm_publish.idk` (publisher keys, building archives, the registry's checks).

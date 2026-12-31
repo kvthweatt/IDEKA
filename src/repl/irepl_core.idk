@@ -19,12 +19,14 @@
 #import "../compiler/ivmcodegen.idk";
 #import "../compiler/iparser.idk";
 #import "../compiler/ipreprocess.idk";
+#import "../compiler/iloader.idk";
 
 using standard::io::console;
 using standard::containers;
 using IDEKA::ast;
 using IDEKA::lexer;
 using IDEKA::preprocessor;
+using IDEKA::loader;
 using IDEKA::parser;
 using IDEKA::IDKVM;
 using IDEKA::idkvmcodegen;
@@ -467,22 +469,31 @@ namespace IDEKA
             ->;
         };
 
-        // _parse_comptime_blocks: lexes and parses the wrapped source and appends every top level
-        // statement to out. False after printing the error.
-        repl_parse(byte* text, int n, PtrVec* out, byte* pre) -> bool
+        // Pushes statement s on out, the statements of an imported file in its place
+        repl_push_flat(PtrVec* out, Node* s) -> void
         {
-            byte* t = ts_dup(text);
-            Lexer* sl = (Lexer*)fmalloc((u64)((sizeof(Lexer) + 7) / 8));
+            int i;
+            if (s.kind == NodeKind.IMPORT_FILE)
+            {
+                while (i < s.l0.len)
+                {
+                    repl_push_flat(out, (Node*)s.l0.items[i]);
+                    i++;
+                };
+                ->;
+            };
+            pv_push(out, (void*)s);
+            ->;
+        };
+
+
+        // The parsing half of repl_parse, for a lexer that already has its tokens
+        repl_parse_lexed(Lexer* sl, PtrVec* out, byte* pre) -> bool
+        {
             Parser* sp;
             Node* stmt;
             Buf eb;
             int k;
-            sl.__init(t, n);
-            if (!sl.tokenize())
-            {
-                repl_error(pre, IDEKA::lexer::error_message(sl.err_code));
-                -> false;
-            };
             sp = (Parser*)fmalloc((u64)((sizeof(Parser) + 7) / 8));
             sp.__init(sl);
             sp.st = st_new();
@@ -493,11 +504,11 @@ namespace IDEKA
             {
                 stmt = sp.statement();
                 if (sp.failed) { break; };
-                if (stmt!?) { pv_push(out, (void*)stmt); };
+                if (stmt!?) { repl_push_flat(out, stmt); };
                 k = 0;
                 while (k < sp.pending.len)
                 {
-                    pv_push(out, sp.pending.items[k]);
+                    repl_push_flat(out, (Node*)sp.pending.items[k]);
                     k++;
                 };
                 sp.pending.len = 0;
@@ -513,6 +524,21 @@ namespace IDEKA
             -> true;
         };
 
+        // _parse_comptime_blocks: lexes and parses the wrapped source and appends every top level
+        // statement to out. False after printing the error.
+        repl_parse(byte* text, int n, PtrVec* out, byte* pre) -> bool
+        {
+            byte* t = ts_dup(text);
+            Lexer* sl = (Lexer*)fmalloc((u64)((sizeof(Lexer) + 7) / 8));
+            sl.__init(t, n);
+            if (!sl.tokenize())
+            {
+                repl_error(pre, IDEKA::lexer::error_message(sl.err_code));
+                -> false;
+            };
+            -> repl_parse_lexed(sl, out, pre);
+        };
+
         repl_is_ws(int c) -> bool
         {
             -> c == ' ' | c == '\t' | c == 10 | c == 13 | c == 11 | c == 12;
@@ -526,7 +552,7 @@ namespace IDEKA
             FvmBuf m, tn, wr;
             byte* sdir;
             void* fh;
-            int i, n;
+            int i;
             bool ok;
             m.__init();
             tn.__init();
@@ -564,12 +590,15 @@ namespace IDEKA
                 pp.define((byte*)s.defn.at(i), (byte*)s.defv.at(i));
                 i++;
             };
-            ok = pp.process();
+            // the loader and its text live as long as the program: the nodes borrow from them
+            Loader* ld = (Loader*)fmalloc((u64)((sizeof(Loader) + 7) / 8));
+            ld.__init(@pp);
+            ok = ld.load(tn.mem);
             remove(tn.mem);
             if (!ok)
             {
                 m.put_str(g"compiler.import: \0");
-                m.put_str(pp.err_text());
+                m.put_str(ld.err_text());
                 m.put(0);
                 repl_error(g"VM error: \0", m.mem);
                 m.__exit(); tn.__exit(); wr.__exit();
@@ -577,10 +606,7 @@ namespace IDEKA
             };
 
             // an empty import compiles nothing
-            n = pp.text_len();
-            i = 0;
-            while (i < n & repl_is_ws((int)pp.text_ptr()[i])) { i++; };
-            if (i >= n)
+            if (ld.units[0].count <= 1)
             {
                 m.__exit(); tn.__exit(); wr.__exit();
                 -> true;
@@ -588,7 +614,10 @@ namespace IDEKA
 
             const PtrVec* stmts = pv_new();
             defer pv_free(stmts);
-            if (!repl_parse(pp.text_ptr(), n, stmts, g"VM error: \0"))
+            Lexer* ilx = (Lexer*)fmalloc((u64)((sizeof(Lexer) + 7) / 8));
+            ilx.__init(g"\0", 0);
+            ld.give(ilx);
+            if (!repl_parse_lexed(ilx, stmts, g"VM error: \0"))
             {
                 m.__exit(); tn.__exit(); wr.__exit();
                 -> false;

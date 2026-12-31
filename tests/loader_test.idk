@@ -1,0 +1,485 @@
+// Tests iloader.idk and the directive mode of the lexer. Run from the repository root.
+#import <standard.idk>, <testing.idk>;
+#import "src/compiler/iloader.idk";
+#import "src/compiler/iparser.idk";
+
+using standard::io::console,
+      standard::testing;
+using IDEKA::loader;
+using IDEKA::lexer;
+using IDEKA::ast;
+using IDEKA::parser;
+using IDEKA::preprocessor;
+
+def tok_types(byte* text, int* out, int cap) -> int
+{
+    int n = 0;
+    int len = 0;
+    while (text[len]!?) { len++; };
+    Lexer lx(text, len);
+    defer lx.__exit();
+    lx.dirs = true;
+    if (!lx.tokenize()) { return -1; };
+    while (n < lx.count & n < cap)
+    {
+        out[n] = lx.tokens[n].type;
+        n++;
+    };
+    return lx.count;
+};
+
+def t_directive_tokens() -> void
+{
+    int[32] t;
+    int n;
+    n = tok_types("#ifdef A | B\nint x;\n#else\n#endif;\n\0", @t[0], 32);
+    expect_eq<int>(t[0], TokenType.PP_IFDEF, "ifdef\0");
+    expect_eq<int>(t[1], TokenType.IDENTIFIER, "name\0");
+    expect_eq<int>(t[2], TokenType.LOGICAL_OR, "or\0");
+    expect_eq<int>(t[3], TokenType.IDENTIFIER, "name 2\0");
+    expect_eq<int>(t[4], TokenType.PP_EOL, "eol\0");
+    expect_eq<int>(t[5], TokenType.SINT, "code kept\0");
+    expect_eq<int>(t[8], TokenType.PP_ELSE, "else\0");
+    expect_eq<int>(t[9], TokenType.PP_EOL, "else eol\0");
+    expect_eq<int>(t[10], TokenType.PP_ENDIF, "endif\0");
+    expect_eq<int>(t[11], TokenType.SEMICOLON, "endif semicolon\0");
+    expect_eq<int>(t[12], TokenType.PP_EOL, "endif eol\0");
+    expect_eq<int>(t[13], TokenType.EOF, "eof\0");
+
+    n = tok_types("#import <a.idk, b/c.idk>;\n#def N 4;\n\0", @t[0], 32);
+    expect_eq<int>(t[0], TokenType.PP_IMPORT, "import\0");
+    expect_eq<int>(t[1], TokenType.PP_RAW, "raw text\0");
+    expect_eq<int>(t[2], TokenType.PP_EOL, "import eol\0");
+    expect_eq<int>(t[3], TokenType.PP_DEF, "def\0");
+    expect_eq<int>(t[4], TokenType.IDENTIFIER, "def name\0");
+    expect_eq<int>(t[5], TokenType.SINT_LITERAL, "def value\0");
+    expect_eq<int>(t[6], TokenType.SEMICOLON, "def semicolon\0");
+    expect_eq<int>(t[7], TokenType.PP_EOL, "def eol\0");
+
+    // a '#' that does not start a line is not a directive, and neither is an unknown name
+    n = tok_types("x #def\n#nothing\n\0", @t[0], 32);
+    expect_true(t[0] !== TokenType.PP_DEF, "not at line start\0");
+    expect_true(t[1] !== TokenType.PP_DEF, "not at line start 2\0");
+
+    // a #psub goes on while its line ends in '#'
+    n = tok_types("#psub f(a) a + #\n  a\nint z;\n\0", @t[0], 32);
+    expect_eq<int>(t[0], TokenType.PP_PSUB, "psub\0");
+    int k;
+    while (k < n) { if (t[k] == TokenType.PP_EOL) { break; }; k++; };
+    expect_eq<int>(t[k + 1], TokenType.SINT, "code after the psub\0");
+
+    // a list that stays open runs to its semicolon
+    n = tok_types("#import <a.idk,\n b.idk>;\nint q;\n\0", @t[0], 32);
+    expect_eq<int>(t[0], TokenType.PP_IMPORT, "open import\0");
+    expect_eq<int>(t[2], TokenType.PP_EOL, "open import ends at the semicolon\0");
+    expect_eq<int>(t[3], TokenType.SINT, "code after it\0");
+};
+
+def t_comments() -> void
+{
+    int[32] t;
+    int n = tok_types("int x; // line\n/// block\n over lines ///\nint y = 1; /// a /// int z;\nbyte* s = \"a // b\";\n\0", @t[0], 32);
+    expect_eq<int>(t[2], TokenType.SEMICOLON, "after the first statement\0");
+    expect_eq<int>(t[3], TokenType.SINT, "after a line comment and a block comment\0");
+    expect_eq<int>(t[7], TokenType.SEMICOLON, "end of y\0");
+    expect_eq<int>(t[8], TokenType.SINT, "after an inline block comment\0");
+    expect_eq<int>(t[11], TokenType.BYTE, "next line\0");
+    expect_eq<int>(t[15], TokenType.STRING_LITERAL, "a string keeps its slashes\0");
+};
+
+def t_load() -> void
+{
+    Preprocessor env("tests/loader/a.idk\0");
+    defer env.__exit();
+    env.add_default_macros();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_true(ld.load("tests/loader/a.idk\0"), "load\0");
+    expect_eq<int>(ld.ucount, 3, "three files\0");
+
+    Lexer lx("\0", 0);
+    defer lx.__exit();
+    expect_true(ld.give(@lx), "give\0");
+    Parser ps(@lx);
+    defer ps.__exit();
+    ld.srcmap(@ps.sm);
+    Node* prog = ps.parse();
+    expect_false(ps.failed, "parse\0");
+    // flat: bb, cc, x, y
+    expect_eq<int>(prog.l0.len, 4, "four statements\0");
+    Node* n = prog.l0.items[0];
+    expect_eq<int>(IDEKA::srcmap::srcmap_line(@ps.sm, n.line), 1, "bb line in b.idk\0");
+    byte* p = IDEKA::srcmap::srcmap_path(@ps.sm, n.line);
+    expect_true(p!?, "bb file\0");
+    n = prog.l0.items[1];
+    expect_eq<int>(IDEKA::srcmap::srcmap_line(@ps.sm, n.line), 1, "cc line in c.idk\0");
+    n = prog.l0.items[2];
+    expect_eq<int>(IDEKA::srcmap::srcmap_line(@ps.sm, n.line), 3, "x line in a.idk\0");
+    n = prog.l0.items[3];
+    expect_eq<int>(IDEKA::srcmap::srcmap_line(@ps.sm, n.line), 5, "y line in a.idk\0");
+};
+
+def t_kept() -> void
+{
+    Preprocessor env("tests/loader/a.idk\0");
+    defer env.__exit();
+    env.add_default_macros();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_true(ld.load("tests/loader/a.idk\0"), "load\0");
+    Lexer lx("\0", 0);
+    defer lx.__exit();
+    ld.give(@lx);
+    Parser ps(@lx);
+    defer ps.__exit();
+    ps.keep_imports = true;
+    ld.srcmap(@ps.sm);
+    Node* prog = ps.parse();
+    expect_false(ps.failed, "parse\0");
+    // the import of b.idk, x, y: the second import brings nothing
+    expect_eq<int>(prog.l0.len, 3, "three statements\0");
+    Node* imp = prog.l0.items[0];
+    expect_eq<int>(imp.kind, NodeKind.IMPORT_FILE, "import node\0");
+    expect_eq<int>(imp.l0.len, 2, "bb and the import of c.idk\0");
+    expect_eq<int>(((Node*)imp.l0.items[1]).kind, NodeKind.IMPORT_FILE, "nested import\0");
+};
+
+def t_namespace() -> void
+{
+    Preprocessor env("tests/loader/ns.idk\0");
+    defer env.__exit();
+    env.add_default_macros();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_true(ld.load("tests/loader/ns.idk\0"), "load\0");
+    Lexer lx("\0", 0);
+    defer lx.__exit();
+    ld.give(@lx);
+    Parser ps(@lx);
+    defer ps.__exit();
+    ld.srcmap(@ps.sm);
+    Node* prog = ps.parse();
+    expect_false(ps.failed, "parse\0");
+    Node* ns = prog.l0.items[0];
+    if (ns.kind == NodeKind.NAMESPACE_DEF_STATEMENT) { ns = ns.a; };
+    expect_eq<int>(ns.kind, NodeKind.NAMESPACE_DEF, "namespace\0");
+    expect_eq<int>(node_count(ns, 0), 1, "the imported function is the namespace's\0");
+    expect_eq<int>(node_count(ns.a, 0), 2, "own variable and imported variable\0");
+    expect_true(ns.e!?, "file record\0");
+    expect_eq<int>(node_count(ns.e, 0), 1, "one imported file\0");
+    expect_eq<int>(node_child(ns.e, 0, 0).kind, NodeKind.IMPORT_FILE, "import file node\0");
+};
+
+def t_missing() -> void
+{
+    Preprocessor env("tests/loader/a.idk\0");
+    defer env.__exit();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_false(ld.load("tests/loader/nothing_here.idk\0"), "missing file\0");
+    expect_eq<int>(ld.err_kind, LoadError.NOT_FOUND, "not found\0");
+};
+
+def has_name(Node* prog, byte* w) -> bool
+{
+    int i, k;
+    bool same;
+    Node* d;
+    while (i < prog.l0.len)
+    {
+        d = prog.l0.items[i];
+        k = 0;
+        same = true;
+        while (w[k] !== 0 | d.text[k] !== 0)
+        {
+            if (w[k] !== d.text[k])
+            {
+                same = false;
+                break;
+            };
+            k++;
+        };
+        if (same) { -> true; };
+        i++;
+    };
+    -> false;
+};
+
+def t_macros() -> void
+{
+    Preprocessor env("tests/loader/m.idk\0");
+    defer env.__exit();
+    env.add_default_macros();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_true(ld.load("tests/loader/m.idk\0"), "load\0");
+    Lexer lx("\0", 0);
+    defer lx.__exit();
+    ld.give(@lx);
+    Parser ps(@lx);
+    defer ps.__exit();
+    ld.srcmap(@ps.sm);
+    Node* prog = ps.parse();
+    expect_false(ps.failed, "parse\0");
+    expect_true(has_name(prog, "a\0"), "a\0");
+    expect_true(has_name(prog, "yes1\0"), "else branch\0");
+    expect_true(has_name(prog, "yes2\0"), "ifdef branch\0");
+    expect_true(has_name(prog, "yes3\0"), "or condition\0");
+    expect_true(has_name(prog, "yes4\0"), "ifpsub\0");
+    expect_true(has_name(prog, "yes5\0"), "nested\0");
+    expect_true(has_name(prog, "late\0"), "late\0");
+    expect_false(has_name(prog, "no1\0"), "no1\0");
+    expect_false(has_name(prog, "no2\0"), "no2\0");
+    expect_false(has_name(prog, "no3\0"), "no3\0");
+};
+
+def t_arity() -> void
+{
+    Preprocessor env("tests/loader/bad_arity.idk\0");
+    defer env.__exit();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_false(ld.load("tests/loader/bad_arity.idk\0"), "load fails\0");
+    expect_eq<int>(ld.err_kind, LoadError.SYNTAX, "syntax\0");
+};
+
+def pp_cstrlen_t(byte* s) -> int
+{
+    int n;
+    while (s[n] !== 0) { n++; };
+    -> n;
+};
+
+def tok_value_is(Lexer* lx, int type, int nth, byte* want) -> bool
+{
+    int i, seen, k;
+    while (i < lx.count)
+    {
+        if (lx.tokens[i].type == type)
+        {
+            if (seen == nth)
+            {
+                if (lx.tokens[i].vlen !== pp_cstrlen_t(want)) { -> false; };
+                while (k < lx.tokens[i].vlen)
+                {
+                    if (lx.arena[lx.tokens[i].voff + k] !== want[k]) { -> false; };
+                    k++;
+                };
+                -> true;
+            };
+            seen++;
+        };
+        i++;
+    };
+    -> false;
+};
+
+def t_interp() -> void
+{
+    Preprocessor env("tests/loader/f.idk\0");
+    defer env.__exit();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_true(ld.load("tests/loader/f.idk\0"), "load\0");
+    Lexer lx("\0", 0);
+    defer lx.__exit();
+    ld.give(@lx);
+    expect_true(tok_value_is(@lx, TokenType.F_STRING, 0, "f\"v={5} w={( 5 + 1 )} {{N}} z={q}\"\0"), "f-string\0");
+    expect_true(tok_value_is(@lx, TokenType.I_STRING, 0, "i\"a {} b {}\":{5; ( 1 + 5 )}\0"), "i-string\0");
+    expect_true(tok_value_is(@lx, TokenType.F_STRING, 1, "f\"plain {k}\"\0"), "untouched\0");
+};
+
+def count_names(Node* prog, byte* w) -> int
+{
+    int i, k, r;
+    bool same;
+    Node* d;
+    while (i < prog.l0.len)
+    {
+        d = prog.l0.items[i];
+        k = 0;
+        same = true;
+        while (w[k] !== 0 | d.text[k] !== 0)
+        {
+            if (w[k] !== d.text[k])
+            {
+                same = false;
+                break;
+            };
+            k++;
+        };
+        if (same) { r++; };
+        i++;
+    };
+    -> r;
+};
+
+def t_segments() -> void
+{
+    Preprocessor env("tests/loader/seg_root.idk\0");
+    defer env.__exit();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_true(ld.load("tests/loader/seg_root.idk\0"), "load\0");
+    Lexer lx("\0", 0);
+    defer lx.__exit();
+    ld.give(@lx);
+    Parser ps(@lx);
+    defer ps.__exit();
+    ld.srcmap(@ps.sm);
+    Node* prog = ps.parse();
+    expect_false(ps.failed, "parse\0");
+    // A: a1, ab.  B + !A: nothing (the ! drops B too, it overlaps A).  ^A: everything but a1 (ab is shared with B)
+    expect_eq<int>(count_names(prog, "a1\0"), 1, "a1 once\0");
+    expect_eq<int>(count_names(prog, "b1\0"), 1, "b1 once\0");
+    expect_eq<int>(count_names(prog, "ab\0"), 2, "ab twice\0");
+    expect_eq<int>(count_names(prog, "before\0"), 1, "before once\0");
+    expect_eq<int>(count_names(prog, "root\0"), 1, "root\0");
+};
+
+def t_stop() -> void
+{
+    Preprocessor env("tests/loader/stop.idk\0");
+    defer env.__exit();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_false(ld.load("tests/loader/stop.idk\0"), "stopped\0");
+    expect_eq<int>(ld.err_kind, LoadError.STOP, "stop kind\0");
+};
+
+def t_package() -> void
+{
+    standard::fs::env_set("IPM_ROOT\0", "tests/loader/ipmroot\0");
+    Preprocessor env("tests/loader/pkg.idk\0");
+    defer env.__exit();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_true(ld.load("tests/loader/pkg.idk\0"), "package load\0");
+    expect_eq<int>(ld.ucount, 2, "package is a unit\0");
+
+    Lexer lx("\0", 0);
+    defer lx.__exit();
+    expect_true(ld.give(@lx), "give\0");
+    Parser ps(@lx);
+    defer ps.__exit();
+    ld.srcmap(@ps.sm);
+    Node* prog = ps.parse();
+    expect_false(ps.failed, "parse\0");
+    expect_eq<int>(count_names(prog, "lpfun\0"), 1, "package function\0");
+    expect_eq<int>(count_names(prog, "after\0"), 1, "own function\0");
+
+    Preprocessor env2("tests/loader/pkg_missing.idk\0");
+    defer env2.__exit();
+    Loader ld2;
+    ld2.__init(@env2);
+    defer ld2.__exit();
+    expect_false(ld2.load("tests/loader/pkg_missing.idk\0"), "missing package\0");
+    expect_eq<int>(ld2.err_kind, LoadError.NOT_FOUND, "missing package kind\0");
+};
+
+def t_blocks() -> void
+{
+    Preprocessor env("tests/loader/blk.idk\0");
+    defer env.__exit();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_true(ld.load("tests/loader/blk.idk\0"), "load\0");
+    expect_eq<int>(ld.ucount, 4, "four files\0");
+    Lexer lx("\0", 0);
+    defer lx.__exit();
+    expect_true(ld.give(@lx), "give\0");
+    Parser ps(@lx);
+    defer ps.__exit();
+    ld.srcmap(@ps.sm);
+    Node* prog = ps.parse();
+    expect_false(ps.failed, "parse\0");
+    expect_eq<int>(prog.l0.len, 3, "struct, union, function\0");
+};
+
+def t_enum_import() -> void
+{
+    Preprocessor env("tests/loader/blk_enum_root.idk\0");
+    defer env.__exit();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_true(ld.load("tests/loader/blk_enum_root.idk\0"), "load\0");
+    Lexer lx("\0", 0);
+    defer lx.__exit();
+    expect_true(ld.give(@lx), "give\0");
+    Parser ps(@lx);
+    defer ps.__exit();
+    ld.srcmap(@ps.sm);
+    Node* prog = ps.parse();
+    expect_false(ps.failed, "parse\0");
+    expect_eq<int>(prog.l0.len, 2, "two enums\0");
+    Node* e1 = ((Node*)prog.l0.items[0]).a;
+    Node* e2 = ((Node*)prog.l0.items[1]).a;
+    expect_true(e1!?, "first enum\0");
+    expect_true(e2!?, "second enum\0");
+    expect_eq<int>(e1.l0.len, 3, "Color members\0");
+    expect_eq<int>(e2.l0.len, 4, "Mixed members\0");
+};
+
+def t_selfdef() -> void
+{
+    Preprocessor env("tests/loader/selfdef.idk\0");
+    defer env.__exit();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_false(ld.load("tests/loader/selfdef.idk\0"), "self reference refused\0");
+    expect_eq<int>(ld.err_kind, LoadError.SYNTAX, "self reference kind\0");
+};
+
+def t_strings_and_comments() -> void
+{
+    Preprocessor env("tests/loader/cmt.idk\0");
+    defer env.__exit();
+    Loader ld;
+    ld.__init(@env);
+    defer ld.__exit();
+    expect_true(ld.load("tests/loader/cmt.idk\0"), "load\0");
+    Lexer lx("\0", 0);
+    defer lx.__exit();
+    expect_true(ld.give(@lx), "give\0");
+    Parser ps(@lx);
+    defer ps.__exit();
+    ld.srcmap(@ps.sm);
+    Node* prog = ps.parse();
+    expect_false(ps.failed, "parse\0");
+    expect_eq<int>(prog.l0.len, 2, "string and int\0");
+};
+
+def main() -> int
+{
+    test_init("iloader.idk\0");
+    test_run("directive tokens\0", @t_directive_tokens);
+    test_run("comments\0", @t_comments);
+    test_run("load and parse\0", @t_load);
+    test_run("imports kept\0", @t_kept);
+    test_run("namespace import\0", @t_namespace);
+    test_run("missing file\0", @t_missing);
+    test_run("macros and conditionals\0", @t_macros);
+    test_run("macro arity\0", @t_arity);
+    test_run("interpolations\0", @t_interp);
+    test_run("segments\0", @t_segments);
+    test_run("stop\0", @t_stop);
+    test_run("package\0", @t_package);
+    test_run("imports in bodies\0", @t_blocks);
+    test_run("imports in enums\0", @t_enum_import);
+    test_run("self referencing def\0", @t_selfdef);
+    test_run("comments and strings\0", @t_strings_and_comments);
+    return test_summary();
+};

@@ -34,6 +34,7 @@
 
 #ifndef IDEKA_PARSER
 #import "iparser.idk";
+#import "iloader.idk";
 #endif;
 
 #ifndef IDEKA_IDKVMCODEGEN
@@ -59,6 +60,7 @@ using IDEKA::check;
 using IDEKA::typer;
 using IDEKA::lexer;
 using IDEKA::parser;
+using IDEKA::loader;
 using IDEKA::IDKVM;
 using IDEKA::idkvmcodegen;
 
@@ -30153,6 +30155,23 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
 
             // The text of line ln (1 based) of text[0, n), stripped, and the indent it had, into
             // out. False when the line is not there.
+            // Pushes statement s on v, the statements of an imported file in its place
+            ct_push_flat(PtrVec* v, Node* s) -> void
+            {
+                int i;
+                if (s.kind == NodeKind.IMPORT_FILE)
+                {
+                    while (i < s.l0.len)
+                    {
+                        this.ct_push_flat(v, (Node*)s.l0.items[i]);
+                        i++;
+                    };
+                    ->;
+                };
+                pv_push(v, (void*)s);
+                ->;
+            };
+
             ct_line_of(byte* text, int n, int ln, FvmBuf* out, int* indent) -> bool
             {
                 int cur = 1;
@@ -30289,7 +30308,7 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 Parser* sp;
                 PtrVec* stmts;
                 Node* stmt;
-                byte* t, sdir;
+                byte* sdir;
                 void* fh;
                 int i, k, n, ln, col, indent;
                 bool ok;
@@ -30364,14 +30383,17 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                     }
                     default {};
                 };
-                ok = pp.process();
+                // the loader and its text live as long as the program: the nodes borrow from them
+                Loader* ld = (Loader*)fmalloc((u64)((sizeof(Loader) + 7) / 8));
+                ld.__init(@pp);
+                ok = ld.load(tn.mem);
                 remove(tn.mem);
                 switch (!ok)
                 {
                     case (true)
                     {
                         m.put_str(g"compiler.import: \0");
-                        m.put_str(pp.err_text());
+                        m.put_str(ld.err_text());
                         m.put(0);
                         this.ct_import_fail(at, kind, path, m.mem);
                         m.__exit(); tn.__exit(); wr.__exit(); tx.__exit();
@@ -30381,30 +30403,17 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 };
 
                 // an empty import compiles nothing
-                n = pp.text_len();
-                i = 0;
-                while (i < n & (pp.text_ptr()[i] == 32 | pp.text_ptr()[i] == 9 | pp.text_ptr()[i] == 10 | pp.text_ptr()[i] == 13)) { i++; };
-                switch (i >= n)
+                n = ld.text_len();
+                switch (ld.units[0].count <= 1)
                 {
                     case (true) { m.__exit(); tn.__exit(); wr.__exit(); tx.__exit(); -> true; }
                     default {};
                 };
 
-                t = ts_dup(pp.text_ptr());
-                this.keep((void*)t);
                 sl = (Lexer*)fmalloc((u64)((sizeof(Lexer) + 7) / 8));
-                sl.__init(t, n);
+                sl.__init(g"\0", 0);
                 pv_push(this.ct_lex, (void*)sl);
-                switch (!sl.tokenize())
-                {
-                    case (true)
-                    {
-                        this.ct_fail(at, g"comptime execution failed: \0", IDEKA::lexer::error_message(sl.err_code));
-                        m.__exit(); tn.__exit(); wr.__exit(); tx.__exit();
-                        -> false;
-                    }
-                    default {};
-                };
+                ld.give(sl);
                 sp = (Parser*)fmalloc((u64)((sizeof(Parser) + 7) / 8));
                 sp.__init(sl);
                 pv_push(this.ct_par, (void*)sp);
@@ -30417,11 +30426,11 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                 {
                     stmt = sp.statement();
                     switch (sp.failed) { case (true) { break; } default {}; };
-                    switch (stmt!?) { case (true) { pv_push(stmts, (void*)stmt); } default {}; };
+                    switch (stmt!?) { case (true) { this.ct_push_flat(stmts, stmt); } default {}; };
                     k = 0;
                     while (k < sp.pending.len)
                     {
-                        pv_push(stmts, sp.pending.items[k]);
+                        this.ct_push_flat(stmts, (Node*)sp.pending.items[k]);
                         k++;
                     };
                     sp.pending.len = 0;
@@ -30478,20 +30487,22 @@ has_op_overload(int op) -> bool -> this.op_overloads(op)!?;
                         tx.clear();
                         indent = 0;
                         ok = false;
-                        switch (ln >= 1 & ln <= pp.map_line.len)
+                        IDEKA::srcmap::SrcMap psm;
+                        ld.srcmap(@psm);
+                        switch (IDEKA::srcmap::srcmap_valid(@psm, ln))
                         {
                             case (true)
                             {
-                                m.put_str(this.ct_basename(pp.line_files()[ln - 1]));
-                                k = pp.map_line.arr[ln - 1];
-                                ok = this.ct_src_line(pp.line_files()[ln - 1], k, @tx, @indent);
-                                switch (!ok) { case (true) { ok = this.ct_line_of(pp.text_ptr(), pp.text_len(), k, @tx, @indent); } default {}; };
+                                m.put_str(this.ct_basename(IDEKA::srcmap::srcmap_path(@psm, ln)));
+                                k = IDEKA::srcmap::srcmap_line(@psm, ln);
+                                ok = this.ct_src_line(IDEKA::srcmap::srcmap_path(@psm, ln), k, @tx, @indent);
+                                switch (!ok) { case (true) { ok = this.ct_line_of(ld.text_ptr(), ld.text_len(), k, @tx, @indent); } default {}; };
                             }
                             default
                             {
                                 m.put_str(path);
                                 k = ln;
-                                switch (ln >= 1) { case (true) { ok = this.ct_line_of(pp.text_ptr(), pp.text_len(), ln, @tx, @indent); } default {}; };
+                                switch (ln >= 1) { case (true) { ok = this.ct_line_of(ld.text_ptr(), ld.text_len(), ln, @tx, @indent); } default {}; };
                             };
                         };
                         m.put(58);

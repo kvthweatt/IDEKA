@@ -1,4 +1,4 @@
-<h1 align="center">IDEKA v3.0.1 "Gracious Guillotine"</h1>
+<h1 align="center">IDEKA v3.0.6 "Gracious Guillotine - Phantom"</h1>
 
 <p align="center">
     <img width="512" height="512" alt="IDEKA Logo" src="https://github.com/user-attachments/assets/58da57a7-1924-48a2-ba29-c2040d9343eb" />

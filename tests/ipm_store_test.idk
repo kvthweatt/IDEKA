@@ -1,0 +1,204 @@
+// Tests ipm_store.idk
+#import <standard.idk>, <testing.idk>, <ipm/ipm_store.idk>;
+
+using standard::io::console,
+      standard::testing,
+      standard::fs;
+
+global byte[1024] g_root;
+global byte* g_gz;
+global size_t g_gz_len;
+
+def manifest(byte* name, byte* version, byte* out) -> int
+{
+    int n, i;
+    byte* a = "# build { #[name] = \"\0";
+    byte* b = "\", #[version] = \"\0";
+    byte* c = "\", #[entrypoint] = \"main.idk\" };\n\0";
+    n = 0;
+    for (i = 0; a[i] !== (byte)0; i++) { out[n] = a[i]; n++; };
+    for (i = 0; name[i] !== (byte)0; i++) { out[n] = name[i]; n++; };
+    for (i = 0; b[i] !== (byte)0; i++) { out[n] = b[i]; n++; };
+    for (i = 0; version[i] !== (byte)0; i++) { out[n] = version[i]; n++; };
+    for (i = 0; c[i] !== (byte)0; i++) { out[n] = c[i]; n++; };
+    out[n] = (byte)0;
+    return n;
+};
+
+// An archive with package.idk (name, version), main.idk and util/more.idk. extra is one more entry name,
+// of type extra_type, or null.
+def make(byte* name, byte* version, byte* extra, byte extra_type) -> void
+{
+    tar::TarWriter w;
+    byte[512] m;
+    byte* raw;
+    size_t raw_len;
+    int n;
+
+    n = manifest(name, version, (byte*)@m);
+    tar::writer_init(@w);
+    tar::add_dir(@w, "util/\0", (ulong)0x1ED, (ulong)0);
+    tar::add_file(@w, "package.idk\0", (byte*)@m, (ulong)n, (ulong)0x1A4, (ulong)0);
+    tar::add_file(@w, "main.idk\0", "def f() -> int { return 1; };\n\0", (ulong)30, (ulong)0x1A4, (ulong)0);
+    tar::add_file(@w, "util/more.idk\0", "// more\n\0", (ulong)8, (ulong)0x1A4, (ulong)0);
+    if (extra !== (byte*)0) { tar::add_entry(@w, extra, extra_type, "x\0", (ulong)1, (ulong)0x1A4, (ulong)0); };
+    tar::writer_finish(@w, @raw, @raw_len);
+    gzip::gzip_compress(raw, raw_len, @g_gz, @g_gz_len);
+    ffree((u64)raw);
+};
+
+def t_unpack() -> void
+{
+    ipm::StoreError errs;
+    byte[1024] p;
+    byte[64] ver;
+    i64 len;
+    byte* text;
+
+    make("super-types\0", "1.2.0\0", (byte*)0, (byte)0);
+    expect_eq<int>((int)ipm::store_unpack((byte*)@g_root, g_gz, g_gz_len, "super-types\0", "1.2.0\0"), (int)errs.OK, "unpacks\0");
+    expect_true(ipm::store_has((byte*)@g_root, "super-types\0", "1.2.0\0"), "in the store\0");
+    ipm::store_dir((byte*)@g_root, "super-types\0", "1.2.0\0", (byte*)@p, 1024);
+    expect_true(fs_is_dir((byte*)@p), "package dir exists\0");
+    path_join((byte*)@p, "util/more.idk\0", (byte*)@p, 1024);
+    text = fs_read_all((byte*)@p, @len);
+    expect_not_null((void*)text, "nested file\0");
+    expect_eq<int>((int)len, 8, "nested file size\0");
+    ffree((u64)text);
+
+    // nothing left in tmp
+    path_join((byte*)@g_root, "tmp/super-types-1.2.0\0", (byte*)@p, 1024);
+    expect_false(fs_exists((byte*)@p), "tmp is clean\0");
+
+    // again replaces it
+    expect_eq<int>((int)ipm::store_unpack((byte*)@g_root, g_gz, g_gz_len, "super-types\0", "1.2.0\0"), (int)errs.OK, "unpacks over itself\0");
+    ffree((u64)g_gz);
+
+    expect_true(ipm::store_remove((byte*)@g_root, "super-types\0", "1.2.0\0"), "removes\0");
+    expect_false(ipm::store_has((byte*)@g_root, "super-types\0", "1.2.0\0"), "gone\0");
+};
+
+def refuse(byte* name, byte* version, byte* want_name, byte* want_ver, byte* extra, byte extra_type, ipm::StoreError want, byte* msg) -> void
+{
+    byte[1024] p;
+    make(name, version, extra, extra_type);
+    expect_eq<int>((int)ipm::store_unpack((byte*)@g_root, g_gz, g_gz_len, want_name, want_ver), (int)want, msg);
+    expect_false(ipm::store_has((byte*)@g_root, want_name, want_ver), "nothing was stored\0");
+    ffree((u64)g_gz);
+};
+
+def t_refused() -> void
+{
+    ipm::StoreError errs;
+    refuse("a\0", "1.0.0\0", "a\0", "1.0.0\0", "../evil\0", (byte)48, errs.UNSAFE_PATH, "parent path\0");
+    refuse("a\0", "1.0.0\0", "a\0", "1.0.0\0", "/etc/evil\0", (byte)48, errs.UNSAFE_PATH, "absolute path\0");
+    refuse("a\0", "1.0.0\0", "a\0", "1.0.0\0", "link\0", (byte)50, errs.BAD_ENTRY, "symlink entry\0");
+    refuse("a\0", "1.0.0\0", "a\0", "1.0.0\0", "dev\0", (byte)51, errs.BAD_ENTRY, "device entry\0");
+    refuse("a\0", "1.0.0\0", "b\0", "1.0.0\0", (byte*)0, (byte)0, errs.MISMATCH, "name differs\0");
+    refuse("a\0", "1.0.0\0", "a\0", "1.0.1\0", (byte*)0, (byte)0, errs.MISMATCH, "version differs\0");
+};
+
+def t_broken() -> void
+{
+    ipm::StoreError errs;
+    byte[40] junk;
+    tar::TarWriter w;
+    byte* raw; size_t raw_len;
+    int i;
+    for (i = 0; i < 40; i++) { junk[i] = (byte)i; };
+    expect_eq<int>((int)ipm::store_unpack((byte*)@g_root, (byte*)@junk, (size_t)40, "a\0", "1.0.0\0"), (int)errs.BAD_ARCHIVE, "not gzip\0");
+
+    // a valid archive that has no package.idk
+    tar::writer_init(@w);
+    tar::add_file(@w, "main.idk\0", "x\0", (ulong)1, (ulong)0x1A4, (ulong)0);
+    tar::writer_finish(@w, @raw, @raw_len);
+    gzip::gzip_compress(raw, raw_len, @g_gz, @g_gz_len);
+    ffree((u64)raw);
+    expect_eq<int>((int)ipm::store_unpack((byte*)@g_root, g_gz, g_gz_len, "a\0", "1.0.0\0"), (int)errs.NO_MANIFEST, "no manifest\0");
+    ffree((u64)g_gz);
+
+    // a manifest that does not parse
+    tar::writer_init(@w);
+    tar::add_file(@w, "package.idk\0", "# build { #[name] = \"A\" };\0", (ulong)26, (ulong)0x1A4, (ulong)0);
+    tar::writer_finish(@w, @raw, @raw_len);
+    gzip::gzip_compress(raw, raw_len, @g_gz, @g_gz_len);
+    ffree((u64)raw);
+    expect_eq<int>((int)ipm::store_unpack((byte*)@g_root, g_gz, g_gz_len, "a\0", "1.0.0\0"), (int)errs.MANIFEST, "bad manifest\0");
+    ffree((u64)g_gz);
+};
+
+def t_state() -> void
+{
+    byte[130] out;
+    expect_false(ipm::state_get((byte*)@g_root, "a\0", 1, (byte*)@out, 130), "empty\0");
+    expect_true(ipm::state_put((byte*)@g_root, "a\0", "1.0.0\0", "shaA\0", "keyA\0"), "put a\0");
+    expect_true(ipm::state_put((byte*)@g_root, "b\0", "2.0.0\0", "shaB\0", "keyB\0"), "put b\0");
+    expect_true(ipm::state_get((byte*)@g_root, "a\0", 1, (byte*)@out, 130), "get version\0");
+    expect_str_eq((byte*)@out, "1.0.0\0", "a version\0");
+    expect_true(ipm::state_get((byte*)@g_root, "b\0", 2, (byte*)@out, 130), "get hash\0");
+    expect_str_eq((byte*)@out, "shaB\0", "b hash\0");
+    expect_true(ipm::state_put((byte*)@g_root, "a\0", "1.1.0\0", "shaA2\0", "keyA\0"), "replace a\0");
+    ipm::state_get((byte*)@g_root, "a\0", 1, (byte*)@out, 130);
+    expect_str_eq((byte*)@out, "1.1.0\0", "a replaced\0");
+    expect_true(ipm::state_del((byte*)@g_root, "a\0"), "delete a\0");
+    expect_false(ipm::state_get((byte*)@g_root, "a\0", 1, (byte*)@out, 130), "a gone\0");
+    expect_true(ipm::state_get((byte*)@g_root, "b\0", 1, (byte*)@out, 130), "b stays\0");
+    // "ab" is not "a"
+    ipm::state_put((byte*)@g_root, "ab\0", "9.9.9\0", "x\0", "y\0");
+    ipm::state_del((byte*)@g_root, "a\0");
+    expect_true(ipm::state_get((byte*)@g_root, "ab\0", 1, (byte*)@out, 130), "prefix name untouched\0");
+};
+
+def t_keys() -> void
+{
+    expect_eq<int>(ipm::key_check((byte*)@g_root, "pkg\0", "aaaa\0"), 0, "unknown name\0");
+    expect_true(ipm::key_bind((byte*)@g_root, "pkg\0", "aaaa\0"), "bind\0");
+    expect_eq<int>(ipm::key_check((byte*)@g_root, "pkg\0", "aaaa\0"), 1, "same key\0");
+    expect_eq<int>(ipm::key_check((byte*)@g_root, "pkg\0", "bbbb\0"), 2, "other key\0");
+    expect_eq<int>(ipm::key_check((byte*)@g_root, "pk\0", "aaaa\0"), 0, "prefix is another name\0");
+};
+
+def t_lock() -> void
+{
+    ipm::Index ix;
+    ipm::Resolution res;
+    byte[130] out;
+    byte[1024] p;
+    ipm::index_init(@ix, 4);
+    ipm::scopy((byte*)@ix.e[0].name, "lib\0", 64);
+    ipm::scopy((byte*)@ix.e[0].version, "1.5.0\0", 32);
+    ipm::scopy((byte*)@ix.e[0].sha256, "shaL\0", 65);
+    ipm::scopy((byte*)@ix.e[1].name, "app\0", 64);
+    ipm::scopy((byte*)@ix.e[1].version, "1.0.0\0", 32);
+    ipm::scopy((byte*)@ix.e[1].sha256, "shaA\0", 65);
+    res.n = 2;
+    res.order[0] = @ix.e[0];
+    res.order[1] = @ix.e[1];
+    path_join((byte*)@g_root, "ipm.lock\0", (byte*)@p, 1024);
+    expect_true(ipm::lock_write((byte*)@p, @res), "writes\0");
+    expect_true(ipm::lock_get((byte*)@p, "lib\0", 1, (byte*)@out, 130), "lib version\0");
+    expect_str_eq((byte*)@out, "1.5.0\0", "1.5.0\0");
+    expect_true(ipm::lock_get((byte*)@p, "app\0", 2, (byte*)@out, 130), "app hash\0");
+    expect_str_eq((byte*)@out, "shaA\0", "hash\0");
+    expect_false(ipm::lock_get((byte*)@p, "zzz\0", 1, (byte*)@out, 130), "unlocked name\0");
+    ipm::index_free(@ix);
+};
+
+def main() -> int
+{
+    byte[1024] t;
+    fs_temp_dir((byte*)@t, 1024);
+    path_join((byte*)@t, "ipm_store_test\0", (byte*)@g_root, 1024);
+    if (fs_exists((byte*)@g_root)) { fs_remove_all((byte*)@g_root); };
+    fs_mkdir_all((byte*)@g_root);
+
+    test_init("ipm_store.idk\0");
+    test_run("unpack\0", @t_unpack);
+    test_run("refused archives\0", @t_refused);
+    test_run("broken archives\0", @t_broken);
+    test_run("installed record\0", @t_state);
+    test_run("publisher keys\0", @t_keys);
+    test_run("lock file\0", @t_lock);
+    fs_remove_all((byte*)@g_root);
+    return test_summary();
+};

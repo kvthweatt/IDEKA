@@ -1,0 +1,2363 @@
+// Author: Karac V. Thweatt
+//
+// iloader.idk - the front of the compiler: files in, tokens out
+//
+// The lexer runs first. Every file is read and lexed on its own, once, with directives on, so a line such as
+// #import "x.idk"; arrives as directive tokens (see TokenType.PP_*). The loader walks those tokens, follows imports
+// into the files they name and leaves one token array per file (a LexUnit). An import is a single PP_UNIT token in
+// the importing file whose numeric_char is the index of the unit that file became. Unit 0 is the root file.
+//
+//     Preprocessor env(path);           // configuration only: library paths, constants, target
+//     Loader ld;
+//     ld.__init(@env);
+//     if (!ld.load(path)) { /* ld.err_text() */ };
+//     Lexer lx(...);                    // any lexer, it is given the root unit
+//     ld.give(@lx);
+//     Parser ps(@lx);                   // PP_UNIT tokens become IMPORT_FILE nodes
+//     ld.srcmap(@ps.sm);
+//
+// Locations: every file owns a range of lines of one combined text, in the order the files were loaded. A token's
+// line is its position in that combined text, and a SrcMap says which file and which line of it that is.
+
+#ifndef IDEKA_STANDARD
+#import <standard.idk>;
+#endif;
+
+#ifndef IDEKA_LEXER
+#import "ilexer.idk";
+#endif;
+
+#ifndef IDEKA_SRCMAP
+#import "isrcmap.idk";
+#endif;
+
+#ifndef IDEKA_PREPROCESSOR
+#import "ipreprocess.idk";
+#endif;
+
+#ifndef IDEKA_IPM_STORE
+#import "src/ipm/ipm_store.idk";
+#endif;
+
+#ifndef IDEKA_LOADER
+#def IDEKA_LOADER 1;
+
+using IDEKA::lexer;
+using IDEKA::preprocessor;
+using IDEKA::srcmap;
+
+namespace IDEKA
+{
+    namespace loader
+    {
+        enum LoadError
+        {
+            NONE,
+            SYNTAX,
+            NOT_FOUND,
+            IO,
+            ALLOC,
+            LEX,
+            STOP,
+            UNSUPPORTED
+        };
+
+        // A growing array of tokens
+        object TokVec
+        {
+            Token* a;
+            int n, cap;
+
+            __init() -> this
+            {
+                this.cap = 64;
+                this.n = 0;
+                this.a = (Token*)fmalloc((u64)this.cap * (u64)(sizeof(Token) / 8));
+                -> this;
+            };
+
+            __expr() -> TokVec* -> this;
+
+            __exit() -> void
+            {
+                if (this.a!?) { ffree((byte*)this.a); };
+                this.a = (Token*)0;
+                ->;
+            };
+
+            push(Token t) -> bool
+            {
+                u64 np;
+                if (this.n >= this.cap)
+                {
+                    np = frealloc((u64)this.a, (u64)this.cap * 2 * (u64)(sizeof(Token) / 8));
+                    if (np == 0) { -> false; };
+                    this.a = (Token*)np;
+                    this.cap = this.cap * 2;
+                };
+                this.a[this.n] = t;
+                this.n++;
+                -> true;
+            };
+        };
+
+        object Loader
+        {
+            Preprocessor* env;
+            Buf text;               // the text of every loaded file, one after the other, always ending a line
+            Buf varena;             // the token values of every loaded file
+            Buf errb;
+            Buf pathb, keyb;
+            IntVec fbase;           // first line (1 based) of each file in text
+            IntVec fnlines;         // lines of each file
+            IntVec fpath;           // pool offset in env of each file's path
+            LexUnit* units;
+            int ucount, ucap;
+            int err_kind;
+            int lex_code, lex_line, lex_col;     // the lexer error behind LoadError.LEX
+            int total_lines;
+            int* sm_lines;
+            byte** sm_files;
+            int sm_n;
+            bool first_file;
+            SymTab consts;          // #def constants: the tokens of the value
+            SymTab psubs;           // #psub macros: the parameter names and the tokens of the body
+            IntVec hide;            // constants being expanded right now
+            Buf rtext;              // texts that tokens refer to besides the files: constants of the environment, interpolations
+            Buf pb;                 // parameter names of a #psub being defined
+            bool changed;           // a pass of expansion replaced something
+            int* rm;                // location of each line of text in the program: files in the order the program reads them
+            Buf ptext;              // the text in that order, which is what the parser is given
+            bool ready;
+            SymTab tconsts;         // the constants as text, for what still reads them that way (see build_tconsts)
+            IntVec xl, xo;          // lines added with append_map: the local line and the offset of the path in xb
+            Buf xb;
+            int lex_start, lex_nbytes, lex_cp;   // more of the lexer error: where the character is in text, its length and code point
+
+            __init(Preprocessor* e) -> this
+            {
+                this.env = e;
+                this.text.__init();
+                this.varena.__init();
+                this.errb.__init();
+                this.pathb.__init();
+                this.keyb.__init();
+                this.fbase.__init();
+                this.fnlines.__init();
+                this.fpath.__init();
+                this.units = (LexUnit*)0;
+                this.ucount = 0;
+                this.ucap = 0;
+                this.err_kind = LoadError.NONE;
+                this.total_lines = 0;
+                this.sm_lines = (int*)0;
+                this.sm_files = (byte**)0;
+                this.sm_n = 0;
+                this.first_file = true;
+                this.consts.__init();
+                this.psubs.__init();
+                this.hide.__init();
+                this.pb.__init();
+                this.rtext.__init();
+                this.changed = false;
+                this.rm = (int*)0;
+                this.ptext.__init();
+                this.ready = false;
+                this.tconsts.__init();
+                this.xl.__init();
+                this.xo.__init();
+                this.xb.__init();
+                -> this;
+            };
+
+            __expr() -> Loader* -> this;
+
+            __exit() -> void
+            {
+                int i;
+                while (i < this.ucount)
+                {
+                    if (this.units[i].toks!?) { ffree((byte*)this.units[i].toks); };
+                    if (this.units[i].path!?) { ffree(this.units[i].path); };
+                    i++;
+                };
+                if (this.units!?) { ffree((byte*)this.units); };
+                this.units = (LexUnit*)0;
+                this.free_map();
+                this.text.__exit();
+                this.varena.__exit();
+                this.errb.__exit();
+                this.pathb.__exit();
+                this.keyb.__exit();
+                this.fbase.__exit();
+                this.fnlines.__exit();
+                this.fpath.__exit();
+                this.consts.__exit();
+                this.psubs.__exit();
+                this.hide.__exit();
+                this.pb.__exit();
+                this.rtext.__exit();
+                if (this.rm!?) { ffree((byte*)this.rm); };
+                this.ptext.__exit();
+                this.tconsts.__exit();
+                this.xl.__exit();
+                this.xo.__exit();
+                this.xb.__exit();
+                ->;
+            };
+
+            err_text() -> byte* -> this.errb.mem;
+
+            fail(int kind) -> void
+            {
+                this.err_kind = kind;
+                this.errb.clear();
+                ->;
+            };
+
+            free_map() -> void
+            {
+                if (this.sm_lines!?) { ffree((byte*)this.sm_lines); };
+                if (this.sm_files!?) { ffree((byte*)this.sm_files); };
+                this.sm_lines = (int*)0;
+                this.sm_files = (byte**)0;
+                this.sm_n = 0;
+                ->;
+            };
+
+            // Fills m for every line loaded so far. The arrays belong to the loader and live until the next call or __exit.
+            srcmap(SrcMap* m) -> void
+            {
+                int f, k, base, nl, o;
+                this.free_map();
+                this.sm_n = this.total_lines + this.xl.len;
+                if (this.sm_n > 0)
+                {
+                    this.sm_lines = (int*)fmalloc((u64)this.sm_n * 4);
+                    this.sm_files = (byte**)fmalloc((u64)this.sm_n * 8);
+                    while (f < this.fbase.len & f < this.ucount)
+                    {
+                        base = this.fbase.arr[f];
+                        nl = this.fnlines.arr[f];
+                        k = 0;
+                        while (k < nl)
+                        {
+                            o = base - 1 + k;
+                            if (this.ready) { o = this.rm[o] - 1; };
+                            this.sm_lines[o] = k + 1;
+                            this.sm_files[o] = this.units[f].path;
+                            k++;
+                        };
+                        f++;
+                    };
+                };
+                k = 0;
+                while (k < this.xl.len)
+                {
+                    this.sm_lines[this.total_lines + k] = this.xl.arr[k];
+                    this.sm_files[this.total_lines + k] = this.xb.mem + this.xo.arr[k];
+                    k++;
+                };
+                srcmap_set(m, this.sm_lines, this.sm_files, this.sm_n);
+                ->;
+            };
+
+            // ===== UNITS =====
+
+            new_unit() -> int
+            {
+                LexUnit* np;
+                int i;
+                if (this.ucount >= this.ucap)
+                {
+                    int nc = this.ucap * 2;
+                    if (nc < 16) { nc = 16; };
+                    np = (LexUnit*)fmalloc((u64)nc * (u64)(sizeof(LexUnit) / 8));
+                    if (np == (LexUnit*)0) { -> -1; };
+                    while (i < this.ucount)
+                    {
+                        np[i] = this.units[i];
+                        i++;
+                    };
+                    if (this.units!?) { ffree((byte*)this.units); };
+                    this.units = np;
+                    this.ucap = nc;
+                };
+                this.units[this.ucount].toks = (Token*)0;
+                this.units[this.ucount].count = 0;
+                this.units[this.ucount].path = (byte*)0;
+                this.ucount++;
+                -> this.ucount - 1;
+            };
+
+            // ===== LOADING =====
+
+            // Loads the root file and everything it imports. True on success.
+            load(byte* path) -> bool
+            {
+                int pl, u;
+                Preprocessor* e = this.env;
+                if (e.err_kind!?) { -> false; };
+                if (e.realpath_into(path))
+                {
+                    pl = pp_parent_len(e.rbuf.mem, e.rbuf.len);
+                    e.root_dir_off = e.pool_add(e.rbuf.mem, pl);
+                }
+                else
+                {
+                    pl = pp_parent_len(path, pp_cstrlen(path));
+                    e.root_dir_off = e.pool_add(path, pl);
+                };
+                if (!this.seed()) { -> false; };
+                u = this.load_file(path, pp_cstrlen(path), 0, (byte*)0, 0);
+                if (u < 0 | this.err_kind !== LoadError.NONE) { -> false; };
+                if (!this.refresh()) { -> false; };
+                this.build_tconsts();
+                this.order();
+                -> true;
+            };
+
+            // Reads, lexes and resolves the file named fp (resolver: 0 as written, 1 local, 2 stdlib).
+            // Returns its unit index, -1 on failure, -2 when the file was already loaded.
+            load_file(byte* fp_in, int fp_n, int resolver, byte* sel, int sel_n) -> int
+            {
+                Preprocessor* e = this.env;
+                Buf raw();
+                Buf content();
+                defer raw.__exit();
+                defer content.__exit();
+                int k, c, rc, fid, path_off, dir_off, pl, base, nl, u, i, ab, tb;
+                bool found;
+
+                this.pathb.clear();
+                while (k < fp_n)
+                {
+                    c = (int)fp_in[k];
+                    if (c == 92 | c == 47) { c = IDEKA_PP_SEP; };
+                    this.pathb.put(c);
+                    k++;
+                };
+                this.pathb.put(0);
+
+                switch (resolver)
+                {
+                    case (1) { found = e.resolve_local(this.pathb.mem, fp_n); }
+                    case (2) { found = e.resolve_stdlib(this.pathb.mem, fp_n); }
+                    default { found = e.resolve_default(this.pathb.mem, fp_n); };
+                };
+                if (!found)
+                {
+                    if (resolver == 1)
+                    {
+                        if (e.resolve_stdlib(this.pathb.mem, fp_n))
+                        {
+                            e.vline(g"[PREPROCESSOR] Could not find local import: \0", this.pathb.mem, fp_n, g"\0");
+                            e.vline(g"#import \"\0", this.pathb.mem, fp_n, g"\";\0");
+                            standard::io::console::println(g"--------^\0");
+                            e.vline(g"#import <\0", this.pathb.mem, fp_n, g">; // try this\0");
+                        };
+                    };
+                    this.fail(LoadError.NOT_FOUND);
+                    this.errb.put_str(g"Could not find import: \0");
+                    this.errb.put_n(this.pathb.mem, fp_n);
+                    -> -1;
+                };
+
+                // a file is read once
+                this.keyb.clear();
+                this.keyb.put_n(e.rbuf.mem, e.rbuf.len);
+                if (sel_n > 0)
+                {
+                    // an import with a segment selector expands every time, only a whole file is read once
+                    this.keyb.put(0);
+                    e.sel_key(sel, sel_n, @this.keyb);
+                };
+                if (sel_n == 0 & e.processed.find(this.keyb.mem, this.keyb.len) >= 0) { -> -2; };
+                e.processed.intern(this.keyb.mem, this.keyb.len);
+                fid = this.fbase.len;
+                path_off = e.pool_add(e.rbuf.mem, e.rbuf.len);
+                e.files.push(path_off);
+                pl = pp_parent_len(e.rbuf.mem, e.rbuf.len);
+                dir_off = e.pool_add(e.rbuf.mem, pl);
+
+                if (e.ovr_text!? & this.first_file) { rc = raw.load_text(e.ovr_text, e.ovr_len); }
+                else { rc = raw.load_file(e.pool.mem + path_off); };
+                this.first_file = false;
+                if (rc < 0)
+                {
+                    this.fail(LoadError.IO);
+                    this.errb.put_str(g"[PREPROCESSOR] Could not read file: \0");
+                    this.errb.put_str(e.pool.mem + path_off);
+                    -> -1;
+                };
+                if (rc == 1)
+                {
+                    e.vline(g"[PREPROCESSOR] WARNING: '\0", e.pool.mem + path_off, pp_cstrlen(e.pool.mem + path_off),
+                            g"' contains invalid UTF-8 sequences. Replacement characters (U+FFFD) have been substituted. Save the file as UTF-8 to silence this warning.\0");
+                };
+                content.put_n(raw.mem, raw.len);
+                if (!raw.ok | !content.ok)
+                {
+                    this.fail(LoadError.ALLOC);
+                    this.errb.put_str(g"[PREPROCESSOR] allocation failed\0");
+                    -> -1;
+                };
+
+                // the file's lines in the combined text
+                if (content.len > 0) { if (content.mem[content.len - 1] !== 10) { content.put(10); }; };
+                i = 0;
+                while (i < content.len)
+                {
+                    if (content.mem[i] == 10) { nl++; };
+                    i++;
+                };
+                base = this.total_lines + 1;
+                this.fbase.push(base);
+                this.fnlines.push(nl);
+                this.fpath.push(path_off);
+                this.total_lines = this.total_lines + nl;
+                tb = this.text.len;
+                this.text.put_n(content.mem, content.len);
+
+                u = this.new_unit();
+                if (u < 0)
+                {
+                    this.fail(LoadError.ALLOC);
+                    this.errb.put_str(g"[PREPROCESSOR] allocation failed\0");
+                    -> -1;
+                };
+
+                // a path of its own: the pool of the environment moves when it grows
+                pl = pp_cstrlen(e.pool.mem + path_off);
+                this.units[u].path = (byte*)fmalloc((u64)(pl + 1));
+                k = 0;
+                while (k <= pl)
+                {
+                    this.units[u].path[k] = e.pool.mem[path_off + k];
+                    k++;
+                };
+
+                // lex it. Its token values join the shared arena, so the units agree on where a value is
+                Lexer lx(content.mem, content.len);
+                defer lx.__exit();
+                lx.dirs = true;
+                lx.line = base;
+                if (!lx.tokenize())
+                {
+                    this.fail(LoadError.LEX);
+                    this.lex_code = lx.err_code;
+                    this.lex_line = lx.err_line;
+                    this.lex_col = lx.err_col;
+                    this.lex_start = lx.err_start + tb;
+                    this.lex_nbytes = lx.err_nbytes;
+                    this.lex_cp = lx.err_cp;
+                    -> -1;
+                };
+                ab = this.varena.len;
+                this.varena.put_n(lx.arena, lx.arena_len);
+                i = 0;
+                while (i < lx.count)
+                {
+                    lx.tokens[i].voff = lx.tokens[i].voff + ab;
+                    lx.tokens[i].soff = lx.tokens[i].soff + tb;
+                    i++;
+                };
+                e.dir_stack.push(dir_off);
+                rc = this.walk(@lx, u, sel, sel_n);
+                e.dir_stack.pop();
+                if (rc < 0) { -> -1; };
+                -> u;
+            };
+
+            tsz() -> int -> (int)(sizeof(Token) / 8);
+
+            err_at(int kind, byte* msg, int line) -> int
+            {
+                this.fail(kind);
+                this.errb.put_str(msg);
+                this.errb.put_str(f" at line {line}\0");
+                -> -1;
+            };
+
+            // True when the constant ent is the single token 0
+            const_is_zero(int ent) -> bool
+            {
+                Token* v;
+                if (this.consts.val_len(ent) !== this.tsz()) { -> false; };
+                v = (Token*)this.consts.val_ptr(ent);
+                -> v[0].vlen == 1 & this.varena.mem[v[0].voff] == '0';
+            };
+
+            // A name counts as defined when it is a constant that is not 0, or, for the psub conditionals, a #psub
+            is_defined(byte* name, int n, bool macros) -> bool
+            {
+                int e;
+                if (macros) { -> this.psubs.find(name, n) >= 0; };
+                e = this.consts.find(name, n);
+                if (e < 0) { -> false; };
+                -> !this.const_is_zero(e);
+            };
+
+            tok_is_word(Token t, byte* w) -> bool
+            {
+                int k;
+                if (t.type !== TokenType.IDENTIFIER) { -> false; };
+                while (k < t.vlen)
+                {
+                    if (w[k] == 0) { -> false; };
+                    if (this.varena.mem[t.voff + k] !== w[k]) { -> false; };
+                    k++;
+                };
+                -> w[t.vlen] == 0;
+            };
+
+            // The truth of the condition written in a[s, e): NAME, NAME | NAME, defined(NAME), !defined(NAME).
+            // ok is false when it is none of those.
+            cond_value(Token* a, int s, int e, bool macros, bool* ok) -> bool
+            {
+                int p = s;
+                bool inv, any;
+                *ok = true;
+                if (p >= e)
+                {
+                    *ok = false;
+                    -> false;
+                };
+                if (macros)
+                {
+                    if (a[p].type !== TokenType.IDENTIFIER) { *ok = false; -> false; };
+                    -> this.is_defined(this.varena.mem + a[p].voff, a[p].vlen, true);
+                };
+                if (a[p].type == TokenType.NOT)
+                {
+                    inv = true;
+                    p++;
+                };
+                if (p + 3 < e)
+                {
+                    if (this.tok_is_word(a[p], "defined\0") & a[p + 1].type == TokenType.LEFT_PAREN & a[p + 2].type == TokenType.IDENTIFIER
+                        & a[p + 3].type == TokenType.RIGHT_PAREN & p + 4 == e)
+                    {
+                        any = this.is_defined(this.varena.mem + a[p + 2].voff, a[p + 2].vlen, false);
+                        if (inv) { -> !any; };
+                        -> any;
+                    };
+                };
+                if (inv)
+                {
+                    *ok = false;
+                    -> false;
+                };
+                while (p < e)
+                {
+                    if (a[p].type !== TokenType.IDENTIFIER)
+                    {
+                        *ok = false;
+                        -> false;
+                    };
+                    if (this.is_defined(this.varena.mem + a[p].voff, a[p].vlen, false)) { any = true; };
+                    p++;
+                    if (p < e)
+                    {
+                        if (a[p].type !== TokenType.LOGICAL_OR)
+                        {
+                            *ok = false;
+                            -> false;
+                        };
+                        p++;
+                        if (p >= e)
+                        {
+                            *ok = false;
+                            -> false;
+                        };
+                    };
+                };
+                -> any;
+            };
+
+            // #def NAME value;  The value is the tokens up to the first semicolon. A #def with no value defines nothing.
+            def_directive(Token* a, int s, int e, int line) -> int
+            {
+                int ve = e;
+                int k, ent;
+                if (s >= e) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #def needs a name\0", line); };
+                if (a[e - 1].type !== TokenType.SEMICOLON) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #def directive missing semicolon\0", line); };
+                if (a[s].type !== TokenType.IDENTIFIER) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #def needs a name\0", line); };
+                k = s + 1;
+                while (k < e)
+                {
+                    if (a[k].type == TokenType.SEMICOLON)
+                    {
+                        ve = k;
+                        break;
+                    };
+                    k++;
+                };
+                if (ve <= s + 1) { -> 0; };
+                // a constant cannot be made of itself: it would have no concrete definition
+                k = s + 1;
+                while (k < ve)
+                {
+                    if (a[k].type == TokenType.IDENTIFIER & a[k].vlen == a[s].vlen)
+                    {
+                        if (pp_eq(this.varena.mem + a[k].voff, this.varena.mem + a[s].voff, a[s].vlen))
+                        {
+                            this.fail(LoadError.SYNTAX);
+                            this.errb.put_str(g"[PREPROCESSOR] #def '\0");
+                            this.errb.put_n(this.varena.mem + a[s].voff, a[s].vlen);
+                            this.errb.put_str(f"' refers to itself, it has no concrete definition, at line {line}\0");
+                            -> -1;
+                        };
+                    };
+                    k++;
+                };
+                ent = this.consts.intern(this.varena.mem + a[s].voff, a[s].vlen);
+                if (ent < 0) { -> this.err_at(LoadError.ALLOC, "[PREPROCESSOR] allocation failed\0", line); };
+                this.consts.set_val(ent, (byte*)@a[s + 1], (ve - s - 1) * this.tsz());
+                -> 0;
+            };
+
+            // #psub NAME(a, b) body
+            psub_directive(Token* a, int s, int e, int line) -> int
+            {
+                int k, np, ent, close;
+                if (s >= e) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #psub needs a name\0", line); };
+                if (a[s].type !== TokenType.IDENTIFIER | s + 1 >= e) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #psub missing parameter list\0", line); };
+                if (a[s + 1].type !== TokenType.LEFT_PAREN) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #psub missing parameter list\0", line); };
+                close = s + 2;
+                while (close < e & a[close].type !== TokenType.RIGHT_PAREN) { close++; };
+                if (close >= e) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #psub unclosed parameter list\0", line); };
+                this.pb.clear();
+                k = s + 2;
+                while (k < close)
+                {
+                    if (a[k].type == TokenType.IDENTIFIER)
+                    {
+                        this.pb.put_n(this.varena.mem + a[k].voff, a[k].vlen);
+                        this.pb.put(0);
+                        np++;
+                    };
+                    k++;
+                };
+                ent = this.psubs.intern(this.varena.mem + a[s].voff, a[s].vlen);
+                if (ent < 0) { -> this.err_at(LoadError.ALLOC, "[PREPROCESSOR] allocation failed\0", line); };
+                this.psubs.set_val(ent, (byte*)@a[close + 1], (e - close - 1) * this.tsz());
+                this.psubs.set_params(ent, this.pb.mem, this.pb.len, np);
+                -> 0;
+            };
+
+            // ===== EXPANSION =====
+
+            // Copies t to out at the place a use is written, so errors point at the use
+            push_at(TokVec* out, Token t, int line, int col) -> bool
+            {
+                t.line = line;
+                t.column = col;
+                -> out.push(t);
+            };
+
+            expand_all(Token* a, int n, TokVec* out, int depth) -> int
+            {
+                int i, r;
+                while (i < n)
+                {
+                    r = this.expand_at(a, n, i, out, depth);
+                    if (r < 0) { -> -1; };
+                    i = r;
+                };
+                -> 0;
+            };
+
+            // Expands the token a[i], or the whole call of a #psub that starts there. Returns the index after what it used, -1 on error.
+            expand_at(Token* a, int n, int i, TokVec* out, int depth) -> int
+            {
+                Token t = a[i];
+                byte* nm;
+                int ent, k, np, na, j, dp, cs, close, p, c;
+                Token* v;
+                Token b;
+                if (t.type == TokenType.F_STRING | t.type == TokenType.I_STRING)
+                {
+                    if (!this.interp(t, out)) { -> -1; };
+                    -> i + 1;
+                };
+                if (t.type !== TokenType.IDENTIFIER | t.sci == 1)
+                {
+                    out.push(t);
+                    -> i + 1;
+                };
+                nm = this.varena.mem + t.voff;
+                ent = this.psubs.find(nm, t.vlen);
+                if (ent >= 0 & depth < 64 & i + 1 < n)
+                {
+                    if (a[i + 1].type == TokenType.LEFT_PAREN)
+                    {
+                        // the arguments: split at the commas that are not inside parentheses
+                        IntVec astart();
+                        IntVec aend();
+                        defer astart.__exit();
+                        defer aend.__exit();
+                        j = i + 2;
+                        dp = 1;
+                        cs = j;
+                        while (j < n)
+                        {
+                            c = a[j].type;
+                            if (c == TokenType.LEFT_PAREN) { dp++; };
+                            if (c == TokenType.RIGHT_PAREN)
+                            {
+                                dp--;
+                                if (dp == 0) { break; };
+                            };
+                            if (c == TokenType.COMMA & dp == 1)
+                            {
+                                astart.push(cs);
+                                aend.push(j);
+                                na++;
+                                cs = j + 1;
+                            };
+                            if (c == TokenType.EOF) { break; };
+                            j++;
+                        };
+                        if (j >= n | dp!?) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] unterminated call of a #psub\0", t.line); };
+                        close = j;
+                        if (close - cs > 0 | na > 0)
+                        {
+                            astart.push(cs);
+                            aend.push(close);
+                            na++;
+                        };
+                        np = this.psubs.par_count(ent);
+                        if (na !== np)
+                        {
+                            this.fail(LoadError.SYNTAX);
+                            this.errb.put_str(g"[PREPROCESSOR] Macro '\0");
+                            this.errb.put_n(nm, t.vlen);
+                            this.errb.put_str(f"' expects {np} argument(s), got {na} at line {t.line}\0");
+                            -> -1;
+                        };
+                        // the body with every parameter replaced by its argument, then expanded again
+                        TokVec res;
+                        res.__init();
+                        defer res.__exit();
+                        v = (Token*)this.psubs.val_ptr(ent);
+                        k = this.psubs.val_len(ent) / this.tsz();
+                        j = 0;
+                        while (j < k)
+                        {
+                            b = v[j];
+                            p = -1;
+                            if (b.type == TokenType.IDENTIFIER)
+                            {
+                                p = this.param_index(ent, b);
+                            };
+                            if (p >= 0)
+                            {
+                                c = astart.arr[p];
+                                while (c < aend.arr[p])
+                                {
+                                    this.push_at(@res, a[c], t.line, t.column);
+                                    c++;
+                                };
+                            }
+                            else { this.push_at(@res, b, t.line, t.column); };
+                            j++;
+                        };
+                        this.changed = true;
+                        if (this.expand_all(res.a, res.n, out, depth + 1) < 0) { -> -1; };
+                        -> close + 1;
+                    };
+                };
+                ent = this.consts.find(nm, t.vlen);
+                if (ent >= 0 & depth < 64)
+                {
+                    k = 0;
+                    while (k < this.hide.len)
+                    {
+                        if (this.hide.arr[k] == ent)
+                        {
+                            // inside its own value: left alone for good
+                            t.sci = 1;
+                            out.push(t);
+                            -> i + 1;
+                        };
+                        k++;
+                    };
+                    TokVec val;
+                    val.__init();
+                    defer val.__exit();
+                    v = (Token*)this.consts.val_ptr(ent);
+                    k = this.consts.val_len(ent) / this.tsz();
+                    j = 0;
+                    while (j < k)
+                    {
+                        this.push_at(@val, v[j], t.line, t.column);
+                        j++;
+                    };
+                    this.changed = true;
+                    this.hide.push(ent);
+                    c = this.expand_all(val.a, val.n, out, depth + 1);
+                    this.hide.pop();
+                    if (c < 0) { -> -1; };
+                    -> i + 1;
+                };
+                out.push(t);
+                -> i + 1;
+            };
+
+            // The text a token was written as
+            tsrc(Token t) -> byte*
+            {
+                if (t.soff >= 1073741824) { -> this.rtext.mem + (t.soff - 1073741824); };
+                -> this.text.mem + t.soff;
+            };
+
+            // The expression written in s[0, n) with its constants and #psubs expanded, put on res. When nothing in it
+            // is replaced (or it cannot be read, which the parser reports) the text is put as it was.
+            interp_expr(byte* s, int n, Buf* res) -> bool
+            {
+                Lexer lx(s, n);
+                defer lx.__exit();
+                TokVec src_t, ex;
+                bool sv = this.changed;
+                bool any;
+                int ab, ro, k, r;
+                Token t;
+                src_t.__init();
+                ex.__init();
+                defer src_t.__exit();
+                defer ex.__exit();
+                if (!lx.tokenize())
+                {
+                    res.put_n(s, n);
+                    -> true;
+                };
+                ab = this.varena.len;
+                this.varena.put_n(lx.arena, lx.arena_len);
+                ro = this.rtext.len + 1073741824;
+                this.rtext.put_n(s, n);
+                this.rtext.put(0);
+                while (k < lx.count)
+                {
+                    t = lx.tokens[k];
+                    if (t.type !== TokenType.EOF)
+                    {
+                        t.voff = t.voff + ab;
+                        t.soff = t.soff + ro;
+                        src_t.push(t);
+                    };
+                    k++;
+                };
+                this.changed = false;
+                r = this.expand_all(src_t.a, src_t.n, @ex, 0);
+                any = this.changed;
+                this.changed = sv;
+                if (r < 0) { -> false; };
+                if (!any)
+                {
+                    res.put_n(s, n);
+                    -> true;
+                };
+                k = 0;
+                while (k < ex.n)
+                {
+                    if (k > 0) { res.put(32); };
+                    res.put_n(this.tsrc(ex.a[k]), ex.a[k].slen);
+                    k++;
+                };
+                -> true;
+            };
+
+            // An f-string or i-string token with the expressions between its braces expanded
+            interp(Token t, TokVec* out) -> bool
+            {
+                Buf raw();
+                Buf nb();
+                defer raw.__exit();
+                defer nb.__exit();
+                int n, i, j, a, b, at;
+                bool closed;
+                byte* v;
+                raw.put_n(this.varena.mem + t.voff, t.vlen);
+                v = raw.mem;
+                n = raw.len;
+                if (t.type == TokenType.F_STRING)
+                {
+                    nb.put_n(v, 2);
+                    i = 2;
+                    while (i < n - 1)
+                    {
+                        if (v[i] == '{' & i + 1 < n - 1 & v[i + 1] == '{')
+                        {
+                            nb.put_n(v + i, 2);
+                            i = i + 2;
+                            continue;
+                        };
+                        if (v[i] == '}' & i + 1 < n - 1 & v[i + 1] == '}')
+                        {
+                            nb.put_n(v + i, 2);
+                            i = i + 2;
+                            continue;
+                        };
+                        if (v[i] == '{')
+                        {
+                            j = i + 1;
+                            while (j < n - 1 & v[j] !== '}') { j++; };
+                            if (j >= n - 1)
+                            {
+                                // unclosed: left for the parser to report
+                                nb.put_n(v + i, n - i);
+                                i = n;
+                                break;
+                            };
+                            nb.put('{');
+                            if (!this.interp_expr(v + i + 1, j - i - 1, @nb)) { -> false; };
+                            nb.put('}');
+                            i = j + 1;
+                            continue;
+                        };
+                        nb.put(v[i]);
+                        i++;
+                    };
+                    if (i < n) { nb.put_n(v + i, n - i); };
+                }
+                else
+                {
+                    // i"template" : { expr; expr }
+                    i = 2;
+                    while (i < n & !closed)
+                    {
+                        if (v[i] == '\\' & i + 1 < n) { i = i + 2; continue; };
+                        if (v[i] == '"') { closed = true; };
+                        i++;
+                    };
+                    j = i;
+                    while (j < n & v[j] !== '{') { j++; };
+                    if (!closed | j >= n | v[n - 1] !== '}')
+                    {
+                        nb.put_n(v, n);
+                    }
+                    else
+                    {
+                        nb.put_n(v, j + 1);
+                        i = j + 1;
+                        at = 0;
+                        while (i <= n - 1)
+                        {
+                            a = i;
+                            while (a < n - 1 & v[a] !== ';') { a++; };
+                            b = a;
+                            while (i < b & (v[i] == 32 | v[i] == 9 | v[i] == 10 | v[i] == 13)) { i++; };
+                            while (b > i & (v[b - 1] == 32 | v[b - 1] == 9 | v[b - 1] == 10 | v[b - 1] == 13)) { b--; };
+                            if (b > i)
+                            {
+                                if (at > 0) { nb.put_str("; \0"); };
+                                if (!this.interp_expr(v + i, b - i, @nb)) { -> false; };
+                                at++;
+                            };
+                            i = a + 1;
+                        };
+                        nb.put('}');
+                    };
+                };
+                t.voff = this.varena.len;
+                t.vlen = nb.len;
+                this.varena.put_n(nb.mem, nb.len);
+                this.varena.put(0);
+                -> out.push(t);
+            };
+
+            // ===== SEGMENTS =====
+            // #segment NAME ... #endsegment; delimit named line ranges of a file, an import entry "file : SELECTOR" keeps
+            // only the lines the selector picks (see Preprocessor for the selector forms). Here the lines are the lines of
+            // the file and what the selector drops are the tokens that start on them.
+
+            // "[PREPROCESSOR] a nm b fp" and " at line ln" when ln >= 0. Always false.
+            seg_err(byte* a, byte* nm, int nmn, byte* b, byte* fp, int ln) -> bool
+            {
+                this.fail(LoadError.SYNTAX);
+                this.errb.put_str(g"[PREPROCESSOR] \0");
+                this.errb.put_str(a);
+                this.errb.put_n(nm, nmn);
+                this.errb.put_str(b);
+                this.errb.put_str(fp);
+                if (ln >= 0) { this.errb.put_str(f" at line {ln}\0"); };
+                -> false;
+            };
+
+            sel_err(byte* a, byte* nm, int nmn, byte* b, byte* ent, int entn, int ln) -> bool
+            {
+                this.fail(LoadError.SYNTAX);
+                this.errb.put_str(g"[PREPROCESSOR] \0");
+                this.errb.put_str(a);
+                this.errb.put_n(nm, nmn);
+                this.errb.put_str(b);
+                this.errb.put_n(ent, entn);
+                this.errb.put_str(f"' at line {ln}\0");
+                -> false;
+            };
+
+            // Parses the selector t[lo, hi) of import entry ent into out: records of an operator byte ('+', '!' or '^')
+            // and a name, each ending in 0
+            sel_parse(byte* t, int lo, int hi, byte* ent, int entn, int ln, Buf* out) -> bool
+            {
+                int a, b, pe, c, nx, op;
+                a = lo;
+                b = hi;
+                pp_trim(t, @a, @b);
+                if (b <= a) { -> this.sel_err(g"empty segment selector in import '\0", g"\0", 0, g"\0", ent, entn, ln); };
+                if (b - a == 1 & (int)t[a] == '!')
+                {
+                    out.put('!');
+                    out.put(0);
+                    -> true;
+                };
+                hi = b;
+                while (true)
+                {
+                    pe = a;
+                    while (pe < hi & (int)t[pe] !== '&' & (int)t[pe] !== '+') { pe++; };
+                    b = pe;
+                    pp_trim(t, @a, @b);
+                    if (b <= a) { -> this.sel_err(g"empty term in segment selector of import '\0", g"\0", 0, g"\0", ent, entn, ln); };
+                    c = (int)t[a];
+                    if (b - a >= 2)
+                    {
+                        nx = (int)t[a + 1];
+                        if ((c == '!' & nx == '^') | (c == '^' & nx == '!'))
+                        {
+                            -> this.sel_err(g"'!^' cannot be combined in segment selector of import '\0", g"\0", 0, g"\0", ent, entn, ln);
+                        };
+                        if ((c == '!' & nx == '!') | (c == '^' & nx == '^'))
+                        {
+                            -> this.sel_err(g"'!' and '^' do not stack in segment selector of import '\0", g"\0", 0, g"\0", ent, entn, ln);
+                        };
+                    };
+                    op = '+';
+                    if (c == '!' | c == '^')
+                    {
+                        op = c;
+                        a++;
+                        pp_trim(t, @a, @b);
+                    };
+                    if (!pp_is_ident(t, a, b))
+                    {
+                        -> this.sel_err(g"bad segment name '\0", t + a, b - a, g"' in selector of import '\0", ent, entn, ln);
+                    };
+                    out.put(op);
+                    out.put_n(t + a, b - a);
+                    out.put(0);
+                    if (pe >= hi) { break; };
+                    a = pe + 1;
+                };
+                -> true;
+            };
+
+            // Finds the #segment and #endsegment directives of the file of unit u in lx, checks them, then drops the
+            // directives and every token that starts on a line the selector (sel, sel_n bytes) does not keep.
+            apply_segments(Lexer* lx, int u, byte* sel, int sel_n) -> bool
+            {
+                Buf names();
+                Buf mat();
+                Buf dirl();
+                Buf keep();
+                Buf rem();
+                Buf pov();
+                IntVec noff();
+                IntVec first();
+                IntVec open();
+                IntVec rseg();
+                IntVec rop();
+                IntVec dtok();
+                defer names.__exit();
+                defer mat.__exit();
+                defer dirl.__exit();
+                defer keep.__exit();
+                defer rem.__exit();
+                defer pov.__exit();
+                defer noff.__exit();
+                defer first.__exit();
+                defer open.__exit();
+                defer rseg.__exit();
+                defer rop.__exit();
+                defer dtok.__exit();
+                Token* a = lx.tokens;
+                int n = this.fnlines.arr[u],
+                    base = this.fbase.arr[u];
+                byte* fp = this.units[u].path;
+                byte* text;
+                int idx, x, y, k, s, o, l, nseg, ndir, c, ln, p, rn, npos, i, nt, kind, m, w;
+                bool hit, any;
+
+                nt = lx.count;
+                while (k < n)
+                {
+                    dirl.put(0);
+                    dtok.push(-1);
+                    k++;
+                };
+                // the directives, by the line they are on
+                i = 0;
+                while (i < nt)
+                {
+                    kind = a[i].type;
+                    if (kind == TokenType.PP_SEGMENT | kind == TokenType.PP_ENDSEGMENT)
+                    {
+                        idx = a[i].line - base;
+                        if (idx >= 0 & idx < n)
+                        {
+                            dirl.mem[idx] = 1;
+                            if (kind == TokenType.PP_ENDSEGMENT) { dirl.mem[idx] = 2; };
+                            dtok.arr[idx] = i;
+                            any = true;
+                        };
+                    };
+                    i++;
+                };
+                if (!any & sel_n == 0) { -> true; };
+
+                idx = 0;
+                while (idx < n)
+                {
+                    ln = idx + 1;
+                    if (dirl.mem[idx] == 1)
+                    {
+                        i = dtok.arr[idx];
+                        text = this.varena.mem;
+                        x = 0;
+                        y = 0;
+                        if (a[i + 1].type == TokenType.PP_RAW)
+                        {
+                            text = this.varena.mem + a[i + 1].voff;
+                            y = a[i + 1].vlen;
+                        };
+                        pp_trim(text, @x, @y);
+                        if (y > x)
+                        {
+                            if ((int)text[y - 1] == ';')
+                            {
+                                -> this.seg_err(g"#segment takes no semicolon in \0", g"\0", 0, g"\0", fp, ln);
+                            };
+                        };
+                        if (!pp_is_ident(text, x, y))
+                        {
+                            -> this.seg_err(g"#segment needs a name in \0", g"\0", 0, g"\0", fp, ln);
+                        };
+                        s = 0;
+                        while (s < nseg)
+                        {
+                            if (pp_cstrlen(names.mem + noff.arr[s]) == y - x & pp_eq(names.mem + noff.arr[s], text + x, y - x))
+                            {
+                                this.seg_err(g"duplicate segment '\0", text + x, y - x, g"' in \0", fp, ln);
+                                this.errb.put_str(f" (first at line {first.arr[s]})\0");
+                                -> false;
+                            };
+                            s++;
+                        };
+                        noff.push(names.len);
+                        names.put_n(text + x, y - x);
+                        names.put(0);
+                        first.push(ln);
+                        open.push(nseg);
+                        k = 0;
+                        while (k < n) { mat.put(0); k++; };
+                        nseg++;
+                        ndir++;
+                    }
+                    elif (dirl.mem[idx] == 2)
+                    {
+                        i = dtok.arr[idx];
+                        text = this.varena.mem;
+                        x = 0;
+                        y = 0;
+                        if (a[i + 1].type == TokenType.PP_RAW)
+                        {
+                            text = this.varena.mem + a[i + 1].voff;
+                            y = a[i + 1].vlen;
+                        };
+                        pp_trim(text, @x, @y);
+                        if (y <= x)
+                        {
+                            -> this.seg_err(g"#endsegment directive missing semicolon in \0", g"\0", 0, g"\0", fp, ln);
+                        };
+                        if ((int)text[y - 1] !== ';')
+                        {
+                            -> this.seg_err(g"#endsegment directive missing semicolon in \0", g"\0", 0, g"\0", fp, ln);
+                        };
+                        y--;
+                        pp_trim(text, @x, @y);
+                        if (y <= x)
+                        {
+                            if (open.len == 0)
+                            {
+                                -> this.seg_err(g"#endsegment with no open segment in \0", g"\0", 0, g"\0", fp, ln);
+                            };
+                            open.pop();
+                        }
+                        else
+                        {
+                            if (!pp_is_ident(text, x, y))
+                            {
+                                -> this.seg_err(g"bad segment name '\0", text + x, y - x, g"' in #endsegment in \0", fp, ln);
+                            };
+                            o = -1;
+                            k = 0;
+                            while (k < open.len)
+                            {
+                                s = open.arr[k];
+                                if (pp_cstrlen(names.mem + noff.arr[s]) == y - x & pp_eq(names.mem + noff.arr[s], text + x, y - x)) { o = k; };
+                                k++;
+                            };
+                            if (o < 0)
+                            {
+                                -> this.seg_err(g"#endsegment \0", text + x, y - x, g": segment is not open in \0", fp, ln);
+                            };
+                            while (o + 1 < open.len)
+                            {
+                                open.arr[o] = open.arr[o + 1];
+                                o++;
+                            };
+                            open.pop();
+                        };
+                        ndir++;
+                    }
+                    else
+                    {
+                        k = 0;
+                        while (k < open.len)
+                        {
+                            mat.mem[open.arr[k] * n + idx] = 1;
+                            k++;
+                        };
+                    };
+                    idx++;
+                };
+
+                if (open.len > 0)
+                {
+                    s = open.arr[open.len - 1];
+                    this.seg_err(g"segment '\0", names.mem + noff.arr[s], pp_cstrlen(names.mem + noff.arr[s]), g"' is never closed in \0", fp, -1);
+                    this.errb.put_str(f" (opened at line {first.arr[s]})\0");
+                    -> false;
+                };
+                if (ndir == 0 & sel_n == 0) { -> true; };
+
+                // the selector records, as segment indices
+                p = 0;
+                while (p < sel_n)
+                {
+                    rn = pp_cstrlen(sel + p);
+                    rop.push((int)sel[p]);
+                    s = -1;
+                    if (rn > 1)
+                    {
+                        k = 0;
+                        while (k < nseg)
+                        {
+                            if (pp_cstrlen(names.mem + noff.arr[k]) == rn - 1 & pp_eq(names.mem + noff.arr[k], sel + p + 1, rn - 1)) { s = k; };
+                            k++;
+                        };
+                        if (s < 0)
+                        {
+                            -> this.seg_err(g"unknown segment '\0", sel + p + 1, rn - 1, g"' in \0", fp, -1);
+                        };
+                    };
+                    rseg.push(s);
+                    if ((int)sel[p] == '+') { npos++; };
+                    p = p + rn + 1;
+                };
+
+                // keep: the lines the selector starts from
+                l = 0;
+                while (l < n)
+                {
+                    keep.put(0);
+                    rem.put(0);
+                    l++;
+                };
+                if (npos > 0)
+                {
+                    k = 0;
+                    while (k < rop.len)
+                    {
+                        if (rop.arr[k] == '+')
+                        {
+                            l = 0;
+                            while (l < n)
+                            {
+                                if (mat.mem[rseg.arr[k] * n + l] == 1) { keep.mem[l] = 1; };
+                                l++;
+                            };
+                        };
+                        k++;
+                    };
+                }
+                else
+                {
+                    l = 0;
+                    while (l < n)
+                    {
+                        if (dirl.mem[l] == 0) { keep.mem[l] = 1; };
+                        l++;
+                    };
+                };
+
+                // rem: the lines the discard terms take away
+                k = 0;
+                while (k < rop.len)
+                {
+                    c = rop.arr[k];
+                    s = rseg.arr[k];
+                    if (c == '!' & s < 0)
+                    {
+                        o = 0;
+                        while (o < nseg)
+                        {
+                            l = 0;
+                            while (l < n)
+                            {
+                                if (mat.mem[o * n + l] == 1) { rem.mem[l] = 1; };
+                                l++;
+                            };
+                            o++;
+                        };
+                    }
+                    elif (c == '!' | c == '^')
+                    {
+                        pov.clear();
+                        o = 0;
+                        while (o < nseg)
+                        {
+                            if (o !== s & pp_partial(mat.mem, n, s, o)) { pov.put(1); } else { pov.put(0); };
+                            o++;
+                        };
+                        l = 0;
+                        while (l < n)
+                        {
+                            if (mat.mem[s * n + l] == 1)
+                            {
+                                if (c == '!')
+                                {
+                                    rem.mem[l] = 1;
+                                }
+                                else
+                                {
+                                    hit = false;
+                                    o = 0;
+                                    while (o < nseg)
+                                    {
+                                        if (pov.mem[o] == 1 & mat.mem[o * n + l] == 1) { hit = true; };
+                                        o++;
+                                    };
+                                    if (!hit) { rem.mem[l] = 1; };
+                                };
+                            };
+                            l++;
+                        };
+                        if (c == '!')
+                        {
+                            o = 0;
+                            while (o < nseg)
+                            {
+                                if (pov.mem[o] == 1)
+                                {
+                                    l = 0;
+                                    while (l < n)
+                                    {
+                                        if (mat.mem[o * n + l] == 1) { rem.mem[l] = 1; };
+                                        l++;
+                                    };
+                                };
+                                o++;
+                            };
+                        };
+                    };
+                    k++;
+                };
+
+                // the tokens: a directive goes with everything up to its end of line
+                m = 0;
+                i = 0;
+                while (i < nt)
+                {
+                    kind = a[i].type;
+                    idx = a[i].line - base;
+                    hit = true;
+                    if (idx >= 0 & idx < n & kind !== TokenType.EOF)
+                    {
+                        if (keep.mem[idx] == 0 | rem.mem[idx] == 1) { hit = false; };
+                    };
+                    w = i + 1;
+                    if (kind >= TokenType.PP_IMPORT & kind <= TokenType.PP_ENDSEGMENT)
+                    {
+                        while (w < nt & a[w].type !== TokenType.PP_EOL) { w++; };
+                        w++;
+                    };
+                    if (hit)
+                    {
+                        while (i < w & i < nt)
+                        {
+                            a[m] = a[i];
+                            m++;
+                            i++;
+                        };
+                    }
+                    else { i = w; };
+                };
+                lx.count = m;
+                -> true;
+            };
+
+            // #dir "path"; adds a library directory
+            dir_directive(Token* a, int i, int e, int line) -> bool
+            {
+                Preprocessor* en = this.env;
+                Buf tmp();
+                defer tmp.__exit();
+                byte* t;
+                int n, q1, q2, j, k, c;
+                bool have;
+                if (e !== i + 2 | a[i + 1].type !== TokenType.PP_RAW) { -> false; };
+                t = this.varena.mem + a[i + 1].voff;
+                n = a[i + 1].vlen;
+                if (!this.raw_semicolon(t, n))
+                {
+                    this.fail(LoadError.SYNTAX);
+                    this.errb.put_str(f"[PREPROCESSOR] #dir directive missing semicolon at line {line}\0");
+                    -> false;
+                };
+                q1 = pp_find(t, 0, n, 34);
+                if (q1 == -1) { -> true; };
+                q2 = pp_find(t, q1 + 1, n, 34);
+                if (q2 == -1) { -> true; };
+                j = q1 + 1;
+                while (j < q2)
+                {
+                    c = (int)t[j];
+                    if (c == 92) { c = 47; };
+                    tmp.put(c);
+                    j++;
+                };
+                k = 0;
+                while (k < en.lib_dirs.len)
+                {
+                    if (pp_cstrlen(en.pool.mem + en.lib_dirs.arr[k]) == tmp.len)
+                    {
+                        if (pp_eq(en.pool.mem + en.lib_dirs.arr[k], tmp.mem, tmp.len)) { have = true; };
+                    };
+                    k++;
+                };
+                if (!have)
+                {
+                    en.lib_dirs.push(en.pool_add(tmp.mem, tmp.len));
+                    if (en.verbose) { en.vline(g"[PREPROCESSOR] Added library directory: \0", tmp.mem, tmp.len, g"\0"); };
+                };
+                -> true;
+            };
+
+            // True when the directive text t[0, n) ends in a semicolon once trimmed
+            raw_semicolon(byte* t, int n) -> bool
+            {
+                int x, y = n;
+                pp_trim(t, @x, @y);
+                if (y <= x) { -> false; };
+                -> t[y - 1] == 59;
+            };
+
+            // #warn "text"; and #stop "text";  Prints the text. A #stop then fails the load.
+            msg_directive(Token* a, int i, int e, int line, bool stop) -> bool
+            {
+                Preprocessor* en = this.env;
+                byte* t;
+                int n, q1, q2;
+                if (e !== i + 2 | a[i + 1].type !== TokenType.PP_RAW) { -> false; };
+                t = this.varena.mem + a[i + 1].voff;
+                n = a[i + 1].vlen;
+                if (!this.raw_semicolon(t, n))
+                {
+                    this.fail(LoadError.SYNTAX);
+                    if (stop) { this.errb.put_str(f"[PREPROCESSOR] #stop directive missing semicolon at line {line}\0"); }
+                    else { this.errb.put_str(f"[PREPROCESSOR] #warn directive missing semicolon at line {line}\0"); };
+                    -> false;
+                };
+                q1 = pp_find(t, 0, n, 34);
+                if (q1 !== -1)
+                {
+                    q2 = pp_find(t, q1 + 1, n, 34);
+                    if (q2 !== -1) { en.vline(g"[PREPROCESSOR] \0", t + q1 + 1, q2 - q1 - 1, g"\0"); };
+                };
+                if (stop)
+                {
+                    standard::io::console::println(g"Compilation failed, preprocessor stopped by constant.\0");
+                    this.fail(LoadError.STOP);
+                    -> false;
+                };
+                -> true;
+            };
+
+            // The position of the parameter named by identifier token b in #psub ent, or -1
+            param_index(int ent, Token b) -> int
+            {
+                byte* pn = this.psubs.par_ptr(ent);
+                int np = this.psubs.par_count(ent);
+                int k, l, m;
+                bool same;
+                while (k < np)
+                {
+                    l = pp_cstrlen(pn);
+                    if (l == b.vlen)
+                    {
+                        same = true;
+                        m = 0;
+                        while (m < l)
+                        {
+                            if (pn[m] !== this.varena.mem[b.voff + m]) { same = false; };
+                            m++;
+                        };
+                        if (same) { -> k; };
+                    };
+                    pn = pn + l + 1;
+                    k++;
+                };
+                -> -1;
+            };
+
+            // One constant of the environment: its text is lexed and kept as tokens, without the EOF
+            seed_one(byte* name, byte* val, int vlen) -> bool
+            {
+                int ab, k, ent, tb;
+                Lexer vl(val, vlen);
+                defer vl.__exit();
+                if (!vl.tokenize())
+                {
+                    this.fail(LoadError.LEX);
+                    this.errb.put_str(g"[PREPROCESSOR] cannot read the value of the constant \0");
+                    this.errb.put_str(name);
+                    -> false;
+                };
+                ab = this.varena.len;
+                this.varena.put_n(vl.arena, vl.arena_len);
+                tb = this.rtext.len + 1073741824;
+                this.rtext.put_n(val, vlen);
+                this.rtext.put(0);
+                while (k < vl.count)
+                {
+                    vl.tokens[k].voff = vl.tokens[k].voff + ab;
+                    vl.tokens[k].soff = vl.tokens[k].soff + tb;
+                    vl.tokens[k].line = 0;
+                    vl.tokens[k].column = 0;
+                    k++;
+                };
+                ent = this.consts.intern(name, pp_cstrlen(name));
+                this.consts.set_val(ent, (byte*)vl.tokens, (vl.count - 1) * this.tsz());
+                -> true;
+            };
+
+            // The constants the environment defines (platform, target) become constants of the loader
+            seed() -> bool
+            {
+                Preprocessor* e = this.env;
+                int i, vlen;
+                byte* name, val;
+                while (i < e.consts.count)
+                {
+                    if (e.consts.par_count(i) == 0)
+                    {
+                        name = e.consts.keys.mem + e.consts.ents[i * IDEKA_PP_STRIDE];
+                        val = e.consts.val_ptr(i);
+                        vlen = e.consts.val_len(i);
+                        if (vlen > 0)
+                        {
+                            if (!this.seed_one(name, val, vlen)) { -> false; };
+                        };
+                    };
+                    i++;
+                };
+                -> true;
+            };
+
+            // A constant or #psub defined after a use still applies to it: expand every unit again until nothing changes
+            refresh() -> bool
+            {
+                int u, pass, r;
+                TokVec out;
+                while (u < this.ucount)
+                {
+                    pass = 0;
+                    while (pass < 64)
+                    {
+                        this.changed = false;
+                        out.__init();
+                        r = this.expand_all(this.units[u].toks, this.units[u].count, @out, 0);
+                        if (r < 0)
+                        {
+                            out.__exit();
+                            -> false;
+                        };
+                        if (!this.changed)
+                        {
+                            out.__exit();
+                            break;
+                        };
+                        ffree((byte*)this.units[u].toks);
+                        this.units[u].toks = out.a;
+                        this.units[u].count = out.n;
+                        out.a = (Token*)0;
+                        pass++;
+                    };
+                    u++;
+                };
+                -> true;
+            };
+
+            // Turns the tokens of one lexed file into its unit: directives are carried out, the branches of conditionals
+            // that do not hold are dropped, imports are followed and constants and #psubs are expanded.
+            walk(Lexer* lx, int u, byte* sel, int sel_n) -> int
+            {
+                TokVec out;
+                out.__init();
+                defer out.__exit();
+                IntVec cs();            // one frame per open conditional: parent active, taken, active, seen else, psub kind, line
+                defer cs.__exit();
+                Buf rt();
+                defer rt.__exit();
+                Token t;
+                if (!this.apply_segments(lx, u, sel, sel_n)) { -> -1; };
+                Token* a = lx.tokens;
+                int n = lx.count;
+                int i, e, k, kind, f;
+                bool active = true;
+                bool ok, v;
+
+                while (i < n)
+                {
+                    t = a[i];
+                    kind = t.type;
+                    if (kind >= TokenType.PP_IMPORT & kind <= TokenType.PP_ENDSEGMENT)
+                    {
+                        // the operands run up to the PP_EOL
+                        e = i + 1;
+                        while (e < n & a[e].type !== TokenType.PP_EOL) { e++; };
+                        if (e >= n) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] directive not ended\0", t.line); };
+
+                        if (kind == TokenType.PP_IFDEF | kind == TokenType.PP_IFNDEF | kind == TokenType.PP_IFPSUB | kind == TokenType.PP_IFNPSUB)
+                        {
+                            v = false;
+                            if (active)
+                            {
+                                v = this.cond_value(a, i + 1, e, kind == TokenType.PP_IFPSUB | kind == TokenType.PP_IFNPSUB, @ok);
+                                if (!ok) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] Missing or unsupported condition\0", t.line); };
+                                if (kind == TokenType.PP_IFNDEF | kind == TokenType.PP_IFNPSUB) { v = !v; };
+                            };
+                            cs.push(active);
+                            cs.push(v);
+                            cs.push(active & v);
+                            cs.push(0);
+                            cs.push(kind == TokenType.PP_IFPSUB | kind == TokenType.PP_IFNPSUB);
+                            cs.push(t.line);
+                            active = active & v;
+                            i = e + 1;
+                            continue;
+                        };
+                        if (kind == TokenType.PP_ELIF)
+                        {
+                            if (cs.len == 0) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #elif without #if\0", t.line); };
+                            f = cs.len - 6;
+                            if (cs.arr[f + 3] == 1) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #elif after #else\0", t.line); };
+                            v = false;
+                            if (cs.arr[f] == 1 & cs.arr[f + 1] == 0)
+                            {
+                                v = this.cond_value(a, i + 1, e, cs.arr[f + 4] == 1, @ok);
+                                if (!ok) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] Unsupported #elif condition\0", t.line); };
+                                if (v) { cs.arr[f + 1] = 1; };
+                            };
+                            cs.arr[f + 2] = 0;
+                            if (v) { cs.arr[f + 2] = 1; };
+                            active = cs.arr[f + 2] == 1;
+                            i = e + 1;
+                            continue;
+                        };
+                        if (kind == TokenType.PP_ELSE)
+                        {
+                            if (cs.len == 0) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #else without #if\0", t.line); };
+                            f = cs.len - 6;
+                            if (cs.arr[f + 3] == 1) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] Multiple #else in same conditional block\0", t.line); };
+                            cs.arr[f + 3] = 1;
+                            v = cs.arr[f] == 1 & cs.arr[f + 1] == 0;
+                            cs.arr[f + 1] = 1;
+                            cs.arr[f + 2] = 0;
+                            if (v) { cs.arr[f + 2] = 1; };
+                            active = v;
+                            i = e + 1;
+                            continue;
+                        };
+                        if (kind == TokenType.PP_ENDIF)
+                        {
+                            if (cs.len == 0) { -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #endif without #if\0", t.line); };
+                            if (e - i - 1 > 1 | (e - i - 1 == 1 & a[i + 1].type !== TokenType.SEMICOLON))
+                            {
+                                -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #endif directive has trailing content after semicolon\0", t.line);
+                            };
+                            f = cs.len - 6;
+                            active = cs.arr[f] == 1;
+                            cs.len = cs.len - 6;
+                            i = e + 1;
+                            continue;
+                        };
+
+                        if (!active)
+                        {
+                            i = e + 1;
+                            continue;
+                        };
+                        if (kind == TokenType.PP_DEF)
+                        {
+                            if (this.def_directive(a, i + 1, e, t.line) < 0) { -> -1; };
+                            i = e + 1;
+                            continue;
+                        };
+                        if (kind == TokenType.PP_PSUB)
+                        {
+                            if (this.psub_directive(a, i + 1, e, t.line) < 0) { -> -1; };
+                            i = e + 1;
+                            continue;
+                        };
+                        if (kind == TokenType.PP_IMPORT)
+                        {
+                            // PP_IMPORT, PP_RAW, PP_EOL
+                            if (e !== i + 2 | a[i + 1].type !== TokenType.PP_RAW)
+                            {
+                                -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #import directive malformed\0", t.line);
+                            };
+                            // a copy: loading the imported files grows the shared arena
+                            rt.clear();
+                            rt.put_n(this.varena.mem + a[i + 1].voff, a[i + 1].vlen);
+                            k = this.import_list(rt.mem, rt.len, t.line, t.column, t.voff, @out);
+                            if (k < 0) { -> -1; };
+                            i = e + 1;
+                            continue;
+                        };
+                        if (kind == TokenType.PP_DIR)
+                        {
+                            if (!this.dir_directive(a, i, e, t.line))
+                            {
+                                if (this.err_kind !== LoadError.NONE) { -> -1; };
+                                -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #dir directive malformed", t.line);
+                            };
+                            i = e + 1;
+                            continue;
+                        };
+                        if (kind == TokenType.PP_WARN | kind == TokenType.PP_STOP)
+                        {
+                            if (!this.msg_directive(a, i, e, t.line, kind == TokenType.PP_STOP))
+                            {
+                                if (this.err_kind !== LoadError.NONE) { -> -1; };
+                                -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] directive malformed", t.line);
+                            };
+                            i = e + 1;
+                            continue;
+                        };
+                        if (kind == TokenType.PP_SEGMENT | kind == TokenType.PP_ENDSEGMENT)
+                        {
+                            // the segments were applied when the file was loaded
+                            i = e + 1;
+                            continue;
+                        };
+                        if (kind == TokenType.PP_PACKAGE)
+                        {
+                            // PP_PACKAGE, PP_RAW, PP_EOL
+                            if (e !== i + 2 | a[i + 1].type !== TokenType.PP_RAW)
+                            {
+                                -> this.err_at(LoadError.SYNTAX, "[PREPROCESSOR] #package directive malformed", t.line);
+                            };
+                            rt.clear();
+                            rt.put_n(this.varena.mem + a[i + 1].voff, a[i + 1].vlen);
+                            k = this.package_list(rt.mem, rt.len, t.line, t.column, t.voff, @out);
+                            if (k < 0) { -> -1; };
+                            i = e + 1;
+                            continue;
+                        };
+                        -> this.err_at(LoadError.UNSUPPORTED, "[PREPROCESSOR] directive not handled", t.line);
+                    };
+
+                    if (!active)
+                    {
+                        if (kind == TokenType.EOF) { out.push(t); };
+                        i++;
+                        continue;
+                    };
+                    k = this.expand_at(a, n, i, @out, 0);
+                    if (k < 0) { -> -1; };
+                    i = k;
+                };
+                if (cs.len > 0)
+                {
+                    -> this.err_at(LoadError.SYNTAX, "Unclosed conditional block starting", cs.arr[cs.len - 1]);
+                };
+
+                // the unit keeps the array
+                this.units[u].toks = out.a;
+                this.units[u].count = out.n;
+                out.a = (Token*)0;
+                -> 0;
+            };
+
+            // The entries of the text of one #import: <a.idk, b.idk> from the library, "c.idk" next to the importer.
+            // Each file that was not loaded before becomes a PP_UNIT token in out.
+            import_list(byte* text, int n, int dline, int dcol, int dvoff, TokVec* out) -> int
+            {
+                int j, q2, pa, pc, pe, k;
+                int b = n;
+                // the list ends at the semicolon
+                if (b == 0)
+                {
+                    this.fail(LoadError.SYNTAX);
+                    this.errb.put_str(f"[PREPROCESSOR] #import directive missing semicolon at line {dline}\0");
+                    -> -1;
+                };
+                if (text[b - 1] !== 59)
+                {
+                    this.fail(LoadError.SYNTAX);
+                    this.errb.put_str(f"[PREPROCESSOR] #import directive missing semicolon at line {dline}\0");
+                    -> -1;
+                };
+                while (b > 0 & text[b - 1] == 59) { b--; };
+                while (j < b)
+                {
+                    k = (int)text[j];
+                    if (k == '<')
+                    {
+                        j++;
+                        q2 = pp_find(text, j, b, '>');
+                        if (q2 == -1)
+                        {
+                            this.fail(LoadError.SYNTAX);
+                            this.errb.put_str(f"[PREPROCESSOR] Unterminated <> in #import at line {dline}\0");
+                            -> -1;
+                        };
+                        pa = j;
+                        while (pa <= q2)
+                        {
+                            pc = pp_find(text, pa, q2, ',');
+                            pe = q2;
+                            if (pc !== -1) { pe = pc; };
+                            if (!this.entry(text, pa, pe, 2, dline, dcol, dvoff, out)) { -> -1; };
+                            if (pc == -1) { break; };
+                            pa = pc + 1;
+                        };
+                        j = q2 + 1;
+                    }
+                    else
+                    {
+                        if (k == 34)
+                        {
+                            j++;
+                            q2 = pp_find(text, j, b, 34);
+                            if (q2 == -1)
+                            {
+                                this.fail(LoadError.SYNTAX);
+                                this.errb.put_str(f"[PREPROCESSOR] Unterminated \"\" in #import at line {dline}\0");
+                                -> -1;
+                            };
+                            pa = j;
+                            while (pa <= q2)
+                            {
+                                pc = pp_find(text, pa, q2, ',');
+                                pe = q2;
+                                if (pc !== -1) { pe = pc; };
+                                if (!this.entry(text, pa, pe, 1, dline, dcol, dvoff, out)) { -> -1; };
+                                if (pc == -1) { break; };
+                                pa = pc + 1;
+                            };
+                            j = q2 + 1;
+                        }
+                        else { j++; };
+                    };
+                };
+                -> 0;
+            };
+
+            // The text of one #package: package names separated by commas, ended by a semicolon. Each package is
+            // found in the ipm store and its entrypoint is imported in place, like an #import of that file.
+            package_list(byte* text, int n, int dline, int dcol, int dvoff, TokVec* out) -> int
+            {
+                int j, pe, a, b, k;
+                Buf name();
+                defer name.__exit();
+                b = n;
+                while (b > 0 & (text[b - 1] == 59 | text[b - 1] == 32 | text[b - 1] == 9 | text[b - 1] == 13 | text[b - 1] == 10)) { b--; };
+                if (b == n | b == 0 | text[n - 1] !== 59)
+                {
+                    this.fail(LoadError.SYNTAX);
+                    this.errb.put_str(f"[PREPROCESSOR] #package directive missing semicolon at line {dline}\0");
+                    -> -1;
+                };
+                j = 0;
+                while (j <= b)
+                {
+                    pe = pp_find(text, j, b, ',');
+                    if (pe == -1) { pe = b; };
+                    a = j;
+                    k = pe;
+                    pp_trim(text, @a, @k);
+                    if (k > a)
+                    {
+                        name.clear();
+                        name.put_n(text + a, k - a);
+                        name.put(0);
+                        if (!this.package_entry(name.mem, dline, dcol, dvoff, out)) { -> -1; };
+                    };
+                    j = pe + 1;
+                };
+                -> 0;
+            };
+
+            // Imports the entrypoint of the installed package named nm. The version is the one in ./ipm.lock, else the
+            // installed one. The package directory is searched first for the imports inside the package.
+            package_entry(byte* nm, int dline, int dcol, int dvoff, TokVec* out) -> bool
+            {
+                Preprocessor* e = this.env;
+                byte[1024] root, dir, man_path, lock_path;
+                byte[64] ver;
+                Buf man();
+                Buf vb();
+                defer man.__exit();
+                defer vb.__exit();
+                ipm::Manifest* mf = (ipm::Manifest*)fmalloc((u64)((sizeof(ipm::Manifest) + 7) / 8));
+                byte* env;
+                int u, pk, mrc;
+                bool have;
+                Token ut;
+
+                if (!ipm::name_valid(nm))
+                {
+                    this.fail(LoadError.SYNTAX);
+                    this.errb.put_str(g"[PREPROCESSOR] '\0");
+                    this.errb.put_str(nm);
+                    this.errb.put_str(f"' is not a package name at line {dline}\0");
+                    ffree((u64)mf);
+                    -> false;
+                };
+
+                env = getenv(g"IPM_ROOT\0");
+                if (env!?) { ipm::scopy((byte*)@root, env, 1024); }
+                else
+                {
+                    env = getenv(g"IDEKA_SRCDIR\0");
+                    if (!env!?)
+                    {
+                        this.fail(LoadError.NOT_FOUND);
+                        this.errb.put_str(g"[PREPROCESSOR] Cannot find the ipm store: set IDEKA_SRCDIR or IPM_ROOT\0");
+                        ffree((u64)mf);
+                        -> false;
+                    };
+                    standard::fs::path_join(env, g".ipm\0", (byte*)@root, 1024);
+                };
+
+                // the version: the project lock file first, then what is installed
+                have = false;
+                standard::fs::path_join(e.pool.mem + e.cwd_off, g"ipm.lock\0", (byte*)@lock_path, 1024);
+                if (standard::fs::fs_exists((byte*)@lock_path))
+                {
+                    have = ipm::lock_get((byte*)@lock_path, nm, 1, (byte*)@ver, 64);
+                };
+                if (!have) { have = ipm::state_get((byte*)@root, nm, 1, (byte*)@ver, 64); };
+                if (!have)
+                {
+                    this.fail(LoadError.NOT_FOUND);
+                    this.errb.put_str(g"[PREPROCESSOR] Package '\0");
+                    this.errb.put_str(nm);
+                    this.errb.put_str(g"' is not installed, run: ipm install \0");
+                    this.errb.put_str(nm);
+                    ffree((u64)mf);
+                    -> false;
+                };
+                if (ipm::store_dir((byte*)@root, nm, (byte*)@ver, (byte*)@dir, 1024) < 0 | !standard::fs::fs_is_dir((byte*)@dir))
+                {
+                    this.fail(LoadError.NOT_FOUND);
+                    this.errb.put_str(g"[PREPROCESSOR] Package '\0");
+                    this.errb.put_str(nm);
+                    this.errb.put_str(g"' version \0");
+                    this.errb.put_str((byte*)@ver);
+                    this.errb.put_str(g" is missing from the store, run: ipm install \0");
+                    this.errb.put_str(nm);
+                    ffree((u64)mf);
+                    -> false;
+                };
+
+                // the manifest names the entrypoint
+                standard::fs::path_join((byte*)@dir, g"package.idk\0", (byte*)@man_path, 1024);
+                mrc = man.load_file((byte*)@man_path);
+                if (mrc < 0)
+                {
+                    this.fail(LoadError.IO);
+                    this.errb.put_str(g"[PREPROCESSOR] Package '\0");
+                    this.errb.put_str(nm);
+                    this.errb.put_str(g"' is missing package.idk\0");
+                    ffree((u64)mf);
+                    -> false;
+                };
+                man.put(0);
+                if (ipm::manifest_parse(man.mem, mf) !== ipm::ManifestError.OK)
+                {
+                    this.fail(LoadError.SYNTAX);
+                    this.errb.put_str(g"[PREPROCESSOR] Package '\0");
+                    this.errb.put_str(nm);
+                    this.errb.put_str(g"' has a bad package.idk\0");
+                    ffree((u64)mf);
+                    -> false;
+                };
+
+                if (e.verbose)
+                {
+                    vb.clear();
+                    vb.put_str(g"[PREPROCESSOR] Package import: \0");
+                    vb.put_str(nm);
+                    vb.put_str(g" \0");
+                    vb.put_str((byte*)@ver);
+                    vb.put_str(g" -> \0");
+                    vb.put_str((byte*)@mf.entry);
+                    vb.put(0);
+                    standard::io::console::println(vb.mem);
+                };
+
+                // imports inside the package resolve from the package directory
+                pk = e.pool_add((byte*)@dir, pp_cstrlen((byte*)@dir));
+                e.dir_stack.push(pk);
+                u = this.load_file((byte*)@mf.entry, pp_cstrlen((byte*)@mf.entry), 1, (byte*)0, 0);
+                e.dir_stack.pop();
+                ffree((u64)mf);
+                if (u == -1) { -> false; };
+                if (u >= 0)
+                {
+                    ut.type = TokenType.PP_UNIT;
+                    ut.line = dline;
+                    ut.column = dcol;
+                    ut.voff = dvoff;
+                    ut.vlen = 0;
+                    ut.numeric_char = u;
+                    ut.sci = 0;
+                    ut.soff = 0;
+                    ut.slen = 0;
+                    if (!out.push(ut))
+                    {
+                        this.fail(LoadError.ALLOC);
+                        -> false;
+                    };
+                };
+                -> true;
+            };
+
+            // One entry of an import list
+            entry(byte* text, int ts, int te, int resolver, int dline, int dcol, int dvoff, TokVec* out) -> bool
+            {
+                int a = ts,
+                    b = te;
+                int k, colon, cnt, u, pa, pe;
+                Token ut;
+                Buf sel();
+                defer sel.__exit();
+                pp_trim(text, @a, @b);
+                k = a;
+                colon = -1;
+                while (k < b)
+                {
+                    if ((int)text[k] == ':')
+                    {
+                        if (cnt == 0) { colon = k; };
+                        cnt++;
+                    };
+                    k++;
+                };
+                if (cnt > 1)
+                {
+                    this.fail(LoadError.SYNTAX);
+                    this.errb.put_str(g"[PREPROCESSOR] import entry '\0");
+                    this.errb.put_n(text + a, b - a);
+                    this.errb.put_str(f"' at line {dline} has more than one ':'; one ':' separates the file from its segment selector\0");
+                    -> false;
+                };
+                pa = a;
+                pe = b;
+                if (cnt == 1) { pe = colon; };
+                pp_trim(text, @pa, @pe);
+                if (pe <= pa)
+                {
+                    if (cnt == 1)
+                    {
+                        this.fail(LoadError.SYNTAX);
+                        this.errb.put_str(g"[PREPROCESSOR] import entry '\0");
+                        this.errb.put_n(text + a, b - a);
+                        this.errb.put_str(f"' at line {dline} has a selector but no file\0");
+                        -> false;
+                    };
+                    -> true;
+                };
+                if (cnt == 1)
+                {
+                    if (!this.sel_parse(text, colon + 1, b, text + a, b - a, dline, @sel)) { -> false; };
+                };
+                a = pa;
+                b = pe;
+                if (b <= a) { -> true; };
+                u = this.load_file(text + a, b - a, resolver, sel.mem, sel.len);
+                if (u == -1) { -> false; };
+                if (u >= 0)
+                {
+                    ut.type = TokenType.PP_UNIT;
+                    ut.line = dline;
+                    ut.column = dcol;
+                    ut.voff = dvoff;
+                    ut.vlen = 0;
+                    ut.numeric_char = u;
+                    ut.sci = 0;
+                    ut.soff = 0;
+                    ut.slen = 0;
+                    if (!out.push(ut))
+                    {
+                        this.fail(LoadError.ALLOC);
+                        -> false;
+                    };
+                };
+                -> true;
+            };
+
+            // ===== RESULT =====
+
+            // Hands the root unit, the combined token values and the unit table to lx. The text and the units
+            // stay with the loader and live as long as it does.
+            // The program text as the parser sees it: the files one after the other, with no line after the last one
+            text_ptr() -> byte*
+            {
+                if (this.ready) { -> this.ptext.mem; };
+                -> this.text.mem;
+            };
+
+            text_len() -> int
+            {
+                Buf* t = @this.text;
+                if (this.ready) { t = @this.ptext; };
+                if (t.len > 0) { if (t.mem[t.len - 1] == 10) { -> t.len - 1; }; };
+                -> t.len;
+            };
+
+            // Puts the lines of text in the order the program reads them: an imported file stands where its import is. The
+            // location of a line is its place in that order, so a declaration comes before what uses it by location too.
+            order() -> void
+            {
+                IntVec lo();
+                defer lo.__exit();
+                int i, c;
+                this.rm = (int*)fmalloc((u64)(this.total_lines + 1) * 4);
+                lo.push(0);
+                while (i < this.text.len)
+                {
+                    if (this.text.mem[i] == 10) { lo.push(i + 1); };
+                    i++;
+                };
+                this.ptext.clear();
+                this.emit_order(0, @lo, @c);
+                this.ready = true;
+                ->;
+            };
+
+            emit_order(int u, IntVec* lo, int* c) -> void
+            {
+                Token* a = this.units[u].toks;
+                int n = this.units[u].count;
+                int i, l, done;
+                while (i < n)
+                {
+                    if (a[i].type == TokenType.PP_UNIT)
+                    {
+                        l = a[i].line - this.fbase.arr[u] + 1;
+                        if (l > this.fnlines.arr[u]) { l = this.fnlines.arr[u]; };
+                        if (l > done)
+                        {
+                            this.emit_lines(u, done, l, lo, c);
+                            done = l;
+                        };
+                        this.emit_order(a[i].numeric_char, lo, c);
+                    };
+                    i++;
+                };
+                this.emit_lines(u, done, this.fnlines.arr[u], lo, c);
+                ->;
+            };
+
+            emit_lines(int u, int fl, int to, IntVec* lo, int* c) -> void
+            {
+                int k = fl;
+                int o;
+                while (k < to)
+                {
+                    o = this.fbase.arr[u] - 1 + k;
+                    this.rm[o] = *c + 1;
+                    this.ptext.put_n(this.text.mem + lo.arr[o], lo.arr[o + 1] - lo.arr[o]);
+                    *c = *c + 1;
+                    k++;
+                };
+                ->;
+            };
+
+            // The location of a line of the text as loaded
+            loc_of(int line) -> int
+            {
+                if (this.ready & line >= 1 & line <= this.total_lines) { -> this.rm[line - 1]; };
+                -> line;
+            };
+
+            // Adds n lines to the end of the location map: lines[i] is the local line and paths[i] the file of the i-th
+            // added line. The path texts are copied. This makes the lines of module files, which are loaded on their own,
+            // known to the reporters that resolve a node's line through the map. Call srcmap again afterwards.
+            append_map(int* lines, byte** paths, int n) -> void
+            {
+                int i;
+                while (i < n)
+                {
+                    this.xl.push(lines[i]);
+                    this.xo.push(this.xb.len);
+                    this.xb.put_n(paths[i], pp_cstrlen(paths[i]));
+                    this.xb.put(0);
+                    i++;
+                };
+                ->;
+            };
+
+            // True when #def NAME defined the symbol to anything but 0
+            has_const(byte* name) -> bool
+            {
+                int e = this.consts.find(name, pp_cstrlen(name));
+                if (e < 0) { -> false; };
+                -> !this.const_is_zero(e);
+            };
+
+            // The text of tokens a[0, n) joined by single spaces
+            put_tokens(Token* a, int n, Buf* out) -> void
+            {
+                int i;
+                while (i < n)
+                {
+                    if (a[i].type !== TokenType.EOF)
+                    {
+                        if (out.len > 0 & i > 0) { out.put(32); };
+                        out.put_n(this.tsrc(a[i]), a[i].slen);
+                    };
+                    i++;
+                };
+                ->;
+            };
+
+            // Every constant as text, the table the comptime machinery reads (same layout as Preprocessor.consts)
+            build_tconsts() -> void
+            {
+                Buf v();
+                defer v.__exit();
+                int i, e;
+                byte* name;
+                this.tconsts.__exit();
+                this.tconsts.__init();
+                while (i < this.consts.count)
+                {
+                    v.clear();
+                    name = this.consts.keys.mem + this.consts.ents[i * IDEKA_PP_STRIDE];
+                    this.put_tokens((Token*)this.consts.val_ptr(i), this.consts.val_len(i) / this.tsz(), @v);
+                    e = this.tconsts.intern(name, pp_cstrlen(name));
+                    this.tconsts.set_val(e, v.mem, v.len);
+                    i++;
+                };
+                ->;
+            };
+
+            // The tokens of unit u with the imports in place, as text: a new line wherever the source line changes
+            emit_unit(int u, Buf* out, int* last) -> void
+            {
+                Token* a = this.units[u].toks;
+                int n = this.units[u].count;
+                int i;
+                while (i < n)
+                {
+                    if (a[i].type == TokenType.PP_UNIT)
+                    {
+                        this.emit_unit(a[i].numeric_char, out, last);
+                    }
+                    elif (a[i].type !== TokenType.EOF)
+                    {
+                        if (*last >= 0)
+                        {
+                            if (a[i].line !== *last) { out.put(10); } else { out.put(32); };
+                        };
+                        *last = a[i].line;
+                        out.put_n(this.tsrc(a[i]), a[i].slen);
+                    };
+                    i++;
+                };
+                ->;
+            };
+
+            // The program after loading, as text (the -E output). Call it before give.
+            expanded(Buf* out) -> void
+            {
+                int last = -1;
+                if (this.ucount > 0) { this.emit_unit(0, out, @last); };
+                ->;
+            };
+
+            give(Lexer* lx) -> bool
+            {
+                Token* toks;
+                byte* va;
+                if (this.ucount == 0) { -> false; };
+                va = (byte*)fmalloc((u64)(this.varena.len + 8));
+                if (va == (byte*)0) { -> false; };
+                int ci;
+                while (ci < this.varena.len)
+                {
+                    va[ci] = this.varena.mem[ci];
+                    ci++;
+                };
+                int ui, ti;
+                while (ui < this.ucount)
+                {
+                    ti = 0;
+                    while (ti < this.units[ui].count)
+                    {
+                        if (this.units[ui].toks[ti].type !== TokenType.EOF) { this.units[ui].toks[ti].line = this.loc_of(this.units[ui].toks[ti].line); };
+                        ti++;
+                    };
+                    ui++;
+                };
+                // the end of the program is the end of the last line of the root file
+                int nl0 = this.fnlines.arr[0];
+                int pos, ls, cnt;
+                if (nl0 > 0)
+                {
+                    while (pos < this.text.len & cnt < nl0)
+                    {
+                        if (this.text.mem[pos] == 10)
+                        {
+                            cnt++;
+                            if (cnt < nl0) { ls = pos + 1; };
+                        };
+                        pos++;
+                    };
+                    ti = this.units[0].count - 1;
+                    if (ti >= 0)
+                    {
+                        if (this.units[0].toks[ti].type == TokenType.EOF)
+                        {
+                            this.units[0].toks[ti].line = this.loc_of(nl0);
+                            this.units[0].toks[ti].column = (pos - 1) - ls + 1;
+                        };
+                    };
+                };
+                toks = this.units[0].toks;
+                this.units[0].toks = (Token*)0;
+                lx.adopt(this.text_ptr(), this.text_len(), toks, this.units[0].count, va, this.varena.len, this.units, this.ucount);
+                -> true;
+            };
+        };
+    };
+};
+
+#endif;

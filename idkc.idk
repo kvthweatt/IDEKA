@@ -19,6 +19,7 @@ module IDEKA_MEP
     #import <runtime/ffifio.idk>;
     #import "src/compiler/ilexer.idk";
     #import "src/compiler/ipreprocess.idk";
+    #import "src/compiler/iloader.idk";
     #import "src/compiler/iconfig.idk";
     #import "src/compiler/ierrors.idk";
     #import "src/compiler/iast.idk";
@@ -50,6 +51,7 @@ module IDEKA_MEP
     using standard::io::file;
     using IDEKA::lexer;
     using IDEKA::preprocessor;
+    using IDEKA::loader;
     using IDEKA::config;
     using IDEKA::errors;
     using IDEKA::ast;
@@ -665,20 +667,19 @@ module IDEKA_MEP
 
     // fcodegen._src_loc_with_source: "[file:line:col]", then the source line (tabs expanded,
     // leading spaces dropped) and a caret, for a node of the preprocessed program
-    append_src_loc(Buf* out, Preprocessor* pp, int line, int col) -> void
+    append_src_loc(Buf* out, IDEKA::srcmap::SrcMap* sm, int line, int col) -> void
     {
-        int i = line - 1;
         byte* path, text, base;
         int len, k, ln, ls, le, vcol, w, a, wlen;
         byte c;
         Buf ex;
-        if (i < 0 | i >= pp.map_line.len)
+        if (!IDEKA::srcmap::srcmap_valid(sm, line))
         {
             out.put_str(f"[{line}:{col}]\0");
             ->;
         };
-        path = pp.map_path(i);
-        ln = pp.map_lineno(i);
+        path = IDEKA::srcmap::srcmap_path(sm, line);
+        ln = IDEKA::srcmap::srcmap_line(sm, line);
         base = path;
         k = 0;
         while (path[k]!?)
@@ -736,7 +737,7 @@ module IDEKA_MEP
 
     // A codegen error as idkc.py reports it: "Compilation failed: <message>" and, when the
     // node is known, its source location
-    report_codegen_error(Preprocessor* pp, byte* msg, int line, int col) -> void
+    report_codegen_error(IDEKA::srcmap::SrcMap* sm, byte* msg, int line, int col) -> void
     {
         Buf m;
         m.__init();
@@ -746,7 +747,7 @@ module IDEKA_MEP
         if (col > 0)
         {
             m.put_str("\n\0");
-            append_src_loc(@m, pp, line, col);
+            append_src_loc(@m, sm, line, col);
         };
         m.put(0);
         log_failure(m.mem);
@@ -2568,59 +2569,67 @@ module IDEKA_MEP
             if (X64_ABI == 1) { pp.set_os_windows(); } else { pp.set_os_linux(); };
         };
 
-        if (!pp.process())
+        Loader ld;
+        ld.__init(@pp);
+        defer ld.__exit();
+        if (!ld.load(path))
         {
-            log_failure3("Compilation failed: \0", pp.err_text(), "\0");
+            if (ld.err_kind == LoadError.LEX)
+            {
+                // the lexer failed inside a file: located like any diagnostic
+                IDEKA::srcmap::SrcMap lsm;
+                ld.srcmap(@lsm);
+                Buf lerr;
+                lerr.__init();
+                byte* lsrc = ld.text_ptr();
+                int llen = ld.text_len();
+                if (ld.lex_code == LexError.NON_ASCII)
+                {
+                    // ilexer.py: non-ASCII character 'x' (U+XXXX) is only valid inside string literals, located like any diagnostic
+                    Buf lmsg;
+                    lmsg.__init();
+                    lmsg.put_str("non-ASCII character '\0");
+                    lmsg.put_n(lsrc + ld.lex_start, ld.lex_nbytes);
+                    lmsg.put_str("' (U+\0");
+                    put_hex4(@lmsg, ld.lex_cp);
+                    lmsg.put_str(") is only valid inside string literals\0");
+                    render(@lerr, diag_color(), SEV_ERROR, lmsg.mem, ld.lex_line, ld.lex_col, lsrc, llen, @lsm, -1, 0, 0, 0, (byte*)0);
+                    lmsg.__exit();
+                }
+                else
+                {
+                    render(@lerr, diag_color(), SEV_ERROR, error_message(ld.lex_code), ld.lex_line, ld.lex_col, lsrc, llen, @lsm, -1, 0, 0, 0, (byte*)0);
+                };
+                log_failure3("Compilation failed: \0", lerr.mem, "\0");
+                lerr.__exit();
+                -> 1;
+            };
+            log_failure3("Compilation failed: \0", ld.err_text(), "\0");
             -> 1;
         };
-        set_shadow_reg(pp.has_const("IDEKA_SHADOW_STACK\0"));
-        set_pac(pp.has_const("IDEKA_PAC\0"));
+        set_shadow_reg(ld.has_const("IDEKA_SHADOW_STACK\0"));
+        set_pac(ld.has_const("IDEKA_PAC\0"));
 
         if (pp_mode)
         {
-            println(pp.text_ptr());
+            Buf xo;
+            xo.__init();
+            ld.expanded(@xo);
+            xo.put(0);
+            println(xo.mem);
+            xo.__exit();
             if (!lex_mode & !parse_mode) { -> 0; };
         };
 
-        byte* source = pp.text_ptr();
-        int len = pp.text_len();
-
         log_step("lexer\0", "Lexical analysis\0");
-        Lexer lx(source, len);
+        Lexer lx("\0", 0);
         defer lx.__exit();
-
-        if (!lx.tokenize())
-        {
-            Buf lerr;
-            lerr.__init();
-            if (lx.err_code == LexError.NON_ASCII)
-            {
-                // ilexer.py: non-ASCII character 'x' (U+XXXX) is only valid inside string literals, located like any diagnostic
-                Buf lmsg;
-                lmsg.__init();
-                lmsg.put_str("non-ASCII character '\0");
-                lmsg.put_n(source + lx.err_start, lx.err_nbytes);
-                lmsg.put_str("' (U+\0");
-                put_hex4(@lmsg, lx.err_cp);
-                lmsg.put_str(") is only valid inside string literals\0");
-                render(@lerr, diag_color(), SEV_ERROR, lmsg.mem, lx.err_line, lx.err_col, source, len, pp.map_line.arr, pp.map_line.len, pp.line_files(), -1, 0, 0, 0, (byte*)0);
-                lmsg.__exit();
-            }
-            else
-            {
-                render(@lerr, diag_color(), SEV_ERROR, error_message(lx.err_code), lx.err_line, lx.err_col, source, len, pp.map_line.arr, pp.map_line.len, pp.line_files(), -1, 0, 0, 0, (byte*)0);
-            };
-            log_failure3("Compilation failed: \0", lerr.mem, "\0");
-            lerr.__exit();
-            -> 1;
-        };
+        ld.give(@lx);
 
         Parser ps(@lx);
         defer ps.__exit();
         ps.verbose = verbose;
-        ps.lmap = pp.map_line.arr;
-        ps.lmapn = pp.map_line.len;
-        ps.lfiles = pp.line_files();
+        ld.srcmap(@ps.sm);
         IDEKA::errors::DIAG_COLOR_ON = diag_color();
         ef_graph_color = egraph_color();
         ps.diag_color = IDEKA::errors::DIAG_COLOR_ON;
@@ -2671,7 +2680,7 @@ module IDEKA_MEP
                     log_error3("modules\0", "Module error: \0", munit.err, "\0");
                     -> 1;
                 };
-                mu_register(munit, path, ps.lx.src, ps.lx.length, ps.lmap, ps.lmapn, ps.lfiles);
+                mu_register(munit, path, ps.lx.src, ps.lx.length, @ps.sm);
                 #ifdef __WINDOWS__
                 byte* plat_name = "Windows\0";
                 #elif __MACOS__
@@ -2752,10 +2761,8 @@ module IDEKA_MEP
                 {
                     // Everything that resolves a node's line through the root file's map now
                     // finds the lines of the module files too
-                    pp.append_map(munit.amap, munit.afiles, munit.an);
-                    ps.lmap = pp.map_line.arr;
-                    ps.lmapn = pp.map_line.len;
-                    ps.lfiles = pp.line_files();
+                    ld.append_map(munit.amap, munit.afiles, munit.an);
+                    ld.srcmap(@ps.sm);
                     csrc.put_n(ps.lx.src, ps.lx.length);
                     csrc.put(10);
                     csrc.put_n(munit.asrc, munit.asrclen);
@@ -2851,7 +2858,7 @@ module IDEKA_MEP
             };
             const PtrVec* pd_rw = rwx_mode ? pv_new() : (PtrVec*)0;
             defer pv_free(pd_rw);
-            IDEKA::unused::unused_warnings(prog, usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles, ps.diag_color, pd_rw, path);
+            IDEKA::unused::unused_warnings(prog, usrc, ulen, @ps.sm, ps.diag_color, pd_rw, path);
             if (rwx_mode)
             {
                 // the declarations the parser warned about inside loop bodies
@@ -2867,10 +2874,10 @@ module IDEKA_MEP
                     ldc = IDEKA::errors::LD_REC[ldk + 1];
                     ldq = IDEKA::errors::LD_REC[ldk + 2];
                     ldk = ldk + 3;
-                    if (ldl < 1 | ldl > ps.lmapn) { continue; };
+                    if (!IDEKA::srcmap::srcmap_valid(@ps.sm, ldl)) { continue; };
                     ldf = path;
-                    if (ps.lfiles!?) { if (ps.lfiles[ldl - 1]!?) { ldf = ps.lfiles[ldl - 1]; }; };
-                    ldm = ps.lmap[ldl - 1];
+                    if (IDEKA::srcmap::srcmap_path(@ps.sm, ldl)!?) { ldf = IDEKA::srcmap::srcmap_path(@ps.sm, ldl); };
+                    ldm = IDEKA::srcmap::srcmap_line(@ps.sm, ldl);
                     ldup = false;
                     ldj = 0;
                     while (ldj < pd_rw.len)
@@ -2896,7 +2903,7 @@ module IDEKA_MEP
             if (pedantic_mode)
             {
                 // every finding is shown before anything stops the build
-                int pd_n = IDEKA::pedantic::pedantic_check_program(prog, usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles, ps.diag_color, pd_rw, path);
+                int pd_n = IDEKA::pedantic::pedantic_check_program(prog, usrc, ulen, @ps.sm, ps.diag_color, pd_rw, path);
                 if (rwx_mode)
                 {
                     // the queued messages: all of them, the first N or the last N, and only the rewrites for those
@@ -2941,7 +2948,7 @@ module IDEKA_MEP
                     -> 1;
                 };
             };
-            IDEKA::typetrait::type_trait_set_source(usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles, ps.diag_color);
+            IDEKA::typetrait::type_trait_set_source(usrc, ulen, @ps.sm, ps.diag_color);
             IDEKA::typetrait::TypeTraits ttr();
             defer ttr.__exit();
             if (ttr.check_exists(prog) > 0)
@@ -3017,9 +3024,9 @@ module IDEKA_MEP
                         if (srn.kind == NodeKind.FUNCTION_DEF & srn.text!? & (srn.flags `& NF_PROTOTYPE) == 0)
                         {
                             mine = true;
-                            if (srn.line >= 1 & srn.line <= ps.lmapn & ps.lfiles!?)
+                            if (IDEKA::srcmap::srcmap_path(@ps.sm, srn.line)!?)
                             {
-                                if (ps.lfiles[srn.line - 1]!?) { mine = cstr_eq(ps.lfiles[srn.line - 1], path); };
+                                mine = cstr_eq(IDEKA::srcmap::srcmap_path(@ps.sm, srn.line), path);
                             };
                             if (mine) { pv_push(droots, (void*)srn.text); };
                         };
@@ -3084,7 +3091,7 @@ module IDEKA_MEP
                 ety0.null_term = cfg_int("null_terminate_strings\0", 0) == 1;
                 ety0.walk_program(eprog);
                 if (module_sel!?) { ef_graph_title = module_sel; };
-                effects_set_source(usrc, ulen, ps.lmap, ps.lmapn, ps.lfiles);
+                effects_set_source(usrc, ulen, @ps.sm);
                 IDEKA::errors::diag_flush();
                 ef_n = effects_check_program(eprog, true);
                 if (ef_n < 0) { println("Effect pass error\0"); };
@@ -3148,7 +3155,7 @@ module IDEKA_MEP
                     pty.walk_program(prog);
                     life_done = @lcl;
                 };
-                lcl.__init(@lcg, entry_name, @pp, borrow_warn);
+                lcl.__init(@lcg, entry_name, @ps.sm, borrow_warn);
                 defer lcl.__exit();
                 log_step("async\0", "Async Lowering\0");
                 int lw = lower_program(prog, entry_name, @pp, @lcg, @lcl);
@@ -3192,13 +3199,13 @@ module IDEKA_MEP
                             log_step3("IBC\0", "Borrow checking \0", lmi.name, "\0");
                         };
                     };
-                    bc_n = borrow_check_filtered(check_prog, @pp, entry_name, borrow_warn, mmap.own, mmap.on_borrow, life_done);
+                    bc_n = borrow_check_filtered(check_prog, @ps.sm, entry_name, borrow_warn, mmap.own, mmap.on_borrow, life_done);
                     nm_free(live);
                 }
                 else
                 {
                     log_step("IBC\0", "Borrow checking\0");
-                    bc_n = borrow_check_program(check_prog, @pp, entry_name, borrow_warn, life_done);
+                    bc_n = borrow_check_program(check_prog, @ps.sm, entry_name, borrow_warn, life_done);
                 };
                 if (bc_n > 0 & !borrow_warn)
                 {
@@ -3279,14 +3286,14 @@ module IDEKA_MEP
                 defer cg.__exit();
                 cg.null_term = cfg_int("null_terminate_strings\0", 0) == 1;
                 cg.pst = ps.st;
-                cg.pp_consts = @pp.consts;
+                cg.pp_consts = @ld.tconsts;
                 cg.ct_srcfile = path;
                 cg.comptime_expand(prog);
                 // a comptime or emitideka failure is reported here, before the type check turns the
                 // code it dropped into misleading "not found" errors
                 if (cg.nerrors > 0 & cg.err_msg !? )
                 {
-                    report_codegen_error(@pp, cg.err_msg, cg.err_line, cg.err_col);
+                    report_codegen_error(@ps.sm, cg.err_msg, cg.err_line, cg.err_col);
                     node_free(prog);
                     -> 1;
                 };
@@ -3342,7 +3349,7 @@ module IDEKA_MEP
                     {
                         switch (cg.err_msg!?)
                         {
-                            case (true) { report_codegen_error(@pp, cg.err_msg, cg.err_line, cg.err_col); }
+                            case (true) { report_codegen_error(@ps.sm, cg.err_msg, cg.err_line, cg.err_col); }
                             default {};
                         };
                         switch (cg.err_msg == (byte*)0)

@@ -1,0 +1,528 @@
+// ipm_store.idk - the local package store, the installed record, publisher keys and the lock file
+//
+// Layout below a root directory (for example <ideka>/.ipm):
+//
+//   <root>/store/<name>/<version>/     an unpacked package
+//   <root>/tmp/                        unpacking happens here, then one rename puts the package in place
+//   <root>/state                       installed packages: name TAB version TAB sha256 TAB publisher key
+//   <root>/keys                        publisher key of each name: name TAB key (first publish wins)
+//
+// A project's lock file (ipm.lock) holds name TAB version TAB sha256, one package per line, in install order.
+//
+//   ipm::store_unpack(root, gz, gz_len, name, version)   checks everything, then moves the package into place
+//   ipm::store_dir(root, name, version, out, cap)
+//   ipm::store_has(root, name, version)
+//   ipm::store_remove(root, name, version)
+//   ipm::state_put / state_get / state_del               the installed record
+//   ipm::key_check / key_bind                            publisher key of a name
+//   ipm::lock_write / lock_get                           the lock file
+//
+// An archive is refused when it is bigger than 256 MiB unpacked, has an entry that is not a file or a directory,
+// has an unsafe path (absolute, a .. part, a drive letter), has no package.idk at its root, or when the name and
+// version in that package.idk are not the ones asked for. Nothing is written into the store before all of that
+// has passed, and a failed unpack leaves no files behind.
+
+#ifndef IDEKA_IPM_STORE
+#def IDEKA_IPM_STORE 1;
+
+#import <standard.idk>;
+#import <filesystem.idk>;
+#import <tar.idk>;
+#import <gzip/gzip.idk>;
+#import "ipm_version.idk";
+#import "ipm_manifest.idk";
+#import "ipm_resolve.idk";
+
+using standard::fs;
+
+#def IPM_MAX_UNPACK 268435456;
+#def IPM_PATH_CAP 1024;
+#def IPM_TABLE_CAP 1048576;
+
+namespace ipm
+{
+    enum StoreError
+    {
+        OK,
+        BAD_ARCHIVE,
+        TOO_BIG,
+        BAD_ENTRY,
+        UNSAFE_PATH,
+        NO_MANIFEST,
+        MANIFEST,
+        MISMATCH,
+        IO,
+        OOM
+    };
+
+    // ---------------------------------------------------------------------------------------------
+    // Paths
+    // ---------------------------------------------------------------------------------------------
+
+    // <root>/store/<name>/<version>. Gives the length or -1.
+    def store_dir(byte* root, byte* name, byte* version, byte* out, int cap) -> int
+    {
+        byte[1024] t1, t2;
+        if (path_join(root, "store\0", (byte*)@t1, 1024) < 0) { return -1; };
+        if (path_join((byte*)@t1, name, (byte*)@t2, 1024) < 0) { return -1; };
+        return path_join((byte*)@t2, version, out, cap);
+    };
+
+    def store_has(byte* root, byte* name, byte* version) -> bool
+    {
+        byte[1024] d;
+        if (store_dir(root, name, version, (byte*)@d, 1024) < 0) { return false; };
+        return fs_is_dir((byte*)@d);
+    };
+
+    def store_remove(byte* root, byte* name, byte* version) -> bool
+    {
+        byte[1024] d;
+        if (store_dir(root, name, version, (byte*)@d, 1024) < 0) { return false; };
+        if (!fs_is_dir((byte*)@d)) { return true; };
+        return fs_remove_all((byte*)@d);
+    };
+
+    // ---------------------------------------------------------------------------------------------
+    // Unpacking
+    // ---------------------------------------------------------------------------------------------
+
+    // The directory part of a path ("a/b/c.idk" -> "a/b"), false when there is none
+    def parent_of(byte* path, byte* out, int cap) -> bool
+    {
+        int n, i;
+        n = slen(path);
+        while (n > 0 & (path[n - 1] == (byte)47 | path[n - 1] == (byte)92)) { n--; };
+        i = n;
+        while (i > 0 & path[i - 1] !== (byte)47 & path[i - 1] !== (byte)92) { i--; };
+        if (i <= 1) { return false; };
+        if (i - 1 >= cap) { return false; };
+        n = 0;
+        while (n < i - 1) { out[n] = path[n]; n++; };
+        out[n] = (byte)0;
+        return true;
+    };
+
+    // Looks at the whole archive without writing anything
+    def check_archive(byte* raw, size_t raw_len, byte* name, byte* version) -> StoreError
+    {
+        StoreError errs;
+        tar::TarReader r;
+        tar::TarEntry e;
+        tar::TarError terr;
+        Manifest* m;
+        byte* text;
+        bool have;
+        ulong total;
+        int rc;
+
+        have = false;
+        total = (ulong)0;
+        tar::reader_init(@r, raw, raw_len);
+        while (true)
+        {
+            terr = tar::reader_next(@r, @e);
+            if (terr == terr.END) { break; };
+            if (terr !== terr.OK) { return errs.BAD_ARCHIVE; };
+            if (e.type !== (byte)48 & e.type !== (byte)53) { return errs.BAD_ENTRY; };
+            if (!tar::name_safe((byte*)@e.name)) { return errs.UNSAFE_PATH; };
+            total = total + e.size;
+            if (total > (ulong)IPM_MAX_UNPACK) { return errs.TOO_BIG; };
+            if (e.type == (byte)48 & seq((byte*)@e.name, "package.idk\0"))
+            {
+                if (e.size > (ulong)65536) { return errs.MANIFEST; };
+                text = (byte*)fmalloc((size_t)e.size + (size_t)1);
+                if (text == (byte*)0) { return errs.OOM; };
+                for (rc = 0; rc < (int)e.size; rc++) { text[rc] = raw[(size_t)e.data_off + (size_t)rc]; };
+                text[(int)e.size] = (byte)0;
+                m = (Manifest*)fmalloc((size_t)sizeof(Manifest) / (size_t)8);
+                if (m == (Manifest*)0) { ffree((u64)text); return errs.OOM; };
+                rc = (int)manifest_parse(text, m);
+                have = true;
+                if (rc!?) { ffree((u64)text); ffree((u64)m); return errs.MANIFEST; };
+                if (!seq((byte*)@m.name, name) | !seq((byte*)@m.version, version))
+                {
+                    ffree((u64)text);
+                    ffree((u64)m);
+                    return errs.MISMATCH;
+                };
+                ffree((u64)text);
+                ffree((u64)m);
+            };
+        };
+        if (!have) { return errs.NO_MANIFEST; };
+        return errs.OK;
+    };
+
+    // Reads the manifest of a package archive (gzip) after checking the whole archive against it. The name and version
+    // in the manifest are what the archive is called.
+    def archive_manifest(byte* gz, size_t gz_len, Manifest* m) -> StoreError
+    {
+        StoreError errs;
+        gzip::GzipError gerr;
+        tar::TarReader r;
+        tar::TarEntry e;
+        tar::TarError terr;
+        byte* raw;
+        size_t raw_len;
+        byte* text;
+        ulong isize;
+        int i, rc;
+        StoreError res;
+
+        if (gz_len < (size_t)18) { return errs.BAD_ARCHIVE; };
+        if (gz[0] !== (byte)0x1F | gz[1] !== (byte)0x8B) { return errs.BAD_ARCHIVE; };
+        isize = (ulong)gz[gz_len - 4] `| ((ulong)gz[gz_len - 3] << 8) `| ((ulong)gz[gz_len - 2] << 16) `| ((ulong)gz[gz_len - 1] << 24);
+        if (isize > (ulong)IPM_MAX_UNPACK + (ulong)1048576) { return errs.TOO_BIG; };
+        if (gzip::gzip_decompress(gz, gz_len, @raw, @raw_len) !== gerr.OK) { return errs.BAD_ARCHIVE; };
+
+        res = errs.NO_MANIFEST;
+        tar::reader_init(@r, raw, raw_len);
+        while (true)
+        {
+            terr = tar::reader_next(@r, @e);
+            if (terr !== terr.OK) { break; };
+            if (e.type == (byte)48 & seq((byte*)@e.name, "package.idk\0"))
+            {
+                if (e.size > (ulong)65536) { res = errs.MANIFEST; break; };
+                text = (byte*)fmalloc((size_t)e.size + (size_t)1);
+                if (text == (byte*)0) { res = errs.OOM; break; };
+                for (i = 0; i < (int)e.size; i++) { text[i] = raw[(size_t)e.data_off + (size_t)i]; };
+                text[(int)e.size] = (byte)0;
+                rc = (int)manifest_parse(text, m);
+                ffree((u64)text);
+                if (rc!?) { res = errs.MANIFEST; } else { res = errs.OK; };
+                break;
+            };
+        };
+        if (res == errs.OK) { res = check_archive(raw, raw_len, (byte*)@m.name, (byte*)@m.version); };
+        ffree((u64)raw);
+        return res;
+    };
+
+    def store_unpack(byte* root, byte* gz, size_t gz_len, byte* name, byte* version) -> StoreError
+    {
+        StoreError errs;
+        gzip::GzipError gerr;
+        tar::TarReader r;
+        tar::TarEntry e;
+        tar::TarError terr;
+        byte* raw;
+        size_t raw_len;
+        byte[1024] tmp_root, tmp_dir, file, par, final_dir, final_par;
+        byte[160] leaf;
+        ulong isize;
+        int i;
+        StoreError res;
+
+        if (!name_valid(name)) { return errs.MANIFEST; };
+
+        // size the unpacked archive from the gzip trailer before anything is allocated
+        if (gz_len < (size_t)18) { return errs.BAD_ARCHIVE; };
+        if (gz[0] !== (byte)0x1F | gz[1] !== (byte)0x8B) { return errs.BAD_ARCHIVE; };
+        isize = (ulong)gz[gz_len - 4] `| ((ulong)gz[gz_len - 3] << 8) `| ((ulong)gz[gz_len - 2] << 16) `| ((ulong)gz[gz_len - 1] << 24);
+        if (isize > (ulong)IPM_MAX_UNPACK + (ulong)1048576) { return errs.TOO_BIG; };
+
+        if (gzip::gzip_decompress(gz, gz_len, @raw, @raw_len) !== gerr.OK) { ffree((u64)raw); return errs.BAD_ARCHIVE; };
+
+        res = check_archive(raw, raw_len, name, version);
+        if (res !== errs.OK) { ffree((u64)raw); return res; };
+
+        // unpack into <root>/tmp/<name>-<version>
+        if (path_join(root, "tmp\0", (byte*)@tmp_root, 1024) < 0) { ffree((u64)raw); return errs.IO; };
+        scopy((byte*)@leaf, name, 160);
+        i = slen((byte*)@leaf);
+        leaf[i] = (byte)45;
+        leaf[i + 1] = (byte)0;
+        if (!scopy((byte*)@leaf + i + 1, version, 160 - i - 1)) { ffree((u64)raw); return errs.IO; };
+        if (path_join((byte*)@tmp_root, (byte*)@leaf, (byte*)@tmp_dir, 1024) < 0) { ffree((u64)raw); return errs.IO; };
+        if (fs_exists((byte*)@tmp_dir)) { fs_remove_all((byte*)@tmp_dir); };
+        if (!fs_mkdir_all((byte*)@tmp_dir)) { ffree((u64)raw); return errs.IO; };
+
+        tar::reader_init(@r, raw, raw_len);
+        res = errs.OK;
+        while (res == errs.OK)
+        {
+            terr = tar::reader_next(@r, @e);
+            if (terr !== terr.OK) { break; };
+            if (path_join((byte*)@tmp_dir, (byte*)@e.name, (byte*)@file, 1024) < 0) { res = errs.IO; break; };
+            if (e.type == (byte)53)
+            {
+                if (!fs_mkdir_all((byte*)@file)) { res = errs.IO; };
+            }
+            else
+            {
+                if (parent_of((byte*)@file, (byte*)@par, 1024)) { fs_mkdir_all((byte*)@par); };
+                if (!fs_write_all((byte*)@file, raw + e.data_off, (i64)e.size)) { res = errs.IO; };
+            };
+        };
+        ffree((u64)raw);
+
+        if (res == errs.OK)
+        {
+            // one rename puts it in place
+            if (store_dir(root, name, version, (byte*)@final_dir, 1024) < 0) { res = errs.IO; }
+            else
+            {
+                if (fs_is_dir((byte*)@final_dir)) { fs_remove_all((byte*)@final_dir); };
+                if (parent_of((byte*)@final_dir, (byte*)@final_par, 1024)) { fs_mkdir_all((byte*)@final_par); };
+                if (!fs_rename((byte*)@tmp_dir, (byte*)@final_dir)) { res = errs.IO; };
+            };
+        };
+        if (res !== errs.OK) { fs_remove_all((byte*)@tmp_dir); };
+        return res;
+    };
+
+    // ---------------------------------------------------------------------------------------------
+    // Tab separated tables: state, keys and the lock file
+    // ---------------------------------------------------------------------------------------------
+
+    // Field idx (0 based) of the line text[lo..hi) into out. False when the line has fewer fields or it does not fit.
+    def line_field(byte* text, int lo, int hi, int idx, byte* out, int cap) -> bool
+    {
+        int p, n;
+        p = lo;
+        while (idx > 0)
+        {
+            while (p < hi & text[p] !== (byte)9) { p++; };
+            if (p >= hi) { return false; };
+            p++;
+            idx--;
+        };
+        n = 0;
+        while (p < hi & text[p] !== (byte)9)
+        {
+            if (n >= cap - 1) { return false; };
+            out[n] = text[p];
+            n++;
+            p++;
+        };
+        out[n] = (byte)0;
+        return true;
+    };
+
+    // Does the line text[lo..hi) start with key and a tab
+    def line_has_key(byte* text, int lo, int hi, byte* key) -> bool
+    {
+        int i, n;
+        n = slen(key);
+        if (hi - lo <= n) { return false; };
+        for (i = 0; i < n; i++)
+        {
+            if (text[lo + i] !== key[i]) { return false; };
+        };
+        return text[lo + n] == (byte)9;
+    };
+
+    // The field idx of the line whose first field is key
+    def table_get(byte* path, byte* key, int idx, byte* out, int cap) -> bool
+    {
+        byte* text;
+        i64 len;
+        int p, hi;
+        bool found;
+
+        text = fs_read_all(path, @len);
+        if (text == (byte*)0) { return false; };
+        found = false;
+        p = 0;
+        while (p < (int)len & !found)
+        {
+            hi = p;
+            while (hi < (int)len & text[hi] !== (byte)10) { hi++; };
+            if (line_has_key(text, p, hi, key)) { found = line_field(text, p, hi, idx, out, cap); break; };
+            p = hi + 1;
+        };
+        ffree((u64)text);
+        return found;
+    };
+
+    // Field of the idx-th line (0 based) of a table, false when there is no such line
+    def table_at(byte* path, int idx, int field, byte* out, int cap) -> bool
+    {
+        byte* text;
+        i64 len;
+        int p, hi;
+        bool found;
+
+        text = fs_read_all(path, @len);
+        if (text == (byte*)0) { return false; };
+        found = false;
+        p = 0;
+        while (p < (int)len)
+        {
+            hi = p;
+            while (hi < (int)len & text[hi] !== (byte)10) { hi++; };
+            if (hi > p)
+            {
+                if (idx == 0) { found = line_field(text, p, hi, field, out, cap); break; };
+                idx--;
+            };
+            p = hi + 1;
+        };
+        ffree((u64)text);
+        return found;
+    };
+
+    // Rewrites the table without the line for key, then adds "key TAB rest" when rest is not null
+    def table_set(byte* path, byte* key, byte* rest) -> bool
+    {
+        byte* text, nb;
+        i64 len;
+        int p, hi, n, i;
+        byte[1032] tmp;
+        bool ok;
+
+        len = (i64)0;
+        text = fs_read_all(path, @len);
+        nb = (byte*)fmalloc((size_t)len + (size_t)slen(key) + (size_t)(rest == (byte*)0 ? 0 : slen(rest)) + (size_t)4);
+        if (nb == (byte*)0) { if (text!?) { ffree((u64)text); }; return false; };
+        n = 0;
+        p = 0;
+        while (text!? & p < (int)len)
+        {
+            hi = p;
+            while (hi < (int)len & text[hi] !== (byte)10) { hi++; };
+            if (hi > p & !line_has_key(text, p, hi, key))
+            {
+                for (i = p; i < hi; i++) { nb[n] = text[i]; n++; };
+                nb[n] = (byte)10;
+                n++;
+            };
+            p = hi + 1;
+        };
+        if (rest!?)
+        {
+            for (i = 0; key[i] !== (byte)0; i++) { nb[n] = key[i]; n++; };
+            nb[n] = (byte)9;
+            n++;
+            for (i = 0; rest[i] !== (byte)0; i++) { nb[n] = rest[i]; n++; };
+            nb[n] = (byte)10;
+            n++;
+        };
+        if (text!?) { ffree((u64)text); };
+
+        // write beside, then swap
+        if (!scopy((byte*)@tmp, path, 1024)) { ffree((u64)nb); return false; };
+        i = slen((byte*)@tmp);
+        tmp[i] = (byte)46; tmp[i + 1] = (byte)110; tmp[i + 2] = (byte)101; tmp[i + 3] = (byte)119; tmp[i + 4] = (byte)0;
+        ok = fs_write_all((byte*)@tmp, nb, (i64)n);
+        ffree((u64)nb);
+        if (!ok) { return false; };
+        if (fs_exists(path)) { fs_remove(path); };
+        return fs_rename((byte*)@tmp, path);
+    };
+
+    // ---------------------------------------------------------------------------------------------
+    // Installed record and publisher keys
+    // ---------------------------------------------------------------------------------------------
+
+    def state_path(byte* root, byte* out, int cap) -> int
+    {
+        return path_join(root, "state\0", out, cap);
+    };
+
+    def keys_path(byte* root, byte* out, int cap) -> int
+    {
+        return path_join(root, "keys\0", out, cap);
+    };
+
+    def state_put(byte* root, byte* name, byte* version, byte* sha_hex, byte* pub_hex) -> bool
+    {
+        byte[1024] p;
+        byte[512] rest;
+        int n;
+        if (state_path(root, (byte*)@p, 1024) < 0) { return false; };
+        n = 0;
+        if (slen(version) + slen(sha_hex) + slen(pub_hex) + 3 > 500) { return false; };
+        scopy((byte*)@rest, version, 512);
+        n = slen((byte*)@rest);
+        rest[n] = (byte)9;
+        scopy((byte*)@rest + n + 1, sha_hex, 512 - n - 1);
+        n = slen((byte*)@rest);
+        rest[n] = (byte)9;
+        scopy((byte*)@rest + n + 1, pub_hex, 512 - n - 1);
+        if (!fs_mkdir_all(root)) { return false; };
+        return table_set((byte*)@p, name, (byte*)@rest);
+    };
+
+    // Field 1 is the version, 2 the hash, 3 the publisher key
+    def state_get(byte* root, byte* name, int field, byte* out, int cap) -> bool
+    {
+        byte[1024] p;
+        if (state_path(root, (byte*)@p, 1024) < 0) { return false; };
+        return table_get((byte*)@p, name, field, out, cap);
+    };
+
+    def state_del(byte* root, byte* name) -> bool
+    {
+        byte[1024] p;
+        if (state_path(root, (byte*)@p, 1024) < 0) { return false; };
+        if (!fs_exists((byte*)@p)) { return true; };
+        return table_set((byte*)@p, name, (byte*)0);
+    };
+
+    // The idx-th installed package: field 0 is the name, 1 the version, 2 the hash, 3 the publisher key
+    def state_at(byte* root, int idx, int field, byte* out, int cap) -> bool
+    {
+        byte[1024] p;
+        if (state_path(root, (byte*)@p, 1024) < 0) { return false; };
+        return table_at((byte*)@p, idx, field, out, cap);
+    };
+
+    // 0 the name has no key yet, 1 the key matches, 2 it is a different key
+    def key_check(byte* root, byte* name, byte* pub_hex) -> int
+    {
+        byte[1024] p;
+        byte[130] have;
+        if (keys_path(root, (byte*)@p, 1024) < 0) { return 2; };
+        if (!table_get((byte*)@p, name, 1, (byte*)@have, 130)) { return 0; };
+        if (seq((byte*)@have, pub_hex)) { return 1; };
+        return 2;
+    };
+
+    def key_bind(byte* root, byte* name, byte* pub_hex) -> bool
+    {
+        byte[1024] p;
+        if (keys_path(root, (byte*)@p, 1024) < 0) { return false; };
+        if (!fs_mkdir_all(root)) { return false; };
+        return table_set((byte*)@p, name, pub_hex);
+    };
+
+    // ---------------------------------------------------------------------------------------------
+    // Lock file
+    // ---------------------------------------------------------------------------------------------
+
+    def lock_write(byte* path, Resolution* res) -> bool
+    {
+        byte* nb;
+        int i, n, k;
+        bool ok;
+        nb = (byte*)fmalloc((size_t)(res.n * 256 + 16));
+        if (nb == (byte*)0) { return false; };
+        n = 0;
+        for (i = 0; i < res.n; i++)
+        {
+            k = 0;
+            while (res.order[i].name[k] !== (byte)0) { nb[n] = res.order[i].name[k]; n++; k++; };
+            nb[n] = (byte)9; n++;
+            k = 0;
+            while (res.order[i].version[k] !== (byte)0) { nb[n] = res.order[i].version[k]; n++; k++; };
+            nb[n] = (byte)9; n++;
+            k = 0;
+            while (res.order[i].sha256[k] !== (byte)0) { nb[n] = res.order[i].sha256[k]; n++; k++; };
+            nb[n] = (byte)10; n++;
+        };
+        ok = fs_write_all(path, nb, (i64)n);
+        ffree((u64)nb);
+        return ok;
+    };
+
+    // Field 1 is the version, 2 the hash
+    def lock_get(byte* path, byte* name, int field, byte* out, int cap) -> bool
+    {
+        return table_get(path, name, field, out, cap);
+    };
+};
+
+#endif;

@@ -37,6 +37,7 @@
 #import "src/repl/irepl_core.idk";
 using IDEKA::repl;
 #import "src/lsp/ilsp_query.idk";
+#import "src/ipm/ipm_publish.idk";
 
 using standard::system::idkgui,
       standard::io::console,
@@ -214,6 +215,15 @@ def pal_file_path(StrBuf*) -> void;
 #def A_FINDREP 28;
 #def A_PREFS 29;
 #def A_GFX 30;
+#def A_PKGINST 31;
+#def A_PKGADD 32;
+#def A_PKGDEL 33;
+#def A_PKGUPD 34;
+#def A_PKGLOCK 35;
+#def A_PKGLIST 36;
+#def A_PKGPUB 37;
+#def A_PACKAGES 38;
+#def NPKG 7;
 
 #def P_NONE 0;
 #def P_OPEN 1;
@@ -223,6 +233,9 @@ def pal_file_path(StrBuf*) -> void;
 #def P_QUIT 5;
 #def P_RENAME 6;
 #def P_PALETTE 7;
+#def P_PKGADD 8;
+#def P_PKGDEL 9;
+#def P_PKGPUB 10;
 
 // ================================================================
 // STATE
@@ -256,6 +269,7 @@ int       BLINK_PH;
 
 int  open_menu   = -1;
 bool sub_open;
+bool sub_pkg;      // with sub_open in the Build menu: the Packages submenu is the one showing, else Options
 int  prompt;
 Doc* prompt_doc;
 bool close_after, quit_after, left_open, arrow_was, barrow_was, bottom_closed, help_open, pref_open, tg_open;
@@ -305,8 +319,6 @@ int hist_n, hist_i;
 bool log_follow  = true;
 bool opt_bc,
      opt_bcw,
-     opt_fx,
-     opt_fxw,
      dirty       = true;
 int  blink, status_ttl;
 StrBuf* G_STATUS_MSG;
@@ -317,7 +329,7 @@ bool follow_cursor = true,
 int  sb_grab;
 
 i64  proc_pid;
-int  proc_kind;       // 0 none, 1 build, 2 run
+int  proc_kind;       // 0 none, 1 build, 2 run, 3 console command
 bool chain_run;
 byte* proc_bin, proc_dir, proc_out_file, proc_bat_file, proc_err_file, IDE_DIR;
 
@@ -979,6 +991,17 @@ def add_item(int menu, byte* lbl, byte* sc, int act, int mi) -> void
     n_items++;
 };
 
+// The items of Build > Packages
+byte*[8] PK_LBL;
+int[8] PK_ACT, PK_MI;
+
+def add_pkg_item(int i, byte* lbl, int act, int mi) -> void
+{
+    PK_LBL[i] = _strdup(lbl);
+    PK_ACT[i] = act;
+    PK_MI[i] = mi;
+};
+
 def build_menus() -> void
 {
     int i;
@@ -1019,7 +1042,15 @@ def build_menus() -> void
     add_item(2, "Build and Run\0", "F7\0", A_BUILDRUN, 6);
     add_item(2, "Stop\0", "Shift+F5\0", A_STOP, 0);
     add_item(2, "Open REPL\0", "\0", A_REPL, 0);
+    add_item(2, "Packages\0", ">\0", A_PACKAGES, 3);
     add_item(2, "Options\0", ">\0", A_OPTIONS, 2);
+    add_pkg_item(0, "Install Packages\0", A_PKGINST, 0);
+    add_pkg_item(1, "Install Package...\0", A_PKGADD, 13);
+    add_pkg_item(2, "Remove Package...\0", A_PKGDEL, 4);
+    add_pkg_item(3, "Update Packages\0", A_PKGUPD, 0);
+    add_pkg_item(4, "Lock Packages\0", A_PKGLOCK, 0);
+    add_pkg_item(5, "Installed Packages\0", A_PKGLIST, 8);
+    add_pkg_item(6, "Publish Package...\0", A_PKGPUB, 0);
     MSTART[3] = n_items;
     add_item(3, "Execution Graph\0", "Ctrl+Tab+3\0", A_GEXEC, 0);
     add_item(3, "Effect Graph\0", "Ctrl+Tab+4\0", A_GFX, 1);
@@ -1045,15 +1076,26 @@ def opt_sub_w() -> int -> 26 * CW;
 
 def opt_sub_y() -> int -> MENU_H + 2 + (MCOUNT[2] - 1) * 22;
 
-// Flips option i (0 --borrowcheck, 1 --borrowcheck-warn, 2 --effects, 3 --effects-warn); a flag and its -warn form exclude each other
+// Build > Packages: the package commands, next to the row of the Packages item
+def pkg_sub_w() -> int -> 24 * CW;
+
+def pkg_sub_y() -> int -> MENU_H + 2 + (MCOUNT[2] - 2) * 22;
+
+// Opens the Packages (pkg) or Options submenu of the Build menu, or closes it when it is the one showing
+def toggle_sub(bool pkg) -> void
+{
+    sub_open = sub_open !& (sub_pkg == pkg);
+    sub_pkg = pkg;
+    dirty = true;
+};
+
+// Flips option i (0 --borrowcheck, 1 --borrowcheck-warn); a flag and its -warn form exclude each other
 def toggle_opt(int i) -> void
 {
     switch (i)
     {
         case (0) { opt_bc  = !opt_bc;  if (opt_bc)  opt_bcw = false; }
         case (1) { opt_bcw = !opt_bcw; if (opt_bcw) opt_bc  = false; }
-        case (2) { opt_fx  = !opt_fx;  if (opt_fx)  opt_fxw = false; }
-        case (3) { opt_fxw = !opt_fxw; if (opt_fxw) opt_fx  = false; }
         default {};
     };
     dirty = true;
@@ -1283,8 +1325,6 @@ def do_build(bool then_run) -> void
     args.put("\"\0"); args.put(d.path); args.put("\"\0");
     if (opt_bc)  { args.put(" --borrowcheck\0"); };
     if (opt_bcw) { args.put(" --borrowcheck-warn\0"); };
-    if (opt_fx)  { args.put(" --effects\0"); };
-    if (opt_fxw) { args.put(" --effects-warn\0"); };
     path_dirname(d.path, @dir[0], 1024);
     LOG_B_HEAD.clear(); LOG_B_OUT.clear(); LOG_B_ERR.clear(); LOG_B_TAIL.clear();
     LOG_B_HEAD.put("$ \0"); LOG_B_HEAD.put(exe.buf); LOG_B_HEAD.put(" \0"); LOG_B_HEAD.put(args.buf);
@@ -1301,8 +1341,270 @@ def do_build(bool then_run) -> void
     dirty = true;
 };
 
+// ================================================================
+// The package manager runs inside the IDE. The operations are the ones of the ipm command (src/ipm/ipm_ops.idk), on a
+// worker thread so the window stays alive while a package downloads. The operation writes into the log of its context
+// and the main thread copies the new part of it into the Build log on every tick.
+// ================================================================
+
+struct IpmJob
+{
+    byte[16]   verb;
+    byte[1024] words;
+    byte[1024] dir;
+    byte[1024] root;
+    byte[1024] cacert;
+    byte[1024] key;
+};
+
+IpmJob IPM_JOB;
+Thread IPM_THREAD;
+Mutex IPM_MUT;
+bool ipm_mut_up;
+ipm::Ctx* IPM_CTX;
+int ipm_state;     // 0 idle, 1 running, 2 finished and waiting to be collected by ipm_tick
+int ipm_result;    // the OpError of the finished operation
+int ipm_shown;     // bytes of the context log already copied to the Build log
+
+def ipm_is_abs(byte* p) -> bool
+{
+    if (p[0] == '/' | p[0] == '\\') { -> true; };
+    if (p[0]!? & p[1] == ':') { -> true; };
+    -> false;
+};
+
+// Splits the words in place on spaces, gives their number
+def ipm_split(byte* w, byte** out, int cap) -> int
+{
+    int n;
+    while (w[0]!? & n < cap)
+    {
+        while (w[0] == ' ') { w[0] = 0; w++; };
+        if (w[0] == 0) { break; };
+        out[n] = w;
+        n++;
+        while (w[0]!? & w[0] !== ' ') { w++; };
+    };
+    -> n;
+};
+
+// Runs one command of IPM_JOB on c
+def ipm_run(ipm::Ctx* c) -> ipm::OpError
+{
+    ipm::OpError errs;
+    ipm::Requirement* roots;
+    byte*[32] av;
+    byte[1024] mpath, lpath, dpath;
+    byte[512] reqtext;
+    int n, i;
+    bool force;
+
+    n = ipm_split((byte*)@IPM_JOB.words, (byte**)@av, 32);
+    path_join((byte*)@IPM_JOB.dir, "package.idk\0", (byte*)@mpath, 1024);
+    path_join((byte*)@IPM_JOB.dir, "ipm.lock\0", (byte*)@lpath, 1024);
+
+    if (ipm::seq((byte*)@IPM_JOB.verb, "install\0"))
+    {
+        if (n == 0) { -> ipm::ops_install_project(c, (byte*)@mpath, (byte*)@lpath); };
+        roots = (ipm::Requirement*)fmalloc((size_t)sizeof(ipm::Requirement) * (size_t)32 / (size_t)8);
+        if (roots == (ipm::Requirement*)0) { -> errs.OOM; };
+        for (i = 0; i < n; i++)
+        {
+            if (!ipm::to_requirement(av[i], (byte*)@reqtext, 512) | !ipm::requirement_parse((byte*)@reqtext, (byte*)@roots[i].name, @roots[i].c))
+            {
+                ipm::log_add(c, "not a package or requirement: \0", av[i], (byte*)0, (byte*)0);
+                ffree((u64)roots);
+                -> errs.BAD_ARG;
+            };
+        };
+        errs = ipm::ops_install(c, roots, n);
+        ffree((u64)roots);
+        -> errs;
+    };
+    if (ipm::seq((byte*)@IPM_JOB.verb, "remove\0"))
+    {
+        force = false;
+        i = 0;
+        if (n > 0 & ipm::seq(av[0], "--force\0")) { force = true; i = 1; };
+        if (i >= n) { ipm::log_add(c, "remove needs a package name\0", (byte*)0, (byte*)0, (byte*)0); -> errs.BAD_ARG; };
+        -> ipm::ops_remove(c, av[i], force);
+    };
+    if (ipm::seq((byte*)@IPM_JOB.verb, "update\0"))
+    {
+        if (n > 0) { -> ipm::ops_update(c, av[0]); };
+        -> ipm::ops_update(c, (byte*)0);
+    };
+    if (ipm::seq((byte*)@IPM_JOB.verb, "list\0"))
+    {
+        if (n > 0 & ipm::seq(av[0], "--available\0")) { -> ipm::ops_list_available(c); };
+        ipm::ops_list(c);
+        -> errs.OK;
+    };
+    if (ipm::seq((byte*)@IPM_JOB.verb, "lock\0"))
+    {
+        -> ipm::ops_lock(c, (byte*)@mpath, (byte*)@lpath);
+    };
+    if (ipm::seq((byte*)@IPM_JOB.verb, "publish\0"))
+    {
+        if (n < 1) { ipm::log_add(c, "publish needs a source name\0", (byte*)0, (byte*)0, (byte*)0); -> errs.BAD_ARG; };
+        if (n > 1 & !ipm_is_abs(av[1])) { path_join((byte*)@IPM_JOB.dir, av[1], (byte*)@dpath, 1024); }
+        elif (n > 1) { strcpy((byte*)@dpath, av[1]); }
+        else { strcpy((byte*)@dpath, (byte*)@IPM_JOB.dir); };
+        -> ipm::ops_publish(c, av[0], (byte*)@dpath, (byte*)@IPM_JOB.key);
+    };
+    ipm::log_add(c, "unknown package command: \0", (byte*)@IPM_JOB.verb, (byte*)0, (byte*)0);
+    -> errs.BAD_ARG;
+};
+
+def ipm_worker(void* arg) -> void*
+{
+    int r = (int)ipm_run(IPM_CTX);
+    mutex_lock(@IPM_MUT);
+    ipm_result = r;
+    ipm_state = 2;
+    mutex_unlock(@IPM_MUT);
+    return arg;
+};
+
+// Copies what the operation logged since the last call into the Build log
+def ipm_copy_log() -> void
+{
+    StrBuf* LOG_B_OUT = G_LOG_B_OUT;
+    int n;
+    if (IPM_CTX == (ipm::Ctx*)0) { ->; };
+    n = IPM_CTX.loglen;
+    if (n > ipm_shown)
+    {
+        LOG_B_OUT.put_n((byte*)@IPM_CTX.log + ipm_shown, n - ipm_shown);
+        ipm_shown = n;
+        dirty = true;
+    };
+};
+
+// Collects a finished operation: the rest of its log, the result line, the thread and the context
+def ipm_tick() -> void
+{
+    StrBuf* LOG_B_TAIL = G_LOG_B_TAIL;
+    ipm::OpError errs;
+    int st;
+    if (!ipm_mut_up) { ->; };
+    mutex_lock(@IPM_MUT);
+    st = ipm_state;
+    mutex_unlock(@IPM_MUT);
+    if (st == 0) { ->; };
+    ipm_copy_log();
+    if (st !== 2) { ->; };
+    thread_join(@IPM_THREAD);
+    LOG_B_TAIL.clear();
+    if (ipm_result == (int)errs.OK) { LOG_B_TAIL.put("Package manager finished.\0"); }
+    else { LOG_B_TAIL.put("Package manager failed.\0"); };
+    ipm::ops_close(IPM_CTX);
+    IPM_CTX = (ipm::Ctx*)0;
+    ipm_state = 0;
+    dirty = true;
+};
+
+// Waits for a running operation, used when the IDE closes
+def ipm_stop() -> void
+{
+    if (!ipm_mut_up) { ->; };
+    if (ipm_state == 0) { ->; };
+    thread_join(@IPM_THREAD);
+    ipm::ops_close(IPM_CTX);
+    IPM_CTX = (ipm::Ctx*)0;
+    ipm_state = 0;
+};
+
+// Copies an environment value into out, empty when it is not set
+def ipm_env(byte* name, byte* out, int cap) -> bool
+{
+    byte* v = dotenv::get(name);
+    if (!v!?) { out[0] = 0; -> false; };
+    ipm::scopy(out, v, cap);
+    -> true;
+};
+
+// Runs the package command "<verb> <words>" on the project of the file being edited (its directory) and shows its
+// output in the Build log. needs_project: the command works on that project, so the file has to be saved.
+def do_pkg_words(byte* verb, byte* words, bool needs_project) -> void
+{
+    DocSet* DS;
+    DS = G_DS;
+    StrBuf* LOG_B_HEAD = G_LOG_B_HEAD,
+            LOG_B_OUT = G_LOG_B_OUT,
+            LOG_B_ERR = G_LOG_B_ERR,
+            LOG_B_TAIL = G_LOG_B_TAIL;
+    Doc* d = DS.current();
+    byte[1024] tmp;
+    if (proc_running()) { say("A process is already running. Stop it first.\0"); ->; };
+    if (ipm_state!?) { say("The package manager is still running.\0"); ->; };
+    if (!ipm_mut_up)
+    {
+        if (mutex_init(@IPM_MUT) !== THREAD_OK) { say("Could not start the package manager.\0"); ->; };
+        ipm_mut_up = true;
+    };
+    IPM_JOB.dir[0] = 0;
+    if (d!? & d.path!?) { path_dirname(d.path, (byte*)@IPM_JOB.dir, 1024); };
+    if (IPM_JOB.dir[0] == 0)
+    {
+        if (needs_project) { say("Save the file first, packages belong to the project of the open file.\0"); ->; };
+        if (IDE_DIR!?) { strcpy((byte*)@IPM_JOB.dir, IDE_DIR); } else { IPM_JOB.dir[0] = '.'; IPM_JOB.dir[1] = 0; };
+    };
+    ipm::scopy((byte*)@IPM_JOB.verb, verb, 16);
+    ipm::scopy((byte*)@IPM_JOB.words, words, 1024);
+
+    // the store: IPM_ROOT, else .ipm in the compiler directory (IDEKA_SRCDIR), the same as the ipm command and #package
+    if (!ipm_env("IPM_ROOT\0", (byte*)@IPM_JOB.root, 1024))
+    {
+        if (!IDE_DIR!?) { say("IDEKA_SRCDIR is not set, set it or IPM_ROOT.\0"); ->; };
+        path_join(IDE_DIR, ".ipm\0", (byte*)@IPM_JOB.root, 1024);
+    };
+    if (!ipm_env("IPM_CACERT\0", (byte*)@IPM_JOB.cacert, 1024))
+    {
+        path_join((byte*)@IPM_JOB.root, "..\0", (byte*)@tmp, 1024);
+        path_join((byte*)@tmp, "cacert.pem\0", (byte*)@IPM_JOB.cacert, 1024);
+    };
+    if (!ipm_env("IPM_KEY\0", (byte*)@IPM_JOB.key, 1024))
+    {
+        path_join((byte*)@IPM_JOB.root, "publisher.key\0", (byte*)@IPM_JOB.key, 1024);
+    };
+
+    LOG_B_HEAD.clear(); LOG_B_OUT.clear(); LOG_B_ERR.clear(); LOG_B_TAIL.clear();
+    LOG_B_HEAD.put("$ ipm \0"); LOG_B_HEAD.put(verb);
+    if (words[0]!?) { LOG_B_HEAD.put(" \0"); LOG_B_HEAD.put(words); };
+    bottom_closed = false;
+    bottom_tab = 1;
+    log_follow = true;
+    chain_run = false;
+
+    IPM_CTX = ipm::ops_open((byte*)@IPM_JOB.root, (byte*)@IPM_JOB.cacert);
+    if (IPM_CTX == (ipm::Ctx*)0)
+    {
+        LOG_B_TAIL.put("Cannot start the package manager (store directory or certificate file).\0");
+        dirty = true;
+        ->;
+    };
+    ipm_shown = 0;
+    ipm_result = 0;
+    ipm_state = 1;
+    if (thread_create(@ipm_worker, (void*)0, @IPM_THREAD) !== THREAD_OK)
+    {
+        ipm::ops_close(IPM_CTX);
+        IPM_CTX = (ipm::Ctx*)0;
+        ipm_state = 0;
+        LOG_B_TAIL.put("Could not start the package manager.\0");
+    };
+    dirty = true;
+};
+
+def do_pkg(byte* verb, bool needs_project) -> void
+{
+    do_pkg_words(verb, "\0", needs_project);
+};
+
 def do_stop() -> void
 {
+    if (ipm_state == 1) { say("The package manager cannot be stopped, wait for it to finish.\0"); ->; };
     if (!proc_running()) { ->; };
     #ifdef __LINUX__
     kill((int)proc_pid, 15);
@@ -2150,6 +2452,13 @@ def do_action(int act) -> void
     if (act == A_RUN) { do_run(); };
     if (act == A_BUILDRUN) { do_build(true); };
     if (act == A_STOP) { do_stop(); };
+    if (act == A_PKGINST) { do_pkg("install\0", true); };
+    if (act == A_PKGADD) { open_prompt(P_PKGADD, "\0"); };
+    if (act == A_PKGDEL) { open_prompt(P_PKGDEL, "\0"); };
+    if (act == A_PKGUPD) { do_pkg("update\0", false); };
+    if (act == A_PKGLOCK) { do_pkg("lock\0", true); };
+    if (act == A_PKGLIST) { do_pkg("list\0", false); };
+    if (act == A_PKGPUB) { open_prompt(P_PKGPUB, "\0"); };
     if (act == A_REPL) { bottom_closed = false; bottom_tab = 2; focus_bottom = 1; };
     if (act == A_GLEAVE & gmode == 0) { ->; };
     if (act == A_GEXEC) { gmode = 2; graph_enter(); };
@@ -2172,13 +2481,20 @@ def menu_keys() -> void
     int i, at, code;
     byte c;
     at = MSTART[open_menu];
-    if (sub_open & open_menu == 2)
+    if (sub_open & sub_pkg & open_menu == 2)
     {
-        // Options children: B --borrowcheck, W --borrowcheck-warn, E --effects, F --effects-warn
+        for (i = 0; i < NPKG; i++)
+        {
+            code = (int)PK_LBL[i][PK_MI[i]];
+            if (code >= 97 & code <= 122) { code = code - 32; };
+            if (win.key_pressed(code)) { win.key_arm(code, now_ms() + 400); do_action(PK_ACT[i]); ->; };
+        };
+    };
+    if (sub_open & !sub_pkg & open_menu == 2)
+    {
+        // Options children: B --borrowcheck, W --borrowcheck-warn
         if (win.key_pressed(66)) { win.key_arm(66, now_ms() + 400); toggle_opt(0); ->; };
         if (win.key_pressed(87)) { win.key_arm(87, now_ms() + 400); toggle_opt(1); ->; };
-        if (win.key_pressed(69)) { win.key_arm(69, now_ms() + 400); toggle_opt(2); ->; };
-        if (win.key_pressed(70)) { win.key_arm(70, now_ms() + 400); toggle_opt(3); ->; };
     };
     for (i = 0; i < MCOUNT[open_menu]; i++)
     {
@@ -2198,8 +2514,12 @@ def menu_keys() -> void
             };
             if (MACT[at + i] == A_OPTIONS)
             {
-                sub_open = !sub_open;
-                dirty = true;
+                toggle_sub(false);
+                ->;
+            };
+            if (MACT[at + i] == A_PACKAGES)
+            {
+                toggle_sub(true);
                 ->;
             };
             do_action(MACT[at + i]);
@@ -2301,6 +2621,9 @@ def finish_prompt(bool ok) -> void
             else { say2("Could not read \0", PBUF.buf); };
         };
     };
+    if (kind == P_PKGADD) { if (PBUF.len > 0) { do_pkg_words("install\0", PBUF.buf, false); }; };
+    if (kind == P_PKGDEL) { if (PBUF.len > 0) { do_pkg_words("remove\0", PBUF.buf, false); }; };
+    if (kind == P_PKGPUB) { if (PBUF.len > 0) { do_pkg_words("publish\0", PBUF.buf, true); }; };
     if (kind == P_GOTO)
     {
         if (d!?)
@@ -2344,7 +2667,7 @@ def find_input() -> void
         edited = true;
     };
     ch = W.text_next();
-    while (ch !== 0)
+    while (ch!?)
     {
         F.put_cp(ch);
         edited = true;
@@ -2408,7 +2731,7 @@ def prompt_input() -> void
     if (key_fire(13)) { finish_prompt(true); ->; };
     if (key_fire(8)) { if (PBUF.len > 0) { PBUF.pop_cp(); dirty = true; }; };
     ch = W.text_next();
-    while (ch !== 0)
+    while (ch!?)
     {
         PBUF.put_cp(ch);
         dirty = true;
@@ -2552,7 +2875,7 @@ def cmd_input() -> void
         ->;
     };
     ch = W.text_next();
-    while (ch !== 0)
+    while (ch!?)
     {
         CMD.put_cp(ch);
         ch = W.text_next();
@@ -2804,7 +3127,7 @@ def repl_input() -> void
         ->;
     };
     ch = W.text_next();
-    while (ch !== 0)
+    while (ch!?)
     {
         rin_insert(@c1[0], gui_u8_enc(@c1[0], ch));
         repl_follow = true;
@@ -3333,7 +3656,7 @@ def editor_input() -> void
     else
     {
         ch = W.text_next();
-        while (ch !== 0)
+        while (ch!?)
         {
             d.mc_type_cp(ch);
             if (ch < 128) { lh_typed(d, (byte)ch); };
@@ -4289,10 +4612,19 @@ def mouse_input2() -> void
                     ->;
                 };
             };
-            // options submenu
-            if (sub_open & open_menu == 2)
+            // packages submenu
+            if (sub_open & sub_pkg & open_menu == 2)
             {
-                if (in_rect(mx, my, MX[2] + menu_drop_w(), opt_sub_y(), opt_sub_w(), 4 * 22))
+                if (in_rect(mx, my, MX[2] + menu_drop_w(), pkg_sub_y(), pkg_sub_w(), NPKG * 22))
+                {
+                    do_action(PK_ACT[(my - pkg_sub_y()) / 22]);
+                    ->;
+                };
+            };
+            // options submenu
+            if (sub_open & !sub_pkg & open_menu == 2)
+            {
+                if (in_rect(mx, my, MX[2] + menu_drop_w(), opt_sub_y(), opt_sub_w(), 2 * 22))
                 {
                     toggle_opt((my - opt_sub_y()) / 22);
                     ->;
@@ -4305,7 +4637,8 @@ def mouse_input2() -> void
                 {
                     act = MACT[MSTART[open_menu] + i];
                     if (act == A_RECENT) { RL.prune_missing(); sub_open = !sub_open; dirty = true; ->; };
-                    if (act == A_OPTIONS) { sub_open = !sub_open; dirty = true; ->; };
+                    if (act == A_OPTIONS) { toggle_sub(false); ->; };
+                    if (act == A_PACKAGES) { toggle_sub(true); ->; };
                     do_action(act);
                 };
                 ->;
@@ -4590,7 +4923,7 @@ def wk_name_input() -> void
     if (key_fire(36)) { wk_ec = 0; };
     if (key_fire(35)) { wk_ec = wk_en; };
     ch = W.text_next();
-    while (ch !== 0)
+    while (ch!?)
     {
         n = gui_u8_enc(@u[0], ch);
         if (wk_en + n <= 20)
@@ -4717,24 +5050,32 @@ def draw_dropdown() -> void
         fillr(x + 10 + MMI[MSTART[open_menu] + i] * CW, y + 3 + CH - 1, CW, 1, on ? COL_FG : COL_DIM);
         draw_text(x + w - (strlen(MSC[MSTART[open_menu] + i]) + 1) * CW, y + 3, MSC[MSTART[open_menu] + i], COL_DIM);
     };
-    if (sub_open & open_menu == 2)
+    if (sub_open & sub_pkg & open_menu == 2)
+    {
+        y = pkg_sub_y();
+        fillr(x + w, y, pkg_sub_w(), NPKG * 22, COL_MENU);
+        frame_rect(x + w, y, pkg_sub_w(), NPKG * 22, COL_BORDER);
+        for (i = 0; i < NPKG; i++)
+        {
+            if (in_rect(W.mouse_x, W.mouse_y, x + w, y + i * 22, pkg_sub_w(), 22)) { fillr(x + w + 1, y + i * 22, pkg_sub_w() - 2, 22, COL_HOVER); };
+            draw_text(x + w + 10, y + i * 22 + 3, PK_LBL[i], COL_FG);
+            fillr(x + w + 10 + PK_MI[i] * CW, y + i * 22 + 3 + CH - 1, CW, 1, COL_FG);
+        };
+    };
+    if (sub_open & !sub_pkg & open_menu == 2)
     {
         y = opt_sub_y();
-        fillr(x + w, y, opt_sub_w(), 4 * 22, COL_MENU);
-        frame_rect(x + w, y, opt_sub_w(), 4 * 22, COL_BORDER);
-        for (i = 0; i < 4; i++)
+        fillr(x + w, y, opt_sub_w(), 2 * 22, COL_MENU);
+        frame_rect(x + w, y, opt_sub_w(), 2 * 22, COL_BORDER);
+        for (i = 0; i < 2; i++)
         {
             if (in_rect(W.mouse_x, W.mouse_y, x + w, y + i * 22, opt_sub_w(), 22)) { fillr(x + w + 1, y + i * 22, opt_sub_w() - 2, 22, COL_HOVER); };
         };
         draw_checkbox(x + w + 8, y + 3, "--borrowcheck\0", opt_bc);
         draw_checkbox(x + w + 8, y + 25, "--borrowcheck-warn\0", opt_bcw);
-        draw_checkbox(x + w + 8, y + 47, "--effects\0", opt_fx);
-        draw_checkbox(x + w + 8, y + 69, "--effects-warn\0", opt_fxw);
-        // mnemonics: b, w, e, f
+        // mnemonics: b, w
         fillr(x + w + 28 + 2 * CW, y + 3 + CH - 1, CW, 1, COL_FG);
         fillr(x + w + 28 + 14 * CW, y + 25 + CH - 1, CW, 1, COL_FG);
-        fillr(x + w + 28 + 2 * CW, y + 47 + CH - 1, CW, 1, COL_FG);
-        fillr(x + w + 28 + 3 * CW, y + 69 + CH - 1, CW, 1, COL_FG);
     };
     if (sub_open & open_menu == 0)
     {
@@ -5508,9 +5849,12 @@ def draw_prompt() -> void
     if (prompt == P_GOTO) { s.put("Go to line: \0"); };
     if (prompt == P_RENAME) { s.put("Rename to: \0"); };
     if (prompt == P_PALETTE) { s.put("Load palette file: \0"); };
+    if (prompt == P_PKGADD) { s.put("Install package (name, name@1.2.0): \0"); };
+    if (prompt == P_PKGDEL) { s.put("Remove package: \0"); };
+    if (prompt == P_PKGPUB) { s.put("Publish to source: \0"); };
     if (prompt == P_CLOSE) { s.put("This file has unsaved changes. Save? (Y)es / (N)o / Esc cancels\0"); };
     if (prompt == P_QUIT) { s.put("Unsaved changes. Save all and quit? (Y)es / (N)o discard / Esc cancels\0"); };
-    if (prompt == P_OPEN | prompt == P_SAVEAS | prompt == P_GOTO | prompt == P_RENAME | prompt == P_PALETTE)
+    if (prompt == P_OPEN | prompt == P_SAVEAS | prompt == P_GOTO | prompt == P_RENAME | prompt == P_PALETTE | prompt == P_PKGADD | prompt == P_PKGDEL | prompt == P_PKGPUB)
     {
         s.put(PBUF.buf);
         draw_text(8, y + 6, s.buf, COL_FG);
@@ -5910,6 +6254,7 @@ def main(int argc, byte** argv) -> int
         if (i !== BLINK_PH) { BLINK_PH = i; dirty = true; };
         if (status_ttl > 0) { status_ttl--; if (status_ttl == 0) { dirty = true; }; };
         tick_process();
+        ipm_tick();
         // A key held while the window opens is hidden from the IDE until it is released. Nothing else waits.
         for (kk = 8; kk < 256; kk++)
         {
@@ -5992,6 +6337,7 @@ def main(int argc, byte** argv) -> int
     lh_stop();
     gt_stop();
     if (proc_running()) { do_stop(); };
+    ipm_stop();
     session_tick();
     autosave_stop();
     ds.__exit();

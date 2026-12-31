@@ -1,0 +1,472 @@
+// ipm_publish.idk - publisher keys, building a package archive, and the registry's side of accepting one
+//
+// Publisher side:
+//   ipm::key_generate(path, @pubhex)        new random key in a file (refuses to overwrite), gives the public key
+//   ipm::key_load(path, seed32, @pubhex)    reads the key file
+//   ipm::pack_project(dir, @m, @gz, @len)   reads dir/package.idk and builds the .ipk (tar.gz) from #[files]
+//   ipm::ops_publish(ctx, source, dir, keyfile)   packs, signs and uploads to a source
+//
+// Registry side (the server in src/ipm/ipm_registry.idk is a thin HTTP shell around these):
+//   ipm::registry_add(root, regseed, gz, len, pubhex, sighex, @m)   checks and stores one package
+//   ipm::registry_rebuild(root, regseed)    writes <root>/index from <root>/entries and signs it
+//
+// A key file is the 32 byte Ed25519 seed as 64 hex digits and a newline. Keep it secret.
+// The registry accepts a package when: the archive is a valid package whose manifest names it, the publisher
+// signature over name, version and hash is valid, the name is not bound to another key, and that version has not
+// been published before (a published version never changes).
+
+#ifndef IDEKA_IPM_PUBLISH
+#def IDEKA_IPM_PUBLISH 1;
+
+#import <standard.idk>;
+#import <filesystem.idk>;
+#import <cryptography.idk>;
+#import "ipm_ops.idk";
+
+namespace ipm
+{
+    enum PublishError
+    {
+        OK,
+        NO_MANIFEST,
+        BAD_MANIFEST,
+        FILE_MISSING,
+        ENTRY_MISSING,
+        TOO_BIG,
+        KEY,
+        IO,
+        OOM,
+        REJECTED,
+        NET
+    };
+
+    enum RegError
+    {
+        OK,
+        BAD_ARCHIVE,
+        BAD_SIG,
+        KEY_MISMATCH,
+        EXISTS,
+        IO,
+        OOM
+    };
+
+    // ---------------------------------------------------------------------------------------------
+    // Keys
+    // ---------------------------------------------------------------------------------------------
+
+    def key_load(byte* path, byte* seed, byte* pubhex) -> bool
+    {
+        byte* text;
+        i64 len;
+        byte[32] pub;
+        byte[65] digits;
+        bool ok;
+        int i;
+
+        text = fs_read_all(path, @len);
+        if (text == (byte*)0) { return false; };
+        ok = len >= (i64)64;
+        if (ok)
+        {
+            for (i = 0; i < 64; i++) { digits[i] = text[i]; };
+            digits[64] = (byte)0;
+            ok = hex_decode((byte*)@digits, seed, 32);
+        };
+        ffree((u64)text);
+        if (!ok) { return false; };
+        standard::crypto::Ed25519::ed25519_publickey(seed, (byte*)@pub);
+        hex_encode((byte*)@pub, 32, pubhex);
+        return true;
+    };
+
+    def key_generate(byte* path, byte* pubhex) -> bool
+    {
+        byte[32] seed;
+        byte[66] text;
+        byte[32] pub;
+
+        if (fs_exists(path)) { return false; };
+        if (!standard::crypto::CSPRNG::random_bytes((byte*)@seed, 32)) { return false; };
+        hex_encode((byte*)@seed, 32, (byte*)@text);
+        text[64] = (byte)10;
+        text[65] = (byte)0;
+        if (!fs_write_all(path, (byte*)@text, (i64)65)) { return false; };
+        standard::crypto::Ed25519::ed25519_publickey((byte*)@seed, (byte*)@pub);
+        hex_encode((byte*)@pub, 32, pubhex);
+        return true;
+    };
+
+    // ---------------------------------------------------------------------------------------------
+    // Building the archive
+    // ---------------------------------------------------------------------------------------------
+
+    // pattern may hold * (any run of characters, not crossing the end of the name)
+    def glob_match(byte* pat, byte* name) -> bool
+    {
+        if (pat[0] == (byte)0) { return name[0] == (byte)0; };
+        if (pat[0] == (byte)42)
+        {
+            if (glob_match(pat + 1, name)) { return true; };
+            if (name[0] == (byte)0) { return false; };
+            return glob_match(pat, name + 1);
+        };
+        if (name[0] !== pat[0]) { return false; };
+        return glob_match(pat + 1, name + 1);
+    };
+
+    def has_star(byte* s) -> bool
+    {
+        int i;
+        for (i = 0; s[i] !== (byte)0; i++) { if (s[i] == (byte)42) { return true; }; };
+        return false;
+    };
+
+    // Copies s with every \ turned into /
+    def slash_copy(byte* out, byte* s, int cap) -> bool
+    {
+        int i;
+        for (i = 0; s[i] !== (byte)0; i++)
+        {
+            if (i >= cap - 1) { return false; };
+            out[i] = s[i];
+            if (out[i] == (byte)92) { out[i] = (byte)47; };
+        };
+        out[i] = (byte)0;
+        return true;
+    };
+
+    def name_seen(FilePath* names, int n, byte* s) -> bool
+    {
+        int i;
+        for (i = 0; i < n; i++) { if (seq((byte*)@names[i].path, s)) { return true; }; };
+        return false;
+    };
+
+    // Adds dir/rel to the archive as rel. A file added twice is added once.
+    def pack_file(tar::TarWriter* w, byte* dir, byte* rel, FilePath* names, int* n) -> PublishError
+    {
+        PublishError errs;
+        byte[1024] full;
+        byte* body;
+        i64 len;
+        tar::TarError terr;
+
+        if (name_seen(names, *n, rel)) { return errs.OK; };
+        if (*n >= 512) { return errs.TOO_BIG; };
+        if (path_join(dir, rel, (byte*)@full, 1024) < 0) { return errs.IO; };
+        if (!fs_exists((byte*)@full) | fs_is_dir((byte*)@full)) { return errs.FILE_MISSING; };
+        body = fs_read_all((byte*)@full, @len);
+        if (body == (byte*)0) { return errs.IO; };
+        terr = tar::add_file(w, rel, body, (ulong)len, (ulong)0x1A4, (ulong)0);
+        ffree((u64)body);
+        if (terr !== terr.OK) { return errs.TOO_BIG; };
+        scopy((byte*)@names[*n].path, rel, 128);
+        *n = *n + 1;
+        return errs.OK;
+    };
+
+    // A pattern of #[files]: a path, or a path whose last part holds *
+    def pack_pattern(tar::TarWriter* w, byte* dir, byte* pat, FilePath* names, int* n) -> PublishError
+    {
+        PublishError errs, r;
+        byte[256] p, sub, leaf, rel;
+        byte[1024] full;
+        byte[512] name;
+        bool is_dir;
+        int i, cut, matched;
+
+        if (!slash_copy((byte*)@p, pat, 256)) { return errs.BAD_MANIFEST; };
+        if (!has_star((byte*)@p)) { return pack_file(w, dir, (byte*)@p, names, n); };
+
+        cut = -1;
+        for (i = 0; p[i] !== (byte)0; i++) { if (p[i] == (byte)47) { cut = i; }; };
+        if (cut < 0) { sub[0] = (byte)0; scopy((byte*)@leaf, (byte*)@p, 256); }
+        else
+        {
+            for (i = 0; i < cut; i++) { sub[i] = p[i]; };
+            sub[cut] = (byte)0;
+            scopy((byte*)@leaf, (byte*)@p + cut + 1, 256);
+        };
+        if (has_star((byte*)@sub)) { return errs.BAD_MANIFEST; };
+
+        if (sub[0] == (byte)0) { scopy((byte*)@full, dir, 1024); }
+        else if (path_join(dir, (byte*)@sub, (byte*)@full, 1024) < 0) { return errs.IO; };
+        if (!fs_is_dir((byte*)@full)) { return errs.FILE_MISSING; };
+
+        matched = 0;
+        {
+            DirIter it((byte*)@full);
+            while (it.next((byte*)@name, 512, @is_dir))
+            {
+                if (is_dir | !glob_match((byte*)@leaf, (byte*)@name)) { continue; };
+                if (sub[0] == (byte)0) { scopy((byte*)@rel, (byte*)@name, 256); }
+                else
+                {
+                    scopy((byte*)@rel, (byte*)@sub, 256);
+                    i = slen((byte*)@rel);
+                    rel[i] = (byte)47;
+                    scopy((byte*)@rel + i + 1, (byte*)@name, 256 - i - 1);
+                };
+                r = pack_file(w, dir, (byte*)@rel, names, n);
+                if (r !== errs.OK) { return r; };
+                matched++;
+            };
+        };
+        if (matched == 0) { return errs.FILE_MISSING; };
+        return errs.OK;
+    };
+
+    // Builds the archive of the project in dir. The caller frees gz, also after an error (it is null unless the archive was built).
+    def pack_project(byte* dir, Manifest* m, byte** gz, size_t* gz_len) -> PublishError
+    {
+        PublishError errs, r;
+        gzip::GzipError gerr;
+        tar::TarWriter w;
+        byte[1024] mpath;
+        byte* text;
+        i64 len;
+        FilePath* names;
+        byte* raw;
+        size_t raw_len;
+        byte[128] entry;
+        int n, i;
+
+        if (path_join(dir, "package.idk\0", (byte*)@mpath, 1024) < 0) { return errs.IO; };
+        text = fs_read_all((byte*)@mpath, @len);
+        if (text == (byte*)0) { return errs.NO_MANIFEST; };
+        if (manifest_parse(text, m)!?) { ffree((u64)text); return errs.BAD_MANIFEST; };
+
+        names = (FilePath*)fmalloc((size_t)sizeof(FilePath) * (size_t)512 / (size_t)8);
+        if (names == (FilePath*)0) { ffree((u64)text); return errs.OOM; };
+        n = 0;
+        tar::writer_init(@w);
+        tar::add_file(@w, "package.idk\0", text, (ulong)len, (ulong)0x1A4, (ulong)0);
+        ffree((u64)text);
+        scopy((byte*)@names[0].path, "package.idk\0", 128);
+        n = 1;
+
+        r = errs.OK;
+        for (i = 0; i < m.nfiles & r == errs.OK; i++)
+        {
+            r = pack_pattern(@w, dir, (byte*)@m.files[i].path, names, @n);
+        };
+        if (r == errs.OK)
+        {
+            slash_copy((byte*)@entry, (byte*)@m.entry, 128);
+            if (!name_seen(names, n, (byte*)@entry)) { r = pack_file(@w, dir, (byte*)@entry, names, @n); };
+            if (r == errs.FILE_MISSING) { r = errs.ENTRY_MISSING; };
+        };
+        ffree((u64)names);
+        if (r !== errs.OK) { tar::writer_free(@w); return r; };
+
+        if (tar::writer_finish(@w, @raw, @raw_len) !== tar::TarError.OK) { tar::writer_free(@w); return errs.OOM; };
+        tar::writer_free(@w);
+        if (gzip::gzip_compress(raw, raw_len, gz, gz_len) !== gerr.OK) { ffree((u64)raw); return errs.OOM; };
+        ffree((u64)raw);
+        if (*gz_len > (size_t)IPM_PKG_CAP) { return errs.TOO_BIG; };
+        return errs.OK;
+    };
+
+    // ---------------------------------------------------------------------------------------------
+    // Uploading
+    // ---------------------------------------------------------------------------------------------
+
+    def ops_publish(Ctx* c, byte* source, byte* dir, byte* keyfile) -> OpError
+    {
+        OpError errs;
+        PublishError perr;
+        FetchError ferr;
+        Manifest* m;
+        byte* gz;
+        size_t gz_len;
+        byte[32] seed;
+        byte[64] sig;
+        byte[65] pubhex, sha;
+        byte[129] sighex;
+        byte[256] msg;
+        byte[400] headers;
+        byte[512] reply;
+        int i, s, n, status, rn;
+
+        s = -1;
+        for (i = 0; i < c.nsrc; i++) { if (seq((byte*)@c.srcs[i].name, source)) { s = i; }; };
+        if (s < 0) { return set_err(c, "no source named \0", source, (byte*)0); };
+
+        if (!key_load(keyfile, (byte*)@seed, (byte*)@pubhex)) { return set_err(c, "cannot read the key file \0", keyfile, (byte*)0); };
+
+        m = (Manifest*)fmalloc((size_t)sizeof(Manifest) / (size_t)8);
+        if (m == (Manifest*)0) { return errs.OOM; };
+        perr = pack_project(dir, m, @gz, @gz_len);
+        if (perr !== perr.OK)
+        {
+            ffree((u64)gz);
+            ffree((u64)m);
+            if (perr == perr.NO_MANIFEST) { return set_err(c, "no package.idk in \0", dir, (byte*)0); };
+            if (perr == perr.BAD_MANIFEST) { return set_err(c, "package.idk is not a valid manifest\0", (byte*)0, (byte*)0); };
+            if (perr == perr.FILE_MISSING) { return set_err(c, "a file listed in #[files] does not exist\0", (byte*)0, (byte*)0); };
+            if (perr == perr.ENTRY_MISSING) { return set_err(c, "the #[entrypoint] file does not exist\0", (byte*)0, (byte*)0); };
+            if (perr == perr.TOO_BIG) { return set_err(c, "the package is too big\0", (byte*)0, (byte*)0); };
+            return set_err(c, "the package could not be built\0", (byte*)0, (byte*)0);
+        };
+
+        sha256_hex(gz, (ulong)gz_len, (byte*)@sha);
+        n = pkg_message((byte*)@m.name, (byte*)@m.version, (byte*)@sha, (byte*)@msg, 256);
+        standard::crypto::Ed25519::ed25519_sign((byte*)@seed, (byte*)@msg, n, (byte*)@sig);
+        hex_encode((byte*)@sig, 64, (byte*)@sighex);
+
+        // headers
+        scopy((byte*)@headers, "X-Ipm-Key: \0", 400);
+        n = slen((byte*)@headers);
+        scopy((byte*)@headers + n, (byte*)@pubhex, 400 - n);
+        n = slen((byte*)@headers);
+        scopy((byte*)@headers + n, "\r\nX-Ipm-Sig: \0", 400 - n);
+        n = slen((byte*)@headers);
+        scopy((byte*)@headers + n, (byte*)@sighex, 400 - n);
+        n = slen((byte*)@headers);
+        scopy((byte*)@headers + n, "\r\nContent-Type: application/octet-stream\r\n\0", 400 - n);
+
+        log_add(c, "publishing \0", (byte*)@m.name, " \0", (byte*)@m.version);
+        ferr = fetch_post(c.f, @c.srcs[s].parsed, "publish\0", (byte*)@headers, gz, (int)gz_len, (byte*)@reply, 511, @rn, @status);
+        ffree((u64)gz);
+        ffree((u64)m);
+        if (ferr == ferr.OK) { log_add(c, "published\0", (byte*)0, (byte*)0, (byte*)0); return errs.OK; };
+        if (ferr == ferr.STATUS)
+        {
+            reply[rn] = (byte)0;
+            for (i = 0; i < rn; i++) { if (reply[i] == (byte)10 | reply[i] == (byte)13) { reply[i] = (byte)0; break; }; };
+            return set_err(c, "the registry refused it: \0", (byte*)@reply, (byte*)0);
+        };
+        return set_err(c, "could not reach the registry\0", (byte*)0, (byte*)0);
+    };
+
+    // ---------------------------------------------------------------------------------------------
+    // Registry
+    // ---------------------------------------------------------------------------------------------
+
+    // Replaces dst with src (a file written next to it)
+    def swap_in(byte* src, byte* dst) -> bool
+    {
+        if (fs_exists(dst)) { fs_remove(dst); };
+        return fs_rename(src, dst);
+    };
+
+    // <root>/index = header + <root>/entries + the registry signature
+    def registry_rebuild(byte* root, byte* regseed) -> bool
+    {
+        byte[1024] epath, ipath, inew;
+        byte* ent, out;
+        i64 elen;
+        byte[64] sig;
+        byte[129] sighex;
+        byte* head;
+        int n, i;
+        bool ok;
+
+        path_join(root, "entries\0", (byte*)@epath, 1024);
+        path_join(root, "index\0", (byte*)@ipath, 1024);
+        path_join(root, "index.new\0", (byte*)@inew, 1024);
+        elen = (i64)0;
+        ent = (byte*)0;
+        if (fs_exists((byte*)@epath)) { ent = fs_read_all((byte*)@epath, @elen); if (ent == (byte*)0) { return false; }; };
+
+        out = (byte*)fmalloc((size_t)elen + (size_t)256);
+        if (out == (byte*)0) { if (ent!?) { ffree((u64)ent); }; return false; };
+        head = "ipm-index 1\n\0";
+        n = 0;
+        for (i = 0; head[i] !== (byte)0; i++) { out[n] = head[i]; n++; };
+        for (i = 0; i < (int)elen; i++) { out[n] = ent[i]; n++; };
+        if (ent!?) { ffree((u64)ent); };
+
+        standard::crypto::Ed25519::ed25519_sign(regseed, out, n, (byte*)@sig);
+        hex_encode((byte*)@sig, 64, (byte*)@sighex);
+        out[n] = (byte)115; out[n + 1] = (byte)105; out[n + 2] = (byte)103; out[n + 3] = (byte)9;
+        n = n + 4;
+        for (i = 0; i < 128; i++) { out[n] = sighex[i]; n++; };
+        out[n] = (byte)10;
+        n++;
+        ok = fs_write_all((byte*)@inew, out, (i64)n);
+        ffree((u64)out);
+        if (!ok) { return false; };
+        return swap_in((byte*)@inew, (byte*)@ipath);
+    };
+
+    // Checks and stores one package. The manifest of the archive is returned in m (name and version of what was added).
+    def registry_add(byte* root, byte* regseed, byte* gz, size_t gz_len, byte* pubhex, byte* sighex, Manifest* m) -> RegError
+    {
+        RegError errs;
+        StoreError serr;
+        byte[65] sha;
+        byte[1024] dir, file, epath, enew;
+        byte[40] ver;
+        byte* old, nb;
+        i64 olen;
+        byte[1024] line;
+        byte[24] num;
+        int i, n, k, kc;
+        ulong v;
+
+        serr = archive_manifest(gz, gz_len, m);
+        if (serr !== serr.OK) { return errs.BAD_ARCHIVE; };
+        sha256_hex(gz, (ulong)gz_len, (byte*)@sha);
+        if (!pkg_verify((byte*)@m.name, (byte*)@m.version, (byte*)@sha, pubhex, sighex)) { return errs.BAD_SIG; };
+        kc = key_check(root, (byte*)@m.name, pubhex);
+        if (kc == 2) { return errs.KEY_MISMATCH; };
+
+        // <root>/p/<name>/<version>.ipk
+        path_join(root, "p\0", (byte*)@dir, 1024);
+        path_join((byte*)@dir, (byte*)@m.name, (byte*)@file, 1024);
+        if (!fs_mkdir_all((byte*)@file)) { return errs.IO; };
+        scopy((byte*)@ver, (byte*)@m.version, 32);
+        n = slen((byte*)@ver);
+        ver[n] = (byte)46; ver[n + 1] = (byte)105; ver[n + 2] = (byte)112; ver[n + 3] = (byte)107; ver[n + 4] = (byte)0;
+        path_join((byte*)@file, (byte*)@ver, (byte*)@dir, 1024);
+        if (fs_exists((byte*)@dir)) { return errs.EXISTS; };
+
+        // the index line
+        n = 0;
+        line[0] = (byte)0;
+        put_str((byte*)@line, 1000, @n, "pkg\t\0");
+        put_str((byte*)@line, 1000, @n, (byte*)@m.name);
+        put_str((byte*)@line, 1000, @n, "\t\0");
+        put_str((byte*)@line, 1000, @n, (byte*)@m.version);
+        put_str((byte*)@line, 1000, @n, "\t\0");
+        v = (ulong)gz_len;
+        k = 0;
+        if (v == (ulong)0) { num[0] = (byte)48; k = 1; };
+        while (v > (ulong)0) { num[k] = (byte)(48 + (int)(v % (ulong)10)); v = v / (ulong)10; k++; };
+        for (i = k - 1; i >= 0; i--) { line[n] = num[i]; n++; };
+        put_str((byte*)@line, 1000, @n, "\t\0");
+        put_str((byte*)@line, 1000, @n, (byte*)@sha);
+        put_str((byte*)@line, 1000, @n, "\t\0");
+        put_str((byte*)@line, 1000, @n, pubhex);
+        put_str((byte*)@line, 1000, @n, "\t\0");
+        put_str((byte*)@line, 1000, @n, sighex);
+        put_str((byte*)@line, 1000, @n, "\t\0");
+        put_str((byte*)@line, 1000, @n, (byte*)@m.reqtext);
+        line[n] = (byte)10;
+        n++;
+        line[n] = (byte)0;
+
+        // the archive first, then the index line, then the signed index
+        if (!fs_write_all((byte*)@dir, gz, (i64)gz_len)) { return errs.IO; };
+        path_join(root, "entries\0", (byte*)@epath, 1024);
+        path_join(root, "entries.new\0", (byte*)@enew, 1024);
+        olen = (i64)0;
+        old = (byte*)0;
+        if (fs_exists((byte*)@epath)) { old = fs_read_all((byte*)@epath, @olen); };
+        nb = (byte*)fmalloc((size_t)olen + (size_t)n + (size_t)1);
+        if (nb == (byte*)0) { if (old!?) { ffree((u64)old); }; fs_remove((byte*)@dir); return errs.OOM; };
+        for (i = 0; i < (int)olen; i++) { nb[i] = old[i]; };
+        if (old!?) { ffree((u64)old); };
+        for (i = 0; i < n; i++) { nb[(int)olen + i] = line[i]; };
+        if (!fs_write_all((byte*)@enew, nb, olen + (i64)n)) { ffree((u64)nb); fs_remove((byte*)@dir); return errs.IO; };
+        ffree((u64)nb);
+        if (!swap_in((byte*)@enew, (byte*)@epath)) { fs_remove((byte*)@dir); return errs.IO; };
+        if (kc == 0) { key_bind(root, (byte*)@m.name, pubhex); };
+        if (!registry_rebuild(root, regseed)) { return errs.IO; };
+        return errs.OK;
+    };
+};
+
+#endif;

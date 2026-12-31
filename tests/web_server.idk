@@ -1,0 +1,373 @@
+// web_server.idk - test server for tests/web_test.idk and tests/ipm_fetch_test.idk
+//
+// HTTPS (native TLS 1.3) on 127.0.0.1:4443 with a few routes and a WebSocket echo at /ws. Run it from the repository
+// root (it reads tests/tls13_data/ec.crt and ec.key), then run the test:
+//
+//   idkc tests/web_server.idk -o web_server
+//   web_server &
+//
+// Routes: /hello, /chunked, /echo (the body comes back), /big (60000 bytes), /ws, anything else is a 404.
+// Connections are served by a pool of worker threads, each kept open until the client closes it.
+
+#import <standard.idk>;
+#import <filesystem.idk>;
+#import <tls.idk>;
+#import <encodings.idk>;
+#import <threading.idk>;
+
+using standard::io::console,
+      standard::fs,
+      standard::sockets,
+      standard::tls13,
+      standard::crypto::X509;
+
+#def PORT 4443;
+#def PEM_CAP 8192;
+
+#def WORKERS 32;
+
+// One connection being served: its TLS state and the bytes read from it but not used yet. Each worker thread has its own.
+struct W
+{
+    TLS13_CONN* t;
+    byte[16384] rb;
+    int rpos, rlen;
+};
+
+// What the workers share
+global X509_CERT[4] g_chain;
+global int g_nchain;
+global TLS13_KEY* g_key;
+global int g_srvfd;
+
+def snd(W* w, byte* d, int n) -> bool
+{
+    return tls13_send(w.t, d, n) == n;
+};
+
+def snds(W* w, byte* t) -> bool
+{
+    int n;
+    while (t[n] !== (byte)0) { n++; };
+    return snd(w, t, n);
+};
+
+// One byte of the connection, -1 at the end or on an error
+def getb(W* w) -> int
+{
+    int n;
+    if (w.rpos >= w.rlen)
+    {
+        n = tls13_recv(w.t, (byte*)@w.rb, 16384);
+        if (n <= 0) { return -1; };
+        w.rlen = n;
+        w.rpos = 0;
+    };
+    w.rpos++;
+    return (int)w.rb[w.rpos - 1];
+};
+
+def getn(W* w, byte* out, int n) -> bool
+{
+    int i, c;
+    for (i = 0; i < n; i++)
+    {
+        c = getb(w);
+        if (c < 0) { return false; };
+        out[i] = (byte)c;
+    };
+    return true;
+};
+
+// A line without its line end, false at the end of the connection
+def getline(W* w, byte* out, int cap, int* len) -> bool
+{
+    int c, n;
+    while (true)
+    {
+        c = getb(w);
+        if (c < 0) { return false; };
+        if (c == 10) { break; };
+        if (c !== 13 & n < cap - 1) { out[n] = (byte)c; n++; };
+    };
+    out[n] = (byte)0;
+    *len = n;
+    return true;
+};
+
+def lower(byte c) -> byte
+{
+    if (c >= (byte)65 & c <= (byte)90) { return (byte)(c + 32); };
+    return c;
+};
+
+// Does line start with name (lowercase, with the colon)? The offset of the value or -1
+def hval(byte* line, int n, byte* name) -> int
+{
+    int i, p;
+    for (i = 0; name[i] !== (byte)0; i++)
+    {
+        if (i >= n) { return -1; };
+        if (lower(line[i]) !== name[i]) { return -1; };
+    };
+    p = i;
+    while (p < n & line[p] == (byte)32) { p++; };
+    return p;
+};
+
+def put_num(byte* out, int* n, int v) -> void
+{
+    byte[12] t;
+    int k, i;
+    if (v == 0) { out[*n] = (byte)48; *n = *n + 1; return; };
+    while (v > 0) { t[k] = (byte)(48 + v % 10); v = v / 10; k++; };
+    for (i = k - 1; i >= 0; i--) { out[*n] = t[i]; *n = *n + 1; };
+};
+
+def respond(W* w, byte* body, int n) -> void
+{
+    byte[96] head;
+    int h;
+    h = 0;
+    byte* a = "HTTP/1.1 200 OK\r\nContent-Length: \0";
+    int i;
+    for (i = 0; a[i] !== (byte)0; i++) { head[h] = a[i]; h++; };
+    put_num((byte*)@head, @h, n);
+    head[h] = (byte)13; head[h + 1] = (byte)10; head[h + 2] = (byte)13; head[h + 3] = (byte)10;
+    snd(w, (byte*)@head, h + 4);
+    if (n > 0) { snd(w, body, n); };
+};
+
+// A WebSocket frame from the server (never masked)
+def ws_frame(W* w, int op, int fin, byte* payload, int n) -> bool
+{
+    byte[10] h;
+    int k;
+    h[0] = (byte)(fin * 128 + op);
+    if (n < 126) { h[1] = (byte)n; k = 2; }
+    elif (n < 65536) { h[1] = (byte)126; h[2] = (byte)(n >> 8); h[3] = (byte)(n `& 255); k = 4; }
+    else
+    {
+        h[1] = (byte)127;
+        h[2] = (byte)0; h[3] = (byte)0; h[4] = (byte)0; h[5] = (byte)0;
+        h[6] = (byte)((n >> 24) `& 255); h[7] = (byte)((n >> 16) `& 255); h[8] = (byte)((n >> 8) `& 255); h[9] = (byte)(n `& 255);
+        k = 10;
+    };
+    if (!snd(w, (byte*)@h, k)) { return false; };
+    if (n > 0) { return snd(w, payload, n); };
+    return true;
+};
+
+def streq(byte* a, int an, byte* b) -> bool
+{
+    int i;
+    for (i = 0; i < an; i++) { if (b[i] == (byte)0 | a[i] !== b[i]) { return false; }; };
+    return b[an] == (byte)0;
+};
+
+// The echo loop after the upgrade. Returns when the client is gone or closes.
+def ws_loop(W* w) -> void
+{
+    byte[4] mask;
+    byte[2] hd;
+    byte[8] ext;
+    byte* pay;
+    byte* big;
+    int op, n, i, c;
+    pay = (byte*)fmalloc((size_t)70000);
+    big = (byte*)fmalloc((size_t)66000);
+    if (pay == (byte*)0 | big == (byte*)0) { return; };
+    for (i = 0; i < 66000; i++) { big[i] = (byte)66; };
+    while (true)
+    {
+        if (!getn(w, (byte*)@hd, 2)) { break; };
+        op = (int)hd[0] `& 15;
+        n = (int)hd[1] `& 127;
+        if (n == 126)
+        {
+            if (!getn(w, (byte*)@ext, 2)) { break; };
+            n = (int)ext[0] * 256 + (int)ext[1];
+        }
+        elif (n == 127)
+        {
+            if (!getn(w, (byte*)@ext, 8)) { break; };
+            n = (int)ext[4] * 16777216 + (int)ext[5] * 65536 + (int)ext[6] * 256 + (int)ext[7];
+        };
+        if (n > 65000) { break; };
+        mask[0] = (byte)0; mask[1] = (byte)0; mask[2] = (byte)0; mask[3] = (byte)0;
+        if (((int)hd[1] `& 128) !== 0) { if (!getn(w, (byte*)@mask, 4)) { break; }; };
+        if (n > 0) { if (!getn(w, pay, n)) { break; }; };
+        for (i = 0; i < n; i++) { pay[i] = (byte)((int)pay[i] `^| (int)mask[i `& 3]); };
+        if (op == 8) { ws_frame(w, 8, 1, pay, n); break; };
+        if (op == 1 | op == 2)
+        {
+            if (streq(pay, n, "big\0")) { ws_frame(w, 1, 1, big, 66000); }
+            elif (streq(pay, n, "ping\0")) { ws_frame(w, 9, 1, "x\0", 1); ws_frame(w, 1, 1, "pong\0", 4); }
+            elif (streq(pay, n, "frag\0"))
+            {
+                ws_frame(w, 1, 0, "ab-\0", 3);
+                ws_frame(w, 9, 1, "mid\0", 3);
+                ws_frame(w, 0, 0, "cd-\0", 3);
+                ws_frame(w, 0, 1, "efg\0", 3);
+            }
+            else { ws_frame(w, op, 1, pay, n); };
+        };
+    };
+    ffree((u64)pay);
+    ffree((u64)big);
+};
+
+def ws_accept(W* w, byte* key, int klen) -> void
+{
+    byte[80] cat;
+    byte[20] dig;
+    byte[40] b64;
+    byte[256] resp;
+    byte* guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11\0";
+    int i, n, r;
+    for (i = 0; i < klen; i++) { cat[i] = key[i]; };
+    n = klen;
+    for (i = 0; guid[i] !== (byte)0; i++) { cat[n] = guid[i]; n++; };
+    standard::crypto::hashing::SHA1::sha1((byte*)@cat, n, (byte*)@dig);
+    n = standard::encoding::base64_encode((byte*)@dig, 20, (byte*)@b64, 40, true);
+    b64[n] = (byte)0;
+    r = 0;
+    byte* a = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \0";
+    for (i = 0; a[i] !== (byte)0; i++) { resp[r] = a[i]; r++; };
+    for (i = 0; b64[i] !== (byte)0; i++) { resp[r] = b64[i]; r++; };
+    resp[r] = (byte)13; resp[r + 1] = (byte)10; resp[r + 2] = (byte)13; resp[r + 3] = (byte)10;
+    snd(w, (byte*)@resp, r + 4);
+};
+
+// Requests on one connection until the client leaves
+def serve(W* w) -> void
+{
+    byte[1024] line;
+    byte[64] wskey;
+    byte[16] path;
+    byte* body;
+    int n, v, i, p, clen, ln, wk;
+    byte* big;
+
+    while (true)
+    {
+        if (!getline(w, (byte*)@line, 1024, @n)) { return; };
+        // METHOD SP path SP version
+        p = 0;
+        while (p < n & line[p] !== (byte)32) { p++; };
+        p++;
+        i = 0;
+        while (p < n & line[p] !== (byte)32 & i < 15) { path[i] = line[p]; i++; p++; };
+        path[i] = (byte)0;
+        clen = 0;
+        wk = 0;
+        while (true)
+        {
+            if (!getline(w, (byte*)@line, 1024, @ln)) { return; };
+            if (ln == 0) { break; };
+            v = hval((byte*)@line, ln, "content-length:\0");
+            if (v >= 0) { clen = 0; while (v < ln & line[v] >= (byte)48 & line[v] <= (byte)57) { clen = clen * 10 + (int)(line[v] - (byte)48); v++; }; };
+            v = hval((byte*)@line, ln, "sec-websocket-key:\0");
+            if (v >= 0) { wk = 0; while (v < ln & wk < 60) { wskey[wk] = line[v]; wk++; v++; }; };
+        };
+        body = (byte*)0;
+        if (clen > 0)
+        {
+            body = (byte*)fmalloc((size_t)clen);
+            if (body == (byte*)0) { return; };
+            if (!getn(w, body, clen)) { ffree((u64)body); return; };
+        };
+
+        if (streq((byte*)@path, 3, "/ws\0") & path[3] == (byte)0)
+        {
+            ws_accept(w, (byte*)@wskey, wk);
+            ws_loop(w);
+            if (body !== (byte*)0) { ffree((u64)body); };
+            return;
+        };
+        if (streq((byte*)@path, 6, "/hello\0")) { respond(w, "hello world\n\0", 12); }
+        elif (streq((byte*)@path, 8, "/chunked\0"))
+        {
+            snds(w, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nchunk1\r\n7\r\n-chunk2\r\n4\r\n-end\r\n0\r\n\r\n\0");
+        }
+        elif (streq((byte*)@path, 5, "/echo\0")) { respond(w, body, clen); }
+        elif (streq((byte*)@path, 4, "/big\0"))
+        {
+            big = (byte*)fmalloc((size_t)60000);
+            if (big !== (byte*)0)
+            {
+                for (i = 0; i < 60000; i++) { big[i] = (byte)65; };
+                respond(w, big, 60000);
+                ffree((u64)big);
+            };
+        }
+        else { snds(w, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n\0"); };
+        if (body !== (byte*)0) { ffree((u64)body); };
+    };
+};
+
+// A worker thread: takes the next connection that arrives and serves it until the client leaves. Many wait at once.
+def worker(void* arg) -> void*
+{
+    W* w;
+    sockaddr_in addr;
+    int hs;
+
+    w = (W*)fmalloc((size_t)sizeof(W) / (size_t)8);
+    if (w == (W*)0) { return (void*)0; };
+    w.t = (TLS13_CONN*)fmalloc((size_t)sizeof(TLS13_CONN) / (size_t)8);
+    if (w.t == (TLS13_CONN*)0) { return (void*)0; };
+    while (true)
+    {
+        socket cl(socket_type.TCP);
+        cl.fd = tcp_server_accept(g_srvfd, @addr);
+        if (cl.fd < 0) { continue; };
+        cl.connected = true;
+        cl.set_recv_timeout(15000);
+        w.rpos = 0;
+        w.rlen = 0;
+        hs = tls13_server_accept(w.t, cl.fd, @g_chain[0], g_nchain, g_key);
+        if (hs == 0)
+        {
+            serve(w);
+            tls13_close(w.t);
+        };
+        cl.close();
+    };
+    return (void*)0;
+};
+
+def main() -> int
+{
+    byte* pem;
+    byte* der;
+    byte* scratch;
+    i64 pem_len;
+    int k;
+    Thread[WORKERS] th;
+
+    pem = fs_read_all("tests/tls13_data/ec.crt\0", @pem_len);
+    if (pem == (byte*)0) { println("run from the repository root\0"); return 1; };
+    der = (byte*)fmalloc((size_t)PEM_CAP);
+    g_nchain = x509_load_pem_bundle(pem, (int)pem_len, der, PEM_CAP, @g_chain[0], 4);
+    ffree((u64)pem);
+    if (g_nchain <= 0) { println("no certificate\0"); return 1; };
+    pem = fs_read_all("tests/tls13_data/ec.key\0", @pem_len);
+    if (pem == (byte*)0) { println("no key\0"); return 1; };
+    scratch = (byte*)fmalloc((size_t)8192);
+    g_key = (TLS13_KEY*)fmalloc((size_t)sizeof(TLS13_KEY) / (size_t)8);
+    if (!tls13_load_key_pem(g_key, pem, (int)pem_len, scratch, 8192)) { println("bad key\0"); return 1; };
+
+    init();
+    socket srv(socket_type.TCP);
+    srv.fd = tcp_socket();
+    if (!srv.is_open() | !srv.bind((u16)PORT) | !srv.listen(16)) { println("cannot listen\0"); return 1; };
+    g_srvfd = srv.fd;
+    println("listening 4443\0");
+    for (k = 0; k < WORKERS; k++)
+    {
+        if (thread_create(@worker, (void*)0, @th[k]) !== THREAD_OK) { println("cannot start the worker threads\0"); return 1; };
+    };
+    for (k = 0; k < WORKERS; k++) { thread_join(@th[k]); };
+    return 0;
+};

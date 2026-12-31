@@ -106,7 +106,8 @@ Open Recent lists recently opened files. Paths that no longer exist are dropped.
 | Build and Run | F7 |
 | Stop | Shift+F5 |
 | Open REPL | |
-| Options | submenu: `--borrowcheck`, `--borrowcheck-warn`, `--effects`, `--effects-warn` |
+| Packages | submenu: Install Packages, Install Package..., Remove Package..., Update Packages, Lock Packages, Installed Packages, Publish Package... |
+| Options | submenu: `--borrowcheck`, `--borrowcheck-warn` |
 
 <img width="1918" height="182" alt="image" src="https://github.com/user-attachments/assets/1467fde1-e43b-47e4-8a02-fc62ba328afe" />
 
@@ -247,7 +248,7 @@ The controls at the right end of the menu bar manage workspaces. A workspace rem
 | F7 | Build, then run |
 | Shift+F5 | Stop the running program |
 
-The Options submenu of the Build menu toggles the compiler flags `--borrowcheck`, `--borrowcheck-warn`, `--effects` and `--effects-warn`. A flag and its `-warn` form exclude each other. With the submenu open, the letters B, W, E and F toggle them.
+The Options submenu of the Build menu toggles the compiler flags `--borrowcheck` and `--borrowcheck-warn`. A flag and its `-warn` form exclude each other. With the submenu open, the letters B and W toggle them.
 
 Compiler output goes to the Compiler Output tab. The output of the running program goes to the Console Log tab.
 

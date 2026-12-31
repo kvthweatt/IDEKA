@@ -1,0 +1,149 @@
+// Tests tar.idk and its use with gzip.idk
+#import <standard.idk>, <testing.idk>, <tar.idk>, <gzip/gzip.idk>;
+
+using standard::io::console,
+      standard::testing;
+
+def t_roundtrip() -> void
+{
+    tar::TarWriter w;
+    tar::TarReader r;
+    tar::TarEntry e;
+    tar::TarError errs;
+    byte* out;
+    size_t out_len;
+
+    tar::writer_init(@w);
+    expect_eq<int>((int)tar::add_dir(@w, "pkg/\0", (ulong)0x1ED, (ulong)1700000000), (int)errs.OK, "add_dir\0");
+    expect_eq<int>((int)tar::add_file(@w, "pkg/a.idk\0", "hello\0", (ulong)5, (ulong)0x1A4, (ulong)1700000001), (int)errs.OK, "add_file a\0");
+    expect_eq<int>((int)tar::add_file(@w, "pkg/empty\0", "\0", (ulong)0, (ulong)0x1A4, (ulong)0), (int)errs.OK, "add_file empty\0");
+    expect_eq<int>((int)tar::writer_finish(@w, @out, @out_len), (int)errs.OK, "finish\0");
+    expect_eq<int>((int)(out_len % (size_t)512), 0, "archive is whole blocks\0");
+
+    tar::reader_init(@r, out, out_len);
+    expect_eq<int>((int)tar::reader_next(@r, @e), (int)errs.OK, "entry 1\0");
+    expect_str_eq((byte*)@e.name, "pkg/\0", "entry 1 name\0");
+    expect_eq<int>((int)e.type, 53, "entry 1 is a directory\0");
+    expect_eq<int>((int)e.mode, 0x1ED, "entry 1 mode\0");
+
+    expect_eq<int>((int)tar::reader_next(@r, @e), (int)errs.OK, "entry 2\0");
+    expect_str_eq((byte*)@e.name, "pkg/a.idk\0", "entry 2 name\0");
+    expect_eq<int>((int)e.size, 5, "entry 2 size\0");
+    expect_eq<int>((int)e.mtime, 1700000001, "entry 2 mtime\0");
+    expect_bytes_eq(out + e.data_off, "hello\0", 5, "entry 2 data\0");
+
+    expect_eq<int>((int)tar::reader_next(@r, @e), (int)errs.OK, "entry 3\0");
+    expect_eq<int>((int)e.size, 0, "entry 3 empty\0");
+
+    expect_eq<int>((int)tar::reader_next(@r, @e), (int)errs.END, "end\0");
+    ffree(out);
+};
+
+def t_long_name() -> void
+{
+    tar::TarWriter w;
+    tar::TarReader r;
+    tar::TarEntry e;
+    tar::TarError errs;
+    byte[200] name;
+    byte* out;
+    size_t out_len;
+    int i;
+
+    // 40 byte directory, then a 99 byte file name
+    for (i = 0; i < 199; i++) { name[i] = (byte)97; };
+    name[40] = (byte)47;
+    name[140] = (byte)0;
+
+    tar::writer_init(@w);
+    expect_eq<int>((int)tar::add_file(@w, (byte*)@name, "x\0", (ulong)1, (ulong)0x1A4, (ulong)0), (int)errs.OK, "long name added\0");
+    tar::writer_finish(@w, @out, @out_len);
+
+    tar::reader_init(@r, out, out_len);
+    expect_eq<int>((int)tar::reader_next(@r, @e), (int)errs.OK, "long name read\0");
+    expect_str_eq((byte*)@e.name, (byte*)@name, "long name matches\0");
+    ffree(out);
+
+    // 150 bytes with no / cannot be split
+    name[40] = (byte)97;
+    name[140] = (byte)97;
+    name[150] = (byte)0;
+    tar::writer_init(@w);
+    expect_eq<int>((int)tar::add_file(@w, (byte*)@name, "x\0", (ulong)1, (ulong)0x1A4, (ulong)0), (int)errs.NAME_TOO_LONG, "unsplittable name refused\0");
+    tar::writer_free(@w);
+};
+
+def t_corrupt() -> void
+{
+    tar::TarWriter w;
+    tar::TarReader r;
+    tar::TarEntry e;
+    tar::TarError errs;
+    byte* out;
+    size_t out_len;
+
+    tar::writer_init(@w);
+    tar::add_file(@w, "f\0", "data\0", (ulong)4, (ulong)0x1A4, (ulong)0);
+    tar::writer_finish(@w, @out, @out_len);
+
+    out[0] = (byte)66;                       // the name changes, the checksum does not
+    tar::reader_init(@r, out, out_len);
+    expect_eq<int>((int)tar::reader_next(@r, @e), (int)errs.BAD_CHECKSUM, "bad checksum\0");
+    out[0] = (byte)102;
+
+    tar::reader_init(@r, out, (size_t)700);  // header whole, data cut
+    expect_eq<int>((int)tar::reader_next(@r, @e), (int)errs.OK, "data fits when only padding is cut\0");
+
+    tar::reader_init(@r, out, (size_t)300);
+    expect_eq<int>((int)tar::reader_next(@r, @e), (int)errs.TRUNCATED, "truncated header\0");
+    ffree(out);
+};
+
+def t_safe() -> void
+{
+    expect_true(tar::name_safe("a/b.idk\0"), "plain\0");
+    expect_true(tar::name_safe("a/..b/c\0"), "dots inside a part\0");
+    expect_false(tar::name_safe("/etc/passwd\0"), "absolute\0");
+    expect_false(tar::name_safe("..\0"), "parent\0");
+    expect_false(tar::name_safe("a/../b\0"), "parent inside\0");
+    expect_false(tar::name_safe("a\\..\\b\0"), "backslash parent\0");
+    expect_false(tar::name_safe("C:\\x\0"), "drive\0");
+    expect_false(tar::name_safe("\0"), "empty\0");
+};
+
+def t_gzip() -> void
+{
+    tar::TarWriter w;
+    tar::TarReader r;
+    tar::TarEntry e;
+    tar::TarError errs;
+    gzip::GzipError gerr;
+    byte* raw; size_t raw_len;
+    byte* gz;  size_t gz_len;
+    byte* back; size_t back_len;
+
+    tar::writer_init(@w);
+    tar::add_file(@w, "package.idk\0", "module m {};\0", (ulong)12, (ulong)0x1A4, (ulong)0);
+    tar::writer_finish(@w, @raw, @raw_len);
+
+    expect_eq<int>((int)gzip::gzip_compress(raw, raw_len, @gz, @gz_len), (int)gerr.OK, "compress\0");
+    expect_eq<int>((int)gzip::gzip_decompress(gz, gz_len, @back, @back_len), (int)gerr.OK, "decompress\0");
+    expect_eq<int>((int)back_len, (int)raw_len, "same length\0");
+
+    tar::reader_init(@r, back, back_len);
+    expect_eq<int>((int)tar::reader_next(@r, @e), (int)errs.OK, "entry after gzip\0");
+    expect_str_eq((byte*)@e.name, "package.idk\0", "name after gzip\0");
+    expect_bytes_eq(back + e.data_off, "module m {};\0", 12, "data after gzip\0");
+    ffree(raw); ffree(gz); ffree(back);
+};
+
+def main() -> int
+{
+    test_init("tar.idk\0");
+    test_run("write then read\0", @t_roundtrip);
+    test_run("long names\0", @t_long_name);
+    test_run("corrupt archives\0", @t_corrupt);
+    test_run("name_safe\0", @t_safe);
+    test_run("tar.gz round trip\0", @t_gzip);
+    return test_summary();
+};

@@ -1,0 +1,226 @@
+// Tests ipm_publish.idk: keys, building an archive from a project, and the registry accepting packages.
+#import <standard.idk>, <testing.idk>, <cryptography.idk>, <ipm/ipm_publish.idk>;
+
+using standard::io::console,
+      standard::testing,
+      standard::fs,
+      standard::crypto::Ed25519;
+
+global byte[1024] g_tmp, g_proj, g_reg, g_keyfile;
+global byte[32] g_regseed;
+global byte[65] g_regpub;
+
+def write_text(byte* dir, byte* rel, byte* text) -> void
+{
+    byte[1024] full, par;
+    path_join(dir, rel, (byte*)@full, 1024);
+    if (ipm::parent_of((byte*)@full, (byte*)@par, 1024)) { fs_mkdir_all((byte*)@par); };
+    fs_write_all((byte*)@full, text, (i64)ipm::slen(text));
+};
+
+def t_glob() -> void
+{
+    expect_true(ipm::glob_match("*.idk\0", "a.idk\0"), "star prefix\0");
+    expect_true(ipm::glob_match("a*b\0", "ab\0"), "star matches nothing\0");
+    expect_true(ipm::glob_match("a*b\0", "axxb\0"), "star matches a run\0");
+    expect_false(ipm::glob_match("*.idk\0", "a.txt\0"), "wrong suffix\0");
+    expect_false(ipm::glob_match("a*b\0", "axxc\0"), "wrong end\0");
+    expect_true(ipm::glob_match("main.idk\0", "main.idk\0"), "plain name\0");
+    expect_false(ipm::glob_match("main.idk\0", "main.idkx\0"), "longer name\0");
+};
+
+def t_keys() -> void
+{
+    byte[65] pub1, pub2;
+    byte[32] seed;
+    expect_true(ipm::key_generate((byte*)@g_keyfile, (byte*)@pub1), "generates\0");
+    expect_false(ipm::key_generate((byte*)@g_keyfile, (byte*)@pub2), "does not overwrite\0");
+    expect_true(ipm::key_load((byte*)@g_keyfile, (byte*)@seed, (byte*)@pub2), "loads\0");
+    expect_str_eq((byte*)@pub1, (byte*)@pub2, "same public key\0");
+    expect_eq<int>(ipm::slen((byte*)@pub1), 64, "64 hex digits\0");
+};
+
+def t_pack() -> void
+{
+    ipm::PublishError errs;
+    ipm::Manifest* m;
+    byte* gz;
+    size_t gzlen;
+    tar::TarReader r;
+    tar::TarEntry e;
+    byte* raw;
+    size_t rawlen;
+    gzip::GzipError gerr;
+    int n;
+    bool has_pkg, has_main, has_util, has_other;
+
+    m = (ipm::Manifest*)fmalloc((size_t)sizeof(ipm::Manifest) / (size_t)8);
+    write_text((byte*)@g_proj, "package.idk\0",
+        "# build { #[name] = \"demo\", #[version] = \"1.2.3\", #[entrypoint] = \"main.idk\", #[files] = {\"util/*.idk\", \"data.txt\"}, #[requires] = {\"lib >= 1.0.0\", \"other < 2.0.0\"} };\n\0");
+    write_text((byte*)@g_proj, "main.idk\0", "def f() -> int { return 1; };\n\0");
+    write_text((byte*)@g_proj, "util/a.idk\0", "a\n\0");
+    write_text((byte*)@g_proj, "util/b.idk\0", "b\n\0");
+    write_text((byte*)@g_proj, "util/skip.txt\0", "no\n\0");
+    write_text((byte*)@g_proj, "notlisted.idk\0", "no\n\0");
+    write_text((byte*)@g_proj, "data.txt\0", "d\n\0");
+
+    expect_eq<int>((int)ipm::pack_project((byte*)@g_proj, m, @gz, @gzlen), (int)errs.OK, "packs\0");
+    expect_str_eq((byte*)@m.name, "demo\0", "manifest name\0");
+    expect_str_eq((byte*)@m.reqtext, "lib >= 1.0.0,other < 2.0.0\0", "requirement text\0");
+    expect_eq<int>((int)gzip::gzip_decompress(gz, gzlen, @raw, @rawlen), (int)gerr.OK, "valid gzip\0");
+
+    tar::reader_init(@r, raw, rawlen);
+    n = 0;
+    while (tar::reader_next(@r, @e) == tar::TarError.OK)
+    {
+        n++;
+        if (ipm::seq((byte*)@e.name, "package.idk\0")) { has_pkg = true; };
+        if (ipm::seq((byte*)@e.name, "main.idk\0")) { has_main = true; };
+        if (ipm::seq((byte*)@e.name, "util/a.idk\0") | ipm::seq((byte*)@e.name, "util/b.idk\0")) { has_util = true; };
+        if (ipm::seq((byte*)@e.name, "notlisted.idk\0") | ipm::seq((byte*)@e.name, "util/skip.txt\0")) { has_other = true; };
+    };
+    ffree((u64)raw);
+    ffree((u64)gz);
+    expect_eq<int>(n, 5, "package.idk, main.idk, util/a.idk, util/b.idk, data.txt\0");
+    expect_true(has_pkg, "manifest included\0");
+    expect_true(has_main, "entrypoint included\0");
+    expect_true(has_util, "pattern matched\0");
+    expect_false(has_other, "unlisted files left out\0");
+
+    // a listed file that is not there
+    write_text((byte*)@g_proj, "package.idk\0",
+        "# build { #[name] = \"demo\", #[version] = \"1.2.3\", #[entrypoint] = \"main.idk\", #[files] = {\"nope.idk\"} };\n\0");
+    expect_eq<int>((int)ipm::pack_project((byte*)@g_proj, m, @gz, @gzlen), (int)errs.FILE_MISSING, "missing file\0");
+    write_text((byte*)@g_proj, "package.idk\0",
+        "# build { #[name] = \"demo\", #[version] = \"1.2.3\", #[entrypoint] = \"gone.idk\" };\n\0");
+    expect_eq<int>((int)ipm::pack_project((byte*)@g_proj, m, @gz, @gzlen), (int)errs.ENTRY_MISSING, "missing entrypoint\0");
+    ffree((u64)m);
+};
+
+// Packs the project with the given name/version and signs it with key base
+def make(byte* name, byte* version, int key, byte** gz, size_t* gzlen, byte* pubhex, byte* sighex) -> void
+{
+    ipm::Manifest* m;
+    byte[32] seed, pub;
+    byte[64] sig;
+    byte[65] sha;
+    byte[256] msg, text;
+    int i, n;
+
+    n = 0;
+    for (i = 0; "# build { #[name] = \"\0"[i] !== (byte)0; i++) { text[n] = "# build { #[name] = \"\0"[i]; n++; };
+    for (i = 0; name[i] !== (byte)0; i++) { text[n] = name[i]; n++; };
+    for (i = 0; "\", #[version] = \"\0"[i] !== (byte)0; i++) { text[n] = "\", #[version] = \"\0"[i]; n++; };
+    for (i = 0; version[i] !== (byte)0; i++) { text[n] = version[i]; n++; };
+    for (i = 0; "\", #[entrypoint] = \"main.idk\" };\n\0"[i] !== (byte)0; i++) { text[n] = "\", #[entrypoint] = \"main.idk\" };\n\0"[i]; n++; };
+    text[n] = (byte)0;
+    write_text((byte*)@g_proj, "package.idk\0", (byte*)@text);
+
+    m = (ipm::Manifest*)fmalloc((size_t)sizeof(ipm::Manifest) / (size_t)8);
+    ipm::pack_project((byte*)@g_proj, m, gz, gzlen);
+    ffree((u64)m);
+
+    for (i = 0; i < 32; i++) { seed[i] = (byte)(key + i); };
+    Ed25519::ed25519_publickey((byte*)@seed, (byte*)@pub);
+    ipm::hex_encode((byte*)@pub, 32, pubhex);
+    ipm::sha256_hex(*gz, (ulong)*gzlen, (byte*)@sha);
+    n = ipm::pkg_message(name, version, (byte*)@sha, (byte*)@msg, 256);
+    Ed25519::ed25519_sign((byte*)@seed, (byte*)@msg, n, (byte*)@sig);
+    ipm::hex_encode((byte*)@sig, 64, sighex);
+};
+
+def t_registry() -> void
+{
+    ipm::RegError errs;
+    ipm::IndexError ierr;
+    ipm::Manifest* m;
+    ipm::Index ix;
+    byte* gz;
+    size_t gzlen;
+    byte[65] pub;
+    byte[129] sig;
+    byte[1024] ipath, apath;
+    byte* text;
+    i64 len;
+    byte* other;
+    size_t otherlen;
+    byte[65] pub2;
+    byte[129] sig2;
+
+    m = (ipm::Manifest*)fmalloc((size_t)sizeof(ipm::Manifest) / (size_t)8);
+    write_text((byte*)@g_proj, "main.idk\0", "def f() -> int { return 1; };\n\0");
+
+    make("pkg\0", "1.0.0\0", 10, @gz, @gzlen, (byte*)@pub, (byte*)@sig);
+    expect_eq<int>((int)ipm::registry_add((byte*)@g_reg, (byte*)@g_regseed, gz, gzlen, (byte*)@pub, (byte*)@sig, m), (int)errs.OK, "accepts a package\0");
+    expect_str_eq((byte*)@m.name, "pkg\0", "reports its name\0");
+    path_join((byte*)@g_reg, "p/pkg/1.0.0.ipk\0", (byte*)@apath, 1024);
+    expect_true(fs_exists((byte*)@apath), "archive stored\0");
+
+    expect_eq<int>((int)ipm::registry_add((byte*)@g_reg, (byte*)@g_regseed, gz, gzlen, (byte*)@pub, (byte*)@sig, m), (int)errs.EXISTS, "a version is never replaced\0");
+    ffree((u64)gz);
+
+    // a second version, same key
+    make("pkg\0", "1.1.0\0", 10, @gz, @gzlen, (byte*)@pub, (byte*)@sig);
+    expect_eq<int>((int)ipm::registry_add((byte*)@g_reg, (byte*)@g_regseed, gz, gzlen, (byte*)@pub, (byte*)@sig, m), (int)errs.OK, "next version\0");
+    ffree((u64)gz);
+
+    // same name, other key
+    make("pkg\0", "1.2.0\0", 20, @gz, @gzlen, (byte*)@pub2, (byte*)@sig2);
+    expect_eq<int>((int)ipm::registry_add((byte*)@g_reg, (byte*)@g_regseed, gz, gzlen, (byte*)@pub2, (byte*)@sig2, m), (int)errs.KEY_MISMATCH, "name bound to the first key\0");
+
+    // signature made for another version
+    expect_eq<int>((int)ipm::registry_add((byte*)@g_reg, (byte*)@g_regseed, gz, gzlen, (byte*)@pub, (byte*)@sig, m), (int)errs.BAD_SIG, "signature of another package\0");
+    ffree((u64)gz);
+
+    // not an archive
+    expect_eq<int>((int)ipm::registry_add((byte*)@g_reg, (byte*)@g_regseed, "not a package at all, just text\0", (size_t)31, (byte*)@pub, (byte*)@sig, m), (int)errs.BAD_ARCHIVE, "not an archive\0");
+
+    // another package
+    make("other\0", "0.1.0\0", 30, @gz, @gzlen, (byte*)@pub2, (byte*)@sig2);
+    expect_eq<int>((int)ipm::registry_add((byte*)@g_reg, (byte*)@g_regseed, gz, gzlen, (byte*)@pub2, (byte*)@sig2, m), (int)errs.OK, "another name\0");
+    ffree((u64)gz);
+
+    // the index
+    path_join((byte*)@g_reg, "index\0", (byte*)@ipath, 1024);
+    text = fs_read_all((byte*)@ipath, @len);
+    expect_true(text !== (byte*)0, "index exists\0");
+    ipm::index_init(@ix, 16);
+    ierr = ipm::index_load(text, (size_t)len, (byte*)@g_regpub, @ix);
+    expect_eq<int>((int)ierr, (int)ierr.OK, "index verifies with the registry key\0");
+    expect_eq<int>(ix.n, 3, "three entries\0");
+    expect_true(ipm::index_find(@ix, "pkg\0", "1.1.0\0") !== (ipm::IndexEntry*)0, "pkg 1.1.0 listed\0");
+    expect_true(ipm::index_find(@ix, "pkg\0", "1.2.0\0") == (ipm::IndexEntry*)0, "refused one not listed\0");
+    ipm::index_free(@ix);
+    ffree((u64)text);
+    ffree((u64)m);
+};
+
+def main() -> int
+{
+    byte[32] pub;
+    int i;
+
+    fs_temp_dir((byte*)@g_tmp, 1024);
+    path_join((byte*)@g_tmp, "ipm_pub_proj\0", (byte*)@g_proj, 1024);
+    path_join((byte*)@g_tmp, "ipm_pub_reg\0", (byte*)@g_reg, 1024);
+    path_join((byte*)@g_tmp, "ipm_pub.key\0", (byte*)@g_keyfile, 1024);
+    if (fs_exists((byte*)@g_proj)) { fs_remove_all((byte*)@g_proj); };
+    if (fs_exists((byte*)@g_reg)) { fs_remove_all((byte*)@g_reg); };
+    if (fs_exists((byte*)@g_keyfile)) { fs_remove((byte*)@g_keyfile); };
+    fs_mkdir_all((byte*)@g_proj);
+    fs_mkdir_all((byte*)@g_reg);
+
+    for (i = 0; i < 32; i++) { g_regseed[i] = (byte)(100 + i); };
+    Ed25519::ed25519_publickey((byte*)@g_regseed, (byte*)@pub);
+    ipm::hex_encode((byte*)@pub, 32, (byte*)@g_regpub);
+
+    test_init("ipm_publish.idk\0");
+    test_run("glob\0", @t_glob);
+    test_run("keys\0", @t_keys);
+    test_run("pack\0", @t_pack);
+    test_run("registry\0", @t_registry);
+    fs_remove_all((byte*)@g_proj);
+    fs_remove_all((byte*)@g_reg);
+    fs_remove((byte*)@g_keyfile);
+    return test_summary();
+};

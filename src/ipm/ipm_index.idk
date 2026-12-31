@@ -1,0 +1,201 @@
+// ipm_index.idk - the package index served by a source
+//
+// The index is one text file:
+//
+//   ipm-index 1
+//   pkg<TAB>name<TAB>version<TAB>size<TAB>sha256 hex<TAB>publisher key hex<TAB>package signature hex<TAB>requirements
+//   ...
+//   sig<TAB>registry signature hex
+//
+// The requirements field holds the requirements of that version separated by commas ("boost >= 1.0.0,other"), and
+// may be empty. The last line carries the Ed25519 signature of the registry over every byte before it, so one
+// check covers the whole index. A package signature is checked when that package is installed, see ipm_verify.idk.
+//
+//   ipm::index_init(@ix, cap)
+//   ipm::index_load(text, len, registry_pub_hex, @ix)   verifies, then parses; gives IndexError
+//   ipm::index_find(@ix, name, version)                 the entry or null
+//   ipm::index_free(@ix)
+
+#ifndef IDEKA_IPM_INDEX
+#def IDEKA_IPM_INDEX 1;
+
+#import <standard.idk>;
+#import "ipm_version.idk";
+#import "ipm_verify.idk";
+
+namespace ipm
+{
+    enum IndexError
+    {
+        OK,
+        NO_HEADER,
+        NO_SIG,
+        BAD_SIG,
+        BAD_LINE,
+        DUPLICATE,
+        TOO_MANY,
+        OOM
+    };
+
+    struct IndexEntry
+    {
+        byte[64]  name;
+        byte[32]  version;
+        Version   ver;
+        int       source;       // which source it came from, set by whoever merges indexes (0 when loaded alone)
+        ulong     size;
+        byte[65]  sha256;
+        byte[65]  pubkey;
+        byte[129] sig;
+        byte[512] requires;
+    };
+
+    struct Index
+    {
+        IndexEntry* e;
+        int n,
+            cap;
+    };
+
+    def index_init(Index* ix, int cap) -> bool
+    {
+        ix.n = 0;
+        ix.cap = cap;
+        ix.e = (IndexEntry*)fmalloc((size_t)cap * (size_t)sizeof(IndexEntry) / (size_t)8);
+        return ix.e!?;
+    };
+
+    def index_free(Index* ix) -> void
+    {
+        if (ix.e!?) { ffree((u64)ix.e); };
+        ix.e = (IndexEntry*)0;
+        ix.n = 0;
+        ix.cap = 0;
+    };
+
+    def index_find(Index* ix, byte* name, byte* version) -> IndexEntry*
+    {
+        int i;
+        for (i = 0; i < ix.n; i++)
+        {
+            if (seq((byte*)@ix.e[i].name, name) & seq((byte*)@ix.e[i].version, version)) { return @ix.e[i]; };
+        };
+        return (IndexEntry*)0;
+    };
+
+    // The field starting at text[p]: copies it into out (cap bytes) and gives the position of the byte that ended
+    // it (a tab, a newline or hi). -1 when it does not fit.
+    def field(byte* text, int p, int hi, byte* out, int cap) -> int
+    {
+        int n;
+        while (p < hi & text[p] !== (byte)9 & text[p] !== (byte)10)
+        {
+            if (n >= cap - 1) { return -1; };
+            out[n] = text[p];
+            n++;
+            p++;
+        };
+        out[n] = (byte)0;
+        return p;
+    };
+
+    def is_hex_len(byte* s, int n) -> bool
+    {
+        int i;
+        if (slen(s) !== n) { return false; };
+        for (i = 0; i < n; i++)
+        {
+            if (hex_val(s[i]) < 0) { return false; };
+        };
+        return true;
+    };
+
+    // One "pkg" line in text[p .. hi). Fills e.
+    def parse_line(byte* text, int p, int hi, IndexEntry* e) -> bool
+    {
+        byte[32] sizebuf;
+        byte[8] tag;
+        int i;
+        ulong sz;
+
+        p = field(text, p, hi, (byte*)@tag, 8);
+        if (p < 0 | p >= hi | text[p] !== (byte)9 | !seq((byte*)@tag, "pkg\0")) { return false; };
+        p = field(text, p + 1, hi, (byte*)@e.name, 64);
+        if (p < 0 | p >= hi | text[p] !== (byte)9 | !name_valid((byte*)@e.name)) { return false; };
+        p = field(text, p + 1, hi, (byte*)@e.version, 32);
+        if (p < 0 | p >= hi | text[p] !== (byte)9 | !version_parse((byte*)@e.version, @e.ver)) { return false; };
+        p = field(text, p + 1, hi, (byte*)@sizebuf, 32);
+        if (p < 0 | p >= hi | text[p] !== (byte)9 | sizebuf[0] == (byte)0) { return false; };
+        for (i = 0; sizebuf[i] !== (byte)0; i++)
+        {
+            if (!is_digit(sizebuf[i]) | i > 12) { return false; };
+            sz = sz * (ulong)10 + (ulong)((int)sizebuf[i] - 48);
+        };
+        e.size = sz;
+        e.source = 0;
+        p = field(text, p + 1, hi, (byte*)@e.sha256, 65);
+        if (p < 0 | p >= hi | text[p] !== (byte)9 | !is_hex_len((byte*)@e.sha256, 64)) { return false; };
+        p = field(text, p + 1, hi, (byte*)@e.pubkey, 65);
+        if (p < 0 | p >= hi | text[p] !== (byte)9 | !is_hex_len((byte*)@e.pubkey, 64)) { return false; };
+        p = field(text, p + 1, hi, (byte*)@e.sig, 129);
+        if (p < 0 | !is_hex_len((byte*)@e.sig, 128)) { return false; };
+        e.requires[0] = (byte)0;
+        if (p < hi & text[p] == (byte)9)
+        {
+            p = field(text, p + 1, hi, (byte*)@e.requires, 512);
+            if (p < 0) { return false; };
+        };
+        return p >= hi | text[p] == (byte)10;
+    };
+
+    def index_load(byte* text, size_t len, byte* registry_pub_hex, Index* ix) -> IndexError
+    {
+        IndexError errs;
+        byte[32] pub;
+        byte[64] sig;
+        byte[130] sighex;
+        int body, p, q, hi, n;
+
+        // header
+        if (len < (size_t)13 | text[0] !== (byte)105 | text[1] !== (byte)112 | text[2] !== (byte)109 | text[3] !== (byte)45
+            | text[4] !== (byte)105 | text[5] !== (byte)110 | text[6] !== (byte)100 | text[7] !== (byte)101 | text[8] !== (byte)120
+            | text[9] !== (byte)32 | text[10] !== (byte)49 | text[11] !== (byte)10)
+        {
+            return errs.NO_HEADER;
+        };
+
+        // the last line is "sig<TAB>hex", everything before it is signed
+        n = (int)len;
+        if (n > 0 & text[n - 1] == (byte)10) { n--; };
+        body = n;
+        while (body > 0 & text[body - 1] !== (byte)10) { body--; };
+        if (n - body !== 4 + 128 | text[body] !== (byte)115 | text[body + 1] !== (byte)105 | text[body + 2] !== (byte)103 | text[body + 3] !== (byte)9)
+        {
+            return errs.NO_SIG;
+        };
+        q = field(text, body + 4, n, (byte*)@sighex, 130);
+        if (q < 0 | !hex_decode((byte*)@sighex, (byte*)@sig, 64)) { return errs.NO_SIG; };
+        if (!hex_decode(registry_pub_hex, (byte*)@pub, 32)) { return errs.BAD_SIG; };
+        if (standard::crypto::Ed25519::ed25519_verify((byte*)@pub, text, body, (byte*)@sig) !== 1) { return errs.BAD_SIG; };
+
+        // lines between the header and the sig line
+        ix.n = 0;
+        p = 12;
+        while (p < body)
+        {
+            hi = p;
+            while (hi < body & text[hi] !== (byte)10) { hi++; };
+            if (hi > p)
+            {
+                if (ix.n >= ix.cap) { return errs.TOO_MANY; };
+                if (!parse_line(text, p, hi, @ix.e[ix.n])) { return errs.BAD_LINE; };
+                if (index_find(ix, (byte*)@ix.e[ix.n].name, (byte*)@ix.e[ix.n].version)!?) { return errs.DUPLICATE; };
+                ix.n++;
+            };
+            p = hi + 1;
+        };
+        return errs.OK;
+    };
+};
+
+#endif;

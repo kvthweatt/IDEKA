@@ -1,0 +1,296 @@
+// Tests ipm_ops.idk against the registry server (tools/ipm_registry.idk) serving <temp>/ipm_srv on port 8099.
+// Start it first, then run this test from the repository root:
+//   idkc tools/ipm_registry.idk -o ipm_registry
+//   ipm_registry --newkey /tmp/regtest.key
+//   mkdir -p /tmp/ipm_srv && ipm_registry --root /tmp/ipm_srv --port 8099 --key /tmp/regtest.key &
+#import <standard.idk>, <testing.idk>, <cryptography.idk>, <ipm/ipm_ops.idk>;
+
+using standard::io::console,
+      standard::testing,
+      standard::fs,
+      standard::crypto::Ed25519;
+
+struct SB
+{
+    byte[2048] b;
+    int n;
+};
+
+global byte[1024] g_srv, g_root, g_proj;
+global byte[16384] g_lines;
+global byte[20000] g_full;
+global int g_nlines;
+global byte[65] g_regpub;
+global byte[32] g_rseed;
+global ipm::Ctx* g_ctx;
+
+def sb_put(SB* s, byte* t) -> void
+{
+    int i;
+    for (i = 0; t[i] !== (byte)0 & s.n < 2046; i++) { s.b[s.n] = t[i]; s.n++; };
+    s.b[s.n] = (byte)0;
+};
+
+def sb_num(SB* s, ulong v) -> void
+{
+    byte[24] d;
+    int n, i;
+    if (v == (ulong)0) { sb_put(s, "0\0"); return; };
+    while (v > (ulong)0) { d[n] = (byte)(48 + (int)(v % (ulong)10)); v = v / (ulong)10; n++; };
+    for (i = n - 1; i >= 0; i--) { s.b[s.n] = d[i]; s.n++; };
+    s.b[s.n] = (byte)0;
+};
+
+def seed_of(int base, byte* out) -> void
+{
+    int i;
+    for (i = 0; i < 32; i++) { out[i] = (byte)(base + i); };
+};
+
+// Adds name/version to the server and to the index text. reqs is one requirement or empty, key picks the publisher
+// key, corrupt makes the archive on the server differ from the one the index describes.
+def publish(byte* name, byte* version, byte* reqs, int key, bool corrupt) -> void
+{
+    tar::TarWriter w;
+    SB m, line, fname;
+    byte[1024] t1, t2, file, msg;
+    byte[32] seed, pub;
+    byte[64] sig;
+    byte[65] sha, pubhex;
+    byte[129] sighex;
+    byte* raw; size_t raw_len;
+    byte* gz; size_t gz_len;
+    int i, n;
+
+    m.n = 0;
+    sb_put(@m, "# build { #[name] = \"\0");
+    sb_put(@m, name);
+    sb_put(@m, "\", #[version] = \"\0");
+    sb_put(@m, version);
+    sb_put(@m, "\", #[entrypoint] = \"main.idk\"\0");
+    if (reqs[0] !== (byte)0)
+    {
+        sb_put(@m, ", #[requires] = {\"\0");
+        sb_put(@m, reqs);
+        sb_put(@m, "\"}\0");
+    };
+    sb_put(@m, " };\n\0");
+
+    tar::writer_init(@w);
+    tar::add_file(@w, "package.idk\0", (byte*)@m.b, (ulong)m.n, (ulong)0x1A4, (ulong)0);
+    tar::add_file(@w, "main.idk\0", "def f() -> int { return 1; };\n\0", (ulong)30, (ulong)0x1A4, (ulong)0);
+    tar::writer_finish(@w, @raw, @raw_len);
+    gzip::gzip_compress(raw, raw_len, @gz, @gz_len);
+    ffree((u64)raw);
+
+    ipm::sha256_hex(gz, (ulong)gz_len, (byte*)@sha);
+    seed_of(key, (byte*)@seed);
+    Ed25519::ed25519_publickey((byte*)@seed, (byte*)@pub);
+    ipm::hex_encode((byte*)@pub, 32, (byte*)@pubhex);
+    n = ipm::pkg_message(name, version, (byte*)@sha, (byte*)@msg, 1024);
+    Ed25519::ed25519_sign((byte*)@seed, (byte*)@msg, n, (byte*)@sig);
+    ipm::hex_encode((byte*)@sig, 64, (byte*)@sighex);
+
+    // the archive: <srv>/p/<name>/<version>.ipk
+    path_join((byte*)@g_srv, "p\0", (byte*)@t1, 1024);
+    path_join((byte*)@t1, name, (byte*)@t2, 1024);
+    fs_mkdir_all((byte*)@t2);
+    fname.n = 0;
+    sb_put(@fname, version);
+    sb_put(@fname, ".ipk\0");
+    path_join((byte*)@t2, (byte*)@fname.b, (byte*)@file, 1024);
+    if (corrupt) { gz[gz_len - 10] = (byte)(gz[gz_len - 10] == (byte)0 ? 1 : 0); };
+    fs_write_all((byte*)@file, gz, (i64)gz_len);
+
+    // the index line
+    line.n = 0;
+    sb_put(@line, "pkg\t\0"); sb_put(@line, name);
+    sb_put(@line, "\t\0"); sb_put(@line, version);
+    sb_put(@line, "\t\0"); sb_num(@line, (ulong)gz_len);
+    sb_put(@line, "\t\0"); sb_put(@line, (byte*)@sha);
+    sb_put(@line, "\t\0"); sb_put(@line, (byte*)@pubhex);
+    sb_put(@line, "\t\0"); sb_put(@line, (byte*)@sighex);
+    sb_put(@line, "\t\0"); sb_put(@line, reqs);
+    sb_put(@line, "\n\0");
+    for (i = 0; i < line.n; i++) { g_lines[g_nlines] = line.b[i]; g_nlines++; };
+    ffree((u64)gz);
+};
+
+def write_index() -> void
+{
+    byte[64] sig;
+    byte[129] sighex;
+    byte[1024] file;
+    int n, i;
+    byte* head = "ipm-index 1\n\0";
+
+    n = 0;
+    for (i = 0; head[i] !== (byte)0; i++) { g_full[n] = head[i]; n++; };
+    for (i = 0; i < g_nlines; i++) { g_full[n] = g_lines[i]; n++; };
+    Ed25519::ed25519_sign((byte*)@g_rseed, (byte*)@g_full, n, (byte*)@sig);
+    ipm::hex_encode((byte*)@sig, 64, (byte*)@sighex);
+    g_full[n] = (byte)115; g_full[n + 1] = (byte)105; g_full[n + 2] = (byte)103; g_full[n + 3] = (byte)9;
+    n = n + 4;
+    for (i = 0; i < 128; i++) { g_full[n] = sighex[i]; n++; };
+    g_full[n] = (byte)10; n++;
+    path_join((byte*)@g_srv, "index\0", (byte*)@file, 1024);
+    fs_write_all((byte*)@file, (byte*)@g_full, (i64)n);
+    ipm::ops_reload(g_ctx);
+};
+
+def has_log(byte* part) -> bool
+{
+    return ipm::contains((byte*)@g_ctx.log, part);
+};
+
+def clear_log() -> void
+{
+    g_ctx.loglen = 0;
+    g_ctx.log[0] = (byte)0;
+};
+
+def want(byte* text, ipm::Requirement* r) -> void
+{
+    ipm::requirement_parse(text, (byte*)@r.name, @r.c);
+};
+
+def version_of(byte* name, byte* out) -> bool
+{
+    return ipm::state_get((byte*)@g_root, name, 1, out, 64);
+};
+
+def t_install() -> void
+{
+    ipm::OpError errs;
+    ipm::Requirement[1] r;
+    byte[64] v;
+    byte[1024] p, q;
+
+    publish("lib\0", "1.0.0\0", "\0", 1, false);
+    publish("lib\0", "1.1.0\0", "\0", 1, false);
+    publish("app\0", "1.0.0\0", "lib >= 1.0.0\0", 50, false);
+    write_index();
+
+    expect_eq<int>((int)ipm::source_add(g_ctx, "local\0", "http://localhost:8099\0", (byte*)@g_regpub), (int)errs.OK, "source added\0");
+    want("app\0", (ipm::Requirement*)@r);
+    expect_eq<int>((int)ipm::ops_install(g_ctx, (ipm::Requirement*)@r, 1), (int)errs.OK, "installs app\0");
+    expect_true(version_of("app\0", (byte*)@v), "app recorded\0");
+    expect_str_eq((byte*)@v, "1.0.0\0", "app version\0");
+    expect_true(version_of("lib\0", (byte*)@v), "lib recorded\0");
+    expect_str_eq((byte*)@v, "1.1.0\0", "highest lib\0");
+    ipm::store_dir((byte*)@g_root, "lib\0", "1.1.0\0", (byte*)@p, 1024);
+    path_join((byte*)@p, "main.idk\0", (byte*)@q, 1024);
+    expect_true(fs_is_file((byte*)@q), "files in the store\0");
+    expect_true(has_log("installing lib 1.1.0\0"), "logged\0");
+
+    clear_log();
+    expect_eq<int>((int)ipm::ops_install(g_ctx, (ipm::Requirement*)@r, 1), (int)errs.OK, "again\0");
+    expect_true(has_log("already installed\0"), "nothing reinstalled\0");
+    expect_false(has_log("installing\0"), "no download\0");
+};
+
+def t_queries() -> void
+{
+    ipm::OpError errs;
+    clear_log();
+    ipm::ops_list(g_ctx);
+    expect_true(has_log("app  1.0.0\0"), "list shows app\0");
+    clear_log();
+    expect_eq<int>((int)ipm::ops_search(g_ctx, "li\0"), (int)errs.OK, "search\0");
+    expect_true(has_log("lib  1.1.0\0"), "found lib\0");
+    expect_false(has_log("app  1.0.0\0"), "app does not match\0");
+    clear_log();
+    expect_eq<int>((int)ipm::ops_info(g_ctx, "app\0"), (int)errs.OK, "info\0");
+    expect_true(has_log("requires: lib >= 1.0.0\0"), "info shows requirements\0");
+    expect_eq<int>((int)ipm::ops_info(g_ctx, "ghost\0"), (int)errs.IO, "info on unknown\0");
+    clear_log();
+    expect_eq<int>((int)ipm::ops_verify(g_ctx), (int)errs.OK, "verify\0");
+    expect_true(has_log("ok      lib 1.1.0\0"), "verify lists\0");
+};
+
+def t_remove() -> void
+{
+    ipm::OpError errs;
+    byte[64] v;
+    expect_eq<int>((int)ipm::ops_remove(g_ctx, "lib\0", false), (int)errs.DEPENDENTS, "lib is required by app\0");
+    expect_true(version_of("lib\0", (byte*)@v), "lib stays\0");
+    expect_eq<int>((int)ipm::ops_remove(g_ctx, "app\0", false), (int)errs.OK, "removes app\0");
+    expect_eq<int>((int)ipm::ops_remove(g_ctx, "lib\0", false), (int)errs.OK, "then lib\0");
+    expect_false(version_of("lib\0", (byte*)@v), "record gone\0");
+    expect_false(ipm::store_has((byte*)@g_root, "lib\0", "1.1.0\0"), "files gone\0");
+    expect_ne<int>((int)ipm::ops_remove(g_ctx, "lib\0", false), (int)errs.OK, "not installed\0");
+};
+
+def t_tamper() -> void
+{
+    ipm::OpError errs;
+    ipm::Requirement[1] r;
+    byte[64] v;
+
+    // an archive that is not the one in the index
+    publish("bad\0", "1.0.0\0", "\0", 1, true);
+    write_index();
+    want("bad\0", (ipm::Requirement*)@r);
+    expect_eq<int>((int)ipm::ops_install(g_ctx, (ipm::Requirement*)@r, 1), (int)errs.VERIFY, "archive differs from the index\0");
+    expect_false(ipm::store_has((byte*)@g_root, "bad\0", "1.0.0\0"), "nothing stored\0");
+    expect_false(version_of("bad\0", (byte*)@v), "nothing recorded\0");
+
+    // a name published again with another key
+    want("lib\0", (ipm::Requirement*)@r);
+    expect_eq<int>((int)ipm::ops_install(g_ctx, (ipm::Requirement*)@r, 1), (int)errs.OK, "lib installs, its key is bound\0");
+    publish("lib\0", "1.2.0\0", "\0", 99, false);
+    write_index();
+    expect_eq<int>((int)ipm::ops_update(g_ctx, "lib\0"), (int)errs.KEY_CHANGED, "key change refused\0");
+    expect_true(version_of("lib\0", (byte*)@v), "still installed\0");
+    expect_str_eq((byte*)@v, "1.1.0\0", "old version kept\0");
+};
+
+def t_project() -> void
+{
+    ipm::OpError errs;
+    byte[1024] manifest, lock;
+    byte[64] v;
+    byte* text = "# build { #[name] = \"proj\", #[version] = \"0.1.0\", #[entrypoint] = \"main.idk\", #[requires] = {\"app\"} };\n\0";
+
+    fs_mkdir_all((byte*)@g_proj);
+    path_join((byte*)@g_proj, "package.idk\0", (byte*)@manifest, 1024);
+    path_join((byte*)@g_proj, "ipm.lock\0", (byte*)@lock, 1024);
+    fs_write_all((byte*)@manifest, text, (i64)ipm::slen(text));
+
+    expect_eq<int>((int)ipm::ops_lock(g_ctx, (byte*)@manifest, (byte*)@lock), (int)errs.OK, "lock\0");
+    expect_true(ipm::lock_get((byte*)@lock, "app\0", 1, (byte*)@v, 64), "app locked\0");
+    expect_str_eq((byte*)@v, "1.0.0\0", "locked version\0");
+    expect_true(ipm::lock_get((byte*)@lock, "lib\0", 1, (byte*)@v, 64), "lib locked\0");
+    expect_str_eq((byte*)@v, "1.2.0\0", "lib locked at the highest version\0");
+};
+
+def main() -> int
+{
+    byte[1024] t;
+    byte[32] pub;
+
+    fs_temp_dir((byte*)@t, 1024);
+    path_join((byte*)@t, "ipm_srv\0", (byte*)@g_srv, 1024);
+    path_join((byte*)@t, "ipm_ops_root\0", (byte*)@g_root, 1024);
+    path_join((byte*)@t, "ipm_ops_proj\0", (byte*)@g_proj, 1024);
+    if (fs_exists((byte*)@g_root)) { fs_remove_all((byte*)@g_root); };
+    if (fs_exists((byte*)@g_proj)) { fs_remove_all((byte*)@g_proj); };
+
+    seed_of(100, (byte*)@g_rseed);
+    Ed25519::ed25519_publickey((byte*)@g_rseed, (byte*)@pub);
+    ipm::hex_encode((byte*)@pub, 32, (byte*)@g_regpub);
+
+    g_ctx = ipm::ops_open((byte*)@g_root, "tests/tls13_data/ec.crt\0");
+    if (g_ctx == (ipm::Ctx*)0) { print("ops_open failed, run from the repository root\n\0"); return 1; };
+
+    test_init("ipm_ops.idk\0");
+    test_run("install\0", @t_install);
+    test_run("queries\0", @t_queries);
+    test_run("remove\0", @t_remove);
+    test_run("tampering\0", @t_tamper);
+    test_run("project and lock\0", @t_project);
+    ipm::ops_close(g_ctx);
+    fs_remove_all((byte*)@g_root);
+    fs_remove_all((byte*)@g_proj);
+    return test_summary();
+};

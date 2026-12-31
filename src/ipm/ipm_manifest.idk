@@ -1,0 +1,305 @@
+// ipm_manifest.idk - reads package.idk, the manifest at the root of a package
+//
+// A manifest is an ordinary module whose build block carries the package tags, all values are strings:
+//
+//   module superTypes { ... }
+//   # build
+//   {
+//       #[name] = "super-types",
+//       #[version] = "1.2.0",
+//       #[license] = "MIT",
+//       #[description] = "...",
+//       #[entrypoint] = "types.idk",
+//       #[files] = {"types.idk", "util/*.idk"},
+//       #[requires] = {"boost >= 1.0.0", "other < 2.0.0"},
+//       #[self_using] = true
+//   };
+//
+//   ipm::manifest_parse(text, @m)     text is null terminated, gives ManifestError
+//
+// Only the #[key] = value tags are read, the rest of the file is not looked at. Unknown keys are ignored.
+// name, version and entrypoint are required. Paths must be relative and have no .. part.
+
+#ifndef IDEKA_IPM_MANIFEST
+#def IDEKA_IPM_MANIFEST 1;
+
+#import <standard.idk>;
+#import "ipm_version.idk";
+
+#def IPM_PATH 128;
+#def IPM_MAX_FILES 64;
+#def IPM_MAX_REQ 32;
+
+namespace ipm
+{
+    enum ManifestError
+    {
+        OK,
+        SYNTAX,
+        MISSING_NAME,
+        BAD_NAME,
+        MISSING_VERSION,
+        BAD_VERSION,
+        MISSING_ENTRY,
+        BAD_PATH,
+        BAD_REQUIRES,
+        TOO_MANY,
+        TOO_LONG
+    };
+
+    struct Requirement
+    {
+        byte[64]   name;
+        Constraint c;
+    };
+
+    struct FilePath
+    {
+        byte[128] path;
+    };
+
+    struct Manifest
+    {
+        byte[64]    name;
+        byte[32]    version;
+        byte[64]    license;
+        byte[256]   description;
+        byte[128]   entry;
+        bool        self_using;
+        int         nfiles;
+        FilePath[64] files;
+        int         nreq;
+        Requirement[32] reqs;
+        byte[1024]  reqtext;      // the requirements as written, separated by commas (the index field)
+    };
+
+    // A relative path with no .. part, using / or \
+    def path_safe(byte* s) -> bool
+    {
+        int i, n, start;
+
+        n = slen(s);
+        if (n == 0) { return false; };
+        if (s[0] == (byte)47 | s[0] == (byte)92) { return false; };
+        if (n >= 2 & s[1] == (byte)58) { return false; };
+        start = 0;
+        for (i = 0; i <= n; i++)
+        {
+            if (i == n | s[i] == (byte)47 | s[i] == (byte)92)
+            {
+                if (i == start) { return false; };                   // empty part
+                if (i - start == 2 & s[start] == (byte)46 & s[start + 1] == (byte)46) { return false; };
+                start = i + 1;
+            };
+        };
+        return true;
+    };
+
+    def skip_ws(byte* s, int p) -> int
+    {
+        while (s[p] == (byte)32 | s[p] == (byte)9 | s[p] == (byte)10 | s[p] == (byte)13) { p++; };
+        return p;
+    };
+
+    // A quoted string at s[p] into out (cap bytes). Gives the position after the closing quote, -1 on a
+    // syntax error, -2 when it does not fit.
+    def read_str(byte* s, int p, byte* out, int cap) -> int
+    {
+        int n;
+        if (s[p] !== (byte)34) { return -1; };
+        p++;
+        while (s[p] !== (byte)34)
+        {
+            if (s[p] == (byte)0 | s[p] == (byte)10) { return -1; };
+            if (s[p] == (byte)92 & s[p + 1] !== (byte)0) { p++; };     // \" and \\ 
+            if (n >= cap - 1) { return -2; };
+            out[n] = s[p];
+            n++;
+            p++;
+        };
+        out[n] = (byte)0;
+        return p + 1;
+    };
+
+    // Position of the next "#[" at or after p, skipping // comments. -1 at the end.
+    def next_tag(byte* s, int p) -> int
+    {
+        while (s[p] !== (byte)0)
+        {
+            if (s[p] == (byte)47 & s[p + 1] == (byte)47)
+            {
+                while (s[p] !== (byte)0 & s[p] !== (byte)10) { p++; };
+            }
+            elif (s[p] == (byte)35 & s[p + 1] == (byte)91)
+            {
+                return p;
+            }
+            else
+            {
+                p++;
+            };
+        };
+        return -1;
+    };
+
+    // Adds one string from #[files] or #[requires]
+    def add_file_str(Manifest* m, byte* str) -> ManifestError
+    {
+        ManifestError errs;
+        if (m.nfiles >= IPM_MAX_FILES) { return errs.TOO_MANY; };
+        if (!path_safe(str)) { return errs.BAD_PATH; };
+        if (!scopy((byte*)@m.files[m.nfiles].path, str, IPM_PATH)) { return errs.TOO_LONG; };
+        m.nfiles++;
+        return errs.OK;
+    };
+
+    def add_req_str(Manifest* m, byte* str) -> ManifestError
+    {
+        ManifestError errs;
+        int k;
+        if (m.nreq >= IPM_MAX_REQ) { return errs.TOO_MANY; };
+        if (!requirement_parse(str, (byte*)@m.reqs[m.nreq].name, @m.reqs[m.nreq].c)) { return errs.BAD_REQUIRES; };
+        k = slen((byte*)@m.reqtext);
+        if (k > 0)
+        {
+            if (k + 1 >= 1024) { return errs.TOO_LONG; };
+            m.reqtext[k] = (byte)44;
+            k++;
+        };
+        if (k + slen(str) >= 1024) { return errs.TOO_LONG; };
+        scopy((byte*)@m.reqtext + k, str, 1024 - k);
+        m.nreq++;
+        return errs.OK;
+    };
+
+    def manifest_parse(byte* s, Manifest* m) -> ManifestError
+    {
+        ManifestError errs;
+        Version v;
+        byte[64] key;
+        byte[256] val;
+        int p, q, k, which;
+        bool have_name, have_ver, have_entry;
+
+        m.name[0] = (byte)0;
+        m.version[0] = (byte)0;
+        m.license[0] = (byte)0;
+        m.description[0] = (byte)0;
+        m.entry[0] = (byte)0;
+        m.self_using = false;
+        m.nfiles = 0;
+        m.nreq = 0;
+        m.reqtext[0] = (byte)0;
+
+        p = next_tag(s, 0);
+        while (p >= 0)
+        {
+            // key
+            p = p + 2;
+            k = 0;
+            while (s[p] !== (byte)93 & s[p] !== (byte)0 & s[p] !== (byte)10)
+            {
+                if (k >= 63) { return errs.SYNTAX; };
+                key[k] = s[p];
+                k++;
+                p++;
+            };
+            if (s[p] !== (byte)93) { return errs.SYNTAX; };
+            key[k] = (byte)0;
+            p = skip_ws(s, p + 1);
+            if (s[p] !== (byte)61) { return errs.SYNTAX; };
+            p = skip_ws(s, p + 1);
+
+            // which key: 1 name, 2 version, 3 license, 4 description, 5 entrypoint, 6 files, 7 requires, 8 self_using, 0 other
+            which = 0;
+            if (seq((byte*)@key, "name\0")) { which = 1; }
+            elif (seq((byte*)@key, "version\0")) { which = 2; }
+            elif (seq((byte*)@key, "license\0")) { which = 3; }
+            elif (seq((byte*)@key, "description\0")) { which = 4; }
+            elif (seq((byte*)@key, "entrypoint\0")) { which = 5; }
+            elif (seq((byte*)@key, "files\0")) { which = 6; }
+            elif (seq((byte*)@key, "requires\0")) { which = 7; }
+            elif (seq((byte*)@key, "self_using\0")) { which = 8; };
+
+            if (s[p] == (byte)123)                                   // a list
+            {
+                p = skip_ws(s, p + 1);
+                while (s[p] !== (byte)125)
+                {
+                    q = read_str(s, p, (byte*)@val, 256);
+                    if (q == -2) { return errs.TOO_LONG; };
+                    if (q < 0) { return errs.SYNTAX; };
+                    p = skip_ws(s, q);
+                    if (which == 6)
+                    {
+                        k = (int)add_file_str(m, (byte*)@val);
+                        if (k !== (int)errs.OK) { return (ManifestError)k; };
+                    }
+                    elif (which == 7)
+                    {
+                        k = (int)add_req_str(m, (byte*)@val);
+                        if (k !== (int)errs.OK) { return (ManifestError)k; };
+                    };
+                    if (s[p] == (byte)44) { p = skip_ws(s, p + 1); }
+                    elif (s[p] !== (byte)125) { return errs.SYNTAX; };
+                };
+                p++;
+            }
+            elif (s[p] == (byte)34)                                  // a string
+            {
+                q = read_str(s, p, (byte*)@val, 256);
+                if (q == -2) { return errs.TOO_LONG; };
+                if (q < 0) { return errs.SYNTAX; };
+                p = q;
+                if (which == 1)
+                {
+                    have_name = true;
+                    if (!name_valid((byte*)@val)) { return errs.BAD_NAME; };
+                    scopy((byte*)@m.name, (byte*)@val, 64);
+                }
+                elif (which == 2)
+                {
+                    have_ver = true;
+                    if (!version_parse((byte*)@val, @v)) { return errs.BAD_VERSION; };
+                    scopy((byte*)@m.version, (byte*)@val, 32);
+                }
+                elif (which == 3)
+                {
+                    if (!scopy((byte*)@m.license, (byte*)@val, 64)) { return errs.TOO_LONG; };
+                }
+                elif (which == 4)
+                {
+                    if (!scopy((byte*)@m.description, (byte*)@val, 256)) { return errs.TOO_LONG; };
+                }
+                elif (which == 5)
+                {
+                    have_entry = true;
+                    if (!path_safe((byte*)@val)) { return errs.BAD_PATH; };
+                    if (!scopy((byte*)@m.entry, (byte*)@val, IPM_PATH)) { return errs.TOO_LONG; };
+                };
+            }
+            else                                                     // a bare word: true, false, this
+            {
+                k = 0;
+                while (s[p] !== (byte)0 & s[p] !== (byte)44 & s[p] !== (byte)10 & s[p] !== (byte)125 & s[p] !== (byte)59 & s[p] !== (byte)32)
+                {
+                    if (k >= 255) { return errs.SYNTAX; };
+                    val[k] = s[p];
+                    k++;
+                    p++;
+                };
+                val[k] = (byte)0;
+                if (which == 8) { m.self_using = seq((byte*)@val, "true\0"); };
+            };
+
+            p = next_tag(s, p);
+        };
+
+        if (!have_name) { return errs.MISSING_NAME; };
+        if (!have_ver) { return errs.MISSING_VERSION; };
+        if (!have_entry) { return errs.MISSING_ENTRY; };
+        return errs.OK;
+    };
+};
+
+#endif;
