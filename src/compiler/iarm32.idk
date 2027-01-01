@@ -46,7 +46,7 @@
 #def IDEKA_A32 1;
 
 using IDEKA::ast;
-using IDEKA::preprocessor;
+using IDEKA::support;
 using IDEKA::types;
 using IDEKA::ir;
 
@@ -2759,6 +2759,83 @@ object A32Module
                 ->;
             };
 
+            // A 64 bit atomic operation at the pointer x.a: an ldrexd / strexd loop between full barriers. The pointer is
+            // in r1 and the operand in r2:r3, r4:r5 holds the loaded value and r6:r7 the new one (each pair is an even
+            // register and the next one, as ldrexd and strexd need), r0 the store status. r6 and r7 are saved around
+            // it. A divide has no instruction: it calls the 64 bit division helper outside the exclusive window and
+            // then stores only if the value is still the one it divided.
+            x_armw64(SI* x) -> void
+            {
+                int k = x.k - Operator.ATOMIC_ADD,
+                    l1;
+                bool old = x.flag,
+                     uns = x.n == 1;
+                this.x_lw(AR1, x.a, 0);
+                if (k == Operator.ATOMIC_LOAD - Operator.ATOMIC_ADD)
+                {
+                    // a load exclusive reads both words at once, the clear drops the reservation
+                    this.p(g"\tdmb ish\n\tldrexd r4, r5, [r1]\n\tclrex\n\tdmb ish\n\0");
+                    this.x_sw(x.res, 0, AR4);
+                    this.x_sw(x.res, 1, AR5);
+                    ->;
+                };
+                this.x_lw(AR2, x.b, 0);
+                this.x_lw(AR3, x.b, 1);
+                l1 = this.lab();
+                this.p(g"\tpush {r6, r7}\n\tdmb ish\n\0");
+                if (k == 3 | k == 4)
+                {
+                    this.needdiv = true;
+                    this.p(g"\tpush {r1, r2, r3}\n\0");
+                    this.plab(l1);
+                    this.p(g":\n\tldr r0, [sp]\n\tldrd r4, r5, [r0]\n\tmov r0, r4\n\tmov r1, r5\n\0");
+                    this.p(g"\tldr r2, [sp, #4]\n\tldr r3, [sp, #8]\n\0");
+                    if (uns) { this.p(g"\tbl __idk_udivmod64\n\0"); } else { this.p(g"\tbl __idk_sdivmod64\n\0"); };
+                    if (k == 4) { this.p(g"\tmov r0, r2\n\tmov r1, r3\n\0"); };
+                    this.p(g"\tmov r6, r0\n\tmov r7, r1\n\tldr r0, [sp]\n\tldrexd r2, r3, [r0]\n\0");
+                    this.p(g"\teor r2, r2, r4\n\teor r3, r3, r5\n\torrs r2, r2, r3\n\tbne \0");
+                    this.plab(l1);
+                    this.p(g"\n\tstrexd r2, r6, r7, [r0]\n\tcmp r2, #0\n\tbne \0");
+                    this.plab(l1);
+                    this.p(g"\n\tadd sp, sp, #12\n\0");
+                }
+                else
+                {
+                    this.plab(l1);
+                    this.p(g":\n\tldrexd r4, r5, [r1]\n\0");
+                    switch (k)
+                    {
+                        case (11) { this.p(g"\tmov r6, r2\n\tmov r7, r3\n\0"); }
+                        case (0) { this.p(g"\tadds r6, r4, r2\n\tadc r7, r5, r3\n\0"); }
+                        case (1) { this.p(g"\tsubs r6, r4, r2\n\tsbc r7, r5, r3\n\0"); }
+                        case (2) { this.p(g"\tumull r6, r7, r4, r2\n\tmla r7, r4, r3, r7\n\tmla r7, r5, r2, r7\n\0"); }
+                        case (8) { this.p(g"\tand r6, r4, r2\n\tand r7, r5, r3\n\0"); }
+                        case (9) { this.p(g"\torr r6, r4, r2\n\torr r7, r5, r3\n\0"); }
+                        case (10) { this.p(g"\teor r6, r4, r2\n\teor r7, r5, r3\n\0"); }
+                        case (12) { this.p(g"\tand r6, r4, r2\n\tand r7, r5, r3\n\tmvn r6, r6\n\tmvn r7, r7\n\0"); }
+                        case (13) { this.p(g"\torr r6, r4, r2\n\torr r7, r5, r3\n\tmvn r6, r6\n\tmvn r7, r7\n\0"); }
+                        case (14) { this.p(g"\teor r6, r4, r2\n\teor r7, r5, r3\n\tmvn r6, r6\n\tmvn r7, r7\n\0"); }
+                        default { this.s_fail(g"atomic operator\0"); ->; };
+                    };
+                    this.p(g"\tstrexd r0, r6, r7, [r1]\n\tcmp r0, #0\n\tbne \0");
+                    this.plab(l1);
+                    this.nl();
+                };
+                this.p(g"\tdmb ish\n\0");
+                if (old)
+                {
+                    this.x_sw(x.res, 0, AR4);
+                    this.x_sw(x.res, 1, AR5);
+                }
+                else
+                {
+                    this.x_sw(x.res, 0, 6);
+                    this.x_sw(x.res, 1, 7);
+                };
+                this.p(g"\tpop {r6, r7}\n\0");
+                ->;
+            };
+
             // One atomic read-modify-write at the pointer x.a: a ldrex / strex loop between full barriers. The pointer
             // is in r1 and the operand in r2, r3 holds the loaded value, r12 the new one and r4 the store status. The old
             // value comes back in r0 (the new one when x.flag is false). A divide has no instruction here: it calls the
@@ -2771,7 +2848,7 @@ object A32Module
                      uns = x.n == 1;
                 byte* sfx, opl, rr, ex0, ex1;
                 int l1;
-                if (w == 64) { this.s_fail(g"atomic width\0"); ->; };
+                if (w == 64) { this.x_armw64(x); ->; };
                 sfx = g"\0";
                 if (w == 8) { sfx = g"b\0"; };
                 if (w == 16) { sfx = g"h\0"; };

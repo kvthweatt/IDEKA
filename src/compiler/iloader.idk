@@ -7,9 +7,8 @@
 // into the files they name and leaves one token array per file (a LexUnit). An import is a single PP_UNIT token in
 // the importing file whose numeric_char is the index of the unit that file became. Unit 0 is the root file.
 //
-//     Preprocessor env(path);           // configuration only: library paths, constants, target
 //     Loader ld;
-//     ld.__init(@env);
+//     ld.__init();                      // then set_srcdir, add_lib_paths, define ... (library paths, constants, target)
 //     if (!ld.load(path)) { /* ld.err_text() */ };
 //     Lexer lx(...);                    // any lexer, it is given the root unit
 //     ld.give(@lx);
@@ -31,19 +30,16 @@
 #import "isrcmap.idk";
 #endif;
 
-#ifndef IDEKA_PREPROCESSOR
-#import "ipreprocess.idk";
+#ifndef IDEKA_SUPPORT
+#import "isupport.idk";
 #endif;
 
-#ifndef IDEKA_IPM_STORE
-#import "src/ipm/ipm_store.idk";
-#endif;
 
 #ifndef IDEKA_LOADER
 #def IDEKA_LOADER 1;
 
 using IDEKA::lexer;
-using IDEKA::preprocessor;
+using IDEKA::support;
 using IDEKA::srcmap;
 
 namespace IDEKA
@@ -103,7 +99,19 @@ namespace IDEKA
 
         object Loader
         {
-            Preprocessor* env;
+            bool verbose;
+            Buf pool;               // persistent null terminated strings (paths), addressed by offset
+            Buf tmp, rbuf, jb, x1, x2;
+            IntVec files;           // pool offset of every file read, index is the file id
+            IntVec lib_dirs;        // pool offsets
+            IntVec dir_stack;       // pool offsets
+            SymTab processed;       // files read, so each is read once
+            SymTab econsts;         // the constants the environment defines (platform, target), as text
+            int pp_err;
+            int stdlib_off, srcdir_off, cwd_off, root_dir_off;
+            byte* pathbuf;
+            byte* ovr_text;         // text standing in for the root file instead of what is on disk (an editor buffer), borrowed
+            int ovr_len;
             Buf text;               // the text of every loaded file, one after the other, always ending a line
             Buf varena;             // the token values of every loaded file
             Buf errb;
@@ -134,9 +142,27 @@ namespace IDEKA
             Buf xb;
             int lex_start, lex_nbytes, lex_cp;   // more of the lexer error: where the character is in text, its length and code point
 
-            __init(Preprocessor* e) -> this
+            __init() -> this
             {
-                this.env = e;
+                this.pool.__init();
+                this.tmp.__init();
+                this.rbuf.__init();
+                this.jb.__init();
+                this.x1.__init();
+                this.x2.__init();
+                this.files.__init();
+                this.lib_dirs.__init();
+                this.dir_stack.__init();
+                this.processed.__init();
+                this.econsts.__init();
+                this.verbose = false;
+                this.pp_err = 0;
+                this.root_dir_off = -1;
+                this.srcdir_off = -1;
+                this.stdlib_off = -1;
+                this.cwd_off = -1;
+                this.ovr_text = (byte*)0;
+                this.ovr_len = 0;
                 this.text.__init();
                 this.varena.__init();
                 this.errb.__init();
@@ -167,6 +193,17 @@ namespace IDEKA
                 this.xl.__init();
                 this.xo.__init();
                 this.xb.__init();
+                this.pathbuf = (byte*)fmalloc((u64)IDEKA_PP_PATH_MAX);
+                if (this.pathbuf == (byte*)0)
+                {
+                    this.pp_err = PPError.ALLOC;
+                    -> this;
+                };
+                if (this.realpath_into(g".\0")) { this.cwd_off = this.pool_add(this.rbuf.mem, this.rbuf.len); }
+                else { this.cwd_off = this.pool_add(g".\0", 1); };
+                this.srcdir_off = this.cwd_off;
+                if (PP_STDLIB_DIR!?) { this.set_stdlib_dir(PP_STDLIB_DIR); };
+                if (PP_LIB_PATHS!?) { this.add_lib_paths(PP_LIB_PATHS); };
                 -> this;
             };
 
@@ -203,6 +240,19 @@ namespace IDEKA
                 this.xl.__exit();
                 this.xo.__exit();
                 this.xb.__exit();
+                if (this.pathbuf!?) { ffree(this.pathbuf); };
+                this.pathbuf = (byte*)0;
+                this.pool.__exit();
+                this.tmp.__exit();
+                this.rbuf.__exit();
+                this.jb.__exit();
+                this.x1.__exit();
+                this.x2.__exit();
+                this.files.__exit();
+                this.lib_dirs.__exit();
+                this.dir_stack.__exit();
+                this.processed.__exit();
+                this.econsts.__exit();
                 ->;
             };
 
@@ -296,17 +346,16 @@ namespace IDEKA
             load(byte* path) -> bool
             {
                 int pl, u;
-                Preprocessor* e = this.env;
-                if (e.err_kind!?) { -> false; };
-                if (e.realpath_into(path))
+                if (this.pp_err!?) { -> false; };
+                if (this.realpath_into(path))
                 {
-                    pl = pp_parent_len(e.rbuf.mem, e.rbuf.len);
-                    e.root_dir_off = e.pool_add(e.rbuf.mem, pl);
+                    pl = pp_parent_len(this.rbuf.mem, this.rbuf.len);
+                    this.root_dir_off = this.pool_add(this.rbuf.mem, pl);
                 }
                 else
                 {
                     pl = pp_parent_len(path, pp_cstrlen(path));
-                    e.root_dir_off = e.pool_add(path, pl);
+                    this.root_dir_off = this.pool_add(path, pl);
                 };
                 if (!this.seed()) { -> false; };
                 u = this.load_file(path, pp_cstrlen(path), 0, (byte*)0, 0);
@@ -321,7 +370,6 @@ namespace IDEKA
             // Returns its unit index, -1 on failure, -2 when the file was already loaded.
             load_file(byte* fp_in, int fp_n, int resolver, byte* sel, int sel_n) -> int
             {
-                Preprocessor* e = this.env;
                 Buf raw();
                 Buf content();
                 defer raw.__exit();
@@ -341,20 +389,20 @@ namespace IDEKA
 
                 switch (resolver)
                 {
-                    case (1) { found = e.resolve_local(this.pathb.mem, fp_n); }
-                    case (2) { found = e.resolve_stdlib(this.pathb.mem, fp_n); }
-                    default { found = e.resolve_default(this.pathb.mem, fp_n); };
+                    case (1) { found = this.resolve_local(this.pathb.mem, fp_n); }
+                    case (2) { found = this.resolve_stdlib(this.pathb.mem, fp_n); }
+                    default { found = this.resolve_default(this.pathb.mem, fp_n); };
                 };
                 if (!found)
                 {
                     if (resolver == 1)
                     {
-                        if (e.resolve_stdlib(this.pathb.mem, fp_n))
+                        if (this.resolve_stdlib(this.pathb.mem, fp_n))
                         {
-                            e.vline(g"[PREPROCESSOR] Could not find local import: \0", this.pathb.mem, fp_n, g"\0");
-                            e.vline(g"#import \"\0", this.pathb.mem, fp_n, g"\";\0");
+                            this.vline(g"[PREPROCESSOR] Could not find local import: \0", this.pathb.mem, fp_n, g"\0");
+                            this.vline(g"#import \"\0", this.pathb.mem, fp_n, g"\";\0");
                             standard::io::console::println(g"--------^\0");
-                            e.vline(g"#import <\0", this.pathb.mem, fp_n, g">; // try this\0");
+                            this.vline(g"#import <\0", this.pathb.mem, fp_n, g">; // try this\0");
                         };
                     };
                     this.fail(LoadError.NOT_FOUND);
@@ -365,34 +413,34 @@ namespace IDEKA
 
                 // a file is read once
                 this.keyb.clear();
-                this.keyb.put_n(e.rbuf.mem, e.rbuf.len);
+                this.keyb.put_n(this.rbuf.mem, this.rbuf.len);
                 if (sel_n > 0)
                 {
                     // an import with a segment selector expands every time, only a whole file is read once
                     this.keyb.put(0);
-                    e.sel_key(sel, sel_n, @this.keyb);
+                    this.sel_key(sel, sel_n, @this.keyb);
                 };
-                if (sel_n == 0 & e.processed.find(this.keyb.mem, this.keyb.len) >= 0) { -> -2; };
-                e.processed.intern(this.keyb.mem, this.keyb.len);
+                if (sel_n == 0 & this.processed.find(this.keyb.mem, this.keyb.len) >= 0) { -> -2; };
+                this.processed.intern(this.keyb.mem, this.keyb.len);
                 fid = this.fbase.len;
-                path_off = e.pool_add(e.rbuf.mem, e.rbuf.len);
-                e.files.push(path_off);
-                pl = pp_parent_len(e.rbuf.mem, e.rbuf.len);
-                dir_off = e.pool_add(e.rbuf.mem, pl);
+                path_off = this.pool_add(this.rbuf.mem, this.rbuf.len);
+                this.files.push(path_off);
+                pl = pp_parent_len(this.rbuf.mem, this.rbuf.len);
+                dir_off = this.pool_add(this.rbuf.mem, pl);
 
-                if (e.ovr_text!? & this.first_file) { rc = raw.load_text(e.ovr_text, e.ovr_len); }
-                else { rc = raw.load_file(e.pool.mem + path_off); };
+                if (this.ovr_text!? & this.first_file) { rc = raw.load_text(this.ovr_text, this.ovr_len); }
+                else { rc = raw.load_file(this.pool.mem + path_off); };
                 this.first_file = false;
                 if (rc < 0)
                 {
                     this.fail(LoadError.IO);
                     this.errb.put_str(g"[PREPROCESSOR] Could not read file: \0");
-                    this.errb.put_str(e.pool.mem + path_off);
+                    this.errb.put_str(this.pool.mem + path_off);
                     -> -1;
                 };
                 if (rc == 1)
                 {
-                    e.vline(g"[PREPROCESSOR] WARNING: '\0", e.pool.mem + path_off, pp_cstrlen(e.pool.mem + path_off),
+                    this.vline(g"[PREPROCESSOR] WARNING: '\0", this.pool.mem + path_off, pp_cstrlen(this.pool.mem + path_off),
                             g"' contains invalid UTF-8 sequences. Replacement characters (U+FFFD) have been substituted. Save the file as UTF-8 to silence this warning.\0");
                 };
                 content.put_n(raw.mem, raw.len);
@@ -428,12 +476,12 @@ namespace IDEKA
                 };
 
                 // a path of its own: the pool of the environment moves when it grows
-                pl = pp_cstrlen(e.pool.mem + path_off);
+                pl = pp_cstrlen(this.pool.mem + path_off);
                 this.units[u].path = (byte*)fmalloc((u64)(pl + 1));
                 k = 0;
                 while (k <= pl)
                 {
-                    this.units[u].path[k] = e.pool.mem[path_off + k];
+                    this.units[u].path[k] = this.pool.mem[path_off + k];
                     k++;
                 };
 
@@ -462,9 +510,9 @@ namespace IDEKA
                     lx.tokens[i].soff = lx.tokens[i].soff + tb;
                     i++;
                 };
-                e.dir_stack.push(dir_off);
+                this.dir_stack.push(dir_off);
                 rc = this.walk(@lx, u, sel, sel_n);
-                e.dir_stack.pop();
+                this.dir_stack.pop();
                 if (rc < 0) { -> -1; };
                 -> u;
             };
@@ -969,7 +1017,7 @@ namespace IDEKA
 
             // ===== SEGMENTS =====
             // #segment NAME ... #endsegment; delimit named line ranges of a file, an import entry "file : SELECTOR" keeps
-            // only the lines the selector picks (see Preprocessor for the selector forms). Here the lines are the lines of
+            // only the lines the selector picks (see sel_parse for the selector forms). Here the lines are the lines of
             // the file and what the selector drops are the tokens that start on them.
 
             // "[PREPROCESSOR] a nm b fp" and " at line ln" when ln >= 0. Always false.
@@ -1411,7 +1459,6 @@ namespace IDEKA
             // #dir "path"; adds a library directory
             dir_directive(Token* a, int i, int e, int line) -> bool
             {
-                Preprocessor* en = this.env;
                 Buf tmp();
                 defer tmp.__exit();
                 byte* t;
@@ -1439,18 +1486,18 @@ namespace IDEKA
                     j++;
                 };
                 k = 0;
-                while (k < en.lib_dirs.len)
+                while (k < this.lib_dirs.len)
                 {
-                    if (pp_cstrlen(en.pool.mem + en.lib_dirs.arr[k]) == tmp.len)
+                    if (pp_cstrlen(this.pool.mem + this.lib_dirs.arr[k]) == tmp.len)
                     {
-                        if (pp_eq(en.pool.mem + en.lib_dirs.arr[k], tmp.mem, tmp.len)) { have = true; };
+                        if (pp_eq(this.pool.mem + this.lib_dirs.arr[k], tmp.mem, tmp.len)) { have = true; };
                     };
                     k++;
                 };
                 if (!have)
                 {
-                    en.lib_dirs.push(en.pool_add(tmp.mem, tmp.len));
-                    if (en.verbose) { en.vline(g"[PREPROCESSOR] Added library directory: \0", tmp.mem, tmp.len, g"\0"); };
+                    this.lib_dirs.push(this.pool_add(tmp.mem, tmp.len));
+                    if (this.verbose) { this.vline(g"[PREPROCESSOR] Added library directory: \0", tmp.mem, tmp.len, g"\0"); };
                 };
                 -> true;
             };
@@ -1467,7 +1514,6 @@ namespace IDEKA
             // #warn "text"; and #stop "text";  Prints the text. A #stop then fails the load.
             msg_directive(Token* a, int i, int e, int line, bool stop) -> bool
             {
-                Preprocessor* en = this.env;
                 byte* t;
                 int n, q1, q2;
                 if (e !== i + 2 | a[i + 1].type !== TokenType.PP_RAW) { -> false; };
@@ -1484,7 +1530,7 @@ namespace IDEKA
                 if (q1 !== -1)
                 {
                     q2 = pp_find(t, q1 + 1, n, 34);
-                    if (q2 !== -1) { en.vline(g"[PREPROCESSOR] \0", t + q1 + 1, q2 - q1 - 1, g"\0"); };
+                    if (q2 !== -1) { this.vline(g"[PREPROCESSOR] \0", t + q1 + 1, q2 - q1 - 1, g"\0"); };
                 };
                 if (stop)
                 {
@@ -1556,16 +1602,15 @@ namespace IDEKA
             // The constants the environment defines (platform, target) become constants of the loader
             seed() -> bool
             {
-                Preprocessor* e = this.env;
                 int i, vlen;
                 byte* name, val;
-                while (i < e.consts.count)
+                while (i < this.econsts.count)
                 {
-                    if (e.consts.par_count(i) == 0)
+                    if (this.econsts.par_count(i) == 0)
                     {
-                        name = e.consts.keys.mem + e.consts.ents[i * IDEKA_PP_STRIDE];
-                        val = e.consts.val_ptr(i);
-                        vlen = e.consts.val_len(i);
+                        name = this.econsts.keys.mem + this.econsts.ents[i * IDEKA_PP_STRIDE];
+                        val = this.econsts.val_ptr(i);
+                        vlen = this.econsts.val_len(i);
                         if (vlen > 0)
                         {
                             if (!this.seed_one(name, val, vlen)) { -> false; };
@@ -1878,7 +1923,7 @@ namespace IDEKA
             };
 
             // The text of one #package: package names separated by commas, ended by a semicolon. Each package is
-            // found in the ipm store and its entrypoint is imported in place, like an #import of that file.
+            // imported in place, like an #import of that file.
             package_list(byte* text, int n, int dline, int dcol, int dvoff, TokVec* out) -> int
             {
                 int j, pe, a, b, k;
@@ -1912,121 +1957,16 @@ namespace IDEKA
                 -> 0;
             };
 
-            // Imports the entrypoint of the installed package named nm. The version is the one in ./ipm.lock, else the
-            // installed one. The package directory is searched first for the imports inside the package.
+            // Imports the package named nm in place, like an #import <nm.idk> of that file.
             package_entry(byte* nm, int dline, int dcol, int dvoff, TokVec* out) -> bool
             {
-                Preprocessor* e = this.env;
-                byte[1024] root, dir, man_path, lock_path;
-                byte[64] ver;
-                Buf man();
-                Buf vb();
-                defer man.__exit();
-                defer vb.__exit();
-                ipm::Manifest* mf = (ipm::Manifest*)fmalloc((u64)((sizeof(ipm::Manifest) + 7) / 8));
-                byte* env;
-                int u, pk, mrc;
-                bool have;
+                Buf fn();
+                defer fn.__exit();
+                int u;
                 Token ut;
-
-                if (!ipm::name_valid(nm))
-                {
-                    this.fail(LoadError.SYNTAX);
-                    this.errb.put_str(g"[PREPROCESSOR] '\0");
-                    this.errb.put_str(nm);
-                    this.errb.put_str(f"' is not a package name at line {dline}\0");
-                    ffree((u64)mf);
-                    -> false;
-                };
-
-                env = getenv(g"IPM_ROOT\0");
-                if (env!?) { ipm::scopy((byte*)@root, env, 1024); }
-                else
-                {
-                    env = getenv(g"IDEKA_SRCDIR\0");
-                    if (!env!?)
-                    {
-                        this.fail(LoadError.NOT_FOUND);
-                        this.errb.put_str(g"[PREPROCESSOR] Cannot find the ipm store: set IDEKA_SRCDIR or IPM_ROOT\0");
-                        ffree((u64)mf);
-                        -> false;
-                    };
-                    standard::fs::path_join(env, g".ipm\0", (byte*)@root, 1024);
-                };
-
-                // the version: the project lock file first, then what is installed
-                have = false;
-                standard::fs::path_join(e.pool.mem + e.cwd_off, g"ipm.lock\0", (byte*)@lock_path, 1024);
-                if (standard::fs::fs_exists((byte*)@lock_path))
-                {
-                    have = ipm::lock_get((byte*)@lock_path, nm, 1, (byte*)@ver, 64);
-                };
-                if (!have) { have = ipm::state_get((byte*)@root, nm, 1, (byte*)@ver, 64); };
-                if (!have)
-                {
-                    this.fail(LoadError.NOT_FOUND);
-                    this.errb.put_str(g"[PREPROCESSOR] Package '\0");
-                    this.errb.put_str(nm);
-                    this.errb.put_str(g"' is not installed, run: ipm install \0");
-                    this.errb.put_str(nm);
-                    ffree((u64)mf);
-                    -> false;
-                };
-                if (ipm::store_dir((byte*)@root, nm, (byte*)@ver, (byte*)@dir, 1024) < 0 | !standard::fs::fs_is_dir((byte*)@dir))
-                {
-                    this.fail(LoadError.NOT_FOUND);
-                    this.errb.put_str(g"[PREPROCESSOR] Package '\0");
-                    this.errb.put_str(nm);
-                    this.errb.put_str(g"' version \0");
-                    this.errb.put_str((byte*)@ver);
-                    this.errb.put_str(g" is missing from the store, run: ipm install \0");
-                    this.errb.put_str(nm);
-                    ffree((u64)mf);
-                    -> false;
-                };
-
-                // the manifest names the entrypoint
-                standard::fs::path_join((byte*)@dir, g"package.idk\0", (byte*)@man_path, 1024);
-                mrc = man.load_file((byte*)@man_path);
-                if (mrc < 0)
-                {
-                    this.fail(LoadError.IO);
-                    this.errb.put_str(g"[PREPROCESSOR] Package '\0");
-                    this.errb.put_str(nm);
-                    this.errb.put_str(g"' is missing package.idk\0");
-                    ffree((u64)mf);
-                    -> false;
-                };
-                man.put(0);
-                if (ipm::manifest_parse(man.mem, mf) !== ipm::ManifestError.OK)
-                {
-                    this.fail(LoadError.SYNTAX);
-                    this.errb.put_str(g"[PREPROCESSOR] Package '\0");
-                    this.errb.put_str(nm);
-                    this.errb.put_str(g"' has a bad package.idk\0");
-                    ffree((u64)mf);
-                    -> false;
-                };
-
-                if (e.verbose)
-                {
-                    vb.clear();
-                    vb.put_str(g"[PREPROCESSOR] Package import: \0");
-                    vb.put_str(nm);
-                    vb.put_str(g" \0");
-                    vb.put_str((byte*)@ver);
-                    vb.put_str(g" -> \0");
-                    vb.put_str((byte*)@mf.entry);
-                    vb.put(0);
-                    standard::io::console::println(vb.mem);
-                };
-
-                // imports inside the package resolve from the package directory
-                pk = e.pool_add((byte*)@dir, pp_cstrlen((byte*)@dir));
-                e.dir_stack.push(pk);
-                u = this.load_file((byte*)@mf.entry, pp_cstrlen((byte*)@mf.entry), 1, (byte*)0, 0);
-                e.dir_stack.pop();
-                ffree((u64)mf);
+                fn.put_str(nm);
+                fn.put_str(g".idk\0");
+                u = this.load_file(fn.mem, pp_cstrlen(fn.mem), 2, (byte*)0, 0);
                 if (u == -1) { -> false; };
                 if (u >= 0)
                 {
@@ -2120,6 +2060,518 @@ namespace IDEKA
                     };
                 };
                 -> true;
+            };
+
+            // The root file is read from text in memory (n bytes, borrowed until the Loader is gone) instead of from disk
+            set_text(byte* text, int n) -> void
+            {
+                this.ovr_text = text;
+                this.ovr_len = n;
+            };
+
+            // ===== ENVIRONMENT: library paths, constants of the target, path resolution =====
+
+            set_srcdir(byte* dir) -> void
+            {
+                this.srcdir_off = this.pool_add(dir, pp_cstrlen(dir));
+                ->;
+            };
+
+            // stdlib_dir of the config
+            // Adds the directories of a semicolon separated list to the library directories, the way '#dir' does: either kind
+            // of separator is taken as '/', a directory already there is not added twice.
+            add_lib_paths(byte* list) -> void
+            {
+                int i, s, e, k, c;
+                bool have;
+                while (list[i]!?)
+                {
+                    s = i;
+                    while (list[i]!? & list[i] !== ';') { i++; };
+                    e = i;
+                    if (list[i] == ';') { i++; };
+                    while (s < e & (list[s] == ' ' | list[s] == 9)) { s++; };
+                    while (e > s & (list[e - 1] == ' ' | list[e - 1] == 9 | list[e - 1] == 13)) { e--; };
+                    if (e > s)
+                    {
+                        this.tmp.clear();
+                        k = s;
+                        while (k < e)
+                        {
+                            c = (int)list[k];
+                            if (c == 92) { c = 47; };
+                            this.tmp.put(c);
+                            k++;
+                        };
+                        have = false;
+                        k = 0;
+                        while (k < this.lib_dirs.len)
+                        {
+                            if (pp_cstrlen(this.pool.mem + this.lib_dirs.arr[k]) == this.tmp.len)
+                            {
+                                if (pp_eq(this.pool.mem + this.lib_dirs.arr[k], this.tmp.mem, this.tmp.len)) { have = true; };
+                            };
+                            k++;
+                        };
+                        if (!have) { this.lib_dirs.push(this.pool_add(this.tmp.mem, this.tmp.len)); };
+                    };
+                };
+                ->;
+            };
+
+            set_stdlib_dir(byte* dir) -> void
+            {
+                this.stdlib_off = this.pool_add(dir, pp_cstrlen(dir));
+                ->;
+            };
+
+            // compiler_constants[name] = value
+            define(byte* name, byte* value) -> void
+            {
+                int e = this.econsts.intern(name, pp_cstrlen(name));
+                switch (e < 0)
+                {
+                    case (true) { ->; }
+                    default
+                    {
+                        -> this.econsts.set_val(e, value, pp_cstrlen(value));
+                    };
+                };
+            };
+
+            // Makes the target an AArch64 processor, whatever the host is (cross compilation)
+            set_arch_arm64() -> void
+            {
+                pp_arm64 = true;
+                this.define(g"__ARCH_X86_64__\0", g"0\0");
+                this.define(g"__x86_64__\0", g"0\0");
+                this.define(g"__amd64__\0", g"0\0");
+                this.define(g"__ARCH_ARM64__\0", g"1\0");
+                this.define(g"__arm64__\0", g"1\0");
+                this.define(g"__aarch64__\0", g"1\0");
+                ->;
+            };
+
+            // Makes the target an x86_64 processor, whatever the host is (cross compilation)
+            set_arch_x86_64() -> void
+            {
+                pp_x64 = true;
+                this.define(g"__ARCH_ARM64__\0", g"0\0");
+                this.define(g"__arm64__\0", g"0\0");
+                this.define(g"__aarch64__\0", g"0\0");
+                this.define(g"__ARCH_X86_64__\0", g"1\0");
+                this.define(g"__x86_64__\0", g"1\0");
+                this.define(g"__amd64__\0", g"1\0");
+                ->;
+            };
+
+            // Makes the target a 32 bit x86 processor (i386), whatever the host is (cross compilation)
+            set_arch_x86_32() -> void
+            {
+                pp_x32 = true;
+                this.define(g"__ARCH_ARM64__\0", g"0\0");
+                this.define(g"__arm64__\0", g"0\0");
+                this.define(g"__aarch64__\0", g"0\0");
+                this.define(g"__ARCH_X86_64__\0", g"0\0");
+                this.define(g"__x86_64__\0", g"0\0");
+                this.define(g"__amd64__\0", g"0\0");
+                this.define(g"__ARCH_X86__\0", g"1\0");
+                this.define(g"__i386__\0", g"1\0");
+                this.define(g"__i686__\0", g"1\0");
+                this.define(g"__SIZEOF_PTR__\0", g"4\0");
+                this.define(g"__SIZEOF_LONG__\0", g"4\0");
+                ->;
+            };
+
+            // Makes the target a 32 bit ARM processor (A32, ARM mode), whatever the host is (cross compilation)
+            set_arch_arm32() -> void
+            {
+                pp_a32 = true;
+                this.define(g"__ARCH_ARM64__\0", g"0\0");
+                this.define(g"__arm64__\0", g"0\0");
+                this.define(g"__aarch64__\0", g"0\0");
+                this.define(g"__ARCH_X86_64__\0", g"0\0");
+                this.define(g"__x86_64__\0", g"0\0");
+                this.define(g"__amd64__\0", g"0\0");
+                this.define(g"__ARCH_X86__\0", g"0\0");
+                this.define(g"__i386__\0", g"0\0");
+                this.define(g"__i686__\0", g"0\0");
+                this.define(g"__ARCH_ARM__\0", g"1\0");
+                this.define(g"__arm__\0", g"1\0");
+                this.define(g"__SIZEOF_PTR__\0", g"4\0");
+                this.define(g"__SIZEOF_LONG__\0", g"4\0");
+                ->;
+            };
+
+            // The ARM32 target generates Thumb-2 code (no double precision unit): __THUMB__ is 1
+            set_thumb() -> void
+            {
+                pp_thumb = true;
+                this.define(g"__THUMB__\0", g"1\0");
+                ->;
+            };
+
+            // The target operating system of the i386 backend, whatever the host is
+            set_os_windows() -> void
+            {
+                pp_os = 1;
+                this.define(g"__WINDOWS__\0", g"1\0");
+                this.define(g"__WIN32__\0", g"1\0");
+                this.define(g"__WIN64__\0", g"0\0");
+                this.define(g"__LINUX__\0", g"0\0");
+                this.define(g"__UNIX__\0", g"0\0");
+                this.define(g"__POSIX__\0", g"0\0");
+                this.define(g"__gnu_linux__\0", g"0\0");
+                this.define(g"__MACOS__\0", g"0\0");
+                ->;
+            };
+
+            set_os_linux() -> void
+            {
+                pp_os = 2;
+                this.define(g"__WINDOWS__\0", g"0\0");
+                this.define(g"__WIN32__\0", g"0\0");
+                this.define(g"__WIN64__\0", g"0\0");
+                this.define(g"__MACOS__\0", g"0\0");
+                this.define(g"__LINUX__\0", g"1\0");
+                this.define(g"__UNIX__\0", g"1\0");
+                this.define(g"__POSIX__\0", g"1\0");
+                this.define(g"__gnu_linux__\0", g"1\0");
+                ->;
+            };
+
+            // fmacros.build_compiler_macros with the host as target and the
+            // IDEKA_config.cfg defaults (default_byte_width 8, debug and
+            // optimization_level unset).
+            add_default_macros() -> void
+            {
+                this.define(g"__IDEKA__\0", g"1\0");
+                this.define(g"__IDEKA_MAJOR__\0", g"1\0");
+                this.define(g"__IDEKA_MINOR__\0", g"0\0");
+                this.define(g"__IDEKA_PATCH__\0", g"0\0");
+                this.define(g"__IDEKA_VERSION__\0", g"1\0");
+
+                this.define(g"__ARCH_X86__\0", g"0\0");
+                this.define(g"__ARCH_X86_64__\0", g"0\0");
+                this.define(g"__ARCH_ARM__\0", g"0\0");
+                this.define(g"__ARCH_ARM64__\0", g"0\0");
+                this.define(g"__ARCH_RISCV__\0", g"0\0");
+                this.define(g"__THUMB__\0", g"0\0");
+
+                this.define(g"__WINDOWS__\0", g"0\0");
+                this.define(g"__LINUX__\0", g"0\0");
+                this.define(g"__MACOS__\0", g"0\0");
+                this.define(g"__POSIX__\0", g"0\0");
+
+                this.define(g"__LITTLE_ENDIAN__\0", g"0\0");
+                this.define(g"__BIG_ENDIAN__\0", g"1\0");
+                this.define(g"__SIZEOF_PTR__\0", g"8\0");
+                this.define(g"__SIZEOF_INT__\0", g"4\0");
+                this.define(g"__SIZEOF_LONG__\0", g"8\0");
+                this.define(g"__BYTE_WIDTH__\0", g"8\0");
+
+                this.define(g"__DEBUG__\0", g"0\0");
+                this.define(g"__RELEASE__\0", g"0\0");
+                this.define(g"__OPTIMIZE__\0", g"0\0");
+
+                #ifdef __WINDOWS__
+                this.define(g"__WINDOWS__\0", g"1\0");
+                this.define(g"__WIN32__\0", g"1\0");
+                    #ifdef __ARCH_X86_64__
+                    this.define(g"__WIN64__\0", g"1\0");
+                    #else
+                    this.define(g"__WIN64__\0", g"0\0");
+                    #endif;
+                #elif __MACOS__
+                this.define(g"__MACOS__\0", g"1\0");
+                this.define(g"__APPLE__\0", g"1\0");
+                this.define(g"__MACH__\0", g"1\0");
+                this.define(g"__POSIX__\0", g"1\0");
+                #else
+                this.define(g"__LINUX__\0", g"1\0");
+                this.define(g"__UNIX__\0", g"1\0");
+                this.define(g"__POSIX__\0", g"1\0");
+                this.define(g"__gnu_linux__\0", g"1\0");
+                #endif;
+
+                #ifdef __ARCH_X86_64__
+                this.define(g"__ARCH_X86_64__\0", g"1\0");
+                this.define(g"__x86_64__\0", g"1\0");
+                this.define(g"__amd64__\0", g"1\0");
+                #elif __ARCH_X86__
+                this.define(g"__ARCH_X86__\0", g"1\0");
+                this.define(g"__i386__\0", g"1\0");
+                this.define(g"__i686__\0", g"1\0");
+                #elif __ARCH_ARM64__
+                this.define(g"__ARCH_ARM64__\0", g"1\0");
+                this.define(g"__arm64__\0", g"1\0");
+                this.define(g"__aarch64__\0", g"1\0");
+                #endif;
+                if (pp_arm64) { this.set_arch_arm64(); };
+                if (pp_x64) { this.set_arch_x86_64(); };
+                if (pp_x32) { this.set_arch_x86_32(); };
+                if (pp_a32) { this.set_arch_arm32(); };
+                if (pp_thumb) { this.set_thumb(); };
+                if (pp_os == 1) { this.set_os_windows(); };
+                if (pp_os == 2) { this.set_os_linux(); };
+                ->;
+            };
+
+            // Appends s[0, n) to the pool as a null terminated string, returns its offset.
+            // s must not point into the pool.
+            pool_add(byte* s, int n) -> int
+            {
+                int off = this.pool.len;
+                this.pool.put_n(s, n);
+                this.pool.put(0);
+                -> off;
+            };
+
+            // Prints a + s[0, n) + b on one line
+            vline(byte* a, byte* s, int n, byte* b) -> void
+            {
+                this.tmp.clear();
+                this.tmp.put_str(a);
+                this.tmp.put_n(s, n);
+                this.tmp.put_str(b);
+                standard::io::console::println(this.tmp.mem);
+                ->;
+            };
+
+            // ===== PATHS =====
+
+            // Path.resolve() of p into rbuf. False when p does not exist.
+            #ifdef __WINDOWS__
+            realpath_into(byte* p) -> bool
+            {
+                byte* r = _fullpath(this.pathbuf, p, (size_t)IDEKA_PP_PATH_MAX);
+                switch (r == (byte*)0)
+                {
+                    case (true) { -> false; }
+                    default
+                    {
+                        this.rbuf.clear();
+                        this.rbuf.put_str(this.pathbuf);
+                        -> true;
+                    };
+                };
+            };
+            #else
+            realpath_into(byte* p) -> bool
+            {
+                byte* r = realpath(p, this.pathbuf);
+                switch (r == (byte*)0)
+                {
+                    case (true) { -> false; }
+                    default
+                    {
+                        this.rbuf.clear();
+                        this.rbuf.put_str(this.pathbuf);
+                        -> true;
+                    };
+                };
+            };
+            #endif;
+
+            // Path(base) / rel into jb
+            join_to(byte* base, int bn, byte* rel, int rn) -> void
+            {
+                this.jb.clear();
+                switch (pp_is_abs(rel, rn))
+                {
+                    case (true) {
+                    -> this.jb.put_n(rel, rn);
+                }
+                    default
+                    {
+                        this.jb.put_n(base, bn);
+                        switch (bn > 0)
+                        {
+                            case (true) {
+                            switch ((int)base[bn - 1] !== IDEKA_PP_SEP)
+                            {
+                                case (true) { this.jb.put(IDEKA_PP_SEP); }
+                                default {};
+                            };
+                        }
+                            default {};
+                        };
+                        -> this.jb.put_n(rel, rn);
+                    };
+                };
+            };
+
+            // (base / rel).exists() then resolve into rbuf
+            try_candidate(byte* base, int bn, byte* rel, int rn) -> bool
+            {
+                this.join_to(base, bn, rel, rn);
+                switch (!pp_exists(this.jb.mem))
+                {
+                    case (true) { -> false; }
+                    default
+                    {
+                        -> this.realpath_into(this.jb.mem);
+                    };
+                };
+            };
+
+            // FXPreprocessor._resolve_path_local
+            resolve_local(byte* fp, int n) -> bool
+            {
+                byte* d;
+                int k;
+                switch (this.dir_stack.len > 0)
+                {
+                    case (true) {
+                    d = this.pool.mem + this.dir_stack.arr[this.dir_stack.len - 1];
+                    switch (this.try_candidate(d, pp_cstrlen(d), fp, n))
+                    {
+                        case (true) { -> true; }
+                        default {};
+                    };
+                }
+                    default {};
+                };
+
+                d = this.pool.mem + this.root_dir_off;
+                switch (this.try_candidate(d, pp_cstrlen(d), fp, n))
+                {
+                    case (true) { -> true; }
+                    default
+                    {
+                        d = this.pool.mem + this.cwd_off;
+                        switch (this.try_candidate(d, pp_cstrlen(d), fp, n))
+                        {
+                            case (true) { -> true; }
+                            default
+                            {
+                                while (k < this.lib_dirs.len)
+                                {
+                                    d = this.pool.mem + this.lib_dirs.arr[k];
+                                    switch (this.try_candidate(d, pp_cstrlen(d), fp, n))
+                                    {
+                                        case (true) { -> true; }
+                                        default
+                                        {
+                                            k++;
+                                        };
+                                    };
+                                };
+                                -> false;
+                            };
+                        };
+                    };
+                };
+            };
+
+            // FXPreprocessor._resolve_path_stdlib: srcdir/src/stdlib and its
+            // runtime, functions, builtins and utility folders
+            resolve_stdlib(byte* fp, int n) -> bool
+            {
+                byte* sd = this.pool.mem + this.srcdir_off;
+                int w;
+                while (w < 5)
+                {
+                    this.x1.clear();
+                    if (this.stdlib_off >= 0) { this.x1.put_str(this.pool.mem + this.stdlib_off); }
+                    else
+                    {
+                        this.x1.put_str(sd);
+                        this.x1.put(IDEKA_PP_SEP);
+                        this.x1.put_str(g"src\0");
+                        this.x1.put(IDEKA_PP_SEP);
+                        this.x1.put_str(g"stdlib\0");
+                    };
+                    switch (w > 0)
+                    {
+                        case (true) {
+                        this.x1.put(IDEKA_PP_SEP);
+                        switch (w)
+                        {
+                            case (1) { this.x1.put_str(g"runtime\0"); }
+                            case (2) { this.x1.put_str(g"functions\0"); }
+                            case (3) { this.x1.put_str(g"builtins\0"); }
+                            default { this.x1.put_str(g"utility\0"); };
+                        };
+                    }
+                        default {};
+                    };
+                    switch (this.try_candidate(this.x1.mem, this.x1.len, fp, n))
+                    {
+                        case (true) { -> true; }
+                        default
+                        {
+                            w++;
+                        };
+                    };
+                };
+                -> false;
+            };
+
+            // FXPreprocessor._resolve_path
+            resolve_default(byte* fp, int n) -> bool
+            {
+                switch (pp_exists(fp))
+                {
+                    case (true) {
+                    switch (this.realpath_into(fp))
+                    {
+                        case (true) { -> true; }
+                        default {};
+                    };
+                }
+                    default {};
+                };
+                switch (this.resolve_local(fp, n))
+                {
+                    case (true) { -> true; }
+                    default
+                    {
+                        -> this.resolve_stdlib(fp, n);
+                    };
+                };
+            };
+
+            // Appends the canonical (sorted, comma separated) form of selector sel to out.
+            // Part of the key a file is remembered by, so each distinct selection is processed once.
+            sel_key(byte* sel, int n, Buf* out) -> void
+            {
+                IntVec ro();
+                defer ro.__exit();
+                int i, j, t;
+                while (i < n)
+                {
+                    ro.push(i);
+                    i = i + pp_cstrlen(sel + i) + 1;
+                };
+                i = 1;
+                while (i < ro.len)
+                {
+                    t = ro.arr[i];
+                    j = i - 1;
+                    while (j >= 0)
+                    {
+                        if (pp_cmp0(sel + ro.arr[j], sel + t) > 0)
+                        {
+                            ro.arr[j + 1] = ro.arr[j];
+                            j--;
+                        }
+                        else
+                        {
+                            break;
+                        };
+                    };
+                    ro.arr[j + 1] = t;
+                    i++;
+                };
+                i = 0;
+                while (i < ro.len)
+                {
+                    out.put_str(sel + ro.arr[i]);
+                    out.put(',');
+                    i++;
+                };
+                ->;
             };
 
             // ===== RESULT =====
@@ -2248,7 +2700,7 @@ namespace IDEKA
                 ->;
             };
 
-            // Every constant as text, the table the comptime machinery reads (same layout as Preprocessor.consts)
+            // Every constant as text, the table the comptime machinery reads (same layout as econsts)
             build_tconsts() -> void
             {
                 Buf v();

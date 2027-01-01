@@ -2413,7 +2413,7 @@ namespace IDEKA
                 case (NodeKind.IF_EXPRESSION) { -> this.visit_if_expression(n); }
                 case (NodeKind.STRINGIFY) { -> this.visit_stringify(n); }
                 case (NodeKind.ASSIGNMENT) { this.visit_assignment(n); -> false; }
-                case (NodeKind.COMPOUND_ASSIGNMENT) { this.visit_compound_assign(n); -> false; }
+                case (NodeKind.COMPOUND_ASSIGNMENT) { -> this.visit_compound_assign_ex(n, true); }
                 case (NodeKind.RANGE_ASSIGNMENT) { this.visit_range_assignment(n); -> false; }
                 case (NodeKind.BLOCK) { this.visit_body(n); -> false; }
                 default { this.stub(n, node_kind_name(k)); };
@@ -2560,8 +2560,8 @@ namespace IDEKA
             };
 
             // a @>< b: the value of a, then a takes the value of b and b takes the old value of a.
-            // Like compound assignment and ++/-- in comptime, a must be a simple identifier; b is a
-            // simple identifier (swapped) or any value expression (only a is written).
+            // Like compound assignment and ++/-- in comptime, a must be a simple identifier or a pointer
+            // dereference; b is a simple identifier (swapped) or any value expression (only a is written).
             // The definition of a function of the block or of the program before it, by its name
             atom_find_def(byte* name) -> Node*
             {
@@ -2655,6 +2655,7 @@ namespace IDEKA
                 Node* a = n.a,
                       b = n.b;
                 TypeSpec* tsa, tsb;
+                int pt;
                 // mirrors ityper: a tied value cannot be swapped, the old value would leave two copies of it
                 switch (a.kind == NodeKind.IDENTIFIER)
                 {
@@ -2693,6 +2694,46 @@ namespace IDEKA
                             }
                             default {};
                         };
+                    }
+                    default {};
+                };
+                switch (a.kind == NodeKind.POINTER_DEREF)
+                {
+                    case (true)
+                    {
+                        // *p @>< b: the old value of *p is kept, *p takes b and b (a variable) takes the old value
+                        switch (b.kind == NodeKind.ARRAY_ACCESS | b.kind == NodeKind.MEMBER_ACCESS | b.kind == NodeKind.POINTER_DEREF)
+                        {
+                            case (true)
+                            {
+                                this.fail(n, g"idkvmcodegen: @>< only on simple identifiers or a pointer dereference on the left in comptime\0");
+                                -> false;
+                            }
+                            default {};
+                        };
+                        pt = this.alloc_local(this.fresh_tmp());
+                        this.visit_expr(a.a);
+                        this.emit1(IDKVM_LOCAL_SET, (i64)pt);
+                        this.emit1(IDKVM_LOCAL_GET, (i64)pt);
+                        this.emit0(IDKVM_LOCAL_DEREF);
+                        this.emit1(IDKVM_LOCAL_GET, (i64)pt);
+                        switch (b.kind == NodeKind.IDENTIFIER)
+                        {
+                            case (true)
+                            {
+                                this.check_const_assign(b.text, n, g" with @><\0");
+                                this.unary_recv_get(b.text);
+                                this.emit0(IDKVM_LOCAL_DEREF_SET);
+                                this.emit0(IDKVM_DUP);
+                                this.write_back(b.text);
+                            }
+                            default
+                            {
+                                this.visit_expr(b);
+                                this.emit0(IDKVM_LOCAL_DEREF_SET);
+                            };
+                        };
+                        -> true;
                     }
                     default {};
                 };
@@ -4978,13 +5019,44 @@ namespace IDEKA
 
             visit_compound_assign(Node* n) -> bool
             {
+                this.visit_compound_assign_ex(n, false);
+                -> false;
+            };
+
+            // A compound assignment to a variable or through a pointer. As a statement it leaves nothing, as an expression
+            // (want) it leaves the new value, which the target holds after the store. The VM runs one thread, so the
+            // atomic forms are the plain ones.
+            visit_compound_assign_ex(Node* n, bool want) -> bool
+            {
                 Node* t = n.a;
-                int slot;
+                int slot, pt, vt;
+                switch (t.kind == NodeKind.POINTER_DEREF)
+                {
+                    case (true)
+                    {
+                        // *p op= v: the pointer is evaluated once, the new value is kept to store and to give back
+                        pt = this.alloc_local(this.fresh_tmp());
+                        vt = this.alloc_local(this.fresh_tmp());
+                        this.visit_expr(t.a);
+                        this.emit1(IDKVM_LOCAL_SET, (i64)pt);
+                        this.emit1(IDKVM_LOCAL_GET, (i64)pt);
+                        this.emit0(IDKVM_LOCAL_DEREF);
+                        this.visit_expr(n.b);
+                        this.emit_compound_op(n.op, n);
+                        this.emit1(IDKVM_LOCAL_SET, (i64)vt);
+                        this.emit1(IDKVM_LOCAL_GET, (i64)pt);
+                        this.emit1(IDKVM_LOCAL_GET, (i64)vt);
+                        this.emit0(IDKVM_LOCAL_DEREF_SET);
+                        switch (want) { case (true) { this.emit1(IDKVM_LOCAL_GET, (i64)pt); this.emit0(IDKVM_LOCAL_DEREF); } default {}; };
+                        -> want;
+                    }
+                    default {};
+                };
                 switch (t.kind !== NodeKind.IDENTIFIER)
                 {
                     case (true)
                     {
-                        this.fail(n, g"idkvmcodegen: only simple identifier compound-assignment in comptime\0");
+                        this.fail(n, g"idkvmcodegen: only simple identifier or pointer dereference compound-assignment in comptime\0");
                         -> false;
                     }
                     default
@@ -4995,8 +5067,9 @@ namespace IDEKA
                         this.visit_expr(n.b);
                         this.emit_compound_op(n.op, n);
                         this.cast_declared_scalar((TypeSpec*)nm_get(this.ltypes, t.text));
+                        switch (want) { case (true) { this.emit0(IDKVM_DUP); } default {}; };
                         this.emit1(IDKVM_LOCAL_SET, (i64)slot);
-                        -> false;
+                        -> want;
                     };
                 };
             };

@@ -1,0 +1,1586 @@
+// Author: Karac V. Thweatt
+//
+// isupport.idk - byte buffers, integer vectors, symbol tables and path helpers shared by the compiler
+//
+
+#ifndef IDEKA_STANDARD
+#import <standard.idk>;
+#endif;
+
+#ifndef IDEKA_STANDARD_FFI_FIO
+#import <runtime\ffifio.idk>;
+#endif;
+
+using standard::io::file;
+
+#ifndef IDEKA_SRCMAP
+#import "isrcmap.idk";
+#endif;
+
+#ifndef IDEKA_SUPPORT
+#def IDEKA_SUPPORT 1;
+
+#ifdef __WINDOWS__
+#def IDEKA_PP_SEP 92;
+#else
+#def IDEKA_PP_SEP 47;
+#endif;
+
+#def IDEKA_PP_STRIDE 8;
+#def IDEKA_PP_PATH_MAX 4096;
+#def IDEKA_PP_MAX_DEPTH 64;
+
+namespace IDEKA
+{
+    namespace support
+    {
+        extern
+        {
+            def !!
+                getenv(byte* name) -> byte*,
+                remove(byte* path) -> int;
+        };
+
+        #ifdef __WINDOWS__
+        extern
+        {
+            def !!
+                _access(byte* path, int mode) -> int,
+                _fullpath(byte* absbuf, byte* relpath, size_t maxlen) -> byte*;
+        };
+        #else
+        extern
+        {
+            def !!
+                access(byte* path, int mode) -> int,
+                realpath(byte* path, byte* resolved) -> byte*;
+        };
+        #endif;
+
+        enum PPError
+        {
+            NONE,
+            SYNTAX,
+            NOT_FOUND,
+            KEY,
+            RECURSION,
+            STOP,
+            ALLOC,
+            IO
+        };
+
+        // A list of source lines as (offset, length) slices over one text block.
+        struct LineList
+        {
+            byte* text;
+            int* off, len;
+            int n;
+        };
+
+        // ===== BYTE HELPERS =====
+
+        pp_cstrlen(byte* s) -> int
+        {
+            int n;
+            while (s[n]!?) { n++; };
+            -> n;
+        };
+
+        pp_eq(byte* a, byte* b, int n) -> bool
+        {
+            int i;
+            while (i < n)
+            {
+                switch (a[i] !== b[i])
+                {
+                    case (true) { -> false; }
+                    default
+                    {
+                        i++;
+                    };
+                };
+            };
+            -> true;
+        };
+
+        // Byte at i, or -1 outside [0, n)
+        pp_at(byte* s, int n, int i) -> int
+        {
+            switch (i < 0)
+            {
+                case (true) { -> -1; }
+                default
+                {
+                    switch (i >= n)
+                    {
+                        case (true) { -> -1; }
+                        default
+                        {
+                            -> (int)s[i];
+                        };
+                    };
+                };
+            };
+        };
+
+        pp_find(byte* t, int lo, int hi, int ch) -> int
+        {
+            int i = lo;
+            while (i < hi)
+            {
+                switch ((int)t[i] == ch)
+                {
+                    case (true) { -> i; }
+                    default
+                    {
+                        i++;
+                    };
+                };
+            };
+            -> -1;
+        };
+
+        // True when an #import list is still open at the end of [lo, hi): a '<' with no '>',
+        // or a '"' with no closing '"'. Such a list continues on the next line up to its semicolon.
+        pp_import_open(byte* t, int lo, int hi) -> bool
+        {
+            int i = lo;
+            int q;
+            while (i < hi)
+            {
+                switch ((int)t[i] == 34) { case (true) { q++; } default {}; };
+                i++;
+            };
+            -> (pp_find(t, lo, hi, '<') !== -1 & pp_find(t, lo, hi, '>') == -1) | (q % 2 == 1);
+        };
+
+        pp_starts(byte* t, int lo, int hi, byte* lit, int ln) -> bool
+        {
+            switch (hi - lo < ln)
+            {
+                case (true) { -> false; }
+                default
+                {
+                    -> pp_eq(t + lo, lit, ln);
+                };
+            };
+        };
+
+        inline pp_is_alpha_us(int c) -> bool -> (c >= 'a' & c <= 'z') | (c >= 'A' & c <= 'Z') | c == '_';
+
+        inline pp_is_word(int c) -> bool -> (c >= 'a' & c <= 'z') | (c >= 'A' & c <= 'Z') | (c >= '0' & c <= '9') | c == '_';
+
+        // True when t[lo, hi) is a non-empty identifier (segment names)
+        pp_is_ident(byte* t, int lo, int hi) -> bool
+        {
+            int i = lo + 1;
+            if (hi <= lo) { -> false; };
+            if (!pp_is_alpha_us((int)t[lo])) { -> false; };
+            while (i < hi)
+            {
+                if (!pp_is_word((int)t[i])) { -> false; };
+                i++;
+            };
+            -> true;
+        };
+
+        // Compares two NUL terminated strings: below 0, 0 or above 0
+        pp_cmp0(byte* a, byte* b) -> int
+        {
+            int i;
+            while (a[i]!? & a[i] == b[i]) { i++; };
+            -> (int)a[i] - (int)b[i];
+        };
+
+        // Segment membership matrix m (one row of n bytes per segment): true when
+        // rows a and b share a line and neither row contains the other.
+        pp_partial(byte* m, int n, int a, int b) -> bool
+        {
+            int l;
+            bool both, a_only, b_only;
+            while (l < n)
+            {
+                if (m[a * n + l] == 1 & m[b * n + l] == 1) { both = true; };
+                if (m[a * n + l] == 1 & m[b * n + l] == 0) { a_only = true; };
+                if (m[a * n + l] == 0 & m[b * n + l] == 1) { b_only = true; };
+                l++;
+            };
+            -> both & a_only & b_only;
+        };
+
+        // Characters that end a token in _substitute_constants
+        inline pp_is_delim(int c) -> bool -> c == '.' | c == ',' | c == ';' | c == ':' | c == '(' | c == ')' | c == '[' | c == ']' | c == '{' | c == '}' | c == '+' | c == '-' | c == '*' | c == '/' | c == '%' | c == '=' | c == '!' | c == '<' | c == '>' | c == '|' | c == '&' | c == '^' | c == '~' | c == '`' | c == '?' | c == '@';
+
+        // Length in bytes of the Unicode whitespace character at s[i], 0 if none
+        // (the set str.isspace() accepts).
+        pp_ws_fwd(byte* s, int n, int i) -> int
+        {
+            switch (i >= n)
+            {
+                case (true) { -> 0; }
+                default
+                {
+                    int c = (int)s[i];
+                    switch (c == 32 | (c >= 9 & c <= 13) | (c >= 28 & c <= 31))
+                    {
+                        case (true) { -> 1; }
+                        default
+                        {
+                            switch (c < 128)
+                            {
+                                case (true) { -> 0; }
+                                default
+                                {
+                                    int c1 = pp_at(s, n, i + 1),
+                                        c2 = pp_at(s, n, i + 2);
+                                    switch (c == 0xC2)
+                                    {
+                                        case (true) {
+                                        switch (c1 == 0x85 | c1 == 0xA0)
+                                        {
+                                            case (true) { -> 2; }
+                                            default {};
+                                        };
+                                        -> 0;
+                                    }
+                                        default
+                                        {
+                                            switch (c == 0xE1)
+                                            {
+                                                case (true) {
+                                                switch (c1 == 0x9A & c2 == 0x80)
+                                                {
+                                                    case (true) { -> 3; }
+                                                    default {};
+                                                };
+                                                -> 0;
+                                            }
+                                                default
+                                                {
+                                                    switch (c == 0xE2)
+                                                    {
+                                                        case (true) {
+                                                        switch (c1 == 0x80)
+                                                        {
+                                                            case (true) {
+                                                            switch ((c2 >= 0x80 & c2 <= 0x8A) | c2 == 0xA8 | c2 == 0xA9 | c2 == 0xAF)
+                                                            {
+                                                                case (true) { -> 3; }
+                                                                default {};
+                                                            };
+                                                            -> 0;
+                                                        }
+                                                            default {};
+                                                        };
+                                                        switch (c1 == 0x81 & c2 == 0x9F)
+                                                        {
+                                                            case (true) { -> 3; }
+                                                            default {};
+                                                        };
+                                                        -> 0;
+                                                    }
+                                                        default
+                                                        {
+                                                            switch (c == 0xE3)
+                                                            {
+                                                                case (true) {
+                                                                switch (c1 == 0x80 & c2 == 0x80)
+                                                                {
+                                                                    case (true) { -> 3; }
+                                                                    default {};
+                                                                };
+                                                                -> 0;
+                                                            }
+                                                                default
+                                                                {
+                                                                    -> 0;
+                                                                };
+                                                            };
+                                                        };
+                                                    };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+
+        // Length of the whitespace character that ends at s[j - 1], never reading below lo
+        pp_ws_back(byte* s, int lo, int j) -> int
+        {
+            switch (j <= lo)
+            {
+                case (true) { -> 0; }
+                default
+                {
+                    int c = (int)s[j - 1];
+                    switch (c == 32 | (c >= 9 & c <= 13) | (c >= 28 & c <= 31))
+                    {
+                        case (true) { -> 1; }
+                        default
+                        {
+                            switch (c < 128)
+                            {
+                                case (true) { -> 0; }
+                                default
+                                {
+                                    int b1, b2;
+                                    switch (j - 2 >= lo)
+                                    {
+                                        case (true) {
+                                        b1 = (int)s[j - 2];
+                                        switch (b1 == 0xC2 & (c == 0x85 | c == 0xA0))
+                                        {
+                                            case (true) { -> 2; }
+                                            default {};
+                                        };
+                                    }
+                                        default {};
+                                    };
+                                    switch (j - 3 >= lo)
+                                    {
+                                        case (true) {
+                                        b2 = (int)s[j - 3];
+                                        b1 = (int)s[j - 2];
+                                        switch (b2 == 0xE1 & b1 == 0x9A & c == 0x80)
+                                        {
+                                            case (true) { -> 3; }
+                                            default
+                                            {
+                                                switch (b2 == 0xE2 & b1 == 0x80)
+                                                {
+                                                    case (true) {
+                                                    switch ((c >= 0x80 & c <= 0x8A) | c == 0xA8 | c == 0xA9 | c == 0xAF)
+                                                    {
+                                                        case (true) { -> 3; }
+                                                        default {};
+                                                    };
+                                                }
+                                                    default {};
+                                                };
+                                                switch (b2 == 0xE2 & b1 == 0x81 & c == 0x9F)
+                                                {
+                                                    case (true) { -> 3; }
+                                                    default
+                                                    {
+                                                        switch (b2 == 0xE3 & b1 == 0x80 & c == 0x80)
+                                                        {
+                                                            case (true) { -> 3; }
+                                                            default {};
+                                                        };
+                                                    };
+                                                };
+                                            };
+                                        };
+                                    }
+                                        default {};
+                                    };
+                                    -> 0;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+
+        // str.strip() on t[*lo, *hi)
+        pp_trim(byte* t, int* lo, int* hi) -> void
+        {
+            int a = *lo,
+                b = *hi;
+            int w;
+            while (a < b)
+            {
+                w = pp_ws_fwd(t, b, a);
+                switch (w == 0)
+                {
+                    case (true) { break; }
+                    default
+                    {
+                        a = a + w;
+                    };
+                };
+            };
+            while (b > a)
+            {
+                w = pp_ws_back(t, a, b);
+                switch (w == 0)
+                {
+                    case (true) { break; }
+                    default
+                    {
+                        b = b - w;
+                    };
+                };
+            };
+            *lo = a;
+            *hi = b;
+            ->;
+        };
+
+        // Next whitespace separated token in t[pos, hi) (str.split()).
+        // Returns the end of the token, or -1 when there is none.
+        pp_next_tok(byte* t, int hi, int pos, int* ts, int* te) -> int
+        {
+            int p = pos;
+            int w;
+            while (p < hi)
+            {
+                w = pp_ws_fwd(t, hi, p);
+                switch (w == 0)
+                {
+                    case (true) { break; }
+                    default
+                    {
+                        p = p + w;
+                    };
+                };
+            };
+            switch (p >= hi)
+            {
+                case (true) { -> -1; }
+                default
+                {
+                    *ts = p;
+                    while (p < hi)
+                    {
+                        w = pp_ws_fwd(t, hi, p);
+                        switch (w!?)
+                        {
+                            case (true) { break; }
+                            default
+                            {
+                                p++;
+                            };
+                        };
+                    };
+                    *te = p;
+                    -> p;
+                };
+            };
+        };
+
+        // The end of a chain of names joined by '|' that continues after t[.., te): for "A | B | C" with te after A it is
+        // the end of C. A te that no '|' follows comes back unchanged. *bad is set when a '|' has no name after it.
+        pp_or_end(byte* t, int hi, int te, bool* bad) -> int
+        {
+            int p = te, q, w;
+            bool more = true;
+            while (more)
+            {
+                q = p;
+                while (q < hi)
+                {
+                    w = pp_ws_fwd(t, hi, q);
+                    if (w == 0) { break; };
+                    q = q + w;
+                };
+                if (pp_at(t, hi, q) !== '|')
+                {
+                    more = false;
+                    continue;
+                };
+                q++;
+                while (q < hi)
+                {
+                    w = pp_ws_fwd(t, hi, q);
+                    if (w == 0) { break; };
+                    q = q + w;
+                };
+                p = q;
+                while (p < hi & pp_is_word((int)t[p])) { p++; };
+                if (p == q)
+                {
+                    *bad = true;
+                    -> q;
+                };
+            };
+            -> p;
+        };
+
+        // End of the line that starts at p, following str.splitlines().
+        // *tl receives the terminator length (0 at end of text).
+        pp_eol(byte* t, int n, int p, int* tl) -> int
+        {
+            int j = p;
+            int c, c1, c2;
+            while (j < n)
+            {
+                c = (int)t[j];
+                switch (c == 10 | c == 11 | c == 12 | c == 28 | c == 29 | c == 30)
+                {
+                    case (true) {
+                    *tl = 1;
+                    -> j;
+                }
+                    default
+                    {
+                        switch (c == 13)
+                        {
+                            case (true) {
+                            *tl = 1;
+                            switch (pp_at(t, n, j + 1) == 10)
+                            {
+                                case (true) { *tl = 2; }
+                                default {};
+                            };
+                            -> j;
+                        }
+                            default
+                            {
+                                switch (c == 0xC2)
+                                {
+                                    case (true) {
+                                    switch (pp_at(t, n, j + 1) == 0x85)
+                                    {
+                                        case (true) {
+                                        *tl = 2;
+                                        -> j;
+                                    }
+                                        default {};
+                                    };
+                                }
+                                    default {};
+                                };
+                                switch (c == 0xE2)
+                                {
+                                    case (true) {
+                                    c1 = pp_at(t, n, j + 1);
+                                    c2 = pp_at(t, n, j + 2);
+                                    switch (c1 == 0x80 & (c2 == 0xA8 | c2 == 0xA9))
+                                    {
+                                        case (true) {
+                                        *tl = 3;
+                                        -> j;
+                                    }
+                                        default {};
+                                    };
+                                }
+                                    default {};
+                                };
+                                j++;
+                            };
+                        };
+                    };
+                };
+            };
+            *tl = 0;
+            -> n;
+        };
+
+        // Regex style \b between s[pos - 1] and s[pos] over ASCII word characters
+        pp_boundary(byte* s, int n, int pos) -> bool
+        {
+            bool a, b;
+            switch (pos > 0)
+            {
+                case (true) { a = pp_is_word((int)s[pos - 1]); }
+                default {};
+            };
+            switch (pos < n)
+            {
+                case (true) { b = pp_is_word((int)s[pos]); }
+                default {};
+            };
+            -> (a & !b) | (!a & b);
+        };
+
+        pp_is_abs(byte* r, int n) -> bool
+        {
+            switch (n <= 0)
+            {
+                case (true) { -> false; }
+                default {};
+            };
+            switch ((int)r[0] == IDEKA_PP_SEP)
+            {
+                case (true) { -> true; }
+                default {};
+            };
+            #ifdef __WINDOWS__
+            switch (n >= 2)
+            {
+                case (true) {
+                switch (r[1] == ':')
+                {
+                    case (true) { -> true; }
+                    default {};
+                };
+            }
+                default {};
+            };
+            #endif;
+            -> false;
+        };
+
+        // Length of Path(p).parent for an absolute path (0 for a bare name)
+        pp_parent_len(byte* p, int n) -> int
+        {
+            int i = n - 1;
+            while (i >= 0)
+            {
+                switch ((int)p[i] == IDEKA_PP_SEP)
+                {
+                    case (true) { break; }
+                    default
+                    {
+                        i--;
+                    };
+                };
+            };
+            switch (i < 0)
+            {
+                case (true) { -> 0; }
+                default {};
+            };
+            switch (i == 0)
+            {
+                case (true) { -> 1; }
+                default {};
+            };
+            #ifdef __WINDOWS__
+            switch (i == 2)
+            {
+                case (true) {
+                switch (p[1] == ':')
+                {
+                    case (true) { -> 3; }
+                    default {};
+                };
+            }
+                default {};
+            };
+            #endif;
+            -> i;
+        };
+
+        // The stdlib directory from the config (stdlib_dir). The driver sets it, every Preprocessor made afterwards starts with it.
+        // Null: srcdir/src/stdlib.
+        global byte* PP_STDLIB_DIR;
+
+        // Extra library directories from the config (library_paths), separated by semicolons. The driver sets it, every
+        // Preprocessor made afterwards starts with them in its library directories, as if each had a '#dir'.
+        global byte* PP_LIB_PATHS;
+
+        pp_exists(byte* p) -> bool
+        {
+            #ifdef __WINDOWS__
+            -> _access(p, 0) == 0;
+            #else
+            -> access(p, 0) == 0;
+            #endif;
+        };
+
+        pp_hash(byte* s, int n) -> u64
+        {
+            u64 h = 5381;
+            int i;
+            while (i < n)
+            {
+                h = h * (u64)33 + (u64)s[i];
+                i++;
+            };
+            -> h;
+        };
+
+        // ===== GROWABLE BYTE BUFFER =====
+        // mem is always null terminated while it is allocated; len excludes the terminator.
+        // ok turns false once an allocation fails and stays false.
+
+        object Buf
+        {
+            byte* mem;
+            int len, cap;
+            bool ok;
+
+            __init() -> this
+            {
+                this.len = 0;
+                this.cap = 256;
+                this.ok = true;
+                this.mem = (byte*)fmalloc((u64)this.cap);
+                switch (this.mem == (byte*)0)
+                {
+                    case (true) {
+                    this.ok = false;
+                    this.cap = 0;
+                }
+                    default {
+                    this.mem[0] = 0;
+                };
+                };
+                -> this;
+            };
+
+            __expr() -> Buf* -> this;
+
+            __exit() -> void
+            {
+                switch (this.mem!?)
+                {
+                    case (true) { ffree(this.mem); }
+                    default {};
+                };
+                this.mem = (byte*)0;
+                this.len = 0;
+                this.cap = 0;
+                ->;
+            };
+
+            reserve(int extra) -> bool
+            {
+                switch (!this.ok)
+                {
+                    case (true) { -> false; }
+                    default
+                    {
+                        int need = this.len + extra + 1;
+                        switch (need <= this.cap)
+                        {
+                            case (true) { -> true; }
+                            default
+                            {
+                                int nc = this.cap;
+                                switch (nc < 256)
+                                {
+                                    case (true) { nc = 256; }
+                                    default {};
+                                };
+                                while (nc < need) { nc = nc * 2; };
+                                u64 np;
+                                switch (this.mem == (byte*)0)
+                                {
+                                    case (true) {
+                                    np = (u64)fmalloc((u64)nc);
+                                }
+                                    default {
+                                    np = frealloc((u64)this.mem, (size_t)nc);
+                                };
+                                };
+                                switch (np == (u64)0)
+                                {
+                                    case (true) {
+                                    this.ok = false;
+                                    -> false;
+                                }
+                                    default
+                                    {
+                                        this.mem = (byte*)np;
+                                        this.cap = nc;
+                                        -> true;
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+
+            inline put(int b) -> void
+            {
+                int n = this.len;
+                // room for the byte and the terminator: no call
+                if (this.ok & n + 2 <= this.cap)
+                {
+                    this.mem[n] = (byte)b;
+                    n++;
+                    this.len = n;
+                    this.mem[n] = 0;
+                    ->;
+                };
+                switch (!this.reserve(1))
+                {
+                    case (true) { ->; }
+                    default
+                    {
+                        this.mem[this.len] = (byte)b;
+                        this.len++;
+                        this.mem[this.len] = 0;
+                        ->;
+                    };
+                };
+            };
+
+            // s must not point into this buffer
+            put_n(byte* s, int n) -> void
+            {
+                switch (n <= 0)
+                {
+                    case (true) { ->; }
+                    default
+                    {
+                        switch (!this.reserve(n))
+                        {
+                            case (true) { ->; }
+                            default
+                            {
+                                int i;
+                                byte* dst = this.mem + this.len;
+                                while (i < n)
+                                {
+                                    dst[i] = s[i];
+                                    i++;
+                                };
+                                this.len = this.len + n;
+                                this.mem[this.len] = 0;
+                                ->;
+                            };
+                        };
+                    };
+                };
+            };
+
+            put_str(byte* s) -> void -> this.put_n(s, pp_cstrlen(s));
+
+            put_int(int v) -> void
+            {
+                byte[16] tmp = noinit;
+                int n, k;
+                switch (v < 0)
+                {
+                    case (true) {
+                    this.put(45);
+                    v = 0 - v;
+                }
+                    default {};
+                };
+                switch (v == 0)
+                {
+                    case (true) {
+                    -> this.put(48);
+                }
+                    default
+                    {
+                        while (v > 0)
+                        {
+                            tmp[n] = (byte)(48 + v % 10);
+                            v = v / 10;
+                            n++;
+                        };
+                        k = n;
+                        while (k > 0)
+                        {
+                            k--;
+                            this.put((int)tmp[k]);
+                        };
+                        ->;
+                    };
+                };
+            };
+
+            clear() -> void
+            {
+                this.len = 0;
+                switch (this.mem!?)
+                {
+                    case (true) { this.mem[0] = 0; }
+                    default {};
+                };
+                ->;
+            };
+
+            pop() -> void
+            {
+                switch (this.len > 0)
+                {
+                    case (true) {
+                    this.len--;
+                    this.mem[this.len] = 0;
+                }
+                    default {};
+                };
+                ->;
+            };
+
+            // str.rstrip()
+            rstrip_ws() -> void
+            {
+                switch (this.mem == (byte*)0)
+                {
+                    case (true) { ->; }
+                    default
+                    {
+                        int w;
+                        while (this.len > 0)
+                        {
+                            w = pp_ws_back(this.mem, 0, this.len);
+                            switch (w == 0)
+                            {
+                                case (true) { break; }
+                                default
+                                {
+                                    this.len = this.len - w;
+                                };
+                            };
+                        };
+                        this.mem[this.len] = 0;
+                        ->;
+                    };
+                };
+            };
+
+            // re.sub(r'\b' + re.escape(pat) + r'\b', rep, src), literal replacement text
+            put_replaced_word(byte* src, int sn, byte* pat, int pn, byte* rep, int rn) -> void
+            {
+                int i;
+                bool hit;
+                while (i < sn)
+                {
+                    hit = false;
+                    switch (i + pn <= sn)
+                    {
+                        case (true) {
+                        switch (pp_eq(src + i, pat, pn))
+                        {
+                            case (true) {
+                            switch (pp_boundary(src, sn, i))
+                            {
+                                case (true) {
+                                switch (pp_boundary(src, sn, i + pn))
+                                {
+                                    case (true) { hit = true; }
+                                    default {};
+                                };
+                            }
+                                default {};
+                            };
+                        }
+                            default {};
+                        };
+                    }
+                        default {};
+                    };
+                    switch (hit)
+                    {
+                        case (true) {
+                        this.put_n(rep, rn);
+                        i = i + pn;
+                    }
+                        default {
+                        this.put((int)src[i]);
+                        i++;
+                    };
+                    };
+                };
+                ->;
+            };
+
+            // The conversion of load_file on bytes already in memory. raw is released.
+            load_bytes(byte* raw, int got) -> int
+            {
+                                                this.clear();
+                                                int i, bad, c, need, lo, hi, k, b1;
+                                                switch (got >= 3)
+                                                {
+                                                    case (true) {
+                                                    switch (raw[0] == 0xEF & raw[1] == 0xBB & raw[2] == 0xBF)
+                                                    {
+                                                        case (true) { i = 3; }
+                                                        default {};
+                                                    };
+                                                }
+                                                    default {};
+                                                };
+
+                                                while (i < got)
+                                                {
+                                                    c = (int)raw[i];
+                                                    switch (c < 0x80)
+                                                    {
+                                                        case (true) {
+                                                        switch (c)
+                                                        {
+                                                            case (13)
+                                                            {
+                                                                this.put(10);
+                                                                switch (pp_at(raw, got, i + 1) == 10)
+                                                                {
+                                                                    case (true) { i++; }
+                                                                    default {};
+                                                                };
+                                                            }
+                                                            default
+                                                            {
+                                                                this.put(c);
+                                                            };
+                                                        };
+                                                        i++;
+                                                        continue;
+                                                    }
+                                                        default
+                                                        {
+                                                            need = 0;
+                                                            lo = 0x80;
+                                                            hi = 0xBF;
+                                                            switch (c >= 0xC2 & c <= 0xDF)
+                                                            {
+                                                                case (true) { need = 1; }
+                                                                default {
+                                                                    switch (c == 0xE0)
+                                                                    {
+                                                                        case (true) { need = 2; lo = 0xA0; }
+                                                                        default {
+                                                                            switch (c >= 0xE1 & c <= 0xEC)
+                                                                            {
+                                                                                case (true) { need = 2; }
+                                                                                default {
+                                                                                    switch (c == 0xED)
+                                                                                    {
+                                                                                        case (true) { need = 2; hi = 0x9F; }
+                                                                                        default {
+                                                                                            switch (c >= 0xEE & c <= 0xEF)
+                                                                                            {
+                                                                                                case (true) { need = 2; }
+                                                                                                default {
+                                                                                                    switch (c == 0xF0)
+                                                                                                    {
+                                                                                                        case (true) { need = 3; lo = 0x90; }
+                                                                                                        default {
+                                                                                                            switch (c >= 0xF1 & c <= 0xF3)
+                                                                                                            {
+                                                                                                                case (true) { need = 3; }
+                                                                                                                default {
+                                                                                                                    switch (c == 0xF4)
+                                                                                                                    {
+                                                                                                                        case (true) { need = 3; hi = 0x8F; }
+                                                                                                                        default {};
+                                                                                                                    };
+                                                                                                                };
+                                                                                                            };
+                                                                                                        };
+                                                                                                    };
+                                                                                                };
+                                                                                            };
+                                                                                        };
+                                                                                    };
+                                                                                };
+                                                                            };
+                                                                        };
+                                                                    };
+                                                                };
+                                                            };
+
+                                                            switch (need == 0)
+                                                            {
+                                                                case (true) {
+                                                                this.put(0xEF);
+                                                                this.put(0xBF);
+                                                                this.put(0xBD);
+                                                                bad = 1;
+                                                                i++;
+                                                                continue;
+                                                            }
+                                                                default
+                                                                {
+                                                                    k = 1;
+                                                                    while (k <= need)
+                                                                    {
+                                                                        b1 = pp_at(raw, got, i + k);
+                                                                        switch (b1 < lo | b1 > hi)
+                                                                        {
+                                                                            case (true) { break; }
+                                                                            default
+                                                                            {
+                                                                                lo = 0x80;
+                                                                                hi = 0xBF;
+                                                                                k++;
+                                                                            };
+                                                                        };
+                                                                    };
+
+                                                                    switch (k > need)
+                                                                    {
+                                                                        case (true) {
+                                                                        this.put_n(raw + i, need + 1);
+                                                                        i = i + need + 1;
+                                                                    }
+                                                                        default {
+                                                                        this.put(0xEF);
+                                                                        this.put(0xBF);
+                                                                        this.put(0xBD);
+                                                                        bad = 1;
+                                                                        i = i + k;
+                                                                    };
+                                                                    };
+                                                                };
+                                                            };
+                                                        };
+                                                    };
+                                                };
+
+                                                ffree(raw);
+                                                -> bad;
+            };
+
+            // The same conversion on the text of an editor buffer (n bytes). Returns 1 when replacements were made.
+            load_text(byte* text, int n) -> int
+            {
+                byte* raw = (byte*)fmalloc((u64)n + (u64)1);
+                int i;
+                if (raw == (byte*)0) { -> -1; };
+                while (i < n) { raw[i] = text[i]; i++; };
+                -> this.load_bytes(raw, n);
+            };
+
+            // Replaces the content with a source file read the way
+            // _read_source_file does: UTF-8 with BOM removed, invalid sequences
+            // replaced by U+FFFD, CRLF and CR translated to LF.
+            // Returns -1 when the file cannot be read, 1 when replacements were
+            // made, 0 otherwise.
+            load_file(byte* path) -> int
+            {
+                void* f = fopen(path, g"rb\0");
+                switch (f == (void*)0)
+                {
+                    case (true) { -> -1; }
+                    default
+                    {
+                        fseek(f, 0, SEEK_END);
+                        int size = ftell(f);
+                        fseek(f, 0, SEEK_SET);
+                        switch (size < 0)
+                        {
+                            case (true) {
+                            fclose(f);
+                            -> -1;
+                        }
+                            default
+                            {
+                                byte* raw = (byte*)fmalloc((u64)size + (u64)1);
+                                switch (raw == (byte*)0)
+                                {
+                                    case (true) {
+                                    fclose(f);
+                                    -> -1;
+                                }
+                                    default
+                                    {
+                                        int got = fread(raw, 1, size, f);
+                                        fclose(f);
+                                        switch (got < 0)
+                                        {
+                                            case (true) {
+                                            ffree(raw);
+                                            -> -1;
+                                        }
+                                            default
+                                            {
+                                                -> this.load_bytes(raw, got);
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+
+        // ===== GROWABLE INT ARRAY =====
+
+        object IntVec
+        {
+            int* arr;
+            int len, cap;
+            bool ok;
+
+            __init() -> this
+            {
+                this.len = 0;
+                this.cap = 64;
+                this.ok = true;
+                this.arr = (int*)fmalloc((u64)this.cap * (u64)(sizeof(int) / 8));
+                switch (this.arr == (int*)0)
+                {
+                    case (true) {
+                    this.ok = false;
+                    this.cap = 0;
+                }
+                    default {};
+                };
+                -> this;
+            };
+
+            __expr() -> IntVec* -> this;
+
+            __exit() -> void
+            {
+                switch (this.arr!?)
+                {
+                    case (true) { ffree((byte*)this.arr); }
+                    default {};
+                };
+                this.arr = (int*)0;
+                this.len = 0;
+                this.cap = 0;
+                ->;
+            };
+
+            push(int v) -> void
+            {
+                switch (!this.ok)
+                {
+                    case (true) { ->; }
+                    default
+                    {
+                        switch (this.len >= this.cap)
+                        {
+                            case (true) {
+                            int nc = this.cap * 2;
+                            switch (nc < 64)
+                            {
+                                case (true) { nc = 64; }
+                                default {};
+                            };
+                            u64 np;
+                            switch (this.arr == (int*)0)
+                            {
+                                case (true) {
+                                np = (u64)fmalloc((u64)nc * (u64)(sizeof(int) / 8));
+                            }
+                                default {
+                                np = frealloc((u64)this.arr, (size_t)((u64)nc * (u64)(sizeof(int) / 8)));
+                            };
+                            };
+                            switch (np == (u64)0)
+                            {
+                                case (true) {
+                                this.ok = false;
+                                ->;
+                            }
+                                default
+                                {
+                                    this.arr = (int*)np;
+                                    this.cap = nc;
+                                };
+                            };
+                        }
+                            default {};
+                        };
+                        this.arr[this.len] = v;
+                        this.len++;
+                        ->;
+                    };
+                };
+            };
+
+            pop() -> void
+            {
+                switch (this.len > 0)
+                {
+                    case (true) { this.len--; }
+                    default {};
+                };
+                ->;
+            };
+
+            clear() -> void
+            {
+                this.len = 0;
+                ->;
+            };
+        };
+
+        // ===== STRING KEYED TABLE =====
+        // Open addressing over entries of IDEKA_PP_STRIDE ints:
+        //   [0] key offset in keys   [1] key length
+        //   [2] value offset in vals [3] value length
+        //   [4] params offset in vals (psub parameters, each null terminated)
+        //   [5] params byte length   [6] params count   [7] unused
+
+        object SymTab
+        {
+            int* slots, ents;
+            int slot_cap, ent_cap, count;
+            Buf keys, vals;
+            bool ok;
+
+            __init() -> this
+            {
+                this.keys.__init();
+                this.vals.__init();
+                this.count = 0;
+                this.ok = true;
+                this.slot_cap = 256;
+                this.ent_cap = 64;
+                this.slots = (int*)fmalloc((u64)this.slot_cap * (u64)(sizeof(int) / 8));
+                this.ents = (int*)fmalloc((u64)this.ent_cap * (u64)IDEKA_PP_STRIDE * (u64)(sizeof(int) / 8));
+                switch (this.slots == (int*)0 | this.ents == (int*)0)
+                {
+                    case (true) {
+                    this.ok = false;
+                    -> this;
+                }
+                    default
+                    {
+                        int z;
+                        while (z < this.slot_cap)
+                        {
+                            this.slots[z] = 0;
+                            z++;
+                        };
+                        -> this;
+                    };
+                };
+            };
+
+            __expr() -> SymTab* -> this;
+
+            __exit() -> void
+            {
+                switch (this.slots!?)
+                {
+                    case (true) { ffree((byte*)this.slots); }
+                    default {};
+                };
+                switch (this.ents!?)
+                {
+                    case (true) { ffree((byte*)this.ents); }
+                    default {};
+                };
+                this.slots = (int*)0;
+                this.ents = (int*)0;
+                this.keys.__exit();
+                -> this.vals.__exit();
+            };
+
+            // Entry index of s[0, n), or -1
+            find(byte* s, int n) -> int
+            {
+                switch (!this.ok)
+                {
+                    case (true) { -> -1; }
+                    default
+                    {
+                        u64 h = pp_hash(s, n);
+                        int idx = (int)(h % (u64)this.slot_cap);
+                        int e, base, j;
+                        bool same;
+                        while (true)
+                        {
+                            e = this.slots[idx];
+                            switch (e == 0)
+                            {
+                                case (true) { -> -1; }
+                                default
+                                {
+                                    e = e - 1;
+                                    base = e * IDEKA_PP_STRIDE;
+                                    switch (this.ents[base + 1] == n)
+                                    {
+                                        case (true) {
+                                        same = true;
+                                        j = 0;
+                                        while (j < n)
+                                        {
+                                            switch (this.keys.mem[this.ents[base] + j] !== s[j])
+                                            {
+                                                case (true) {
+                                                same = false;
+                                                break;
+                                            }
+                                                default
+                                                {
+                                                    j++;
+                                                };
+                                            };
+                                        };
+                                        switch (same)
+                                        {
+                                            case (true) { -> e; }
+                                            default {};
+                                        };
+                                    }
+                                        default {};
+                                    };
+                                    idx++;
+                                    switch (idx >= this.slot_cap)
+                                    {
+                                        case (true) { idx = 0; }
+                                        default {};
+                                    };
+                                };
+                            };
+                        };
+                        -> -1;
+                    };
+                };
+            };
+
+            // Links entry e into slots
+            place(int e) -> void
+            {
+                int base = e * IDEKA_PP_STRIDE;
+                u64 h = pp_hash(this.keys.mem + this.ents[base], this.ents[base + 1]);
+                int idx = (int)(h % (u64)this.slot_cap);
+                while (this.slots[idx]!?)
+                {
+                    idx++;
+                    switch (idx >= this.slot_cap)
+                    {
+                        case (true) { idx = 0; }
+                        default {};
+                    };
+                };
+                this.slots[idx] = e + 1;
+                ->;
+            };
+
+            grow_slots() -> bool
+            {
+                int nc = this.slot_cap * 2;
+                int* ns = (int*)fmalloc((u64)nc * (u64)(sizeof(int) / 8));
+                switch (ns == (int*)0)
+                {
+                    case (true) {
+                    this.ok = false;
+                    -> false;
+                }
+                    default
+                    {
+                        int z, e;
+                        while (z < nc)
+                        {
+                            ns[z] = 0;
+                            z++;
+                        };
+                        ffree((byte*)this.slots);
+                        this.slots = ns;
+                        this.slot_cap = nc;
+                        while (e < this.count)
+                        {
+                            this.place(e);
+                            e++;
+                        };
+                        -> true;
+                    };
+                };
+            };
+
+            grow_ents() -> bool
+            {
+                int nc = this.ent_cap * 2;
+                u64 np = frealloc((u64)this.ents, (size_t)((u64)nc * (u64)IDEKA_PP_STRIDE * (u64)(sizeof(int) / 8)));
+                switch (np == (u64)0)
+                {
+                    case (true) {
+                    this.ok = false;
+                    -> false;
+                }
+                    default
+                    {
+                        this.ents = (int*)np;
+                        this.ent_cap = nc;
+                        -> true;
+                    };
+                };
+            };
+
+            // Entry index of s[0, n), created when missing. -1 on allocation failure.
+            // s must not point into this table.
+            intern(byte* s, int n) -> int
+            {
+                int e = this.find(s, n);
+                switch (e >= 0)
+                {
+                    case (true) { -> e; }
+                    default
+                    {
+                        switch (!this.ok)
+                        {
+                            case (true) { -> -1; }
+                            default
+                            {
+                                switch (this.count + 1 > this.ent_cap)
+                                {
+                                    case (true) {
+                                    switch (!this.grow_ents())
+                                    {
+                                        case (true) { -> -1; }
+                                        default {};
+                                    };
+                                }
+                                    default {};
+                                };
+                                switch ((this.count + 1) * 2 > this.slot_cap)
+                                {
+                                    case (true) {
+                                    switch (!this.grow_slots())
+                                    {
+                                        case (true) { -> -1; }
+                                        default {};
+                                    };
+                                }
+                                    default {};
+                                };
+                                e = this.count;
+                                int base = e * IDEKA_PP_STRIDE;
+                                this.ents[base] = this.keys.len;
+                                this.ents[base + 1] = n;
+                                this.ents[base + 2] = 0;
+                                this.ents[base + 3] = 0;
+                                this.ents[base + 4] = 0;
+                                this.ents[base + 5] = 0;
+                                this.ents[base + 6] = 0;
+                                this.ents[base + 7] = 0;
+                                this.keys.put_n(s, n);
+                                this.keys.put(0);
+                                this.count++;
+                                this.place(e);
+                                -> e;
+                            };
+                        };
+                    };
+                };
+            };
+
+            set_val(int e, byte* v, int n) -> void
+            {
+                int base = e * IDEKA_PP_STRIDE;
+                this.ents[base + 2] = this.vals.len;
+                this.ents[base + 3] = n;
+                this.vals.put_n(v, n);
+                -> this.vals.put(0);
+            };
+
+            // pcount parameter names stored as consecutive null terminated strings,
+            // plen bytes in total including the terminators
+            set_params(int e, byte* p, int plen, int pcount) -> void
+            {
+                int base = e * IDEKA_PP_STRIDE;
+                this.ents[base + 4] = this.vals.len;
+                this.ents[base + 5] = plen;
+                this.ents[base + 6] = pcount;
+                -> this.vals.put_n(p, plen);
+            };
+
+            val_ptr(int e) -> byte* -> this.vals.mem + this.ents[e * IDEKA_PP_STRIDE + 2];
+
+            val_len(int e) -> int -> this.ents[e * IDEKA_PP_STRIDE + 3];
+
+            par_ptr(int e) -> byte* -> this.vals.mem + this.ents[e * IDEKA_PP_STRIDE + 4];
+
+            par_count(int e) -> int -> this.ents[e * IDEKA_PP_STRIDE + 6];
+        };
+
+        // ===== TARGET FLAGS =====
+
+        // The target is an AArch64 processor whatever the host is: every Loader made afterwards defines it
+        bool pp_arm64 = false;
+        bool pp_x64 = false;
+        bool pp_x32 = false;
+        bool pp_a32 = false;
+        bool pp_thumb = false;
+        // 0 the host decides, 1 the target is Windows, 2 the target is Linux (set with an i386 target)
+        int pp_os = 0;
+    };
+};
+
+#endif;

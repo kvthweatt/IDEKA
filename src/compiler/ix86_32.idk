@@ -40,7 +40,7 @@
 #def IDEKA_X32 1;
 
 using IDEKA::ast;
-using IDEKA::preprocessor;
+using IDEKA::support;
 using IDEKA::types;
 using IDEKA::ir;
 
@@ -2703,6 +2703,151 @@ object X32Module
                 ->;
             };
 
+            // Two operand instruction "mn <operand word w>, dst" on the operand x.b of an atomic operation
+            x_op64(byte* mn, SI* x, int w, byte* dst) -> void
+            {
+                this.x_opd(x.b, w, R_SI);
+                this.p(f"\t{mn} \0");
+                this.pot();
+                this.p(f", {dst}\n\0");
+                ->;
+            };
+
+            // A 64 bit atomic read-modify-write at the pointer x.a. The old value is read, the new one is made in
+            // ecx:ebx from it and lock cmpxchg8b stores it, the loop repeats when another thread got there first. The
+            // pointer is in edi, edx:eax holds the old value and ecx:ebx the new one. The multiply and the divide keep
+            // edx:eax on the stack while they work.
+            x_armw64(SI* x) -> void
+            {
+                int k = x.k - Operator.ATOMIC_ADD,
+                    l1;
+                bool old = x.flag,
+                     uns = x.n == 1;
+                byte* dv;
+                this.usedi = true;
+                this.usebx = true;
+                this.x_lw(R_DI, x.a, 0);
+                if (k == Operator.ATOMIC_LOAD - Operator.ATOMIC_ADD)
+                {
+                    // compare exchange with zero: a mismatch loads the value, a match writes the same zero back
+                    this.p(g"\txorl %eax, %eax\n\txorl %edx, %edx\n\txorl %ebx, %ebx\n\txorl %ecx, %ecx\n\tlock cmpxchg8b (%edi)\n\0");
+                    old = true;
+                }
+                else
+                {
+                    l1 = this.lab();
+                    this.p(g"\tmovl (%edi), %eax\n\tmovl 4(%edi), %edx\n\0");
+                    this.plab(l1);
+                    this.p(g":\n\0");
+                    if (k == Operator.ATOMIC_SWAP - Operator.ATOMIC_ADD)
+                    {
+                        this.x_op64(g"movl\0", x, 0, g"%ebx\0");
+                        this.x_op64(g"movl\0", x, 1, g"%ecx\0");
+                    }
+                    elif (k == 2)
+                    {
+                        // low 64 bits of old * operand: lo*lo in full plus the two cross products in the high word
+                        this.usesi = true;
+                        this.p(g"\tmovl %eax, %ebx\n\tmovl %edx, %ecx\n\0");
+                        this.x_op64(g"movl\0", x, 0, g"%esi\0");
+                        this.p(g"\timull %esi, %ecx\n\tpushl %eax\n\tpushl %edx\n\0");
+                        this.x_op64(g"movl\0", x, 1, g"%edx\0");
+                        this.p(g"\timull %ebx, %edx\n\taddl %edx, %ecx\n\tmovl %ebx, %eax\n\tmull %esi\n\0");
+                        this.p(g"\taddl %edx, %ecx\n\tmovl %eax, %ebx\n\tpopl %edx\n\tpopl %eax\n\0");
+                    }
+                    elif (k == 3 | k == 4)
+                    {
+                        // the division helper takes the dividend and the divisor as four words on the stack
+                        this.needdiv = true;
+                        this.p(g"\tpushl %edx\n\tpushl %eax\n\0");
+                        this.x_opd(x.b, 1, R_SI);
+                        this.ins(g"pushl\0");
+                        this.pot();
+                        this.nl();
+                        this.x_opd(x.b, 0, R_SI);
+                        this.ins(g"pushl\0");
+                        this.pot();
+                        this.nl();
+                        this.p(g"\tpushl %edx\n\tpushl %eax\n\tcall \0");
+                        if (k == 3)
+                        {
+                            if (uns) { dv = g"__idk_udiv64\0"; } else { dv = g"__idk_sdiv64\0"; };
+                        }
+                        else
+                        {
+                            if (uns) { dv = g"__idk_urem64\0"; } else { dv = g"__idk_srem64\0"; };
+                        };
+                        this.p(f"{dv}\n\taddl $16, %esp\n\tmovl %eax, %ebx\n\tmovl %edx, %ecx\n\tpopl %eax\n\tpopl %edx\n\0");
+                    }
+                    else
+                    {
+                        this.p(g"\tmovl %eax, %ebx\n\tmovl %edx, %ecx\n\0");
+                        switch (k)
+                        {
+                            case (0)
+                            {
+                                this.x_op64(g"addl\0", x, 0, g"%ebx\0");
+                                this.x_op64(g"adcl\0", x, 1, g"%ecx\0");
+                            }
+                            case (1)
+                            {
+                                this.x_op64(g"subl\0", x, 0, g"%ebx\0");
+                                this.x_op64(g"sbbl\0", x, 1, g"%ecx\0");
+                            }
+                            case (8)
+                            {
+                                this.x_op64(g"andl\0", x, 0, g"%ebx\0");
+                                this.x_op64(g"andl\0", x, 1, g"%ecx\0");
+                            }
+                            case (9)
+                            {
+                                this.x_op64(g"orl\0", x, 0, g"%ebx\0");
+                                this.x_op64(g"orl\0", x, 1, g"%ecx\0");
+                            }
+                            case (10)
+                            {
+                                this.x_op64(g"xorl\0", x, 0, g"%ebx\0");
+                                this.x_op64(g"xorl\0", x, 1, g"%ecx\0");
+                            }
+                            case (12)
+                            {
+                                this.x_op64(g"andl\0", x, 0, g"%ebx\0");
+                                this.x_op64(g"andl\0", x, 1, g"%ecx\0");
+                                this.p(g"\tnotl %ebx\n\tnotl %ecx\n\0");
+                            }
+                            case (13)
+                            {
+                                this.x_op64(g"orl\0", x, 0, g"%ebx\0");
+                                this.x_op64(g"orl\0", x, 1, g"%ecx\0");
+                                this.p(g"\tnotl %ebx\n\tnotl %ecx\n\0");
+                            }
+                            case (14)
+                            {
+                                this.x_op64(g"xorl\0", x, 0, g"%ebx\0");
+                                this.x_op64(g"xorl\0", x, 1, g"%ecx\0");
+                                this.p(g"\tnotl %ebx\n\tnotl %ecx\n\0");
+                            }
+                            default { this.s_fail(g"atomic operator\0"); ->; };
+                        };
+                    };
+                    this.p(g"\tlock cmpxchg8b (%edi)\n\0");
+                    this.ins(g"jne\0");
+                    this.plab(l1);
+                    this.nl();
+                };
+                if (old)
+                {
+                    this.x_sw(x.res, 0, R_AX);
+                    this.x_sw(x.res, 1, R_DX);
+                }
+                else
+                {
+                    this.x_sw(x.res, 0, R_BX);
+                    this.x_sw(x.res, 1, R_CX);
+                };
+                ->;
+            };
+
             // One atomic read-modify-write at the pointer x.a. The pointer is in edi and the operand in edx, the old
             // value comes back in eax (the new one when x.flag is false). A divide keeps the operand in esi and the
             // value it expects to find in ebx.
@@ -2714,7 +2859,7 @@ object X32Module
                      uns = x.n == 1;
                 byte* S, a, c, d, res, opl, ext, divi;
                 int l1;
-                if (w == 64) { this.s_fail(g"atomic width\0"); ->; };
+                if (w == 64) { this.x_armw64(x); ->; };
                 switch (w)
                 {
                     case (8) { S = g"b\0"; a = g"%al\0"; c = g"%cl\0"; d = g"%dl\0"; }
