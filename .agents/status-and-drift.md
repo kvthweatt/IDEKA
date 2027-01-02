@@ -1,6 +1,6 @@
 # Status & Drift — Active Development Audit
 
-Pin: branch `arena/bb9243e9-ideka`, code commit
+Pin: code commit
 `6e187007511cfb6dfcd1468271221805a827d47f`, IDEKA `3.0.6` (`version.idk`),
 generated `2027-01-02T04:21:34Z`. Methodology + tag definitions:
 [`README.md`](README.md).

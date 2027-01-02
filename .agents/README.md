@@ -11,8 +11,6 @@ folder and the code disagree, **the code wins** — then fix this folder
 | | |
 |---|---|
 | Repo (upstream) | `https://github.com/kvthweatt/IDEKA` |
-| This checkout remote | `https://github.com/Hemansh2633B/IDEKA.git` (`origin`) |
-| Branch | `arena/bb9243e9-ideka` |
 | Code under audit (commit) | `6e187007511cfb6dfcd1468271221805a827d47f` — "Fix to compiler, finally eliminated the preprocessor…" (Karac V. Thweatt, 2026-12-31) |
 | Release tag | **None present in this checkout** (`git tag` is empty; shallow clone, see drift file). Version identity comes from `version.idk`: **`3.0.6` "Gracious Guillotine - Phantom"** |
 | Generated (UTC) | `2027-01-02T04:21:34Z` |
