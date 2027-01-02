@@ -1,0 +1,6260 @@
+# Stdlib Reference — Complete Catalog (source-extracted)
+
+> **How this file was built (audit method):** every `src/stdlib/**/*.idk` file was walked
+> programmatically at the pinned commit. *Signatures* = line-initial `def`/prototype/method
+> declarations containing `->`, with any `# effect {…}` / `# attenuate {…}` annotation kept
+> attached (body braces stripped; long lines marked `[truncated in catalog; see source line]`).
+> *Types* = `struct|object|union|enum|interface|cstruct <Name>` declarations. *Effects* =
+> base labels named in in-file `# effect`/`# attenuate` annotations (operator prefixes such
+> as `*`, `~`, `!` stripped). This is an index, not a copy: **always open the cited source
+> line before using a signature** (overload sets share one name; chained prototypes list
+> every overload on its own line). Status tags: coverage heuristic only — `[STABLE-cov]` =
+> a `tests/*.idk` filename shares a token with the module stem (tests were **not executed**
+> in this audit: no compiler binary exists in this checkout, see [`README.md`](README.md)
+> §Status methodology). Everything else is `[EVOLVING]` until a human runs the suite.
+> Hand-written companion: [`08-stdlib-map.md`](08-stdlib-map.md).
+
+Total stdlib `.idk` files catalogued: **105** (recursive under `src/stdlib/`).
+
+## `src/stdlib/argparse.idk` (462 lines) `[STABLE-cov]`
+- Header: argparse.idk -- Command-line argument parser for IDEKA Usage: #import "argparse.idk"; argc/argv convention (as documented): argc == 0            -> no args, arg
+- Types (3): struct ArgDef (L44), struct ArgResult (L60), object Parser (L72)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (20):
+  - L83: `def __init() -> this`
+  - L91: `def __expr() -> Parser*`
+  - L92: `def __exit() -> void`
+  - L98: `def copy_name(byte* dest, byte* src) -> void`
+  - L110: `def find_def(byte* name) -> int`
+  - L123: `def find_def_any(byte* token) -> int`
+  - L143: `def add_flag(byte* name, byte* shortname, byte* help) -> bool`
+  - L158: `def add_value(byte* name, byte* shortname, byte* help, bool required) -> bool`
+  - L173: `def add_value_default(byte* name, byte* shortname, byte* help, byte* default_val) -> bool`
+  - L183: `def add_int(byte* name, byte* shortname, byte* help, bool required) -> bool`
+  - L198: `def add_int_default(byte* name, byte* shortname, byte* help, int default_val) -> bool`
+  - L209: `def copy_result_str(byte* dest, byte* src) -> void`
+  - L228: `def parse(int argc, byte** argv) -> bool`
+  - L342: `def check_required() -> bool`
+  - L359: `def find_result(byte* name) -> int`
+  - L372: `def is_present(byte* name) -> bool`
+  - L380: `def get_flag(byte* name) -> bool`
+  - L390: `def get_value(byte* name) -> byte*`
+  - L398: `def get_int(byte* name) -> int`
+  - L407: `def print_help() -> void`
+
+## `src/stdlib/autograd.idk` (1400 lines) `[STABLE-cov]`
+- Header: autograd.idk - Automatic Differentiation (Reverse-Mode) for IDEKA Provides a tape-based reverse-mode autograd engine over float Tensors. One fmalloc at Tape ini
+- Types (3): struct GradTensor (L106), struct GradNode (L132), object Tape (L176)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (28):
+  - L182: `def __init(size_t capacity) -> this`
+  - L191: `def __exit() -> void`
+  - L201: `def __expr() -> Tape*`
+  - L207: `def push() -> int`
+  - L219: `def reset() -> void`
+  - L233: `def gt_numel(size_t ndim, size_t* dims) -> size_t`
+  - L247: `def gt_init(GradTensor* gt, Tape* tape, float* src, size_t ndim, size_t* dims) -> void`
+  - L274: `def gt_init_zero(GradTensor* gt, size_t ndim, size_t* dims) -> void`
+  - L301: `def gt_free(GradTensor* gt) -> void`
+  - L318: `def gt_free_heap(GradTensor* gt) -> void`
+  - L326: `def gt_zero_grad(GradTensor* gt) -> void`
+  - L337: `def _sigmoid(float x) -> float`
+  - L351: `def grad_add(Tape* tape, GradTensor* a, GradTensor* b) -> GradTensor*`
+  - L380: `def grad_sub(Tape* tape, GradTensor* a, GradTensor* b) -> GradTensor*`
+  - L409: `def grad_mul(Tape* tape, GradTensor* a, GradTensor* b) -> GradTensor*`
+  - L442: `def grad_matmul(Tape* tape, GradTensor* A, GradTensor* B) -> GradTensor*`
+  - L506: `def grad_relu(Tape* tape, GradTensor* x) -> GradTensor*`
+  - L534: `def grad_sigmoid(Tape* tape, GradTensor* x) -> GradTensor*`
+  - L562: `def grad_tanh_act(Tape* tape, GradTensor* x) -> GradTensor*`
+  - L590: `def grad_sum(Tape* tape, GradTensor* x) -> GradTensor*`
+  - L623: `def grad_scale(Tape* tape, GradTensor* x, float s) -> GradTensor*`
+  - L652: `def grad_neg(Tape* tape, GradTensor* x) -> GradTensor*`
+  - L683: `def grad_log(Tape* tape, GradTensor* x) -> GradTensor*`
+  - L715: `def grad_softmax(Tape* tape, GradTensor* x) -> GradTensor*`
+  - L781: `def grad_dropout(Tape* tape, GradTensor* x, float p, bool training`
+  - L856: `def grad_batchnorm(Tape* tape, GradTensor* x`
+  - L965: `def backward(Tape* tape, GradTensor* loss) -> void`
+  - L1386: `def zero_grad(GradTensor** params, int n) -> void`
+
+## `src/stdlib/autograd_vis.idk` (812 lines) `[STABLE-cov]`
+- Header: autograd_vis.idk - Computation graph and training curve visualizer for autograd.idk Renders the autograd tape as a rotating 3D computation graph and plots a rol
+- Types (6): object trait (L115), struct VisNode (L136), struct VisEdge (L143), struct GraphLayout (L153), object GLVisBackend (L166), object AutogradVis (L523)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (31):
+  - L117: `def vis_backend_init(int width, int height, byte* title) -> bool`
+  - L118: `vis_backend_begin_frame() -> void`
+  - L127: `vis_backend_end_frame() -> void`
+  - L128: `vis_backend_poll() -> bool`
+  - L129: `vis_backend_shutdown() -> void`
+  - L175: `def __init() -> this`
+  - L176: `def __exit() -> void`
+  - L177: `def __expr() -> GLVisBackend*`
+  - L179: `def vis_backend_init(int w, int h, byte* title) -> bool`
+  - L276: `def vis_backend_begin_frame() -> void`
+  - L287: `glRotatef(this.rot_y * 57.2957, 0.0, 1.0, 0.0); // auto-spin (rad->deg)`
+  - L301: `def vis_backend_fill_rect(float x, float y, float w, float h`
+  - L314: `def vis_backend_rect_outline(float x, float y, float w, float h`
+  - L327: `def vis_backend_line(float x0, float y0, float x1, float y1`
+  - L338: `def vis_backend_arrow(float fx, float fy, float tx, float ty`
+  - L369: `def vis_backend_end_frame() -> void`
+  - L375: `def vis_backend_poll() -> bool`
+  - L392: `def vis_backend_shutdown() -> void`
+  - L414: `def layout_build(GraphLayout* gl, standard::autograd::Tape* tape`
+  - L497: `def layout_node_pos(GraphLayout* gl, int slot`
+  - L534: `def __init()  -> this`
+  - L535: `def __exit()  -> void`
+  - L536: `def __expr()  -> AutogradVis*`
+  - L543: `def vis_init(AutogradVis* vis, int width, int height, byte* title) -> bool`
+  - L550: `def vis_build_graph(AutogradVis* vis, standard::autograd::Tape* tape) -> void`
+  - L557: `def vis_push_loss(AutogradVis* vis, float loss) -> void`
+  - L565: `def vis_poll(AutogradVis* vis) -> bool`
+  - L574: `def _vis_draw_graph_3d(AutogradVis* vis) -> void`
+  - L693: `def _vis_draw_loss_overlay(AutogradVis* vis) -> void`
+  - L792: `def vis_render(AutogradVis* vis) -> void`
+  - L803: `def vis_shutdown(AutogradVis* vis) -> void`
+
+## `src/stdlib/bigint.idk` (1226 lines) `[STABLE-cov]`
+- Header: Initialize a BigInt to zero
+- Types (1): struct BigInt (L10)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (33):
+  - L21: `def print_u64_decimal(u64 value) -> void`
+  - L22: `bigint_shl(BigInt* result, BigInt* a, uint n) -> void`
+  - L25: `def bigint_zero(BigInt* num) -> void`
+  - L41: `def bigint_one(BigInt* num) -> void`
+  - L58: `def bigint_from_uint(BigInt* num, uint value) -> void`
+  - L75: `def bigint_from_u64(BigInt* num, u64 value) -> void`
+  - L100: `def bigint_is_zero(BigInt* num) -> bool`
+  - L114: `def bigint_is_one(BigInt* num) -> bool`
+  - L134: `def print_hex_digit(uint digit) -> void`
+  - L148: `def bigint_print_hex(BigInt* num) -> void`
+  - L187: `def bigint_print(BigInt* num) -> void`
+  - L219: `def bigint_copy(BigInt* dest, BigInt* src) -> void`
+  - L245: `def bigint_normalize(BigInt* num) -> void`
+  - L274: `def bigint_cmp_abs(BigInt* a, BigInt* b) -> int`
+  - L294: `def bigint_cmp(BigInt* a, BigInt* b) -> int`
+  - L313: `def bigint_add_abs(BigInt* result, BigInt* a, BigInt* b) -> void`
+  - L352: `def bigint_sub_abs(BigInt* result, BigInt* a, BigInt* b) -> void`
+  - L384: `def bigint_add(BigInt* result, BigInt* a, BigInt* b) -> void`
+  - L421: `def bigint_sub(BigInt* result, BigInt* a, BigInt* b) -> void`
+  - L439: `def bigint_mul_schoolbook(BigInt* result, BigInt* a, BigInt* b) -> void`
+  - L479: `def bigint_mul_karatsuba(BigInt* result, BigInt* a, BigInt* b) -> void`
+  - L600: `def bigint_mul(BigInt* result, BigInt* a, BigInt* b) -> void`
+  - L637: `def bigint_shift_left_1(BigInt* num) -> void`
+  - L662: `def bigint_shift_right_1(BigInt* num) -> void`
+  - L680: `def bigint_shl(BigInt* result, BigInt* a, uint n) -> void`
+  - L737: `def bigint_shr(BigInt* result, BigInt* a, uint n) -> void`
+  - L789: `def bigint_divmod(BigInt* quotient, BigInt* remainder, BigInt* a, BigInt* b) -> void`
+  - L932: `def bigint_div(BigInt* result, BigInt* a, BigInt* b) -> void`
+  - L940: `def bigint_mod(BigInt* result, BigInt* a, BigInt* b) -> void`
+  - L948: `def bigint_pow_uint(BigInt* result, BigInt* base, uint exp) -> void`
+  - L980: `def bigint_modpow(BigInt* result, BigInt* base, BigInt* exp, BigInt* m) -> void`
+  - L1030: `def bigint_modinv(BigInt* result, BigInt* a, BigInt* m) -> bool`
+  - L1150: `def bigint_print_decimal(BigInt* num) -> void`
+
+## `src/stdlib/builtins/default_main_stub.idk` (3 lines) `[STABLE-cov]`
+- Header: Used in early testing
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (1):
+  - L3: `def main()->int`
+
+## `src/stdlib/builtins/file_object_raw.idk` (1492 lines) `[STABLE-cov]`
+- Header: File Object Primitive Provides object-oriented interface to C stdio file operations
+- Types (3): enum file_error_state (L30), object trait (L46), object file (L120)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (110):
+  - L25: `fflush(void*) -> int`
+  - L26: `remove(byte*) -> int`
+  - L27: `rename(byte*, byte*) -> int`
+  - L49: `def is_open() -> bool`
+  - L50: `eof() -> bool`
+  - L51: `error() -> bool`
+  - L52: `get_error() -> int`
+  - L53: `is_empty() -> bool`
+  - L54: `is_readable() -> bool`
+  - L55: `is_writable() -> bool`
+  - L56: `is_binary() -> bool`
+  - L59: `get_path() -> byte*`
+  - L60: `get_mode() -> byte*`
+  - L61: `get_size() -> int`
+  - L62: `count_bytes() -> int`
+  - L65: `close() -> bool`
+  - L66: `flush() -> bool`
+  - L69: `seek(int, int) -> bool`
+  - L70: `tell() -> int`
+  - L71: `file_rewind() -> void`
+  - L74: `count_lines() -> int`
+  - L75: `count_words() -> int`
+  - L76: `count_occurrences(byte*) -> int`
+  - L79: `read_all() -> string`
+  - L80: `read_bytes(byte*, int) -> int`
+  - L81: `read_line(byte*, int) -> bool`
+  - L82: `read_line_n(int) -> byte*`
+  - L83: `read_lines() -> byte**`
+  - L84: `read_words() -> byte**`
+  - L85: `read_from(int, int) -> byte*`
+  - L86: `read_between(int, int) -> byte*`
+  - L89: `contains(byte*) -> bool`
+  - L90: `find(byte*) -> int`
+  - L91: `find_from(byte*, int) -> int`
+  - L92: `find_all(byte*) -> int*`
+  - L93: `find_line(byte*) -> int`
+  - L94: `find_line_from(byte*, int) -> int`
+  - L95: `startswith(byte*) -> bool`
+  - L96: `endswith(byte*) -> bool`
+  - L99: `write(byte*) -> int`
+  - L100: `write_bytes(byte*, int) -> int`
+  - L101: `write_line(byte*) -> int`
+  - L102: `write_all(byte*) -> bool`
+  - L103: `append(byte*) -> int`
+  - L104: `append_line(byte*) -> int`
+  - L105: `insert_at(int, byte*) -> bool`
+  - L106: `delete_range(int, int) -> bool`
+  - L107: `replace_first(byte*, byte*) -> bool`
+  - L108: `replace_all(byte*, byte*) -> bool`
+  - L109: `replace_line(int, byte*) -> bool`
+  - L112: `truncate(int) -> bool`
+  - L113: `clear() -> bool`
+  - L114: `copy_to(byte*) -> bool`
+  - L115: `move_to(byte*) -> bool`
+  - L116: `delete_file() -> bool`
+  - L130: `def __init(byte* fpath, byte* fmode) -> this`
+  - L150: `def __init(byte* fpath, byte* fmode, byte* buf, int bufsz) -> this`
+  - L178: `def __exit() -> void`
+  - L184: `def __expr() -> void*`
+  - L196: `def eof() -> bool`
+  - L202: `def error() -> bool`
+  - L208: `def get_error() -> int`
+  - L213: `def is_empty() -> bool`
+  - L219: `def is_readable() -> bool`
+  - L232: `def is_writable() -> bool`
+  - L246: `def is_binary() -> bool`
+  - L260: `def get_path() -> byte*`
+  - L265: `def get_mode() -> byte*`
+  - L271: `def get_size() -> int`
+  - L285: `def count_bytes() -> int`
+  - L292: `def close() -> bool`
+  - L300: `def flush() -> bool`
+  - L312: `def seek(int offset, int whence) -> bool`
+  - L324: `def tell() -> int`
+  - L335: `def file_rewind() -> void`
+  - L348: `def count_lines() -> int`
+  - L368: `def count_words() -> int`
+  - L399: `def count_occurrences(byte* pattern) -> int`
+  - L458: `def read_all() -> string`
+  - L494: `def read_bytes(byte* buf, int n) -> int`
+  - L514: `def read_line(byte* buf, int bufsz) -> bool`
+  - L534: `def read_line_n(int n) -> byte*`
+  - L575: `def read_lines() -> byte**`
+  - L616: `def read_words() -> byte**`
+  - L685: `def read_from(int offset, int n) -> byte*`
+  - L714: `def read_between(int start, int end) -> byte*`
+  - L723: `def contains(byte* pattern) -> bool`
+  - L729: `def find(byte* pattern) -> int`
+  - L735: `def find_from(byte* pattern, int offset) -> int`
+  - L786: `def find_all(byte* pattern) -> int*`
+  - L852: `def find_line(byte* pattern) -> int`
+  - L858: `def find_line_from(byte* pattern, int start_line) -> int`
+  - L901: `def startswith(byte* prefix) -> bool`
+  - L936: `def endswith(byte* suffix) -> bool`
+  - L975: `def write(byte* xdata) -> int`
+  - L989: `def write_bytes(byte* xdata, int n) -> int`
+  - L1003: `def write_line(byte* xdata) -> int`
+  - L1014: `def write_all(byte* xdata) -> bool`
+  - L1034: `def append(byte* xdata) -> int`
+  - L1049: `def append_line(byte* xdata) -> int`
+  - L1063: `def insert_at(int offset, byte* xdata) -> bool`
+  - L1122: `def delete_range(int start, int end) -> bool`
+  - L1175: `def replace_first(byte* find_str, byte* repl_str) -> bool`
+  - L1224: `def replace_all(byte* find_str, byte* repl_str) -> bool`
+  - L1304: `def replace_line(int line_n, byte* repl_str) -> bool`
+  - L1387: `def truncate(int new_size) -> bool`
+  - L1426: `def clear() -> bool`
+  - L1432: `def copy_to(byte* dest_path) -> bool`
+  - L1472: `def move_to(byte* dest_path) -> bool`
+  - L1479: `def delete_file() -> bool`
+
+## `src/stdlib/builtins/socket_object_raw.idk` (778 lines) `[STABLE-cov]`
+- Header: Raw socket object, platform neutral. Holds the socket structures, the socket object and the TCP and UDP helpers written in terms of a small set of platform prim
+- Types (5): struct sockaddr_in (L21), struct sockaddr (L30), enum socket_type (L36), enum socket_error (L42), object socket (L133)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (90):
+  - L98: `def init() -> int`
+  - L99: `cleanup() -> int`
+  - L100: `get_last_error() -> int`
+  - L103: `tcp_socket() -> int`
+  - L104: `udp_socket() -> int`
+  - L105: `sock_close(int) -> int`
+  - L106: `sock_shutdown(int) -> int`
+  - L109: `sock_bind(int, sockaddr_in*) -> int`
+  - L110: `sock_listen(int, int) -> int`
+  - L111: `sock_accept(int, sockaddr_in*) -> int`
+  - L112: `sock_connect(int, sockaddr_in*) -> int`
+  - L113: `sock_send(int, byte*, int) -> int`
+  - L114: `sock_recv(int, byte*, int) -> int`
+  - L115: `sock_sendto(int, byte*, int, sockaddr_in*) -> int`
+  - L116: `sock_recvfrom(int, byte*, int, sockaddr_in*) -> int`
+  - L119: `set_nonblocking(int) -> int`
+  - L120: `set_blocking(int) -> int`
+  - L121: `set_reuseaddr(int, bool) -> int`
+  - L122: `set_recv_timeout(int, int) -> int`
+  - L123: `set_send_timeout(int, int) -> int`
+  - L126: `port_hton(u16) -> u16`
+  - L127: `port_ntoh(u16) -> u16`
+  - L128: `ip_from_string(byte*) -> u32`
+  - L129: `ip_to_string(u32) -> byte*`
+  - L130: `host_resolve_ipv4(byte*, u32*) -> bool`
+  - L131: `sock_wait_readable(int, int) -> int`
+  - L142: `def is_open() -> bool`
+  - L143: `close() -> bool`
+  - L144: `get_error() -> int`
+  - L147: `bind(u16) -> bool`
+  - L148: `listen(int) -> bool`
+  - L149: `accept() -> socket`
+  - L152: `connect(byte*, u16) -> bool`
+  - L155: `send(byte*, int) -> int`
+  - L156: `recv(byte*, int) -> int`
+  - L157: `send_all(byte*, int) -> int`
+  - L158: `recv_all(byte*, int) -> int`
+  - L161: `sendto(byte*, int, byte*, u16) -> int`
+  - L162: `recvfrom(byte*, int, sockaddr_in*) -> int`
+  - L165: `set_nonblocking(bool) -> bool`
+  - L166: `set_reuseaddr(bool) -> bool`
+  - L167: `set_recv_timeout(int) -> bool`
+  - L168: `set_send_timeout(int) -> bool`
+  - L171: `get_local_port() -> u16`
+  - L172: `get_remote_ip() -> byte*`
+  - L173: `get_remote_port() -> u16`
+  - L174: `is_tcp() -> bool`
+  - L175: `is_udp() -> bool`
+  - L180: `def __init(int sock_type) -> this`
+  - L194: `def close() -> bool`
+  - L215: `def get_error() -> int`
+  - L222: `def bind(u16 port) -> bool`
+  - L248: `def listen(int backlog) -> bool`
+  - L272: `def accept() -> socket`
+  - L306: `def connect(byte* ip_addr, u16 port) -> bool`
+  - L329: `def send(byte* datax, int length) -> int`
+  - L352: `def recv(byte* buffer, int buffer_size) -> int`
+  - L369: `def send_all(byte* datax, int length) -> int`
+  - L386: `def recv_all(byte* buffer, int length) -> int`
+  - L405: `def sendto(byte* datax, int length, byte* dest_ip, u16 dest_port) -> int`
+  - L422: `def recvfrom(byte* buffer, int buffer_size, sockaddr_in* src_addr) -> int`
+  - L441: `def set_nonblocking(bool enable) -> bool`
+  - L461: `def set_reuseaddr(bool enable) -> bool`
+  - L471: `def set_recv_timeout(int milliseconds) -> bool`
+  - L481: `def set_send_timeout(int milliseconds) -> bool`
+  - L493: `def get_local_port() -> u16`
+  - L498: `def get_remote_ip() -> byte*`
+  - L503: `def get_remote_port() -> u16`
+  - L508: `def is_tcp() -> bool`
+  - L513: `def is_udp() -> bool`
+  - L518: `def __expr() -> socket*`
+  - L523: `def __exit() -> void`
+  - L533: `def init_sockaddr(sockaddr_in* addr, u32 ip_addr, u16 port) -> void`
+  - L549: `def init_sockaddr_str(sockaddr_in* addr, byte* ip_str, u16 port) -> void`
+  - L556: `def get_ip_string(sockaddr_in* addr) -> byte*`
+  - L562: `def get_port(sockaddr_in* addr) -> u16`
+  - L568: `def is_valid_socket(int sockfd) -> bool`
+  - L577: `def tcp_server_create(u16 port, int backlog) -> int`
+  - L616: `def tcp_server_accept(int server_sockfd, sockaddr_in* client_addr) -> int`
+  - L623: `def tcp_client_connect(byte* ip_addr, u16 port) -> int`
+  - L649: `def tcp_connect_host(byte* host, u16 port) -> int`
+  - L668: `def tcp_send(int sockfd, byte* xdata, int length) -> int`
+  - L675: `def tcp_recv(int sockfd, byte* buffer, int buffer_size) -> int`
+  - L682: `def tcp_send_all(int sockfd, byte* xdata, int length) -> int`
+  - L703: `def tcp_recv_all(int sockfd, byte* buffer, int length) -> int`
+  - L723: `def tcp_close(int sockfd) -> int`
+  - L733: `def udp_socket_bind(u16 port) -> int`
+  - L755: `def udp_send(int sockfd, byte* xdata, int length, byte* dest_ip, u16 dest_port) -> int`
+  - L765: `def udp_recv(int sockfd, byte* buffer, int buffer_size, sockaddr_in* src_addr) -> int`
+  - L771: `def udp_close(int sockfd) -> int`
+
+## `src/stdlib/builtins/string_object_raw.idk` (1033 lines) `[STABLE-cov]`
+- Header: Comparison
+- Types (2): object trait (L17), object string (L108)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (147):
+  - L19: `def val() -> byte*`
+  - L20: `len() -> int`
+  - L21: `set(byte*) -> bool`
+  - L22: `clear() -> void`
+  - L23: `isempty() -> bool`
+  - L26: `equals(byte*) -> bool`
+  - L27: `compare(byte*) -> int`
+  - L28: `icompare(byte*) -> int`
+  - L31: `contains(byte*) -> bool`
+  - L32: `startswith(byte*) -> bool`
+  - L33: `endswith(byte*) -> bool`
+  - L34: `indexof(byte*) -> int`
+  - L35: `lastindexof(byte*) -> int`
+  - L36: `indexof_char(char) -> int`
+  - L37: `lastindexof_char(char) -> int`
+  - L38: `count_occurrences(byte*) -> int`
+  - L39: `count_spaces() -> int, // count_occurances(" \0")`
+  - L40: `count_lines() -> int, // count_occurances("\n\0")`
+  - L43: `charat(int) -> char`
+  - L44: `setat(int, char) -> bool`
+  - L47: `substring(int, int) -> byte*`
+  - L48: `left(int) -> byte*`
+  - L49: `right(int) -> byte*`
+  - L52: `concat(byte*) -> byte*`
+  - L53: `append(byte*) -> bool`
+  - L54: `prepend(byte*) -> bool`
+  - L57: `replace(byte*, byte*) -> byte*`
+  - L58: `replace_all(byte*, byte*) -> byte*`
+  - L59: `replace_char(char, char) -> bool`
+  - L60: `insert(int, byte*) -> bool`
+  - L61: `remove(int, int) -> bool`
+  - L64: `toupper() -> bool`
+  - L65: `tolower() -> bool`
+  - L66: `totitle() -> bool`
+  - L69: `trim() -> bool`
+  - L70: `trimstart() -> bool`
+  - L71: `trimend() -> bool`
+  - L72: `trim_char(char) -> bool`
+  - L75: `split(char) -> byte**`
+  - L76: `split_lines() -> byte**`
+  - L77: `split_words() -> byte**`
+  - L80: `isalpha() -> bool`
+  - L81: `isdigit() -> bool`
+  - L82: `isalnum() -> bool`
+  - L83: `isupper() -> bool`
+  - L84: `islower() -> bool`
+  - L87: `toint() -> int`
+  - L88: `toi32() -> i32`
+  - L89: `toi64() -> i64`
+  - L90: `tou32() -> u32`
+  - L91: `tou64() -> u64`
+  - L92: `fromint(int) -> bool`
+  - L95: `count_lines() -> int`
+  - L96: `get_line(int) -> byte*`
+  - L97: `count_words() -> int`
+  - L100: `reverse() -> bool`
+  - L101: `copy() -> byte*`
+  - L102: `hash() -> int`
+  - L103: `printval() -> void`
+  - L104: `println() -> void`
+  - L115: `def __init(byte* x) -> this`
+  - L122: `def __init(byte* x, int len) -> this`
+  - L131: `def __exit() -> void`
+  - L136: `def __expr() -> byte*`
+  - L141: `def __expr() -> this`
+  - L151: `def len() -> int`
+  - L156: `def set(byte* s) -> bool`
+  - L171: `def clear() -> void`
+  - L177: `def isempty() -> bool`
+  - L183: `def equals(byte* s) -> bool`
+  - L189: `def compare(byte* s) -> int`
+  - L194: `def icompare(byte* s) -> int`
+  - L201: `def contains(byte* substr) -> bool`
+  - L207: `def startswith(byte* prefix) -> bool`
+  - L212: `def endswith(byte* suffix) -> bool`
+  - L217: `def indexof(byte* substr) -> int`
+  - L222: `def lastindexof(byte* substr) -> int`
+  - L227: `def indexof_char(char ch) -> int`
+  - L232: `def lastindexof_char(char ch) -> int`
+  - L237: `def count_occurrences(byte* substr) -> int`
+  - L242: `def count_spaces() -> int`
+  - L247: `def count_lines() -> int`
+  - L253: `def charat(int index) -> char`
+  - L262: `def setat(int index, char ch) -> bool`
+  - L273: `def substring(int start, int length) -> byte*`
+  - L286: `def left(int n) -> byte*`
+  - L299: `def right(int n) -> byte*`
+  - L313: `def concat(byte* s) -> byte*`
+  - L318: `def append(byte* s) -> bool`
+  - L338: `def prepend(byte* s) -> bool`
+  - L359: `def replace(byte* find, byte* replace) -> byte*`
+  - L364: `def replace_all(byte* find, byte* replace) -> byte*`
+  - L402: `def replace_char(char oldch, char newch) -> bool`
+  - L414: `def insert(int pos, byte* s) -> bool`
+  - L454: `def remove(int start, int length) -> bool`
+  - L494: `def toupper() -> bool`
+  - L503: `def tolower() -> bool`
+  - L512: `def totitle() -> bool`
+  - L538: `def trim() -> bool`
+  - L570: `def trimstart() -> bool`
+  - L594: `def trimend() -> bool`
+  - L612: `def trim_char(char ch) -> bool`
+  - L645: `def isalpha() -> bool`
+  - L661: `def isdigit() -> bool`
+  - L677: `def isalnum() -> bool`
+  - L693: `def isupper() -> bool`
+  - L716: `def islower() -> bool`
+  - L740: `def toint() -> int`
+  - L745: `def toi32() -> i32`
+  - L750: `def toi64() -> i64`
+  - L755: `def tou32() -> u32`
+  - L760: `def tou64() -> u64`
+  - L765: `def fromint(int value) -> bool`
+  - L778: `def get_line(int line_num) -> byte*`
+  - L783: `def count_words() -> int`
+  - L789: `def split(char delimiter) -> byte**`
+  - L825: `def split_lines() -> byte**`
+  - L830: `def split_words() -> byte**`
+  - L836: `def reverse() -> bool`
+  - L848: `def copy() -> byte*`
+  - L853: `def hash() -> int`
+  - L864: `def printval() -> void`
+  - L869: `def println() -> void`
+  - L880: `def substring(int start, int length) -> ~byte*`
+  - L885: `def left(int n) -> ~byte*`
+  - L890: `def right(int n) -> ~byte*`
+  - L895: `def concat(byte* s) -> ~byte*`
+  - L900: `def replace(byte* find, byte* replace) -> ~byte*`
+  - L905: `def replace_all(byte* find, byte* replace) -> ~byte*`
+  - L910: `def copy() -> ~byte*`
+  - L916: `def val() -> ~byte*`
+  - L921: `def len() -> ~int`
+  - L927: `def toupper() -> ~string`
+  - L934: `def tolower() -> ~string`
+  - L941: `def totitle() -> ~string`
+  - L948: `def trim() -> ~string`
+  - L955: `def trimstart() -> ~string`
+  - L962: `def trimend() -> ~string`
+  - L969: `def reverse() -> ~string`
+  - L976: `def trim_char(char ch) -> ~string`
+  - L983: `def replace_char(char oldch, char newch) -> ~string`
+  - L990: `def append(byte* s) -> ~string`
+  - L997: `def prepend(byte* s) -> ~string`
+  - L1004: `def insert(int pos, byte* s) -> ~string`
+  - L1011: `def remove(int start, int length) -> ~string`
+  - L1019: `print(string s)->void`
+  - L1024: `println(string s)->void`
+
+## `src/stdlib/collections.idk` (2563 lines) `[EVOLVING]`
+- Header: IDEKA Collections Library Provides dynamic, generic collection types for the reduced specification.
+- Types (18): object trait (L38), object Array (L54), struct HMBucket (L254), struct HMIBucket (L262), object HashMap (L372), object HashMapInt (L738), struct LLNode (L1009), object LinkedList (L1030), object Stack (L1309), object Queue (L1379), object Deque (L1458), object RingBuffer (L1610), struct HSBucket (L1750), object HashSet (L1769), struct HSIBucket (L2050), object HashSetInt (L2067), object MinHeap (L2314), object SmartPtr (L2486)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (167):
+  - L40: `_grow() -> bool`
+  - L41: `_ptr(size_t) -> byte*`
+  - L42: `len() -> size_t`
+  - L43: `push(void* src) -> bool`
+  - L44: `pop(void* dst) -> bool`
+  - L45: `get(size_t i) -> void*`
+  - L46: `set(size_t i, void* src) -> bool`
+  - L47: `insert(size_t i, void* src) -> bool`
+  - L48: `remove(size_t i) -> bool`
+  - L49: `clear() -> void`
+  - L50: `contains(void* src) -> bool`
+  - L62: `__init(size_t elem_size) -> this`
+  - L72: `__exit() -> void`
+  - L82: `__expr() -> Array* -> this`
+  - L103: `_ptr(size_t i) -> byte* -> this.buf + i * this.elem_size`
+  - L108: `len() -> size_t -> this.len`
+  - L274: `hm_hash_str(byte* key) -> u64`
+  - L295: `hm_hash_u64(u64 key) -> u64`
+  - L316: `hm_str_eq(byte* a, byte* b) -> bool`
+  - L342: `hm_str_dup(byte* src) -> byte*`
+  - L361: `_insert_nocopy(u64 hash, byte* key, void* value) -> void`
+  - L362: `_resize() -> void`
+  - L363: `hm_get(byte* key) -> void*`
+  - L364: `hm_set(byte* key, void* value) -> void`
+  - L365: `hm_has(byte* key) -> bool`
+  - L366: `hm_remove(byte* key) -> bool`
+  - L367: `hm_count() -> u64`
+  - L368: `hm_capacity() -> u64`
+  - L378: `__init(u64 initial_cap) -> this`
+  - L417: `__expr() -> HashMap*`
+  - L727: `_insert_raw(u64 hash, u64 key, void* value) -> void`
+  - L729: `hmi_get(u64 key) -> void*`
+  - L730: `hmi_set(u64 key, void* value) -> void`
+  - L731: `hmi_has(u64 key) -> bool`
+  - L732: `hmi_remove(u64 key) -> bool`
+  - L733: `hmi_count() -> u64`
+  - L734: `hmi_capacity() -> u64`
+  - L772: `__expr() -> HashMapInt*`
+  - L1018: `push_front(void* value) -> LLNode*`
+  - L1019: `push_back(void* value)  -> LLNode*`
+  - L1020: `pop_front()             -> void*`
+  - L1021: `pop_back()              -> void*`
+  - L1022: `peek_front()            -> void*`
+  - L1023: `peek_back()             -> void*`
+  - L1024: `remove_node(LLNode* n)  -> void*`
+  - L1025: `ll_len()                -> size_t`
+  - L1026: `ll_clear()              -> void`
+  - L1041: `__init(size_t pool_cap) -> this`
+  - L1085: `__expr() -> LinkedList*`
+  - L1120: `push_back(void* value) -> LLNode*`
+  - L1147: `pop_front() -> void*`
+  - L1176: `pop_back() -> void*`
+  - L1205: `peek_front() -> void*`
+  - L1217: `peek_back() -> void*`
+  - L1230: `remove_node(LLNode* n) -> void*`
+  - L1260: `ll_len() -> size_t`
+  - L1268: `ll_clear() -> void`
+  - L1301: `stack_push(void* value) -> bool`
+  - L1302: `stack_pop()             -> void*`
+  - L1303: `stack_peek()            -> void*`
+  - L1304: `stack_len()             -> size_t`
+  - L1305: `stack_empty()           -> bool`
+  - L1313: `__init(size_t cap) -> this`
+  - L1325: `__expr() -> Stack*`
+  - L1336: `stack_pop() -> void*`
+  - L1341: `stack_peek() -> void*`
+  - L1346: `stack_len() -> size_t`
+  - L1351: `stack_empty() -> bool`
+  - L1371: `enqueue(void* value) -> bool`
+  - L1372: `dequeue()            -> void*`
+  - L1373: `queue_peek()         -> void*`
+  - L1374: `queue_len()          -> size_t`
+  - L1375: `queue_empty()        -> bool`
+  - L1395: `__expr() -> Queue*`
+  - L1406: `dequeue() -> void*`
+  - L1411: `queue_peek() -> void*`
+  - L1416: `queue_len() -> size_t`
+  - L1421: `queue_empty() -> bool`
+  - L1445: `dq_push_front(void* value) -> bool`
+  - L1446: `dq_push_back(void* value)  -> bool`
+  - L1447: `dq_pop_front()             -> void*`
+  - L1448: `dq_pop_back()              -> void*`
+  - L1449: `dq_peek_front()            -> void*`
+  - L1450: `dq_peek_back()             -> void*`
+  - L1451: `dq_len()                   -> size_t`
+  - L1452: `dq_full()                  -> bool`
+  - L1453: `dq_empty()                 -> bool`
+  - L1454: `dq_clear()                 -> void`
+  - L1487: `__expr() -> Deque*`
+  - L1492: `dq_push_back(void* value) -> bool`
+  - L1516: `dq_pop_front() -> void*`
+  - L1528: `dq_pop_back() -> void*`
+  - L1540: `dq_peek_front() -> void*`
+  - L1549: `dq_peek_back() -> void*`
+  - L1559: `dq_len() -> size_t`
+  - L1564: `dq_full() -> bool`
+  - L1569: `dq_empty() -> bool`
+  - L1574: `dq_clear() -> void`
+  - L1598: `rb_write(byte* src, size_t n) -> size_t`
+  - L1599: `rb_read(byte* dst, size_t n)  -> size_t`
+  - L1600: `rb_peek(byte* dst, size_t n)  -> size_t`
+  - L1601: `rb_skip(size_t n)             -> size_t`
+  - L1602: `rb_available()                -> size_t`
+  - L1603: `rb_free_space()               -> size_t`
+  - L1604: `rb_empty()                    -> bool`
+  - L1605: `rb_full()                     -> bool`
+  - L1606: `rb_clear()                    -> void`
+  - L1638: `__expr() -> RingBuffer*`
+  - L1661: `rb_read(byte* dst, size_t n) -> size_t`
+  - L1678: `rb_peek(byte* dst, size_t n) -> size_t`
+  - L1694: `rb_skip(size_t n) -> size_t`
+  - L1705: `rb_available() -> size_t`
+  - L1710: `rb_free_space() -> size_t`
+  - L1715: `rb_empty() -> bool`
+  - L1720: `rb_full() -> bool`
+  - L1725: `rb_clear() -> void`
+  - L1759: `_hs_probe(u64 hash, byte* key)  -> void`
+  - L1760: `_hs_resize()                    -> void`
+  - L1761: `set_add(byte* key)              -> void`
+  - L1762: `set_has(byte* key)              -> bool`
+  - L1763: `set_remove(byte* key)           -> bool`
+  - L1764: `set_count()                     -> u64`
+  - L1765: `set_capacity()                  -> u64`
+  - L1779: `__init(u64 initial_cap, u64 key_pool_bytes) -> this`
+  - L1812: `__expr() -> HashSet*`
+  - L1819: `_hs_pool_dup(byte* src) -> byte*`
+  - L1845: `_hs_probe(u64 hash, byte* key) -> void`
+  - L1893: `_hs_resize() -> void`
+  - L1922: `set_add(byte* key) -> void`
+  - L1939: `set_has(byte* key) -> bool`
+  - L1972: `set_remove(byte* key) -> bool`
+  - L2027: `set_count() -> u64`
+  - L2032: `set_capacity() -> u64`
+  - L2057: `_hsib_probe(u64 hash, u64 key) -> void`
+  - L2058: `_hsib_resize()                 -> void`
+  - L2059: `seti_add(u64 key)              -> void`
+  - L2060: `seti_has(u64 key)              -> bool`
+  - L2061: `seti_remove(u64 key)           -> bool`
+  - L2062: `seti_count()                   -> u64`
+  - L2063: `seti_capacity()                -> u64`
+  - L2100: `__expr() -> HashSetInt*`
+  - L2149: `_hsib_resize() -> void`
+  - L2178: `seti_add(u64 key) -> void`
+  - L2189: `seti_has(u64 key) -> bool`
+  - L2217: `seti_remove(u64 key) -> bool`
+  - L2269: `seti_count() -> u64`
+  - L2274: `seti_capacity() -> u64`
+  - L2305: `heap_push(void* value) -> bool`
+  - L2306: `heap_pop()             -> void*`
+  - L2307: `heap_peek()            -> void*`
+  - L2308: `heap_len()             -> size_t`
+  - L2309: `heap_empty()           -> bool`
+  - L2310: `heap_clear()           -> void`
+  - L2319: `__init(void* cmp) -> this`
+  - L2332: `__expr() -> MinHeap*`
+  - L2375: `heap_pop() -> void*`
+  - L2435: `heap_peek() -> void*`
+  - L2446: `heap_len() -> size_t`
+  - L2451: `heap_empty() -> bool`
+  - L2456: `heap_clear() -> void`
+  - L2480: `valid() -> bool`
+  - L2481: `reset() -> void`
+  - L2491: `__init() -> this`
+  - L2498: `__init(T* existing) -> this`
+  - L2515: `__expr() -> SmartPtr<T>*`
+  - L2523: `get() -> T*`
+  - L2553: `take() -> T*`
+
+## `src/stdlib/concurrency.idk` (256 lines) `[STABLE-cov]`
+- Header: concurrency.idk - Channels and a thread pool built on threading.idk. CHANNEL: bounded blocking queue of u64 values (pointers or integers) channel_init(CHANNEL*,
+- Types (3): struct CHANNEL (L36), struct POOL_TASK (L44), struct THREAD_POOL (L50)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (11):
+  - L61: `def channel_init(CHANNEL* c, int cap) -> int`
+  - L76: `def channel_send(CHANNEL* c, u64 v) -> bool`
+  - L92: `def channel_recv(CHANNEL* c, u64* out) -> bool`
+  - L109: `def channel_try_recv(CHANNEL* c, u64* out) -> int`
+  - L126: `def channel_close(CHANNEL* c) -> void`
+  - L135: `def channel_destroy(CHANNEL* c) -> void`
+  - L148: `def pool_worker(void* arg) -> void*`
+  - L180: `def pool_shutdown(THREAD_POOL* p) -> void`
+  - L198: `def pool_init(THREAD_POOL* p, int workers, int queue_cap) -> int`
+  - L226: `def pool_submit(THREAD_POOL* p, void* job, void* arg) -> bool`
+  - L246: `def pool_wait(THREAD_POOL* p) -> void`
+
+## `src/stdlib/console.idk` (587 lines) `[EVOLVING]`
+- Header: redconsole.idk - IDEKA Console Control Library Provides cursor positioning, color control, and region management for building TUI applications without clearing 
+- Types (1): object Console (L166)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (42):
+  - L44: `GetConsoleScreenBufferInfo(CONH, void*)                         -> bool`
+  - L45: `SetConsoleCursorPosition(CONH, i32)                             -> bool`
+  - L46: `SetConsoleTextAttribute(CONH, i16)                              -> bool`
+  - L47: `GetConsoleCursorInfo(CONH, void*)                               -> bool`
+  - L48: `SetConsoleCursorInfo(CONH, void*)                               -> bool`
+  - L49: `FillConsoleOutputCharacterA(CONH, byte, i32, i32, i32*)         -> bool`
+  - L50: `FillConsoleOutputAttribute(CONH, i16, i32, i32, i32*)           -> bool`
+  - L51: `WriteConsoleOutputCharacterA(CONH, byte*, i32, i32, i32*)       -> bool`
+  - L52: `WriteConsoleOutputAttribute(CONH, i16*, i32, i32, i32*)         -> bool`
+  - L53: `ReadConsoleOutputCharacterA(CONH, byte*, i32, i32, i32*)        -> bool`
+  - L54: `ReadConsoleOutputAttribute(CONH, i16*, i32, i32, i32*)          -> bool`
+  - L55: `ScrollConsoleScreenBufferA(CONH, void*, void*, i32, void*)      -> bool`
+  - L56: `SetConsoleWindowInfo(CONH, bool, void*)                         -> bool`
+  - L57: `SetConsoleScreenBufferSize(CONH, i32)                           -> bool`
+  - L129: `def make_coord(i16 x, i16 y) -> i32`
+  - L134: `def coord_x(i32 coord) -> i16`
+  - L139: `def coord_y(i32 coord) -> i16`
+  - L176: `def __init() -> this`
+  - L188: `def __expr() -> Console*`
+  - L193: `def __exit() -> void -> (void)this`
+  - L201: `def refresh_size() -> void`
+  - L218: `def get_width() -> i16`
+  - L223: `def get_height() -> i16`
+  - L233: `def cursor_set(i16 x, i16 y) -> void`
+  - L240: `def cursor_get() -> i32`
+  - L258: `def cursor_save() -> void`
+  - L264: `def cursor_restore() -> void`
+  - L270: `def cursor_visible(bool visible) -> void`
+  - L284: `def set_attr(i16 attr) -> void`
+  - L290: `def save_attr() -> void`
+  - L307: `def restore_attr() -> void`
+  - L313: `def reset_attr() -> void`
+  - L324: `def write(byte* msg) -> void`
+  - L340: `def write_at(i16 x, i16 y, byte* msg) -> void`
+  - L354: `def write_at_colored(i16 x, i16 y, i16 attr, byte* msg) -> void`
+  - L377: `def clear_line(i16 y) -> void`
+  - L388: `def clear_line_attr(i16 y, i16 attr) -> void`
+  - L399: `def clear_region(i16 x, i16 y, i16 w, i16 h) -> void`
+  - L417: `def clear_screen() -> void`
+  - L437: `def scroll_up(i16 top_row, i16 bottom_row, i16 lines) -> void`
+  - L470: `def progress_bar(i16 row, byte* labelx, i32 done, i32 total) -> void`
+  - L568: `def spinner(i16 x, i16 y, i32 tick) -> void`
+
+## `src/stdlib/containers.idk` (1089 lines) `[STABLE-cov]`
+- Header: containers.idk - Typed, generic containers for IDEKA. Unlike collections.idk (void* / byte payloads), every container here is a template over its element type, 
+- Types (7): object trait (L91), object DynArray (L104), object RingBuffer (L286), object MinHeap (L412), object HashMap (L521), object HashSet (L718), object StrHashMap (L872)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (60):
+  - L54: `str_hash(byte* s) -> u64`
+  - L66: `str_eq(byte* a, byte* b) -> bool`
+  - L77: `str_dup(byte* s) -> byte*`
+  - L93: `len() -> size_t`
+  - L94: `is_empty() -> bool`
+  - L95: `clear() -> void`
+  - L99: `capacity() -> size_t`
+  - L100: `reserve(size_t n) -> bool`
+  - L110: `__init() -> this`
+  - L118: `__init(size_t initial) -> this`
+  - L127: `__exit() -> void`
+  - L137: `__expr() -> DynArray<T>*`
+  - L149: `reserve(size_t want) -> bool`
+  - L168: `push(T v) -> bool`
+  - L177: `pop(T* out) -> bool`
+  - L186: `at(size_t i) -> T`
+  - L192: `ptr(size_t i) -> T*`
+  - L199: `get(size_t i, T* out) -> bool`
+  - L206: `set(size_t i, T v) -> bool`
+  - L214: `raw() -> T*`
+  - L219: `insert(size_t i, T v) -> bool`
+  - L235: `remove_at(size_t i) -> bool`
+  - L249: `swap_remove(size_t i) -> bool`
+  - L258: `index_of(T v) -> i64`
+  - L269: `contains(T v) -> bool`
+  - L312: `__expr() -> RingBuffer<T>*`
+  - L321: `_grow() -> bool`
+  - L339: `push_back(T v) -> bool`
+  - L350: `push_front(T v) -> bool`
+  - L362: `pop_front(T* out) -> bool`
+  - L371: `pop_back(T* out) -> bool`
+  - L379: `peek_front(T* out) -> bool`
+  - L386: `peek_back(T* out) -> bool`
+  - L436: `__expr() -> MinHeap<T>*`
+  - L477: `peek(T* out) -> bool`
+  - L553: `__expr() -> HashMap<K, V>*`
+  - L563: `_find(K key) -> i64`
+  - L579: `_rehash(size_t ncap) -> bool`
+  - L623: `put(K key, V value) -> bool`
+  - L654: `get(K key, V* out) -> bool`
+  - L662: `get_or(K key, V fallback) -> V`
+  - L670: `find(K key) -> V*`
+  - L677: `contains(K key) -> bool`
+  - L682: `remove(K key) -> bool`
+  - L701: `slots() -> size_t`
+  - L703: `slot_used(size_t i) -> bool`
+  - L708: `key_at(size_t i) -> K`
+  - L710: `val_at(size_t i) -> V`
+  - L747: `__expr() -> HashSet<K>*`
+  - L811: `add(K key) -> bool`
+  - L892: `_free_keys() -> void`
+  - L919: `__expr() -> StrHashMap<V>*`
+  - L928: `_find(byte* key) -> i64`
+  - L999: `put(byte* key, V value) -> bool`
+  - L1029: `get(byte* key, V* out) -> bool`
+  - L1037: `get_or(byte* key, V fallback) -> V`
+  - L1044: `find(byte* key) -> V*`
+  - L1051: `contains(byte* key) -> bool`
+  - L1056: `remove(byte* key) -> bool`
+  - L1082: `key_at(size_t i) -> byte*`
+
+## `src/stdlib/crc32.idk` (52 lines) `[STABLE-cov]`
+- Header: crc32.idk - CRC32 library (IEEE 802.3, reflected polynomial 0xEDB88320)
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (2):
+  - L11: `def compute(byte* buf, uint length) -> uint`
+  - L48: `def of_string(byte* str) -> uint`
+
+## `src/stdlib/cryptography.idk` (6167 lines) `[EVOLVING]`
+- Header: cryptography.idk - Cryptography Library
+- Types (9): struct SHA256_CTX (L41), struct SHA384_CTX (L328), struct MD5_CTX (L742), struct AES_CTX (L985), struct GCM_CTX (L1395), struct POLY1305 (L1870), struct RSA_MONT (L4252), struct P384_PT (L4923), struct X509_CERT (L5491)
+- Effect labels annotated in-file: Crypto, Crypto.Decrypt, Crypto.Encrypt, Crypto.Hash, Crypto.Key, Crypto.Random
+- Signatures (240):
+  - L70: `def rotr(u32 value, u32 n) -> u32`
+  - L76: `def ch(u32 x, u32 y, u32 z) -> u32`
+  - L81: `def maj(u32 x, u32 y, u32 z) -> u32`
+  - L86: `def sigma0(u32 x) -> u32`
+  - L91: `def sigma1(u32 x) -> u32`
+  - L96: `def gamma0(u32 x) -> u32`
+  - L101: `def gamma1(u32 x) -> u32`
+  - L107: `def sha256_init(SHA256_CTX* ctx) -> void`
+  - L137: `def sha256_transform(SHA256_CTX* ctx, byte* datax) -> void`
+  - L193: `def sha256_update(SHA256_CTX* ctx, byte* datax, u64 len) -> void`
+  - L210: `def sha256_final(SHA256_CTX* ctx, byte* hash) -> void`
+  - L363: `def rotr64(u64 value, u64 n) -> u64`
+  - L369: `def ch64(u64 x, u64 y, u64 z) -> u64`
+  - L374: `def maj64(u64 x, u64 y, u64 z) -> u64`
+  - L380: `def Sigma0(u64 x) -> u64`
+  - L385: `def Sigma1(u64 x) -> u64`
+  - L391: `def sigma0_64(u64 x) -> u64`
+  - L396: `def sigma1_64(u64 x) -> u64`
+  - L403: `def sha384_init(SHA384_CTX* ctx) -> void`
+  - L420: `def sha384_transform(SHA384_CTX* ctx, byte* datax) -> void`
+  - L478: `def sha384_update(SHA384_CTX* ctx, byte* datax, u64 len) -> void`
+  - L502: `def sha384_final(SHA384_CTX* ctx, byte* hash) -> void`
+  - L563: `def sha384(byte* datax, u64 len, byte* hash) -> void`
+  - L579: `def sha512_init(SHA384_CTX* ctx) -> void`
+  - L596: `def sha512_update(SHA384_CTX* ctx, byte* datax, u64 len) -> void`
+  - L602: `def sha512_final(SHA384_CTX* ctx, byte* hash) -> void`
+  - L659: `def sha512(byte* datax, u64 len, byte* hash) -> void`
+  - L674: `def sha1_rotl(u32 x, u32 n) -> u32`
+  - L679: `def sha1_block(u32* h, byte* blk) -> void`
+  - L706: `def sha1(byte* msg, int len, byte* out) -> void`
+  - L778: `def rotl(u32 value, u32 n) -> u32`
+  - L784: `def F(u32 x, u32 y, u32 z) -> u32`
+  - L789: `def G(u32 x, u32 y, u32 z) -> u32`
+  - L794: `def H(u32 x, u32 y, u32 z) -> u32`
+  - L799: `def I(u32 x, u32 y, u32 z) -> u32`
+  - L805: `def md5_init(MD5_CTX* ctx) -> void`
+  - L816: `def md5_transform(MD5_CTX* ctx, byte* block) -> void`
+  - L884: `def md5_update(MD5_CTX* ctx, byte* datax, u64 len) -> void`
+  - L935: `def md5_final(MD5_CTX* ctx, byte* digest) -> void`
+  - L1039: `def gmul2(byte b) -> byte`
+  - L1053: `def gmul3(byte b) -> byte`
+  - L1059: `def sub_bytes(byte* state) -> void`
+  - L1070: `def inv_sub_bytes(byte* state) -> void`
+  - L1081: `def shift_rows(byte* state) -> void`
+  - L1110: `def inv_shift_rows(byte* state) -> void`
+  - L1139: `def mix_columns(byte* state) -> void`
+  - L1159: `def inv_mix_columns(byte* state) -> void`
+  - L1204: `def add_round_key(byte* state, u32* round_key) -> void`
+  - L1220: `def sub_word(u32 word) -> u32`
+  - L1229: `def rot_word(u32 word) -> u32`
+  - L1235: `def aes_key_expansion(AES_CTX* ctx, byte* key) -> void`
+  - L1266: `def aes_key_expansion_256(AES_CTX* ctx, byte* key) -> void`
+  - L1299: `def aes_encrypt_block(AES_CTX* ctx, byte* plaintext, byte* ciphertext) -> void`
+  - L1337: `def aes_decrypt_block(AES_CTX* ctx, byte* ciphertext, byte* plaintext) -> void`
+  - L1411: `def ghash_mul(byte* X, byte* Y) -> void`
+  - L1473: `def ghash_update(byte* H, byte* input, int len, byte* tag) -> void`
+  - L1517: `def gcm_inc32(byte* ctr) -> void`
+  - L1536: `def gcm_init(GCM_CTX* ctx, byte* key) -> void`
+  - L1556: `def gcm_init_256(GCM_CTX* ctx, byte* key) -> void`
+  - L1584: `def gcm_encrypt(GCM_CTX* ctx`
+  - L1690: `def gcm_decrypt(GCM_CTX* ctx`
+  - L1800: `def cc_rotl(u32 x, u32 n) -> u32`
+  - L1805: `def cc_le32(byte* p) -> u32`
+  - L1810: `def cc_put32(byte* p, u32 v) -> void`
+  - L1818: `def cc_qr(u32* x, int a, int b, int c, int d) -> void`
+  - L1827: `def chacha20_block(byte* key, u32 counter, byte* nonce, byte* out) -> void`
+  - L1853: `def chacha20_xor(byte* key, u32 counter, byte* nonce, byte* inp, int len, byte* out) -> void`
+  - L1879: `def poly_init(POLY1305* p, byte* key) -> void`
+  - L1896: `def poly_block(POLY1305* p, byte* m, u64 hibit) -> void`
+  - L1928: `def poly_update(POLY1305* p, byte* m, int len) -> void`
+  - L1947: `def poly_final(POLY1305* p, byte* tag) -> void`
+  - L2000: `def poly1305_mac(byte* key, byte* msg, int len, byte* tag) -> void`
+  - L2009: `def chachapoly_tag(byte* key, byte* nonce, byte* aad, int aad_len, byte* cipher, int cipher_len, byte* tag) -> void`
+  - L2031: `def chachapoly_encrypt(byte* key, byte* nonce, byte* aad, int aad_len`
+  - L2038: `def chachapoly_decrypt(byte* key, byte* nonce, byte* aad, int aad_len`
+  - L2073: `def fe_from_bytes(BigInt* out, byte* src) -> void`
+  - L2093: `def fe_to_bytes(byte* dst, BigInt* src) -> void`
+  - L2114: `def fe_set_p(BigInt* p) -> void`
+  - L2137: `def fe_add(BigInt* out, BigInt* a, BigInt* b) -> void`
+  - L2146: `def fe_sub(BigInt* out, BigInt* a, BigInt* b) -> void`
+  - L2169: `def fe_mul(BigInt* out, BigInt* a, BigInt* b) -> void`
+  - L2178: `def fe_sq(BigInt* out, BigInt* a) -> void`
+  - L2185: `def fe_cswap(BigInt* a, BigInt* b, u64 cond) -> void`
+  - L2198: `def fe_invert(BigInt* out, BigInt* a) -> void`
+  - L2243: `def x25519(byte* out, byte* scalar, byte* point) -> void`
+  - L2307: `def x25519_pubkey(byte* out, byte* scalar) -> void`
+  - L2339: `def fe_copy(u64* r, u64* a) -> void`
+  - L2345: `def fe_zero(u64* r) -> void`
+  - L2351: `def fe_one(u64* r) -> void`
+  - L2358: `def fe_fold(u64* r, u64 c) -> void`
+  - L2376: `def fe_add(u64* r, u64* a, u64* b) -> void`
+  - L2389: `def fe_sub(u64* r, u64* a, u64* b) -> void`
+  - L2415: `def fe_mul(u64* r, u64* a, u64* b) -> void`
+  - L2448: `def fe_sq(u64* r, u64* a) -> void`
+  - L2453: `def fe_neg(u64* r, u64* a) -> void`
+  - L2461: `def fe_tobytes(byte* out, u64* a) -> void`
+  - L2499: `def fe_frombytes(u64* r, byte* inp) -> void`
+  - L2509: `def fe_isneg(u64* a) -> int`
+  - L2516: `def fe_equal(u64* a, u64* b) -> int`
+  - L2528: `def fe_sqk(u64* r, u64* a, int k) -> void`
+  - L2537: `def fe_pow250(u64* r, u64* t11, u64* z) -> void`
+  - L2564: `def fe_invert(u64* r, u64* z) -> void`
+  - L2573: `def fe_pow22523(u64* r, u64* z) -> void`
+  - L2581: `def fe_small(u64* r, u64 v) -> void`
+  - L2589: `def pt_add(u64* r, u64* p, u64* q) -> void`
+  - L2613: `def pt_copy(u64* r, u64* p) -> void`
+  - L2619: `def pt_identity(u64* r) -> void`
+  - L2627: `def pt_neg(u64* r, u64* p) -> void`
+  - L2636: `def pt_scalarmult(u64* r, byte* k, u64* p) -> void`
+  - L2653: `def pt_encode(byte* out, u64* p) -> void`
+  - L2664: `def pt_decode(u64* r, byte* inp) -> int`
+  - L2702: `def ed_init() -> void`
+  - L2729: `def sc_geq_l(u64* a) -> int`
+  - L2743: `def sc_sub_l(u64* a) -> void`
+  - L2760: `def sc_reduce(u64* inp16, u64* out8) -> void`
+  - L2779: `def sc_from_bytes(u64* out16, byte* inp, int n) -> void`
+  - L2786: `def sc_to_bytes(byte* out, u64* a8) -> void`
+  - L2793: `def sc_muladd(u64* r, u64* a, u64* b, u64* c) -> void`
+  - L2822: `def ed_expand(byte* seed, byte* a, byte* prefix) -> void`
+  - L2833: `def ed25519_publickey(byte* seed, byte* pub) -> void`
+  - L2843: `def ed25519_sign(byte* seed, byte* msg, int msg_len, byte* sig) -> void`
+  - L2884: `def ed25519_verify(byte* pub, byte* msg, int msg_len, byte* sig) -> int`
+  - L2937: `def hmac_sha256(byte* key, int key_len`
+  - L2992: `def hkdf_extract(byte* salt, int salt_len`
+  - L3029: `def hkdf_expand(byte* prk`
+  - L3114: `def hkdf(byte* salt, int salt_len`
+  - L3128: `def hmac_sha2_128(byte* key, int key_len`
+  - L3173: `def hmac_sha384(byte* key, int key_len, byte* msg, int msg_len, byte* out) -> void`
+  - L3178: `def hmac_sha512(byte* key, int key_len, byte* msg, int msg_len, byte* out) -> void`
+  - L3186: `def hkdf_extract_sha384(byte* salt, int salt_len`
+  - L3205: `def hkdf_expand_sha384(byte* prk`
+  - L3264: `def pbkdf2_buf(byte* pw, int pw_len, byte* sbuf, int salt_len, int iterations`
+  - L3295: `def pbkdf2_core(byte* pw, int pw_len, byte* salt, int salt_len, int iterations`
+  - L3305: `def pbkdf2_sha256(byte* pw, int pw_len, byte* salt, int salt_len, int iterations`
+  - L3311: `def pbkdf2_sha512(byte* pw, int pw_len, byte* salt, int salt_len, int iterations`
+  - L3330: `def sc_rotl(u32 x, u32 n) -> u32`
+  - L3335: `def sc_le32(byte* p) -> u32`
+  - L3340: `def sc_put32(byte* p, u32 v) -> void`
+  - L3349: `def salsa20_8(byte* b) -> void`
+  - L3377: `def block_mix(byte* b, byte* y, int r) -> void`
+  - L3393: `def scrypt_work_size(u64 N, int r, int p) -> u64`
+  - L3399: `def romix(byte* b, int r, u64 N, byte* v, byte* x, byte* y) -> void`
+  - L3421: `def scrypt(byte* pw, int pw_len, byte* salt, int salt_len, u64 N, int r, int p`
+  - L3503: `def ecdsa_p256_load_scalar(BigInt* out, byte* src) -> void`
+  - L3523: `def ecdsa_p256_store_scalar(byte* dst, BigInt* src) -> void`
+  - L3542: `def p256_set_p(BigInt* out) -> void`
+  - L3554: `def p256_set_n(BigInt* out) -> void`
+  - L3566: `def p256_fp_add(BigInt* out, BigInt* a, BigInt* b) -> void`
+  - L3575: `def p256_fp_sub(BigInt* out, BigInt* a, BigInt* b) -> void`
+  - L3599: `def p256_fp_mul(BigInt* out, BigInt* a, BigInt* b) -> void`
+  - L3608: `def p256_fp_sq(BigInt* out, BigInt* a) -> void`
+  - L3615: `def p256_fp_inv(BigInt* out, BigInt* a) -> void`
+  - L3653: `def p256_point_dbl(BigInt* rx, BigInt* ry, BigInt* rz`
+  - L3726: `def p256_point_add(BigInt* rx, BigInt* ry, BigInt* rz`
+  - L3848: `def ecdsa_p256_point_mul(BigInt* rx, BigInt* ry`
+  - L3914: `def ecdsa_p256_pubkey(byte* qx32, byte* qy32, byte* privkey32) -> bool`
+  - L3950: `def ecdsa_p256_sign(byte* sig_r32, byte* sig_s32`
+  - L4020: `def ecdsa_p256_verify(byte* sig_r32, byte* sig_s32`
+  - L4103: `def ecdsa_p256_encode_der(byte* der_out, int* der_len, byte* r32, byte* s32) -> void`
+  - L4159: `def ecdsa_p256_decode_der(byte* r32, byte* s32, byte* der_in, int der_len) -> bool`
+  - L4264: `def rsa_be_to_limbs(uint* out, int nlimbs, byte* src, int srclen) -> void`
+  - L4280: `def rsa_limbs_to_be(byte* dst, int dstlen, uint* limbs, int nlimbs) -> void`
+  - L4299: `def rsa_byte_len(byte* v, int len) -> int`
+  - L4307: `def rsa_limb_len(uint* a, int nlimbs) -> int`
+  - L4317: `def rsa_cmp(uint* a, uint* b, int n) -> int`
+  - L4329: `def rsa_sub(uint* r, uint* a, uint* b, int n) -> uint`
+  - L4344: `def rsa_add(uint* r, uint* a, uint* b, int n) -> uint`
+  - L4360: `def rsa_mod(uint* r, uint* a, int alen, uint* m, int mlen) -> void`
+  - L4388: `def rsa_mont_init(RSA_MONT* m, uint* n, int len) -> void`
+  - L4428: `def rsa_mont_mul(RSA_MONT* m, uint* r, uint* a, uint* b) -> void`
+  - L4476: `def rsa_mont_exp(RSA_MONT* m, uint* r, uint* base, uint* exp, int elen) -> void`
+  - L4511: `def rsa_modexp_bytes(byte* out, byte* inp, byte* n, int n_len`
+  - L4537: `def rsa_public_op(byte* out, byte* inp, byte* n, int n_len`
+  - L4543: `def rsa_private_op(byte* out, byte* inp, byte* n, int n_len`
+  - L4551: `def rsa_private_crt_op(byte* out, byte* inp, byte* n, int n_len`
+  - L4634: `def rsa_hash_len(int hash_id) -> int`
+  - L4643: `def rsa_hash2(int hash_id, byte* a, int a_len, byte* b, int b_len, byte* out) -> void`
+  - L4664: `def rsa_digestinfo_prefix(int hash_id, byte* out) -> int`
+  - L4683: `def rsa_pkcs1_encode(byte* em, int k, int hash_id, byte* digest) -> bool`
+  - L4702: `def rsa_pkcs1_verify(byte* n, int n_len, byte* e, int e_len`
+  - L4720: `def rsa_pkcs1_sign_crt(byte* sig, int hash_id, byte* digest`
+  - L4738: `def rsa_mgf1(int hash_id, byte* seed, int seed_len, byte* mask, int mask_len) -> void`
+  - L4765: `def rsa_pss_verify(byte* n, int n_len, byte* e, int e_len`
+  - L4834: `def rsa_pss_sign_crt(byte* sig, int hash_id, byte* digest, byte* salt`
+  - L4931: `def p384_fmul(RSA_MONT* m, uint* r, uint* a, uint* b) -> void`
+  - L4938: `def p384_zero(uint* a) -> void`
+  - L4944: `def p384_copy(uint* d, uint* s) -> void`
+  - L4950: `def p384_iszero(uint* a) -> bool`
+  - L4958: `def p384_addmod(RSA_MONT* m, uint* r, uint* a, uint* b) -> void`
+  - L4967: `def p384_submod(RSA_MONT* m, uint* r, uint* a, uint* b) -> void`
+  - L4974: `def p384_nmul(RSA_MONT* m, uint* r, uint* a, uint* b) -> void`
+  - L4982: `def p384_inv(RSA_MONT* m, uint* r, uint* a) -> void`
+  - L4993: `def p384_to_mont(RSA_MONT* m, uint* r, uint* a) -> void`
+  - L4998: `def p384_from_mont(RSA_MONT* m, uint* r, uint* a) -> void`
+  - L5006: `def p384_set_inf(P384_PT* r) -> void`
+  - L5013: `def p384_dbl(RSA_MONT* m, P384_PT* r, P384_PT* p) -> void`
+  - L5058: `def p384_add(RSA_MONT* m, P384_PT* r, P384_PT* p, P384_PT* q) -> void`
+  - L5130: `def p384_mul(RSA_MONT* m, P384_PT* r, byte* k, int nb, P384_PT* p) -> void`
+  - L5155: `def p384_to_affine(RSA_MONT* m, uint* ax, uint* ay, P384_PT* p) -> bool`
+  - L5172: `def p384_from_affine(RSA_MONT* m, P384_PT* r, uint* ax, uint* ay) -> void`
+  - L5180: `def p384_on_curve(RSA_MONT* m, uint* ax, uint* ay, uint* bconst) -> bool`
+  - L5198: `def p384_load(uint* out, byte* be, int nb) -> void`
+  - L5203: `def p384_store(byte* be, uint* v, int nb) -> void`
+  - L5209: `def p384_hash_to_scalar(RSA_MONT* fn, uint* out, byte* hash, int hash_len, int nb) -> void`
+  - L5225: `def p3_pubkey(int nl, int nb, uint* cp, uint* cn, uint* cgx, uint* cgy`
+  - L5245: `def p3_sign(int nl, int nb, uint* cp, uint* cn, uint* cgx, uint* cgy`
+  - L5279: `def p3_verify(int nl, int nb, uint* cp, uint* cn, uint* cb, uint* cgx, uint* cgy`
+  - L5319: `def ecdsa_p384_pubkey(byte* qx48, byte* qy48, byte* priv48) -> bool`
+  - L5324: `def ecdsa_p384_sign(byte* r48, byte* s48, byte* priv48`
+  - L5331: `def ecdsa_p384_verify(byte* r48, byte* s48, byte* qx48, byte* qy48`
+  - L5340: `def ecdsa_p256n_pubkey(byte* qx32, byte* qy32, byte* priv32) -> bool`
+  - L5345: `def ecdsa_p256n_sign(byte* r32, byte* s32, byte* priv32`
+  - L5352: `def ecdsa_p256n_verify(byte* r32, byte* s32, byte* qx32, byte* qy32`
+  - L5362: `def ecdsa_der_put_int(byte* out, byte* v, int nb) -> int`
+  - L5385: `def ecdsa_der_encode_n(byte* der_out, int* der_len, byte* r, byte* s, int nb) -> void`
+  - L5405: `def ecdsa_der_get_int(byte* out, int nb, byte* der, int der_len, int* pos) -> bool`
+  - L5424: `def ecdsa_der_decode_n(byte* r, byte* s, int nb, byte* der, int der_len) -> bool`
+  - L5527: `def asn1_hdr(byte* b, int len, int pos, int* tag, int* cstart, int* clen) -> bool`
+  - L5549: `def x509_oid_is(byte* d, int off, int len, byte* oid, int n) -> bool`
+  - L5559: `def x509_days_from_civil(int y, int m, int d) -> i64`
+  - L5572: `def x509_digits(byte* b, int off, int n) -> int`
+  - L5580: `def x509_parse_time(byte* b, int off, int len, int tag, i64* out) -> bool`
+  - L5607: `def x509_sig_alg(byte* d, int off, int len) -> int`
+  - L5618: `def x509_parse_extensions(X509_CERT* c, byte* d, int start, int len) -> void`
+  - L5697: `def x509_find_cn(X509_CERT* c, byte* d, int start, int len) -> void`
+  - L5726: `def x509_parse(X509_CERT* c, byte* der, int der_len) -> bool`
+  - L5869: `def x509_b64val(byte ch) -> int`
+  - L5880: `def x509_match_at(byte* buf, int len, int pos, byte* lit) -> bool`
+  - L5895: `def x509_load_pem_bundle(byte* pem, int pem_len, byte* der_out, int der_cap`
+  - L5936: `def x509_check_sig(X509_CERT* c, X509_CERT* issuer) -> int`
+  - L5981: `def x509_lower(byte ch) -> byte`
+  - L5988: `def x509_host_matches(byte* pat, int plen, byte* host, int hlen) -> bool`
+  - L6013: `def x509_match_host(X509_CERT* c, byte* host, int host_len) -> bool`
+  - L6038: `def x509_bytes_eq(byte* a, int alen, byte* b, int blen) -> bool`
+  - L6046: `def x509_valid_at(X509_CERT* c, i64 now) -> bool`
+  - L6052: `def x509_ca_ok(X509_CERT* c) -> int`
+  - L6064: `def x509_verify_chain(X509_CERT* chain, int n, X509_CERT* roots, int nroots`
+  - L6128: `def !! getrandom(void*, u64, u32) -> i64`
+  - L6131: `def random_bytes(byte* out, int n) -> bool`
+  - L6151: `def !! BCryptGenRandom(void*, void*, u32, u32) -> i32`
+
+## `src/stdlib/csv.idk` (439 lines) `[STABLE-cov]`
+- Header: csv.idk - CSV parse and write library for IDEKA. CsvRow    - one parsed row: array of heap-owned field strings + field count. CsvTable  - full parsed table: arr
+- Types (2): struct CsvRow (L59), struct CsvTable (L67)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (8):
+  - L80: `def _row_push(CsvRow* row, byte* src, int len) -> bool`
+  - L116: `def _table_new_row(CsvTable* t) -> CsvRow*`
+  - L154: `def csv_parse_buf(byte* buf, int len, byte delim, CsvTable* out) -> bool`
+  - L279: `def csv_parse_file(byte* path, byte delim, CsvTable* out) -> bool`
+  - L311: `def csv_field(CsvTable* t, int row, int col) -> byte*`
+  - L325: `def _needs_quoting(byte* field, byte delim) -> bool`
+  - L343: `def csv_write_file(byte* path, CsvTable* t, byte delim) -> bool`
+  - L413: `def csv_free(CsvTable* t) -> void`
+
+## `src/stdlib/d2d_graphing.idk` (409 lines) `[STABLE-cov]`
+- Header: d2d_graphing.idk  -  Direct2D overloads for the standard graphing functions Provides D2DCanvas* overloads of every drawing and plot function from graphing.idk s
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (16):
+  - L45: `def draw_axes(D2DCanvas* c, Graph* g, DWORD axis_color, int line_width) -> void`
+  - L61: `def draw_grid(D2DCanvas* c, Graph* g, int x_divs, int y_divs, DWORD grid_color) -> void`
+  - L89: `def draw_border(D2DCanvas* c, Graph* g, DWORD border_color, int line_width) -> void`
+  - L107: `def plot_line(D2DCanvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int line_width) -> void`
+  - L131: `def plot_scatter(D2DCanvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int radius) -> void`
+  - L148: `def plot_scatter_circles(D2DCanvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int radius) -> void`
+  - L165: `def plot_bars(D2DCanvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int bar_width_px) -> void`
+  - L203: `def plot_horizontal_bars(D2DCanvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int bar_height_px) -> void`
+  - L241: `def plot_area(D2DCanvas* c, Graph* g, float* xs, float* ys, int count, DWORD color) -> void`
+  - L286: `def plot_step(D2DCanvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int line_width) -> void`
+  - L312: `def draw_crosshair(D2DCanvas* c, Graph* g, float data_x, float data_y, DWORD color) -> void`
+  - L330: `def draw_tick_marks(D2DCanvas* c, Graph* g, int x_ticks, int y_ticks, int tick_len, DWORD color) -> void`
+  - L359: `def draw_title(D2DCanvas* c, Graph* g, byte* title, DWORD color) -> void`
+  - L371: `def draw_x_label(D2DCanvas* c, Graph* g, byte* xlabel, DWORD color) -> void`
+  - L382: `def draw_y_label(D2DCanvas* c, Graph* g, byte* xlabel, DWORD color) -> void`
+  - L394: `def draw_data_point_label(D2DCanvas* c, Graph* g, float data_x, float data_y, byte* xlabel, int label_len, DWORD text_color) -> void`
+
+## `src/stdlib/datetime.idk` (672 lines) `[STABLE-cov]`
+- Header: datetime.idk - Calendar date and time library for IDEKA. DateTime     - calendar date + time-of-day value (year/month/day/hour/min/sec/ms) Date         - date-o
+- Types (5): struct SYSTEMTIME (L92), struct DateTime (L121), struct Date (L132), struct TimeOfDay (L137), struct Duration (L143)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (42):
+  - L78: `def !! GetSystemTimeAsFileTime(u64*) -> void`
+  - L85: `GetSystemTime(void*) -> void`
+  - L87: `def !! GetLocalTime(void*)  -> void`
+  - L102: `def !! clock_gettime(int, void*) -> int`
+  - L154: `def _days_in_month_table(int month, bool leap) -> int`
+  - L163: `def dt_is_leap(int year) -> bool`
+  - L168: `def dt_days_in_month(int year, int month) -> int`
+  - L175: `def _days_to_year(int year) -> i64`
+  - L183: `def _dt_to_days(DateTime* dt) -> i64`
+  - L201: `def dt_from_unix_ms(i64 unix_ms) -> DateTime`
+  - L261: `def dt_from_unix_sec(i64 unix_sec) -> DateTime`
+  - L267: `def dt_to_unix_ms(DateTime* dt) -> i64`
+  - L278: `def dt_to_unix_sec(DateTime* dt) -> i64`
+  - L291: `def dt_now_utc() -> DateTime`
+  - L300: `def dt_now_loc() -> DateTime`
+  - L356: `def dt_add_ms(DateTime* dt, i64 ms) -> DateTime`
+  - L364: `def dt_add_days(DateTime* dt, i64 days) -> DateTime`
+  - L370: `def dt_diff_ms(DateTime* a, DateTime* b) -> i64`
+  - L376: `def dt_diff_days(DateTime* a, DateTime* b) -> i64`
+  - L386: `def dt_day_of_week(DateTime* dt) -> int`
+  - L398: `def dt_day_of_year(DateTime* dt) -> int`
+  - L414: `def dt_cmp(DateTime* a, DateTime* b) -> int`
+  - L423: `def dt_eq(DateTime* a, DateTime* b) -> bool`
+  - L428: `def dt_lt(DateTime* a, DateTime* b) -> bool`
+  - L439: `def _fmt_pad(byte* buf, int* pos, int val, int width) -> void`
+  - L458: `def _fmt_char(byte* buf, int* pos, byte c) -> void`
+  - L469: `def dt_format_iso(DateTime* dt, byte* buf, int cap) -> int`
+  - L492: `def dt_format_date(DateTime* dt, byte* buf, int cap) -> int`
+  - L506: `def dt_format_time(DateTime* dt, byte* buf, int cap) -> int`
+  - L522: `def dt_format_rfc1123(DateTime* dt, byte* buf, int cap) -> int`
+  - L566: `def _parse_digits(byte* s, int* pos, int width, int* out) -> bool`
+  - L582: `def _parse_char(byte* s, int* pos, byte expected) -> bool`
+  - L597: `def dt_parse_iso(byte* s, DateTime* out) -> bool`
+  - L652: `def dur_from_ms(i64 ms) -> Duration`
+  - L659: `def dur_seconds(Duration* d) -> i64`
+  - L660: `def dur_minutes(Duration* d) -> i64`
+  - L661: `def dur_hours(Duration* d)   -> i64`
+  - L662: `def dur_days(Duration* d)    -> i64`
+  - L664: `def dur_ms_part(Duration* d)  -> i64`
+  - L665: `def dur_sec_part(Duration* d) -> i64`
+  - L666: `def dur_min_part(Duration* d) -> i64`
+  - L667: `def dur_hr_part(Duration* d)  -> i64`
+
+## `src/stdlib/decimal.idk` (1397 lines) `[STABLE-cov]`
+- Header: --------------------------------------------------------------------------- Decimal  --  arbitrary-precision base-10 floating-point Representation value = (-1)^
+- Types (1): struct Decimal (L27)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (35):
+  - L42: `def decimal_set_precision(i32 prec) -> void`
+  - L52: `def decimal_get_precision() -> i32`
+  - L63: `def decimal_bigint_digit_count(BigInt* n) -> i32`
+  - L124: `def decimal_coeff_scale_up(BigInt* coeff, i32 n) -> void`
+  - L144: `def decimal_coeff_scale_down(BigInt* coeff, i32 n) -> void`
+  - L183: `def decimal_trim_zeros(Decimal* d) -> void`
+  - L224: `def decimal_apply_precision(Decimal* d) -> void`
+  - L251: `def decimal_align(Decimal* d1, Decimal* d2) -> void`
+  - L321: `def decimal_zero(Decimal* d) -> void`
+  - L330: `def decimal_one(Decimal* d) -> void`
+  - L339: `def decimal_copy(Decimal* dest, Decimal* src) -> void`
+  - L348: `def decimal_from_i64(Decimal* d, i64 value) -> void`
+  - L367: `def decimal_from_u64(Decimal* d, u64 value) -> void`
+  - L378: `def decimal_from_string(Decimal* d, byte* s) -> void`
+  - L522: `def decimal_is_zero(Decimal* d) -> bool`
+  - L527: `def decimal_is_negative(Decimal* d) -> bool`
+  - L532: `def decimal_is_positive(Decimal* d) -> bool`
+  - L543: `def decimal_cmp_abs(Decimal* a, Decimal* b) -> i32`
+  - L554: `def decimal_cmp(Decimal* a, Decimal* b) -> i32`
+  - L579: `def decimal_add(Decimal* result, Decimal* a, Decimal* b) -> void`
+  - L628: `def decimal_sub(Decimal* result, Decimal* a, Decimal* b) -> void`
+  - L641: `def decimal_mul(Decimal* result, Decimal* a, Decimal* b) -> void`
+  - L669: `def decimal_div(Decimal* result, Decimal* a, Decimal* b) -> void`
+  - L754: `def decimal_mod(Decimal* result, Decimal* a, Decimal* b) -> void`
+  - L783: `def decimal_pow_int(Decimal* result, Decimal* base, i32 exp) -> void`
+  - L822: `def decimal_neg(Decimal* result, Decimal* a) -> void`
+  - L833: `def decimal_abs(Decimal* result, Decimal* a) -> void`
+  - L841: `def decimal_round(Decimal* result, Decimal* a, i32 places) -> void`
+  - L866: `def decimal_truncate(Decimal* result, Decimal* a, i32 places) -> void`
+  - L898: `def decimal_floor(Decimal* result, Decimal* a) -> void`
+  - L922: `def decimal_ceil(Decimal* result, Decimal* a) -> void`
+  - L947: `def decimal_sqrt(Decimal* result, Decimal* a) -> void`
+  - L1013: `def decimal_to_double(Decimal* d) -> double`
+  - L1115: `def decimal_print(Decimal* d) -> void`
+  - L1274: `def decimal_print_sci(Decimal* d) -> void`
+
+## `src/stdlib/detour.idk` (220 lines) `[EVOLVING]`
+- Header: detour.idk Detour / inline hook library for IDEKA (x86-64, Windows). What a detour is: A detour overwrites the first bytes of an existing function with an uncon
+- Types (1): object Detour (L72)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (6):
+  - L89: `def __init() -> this`
+  - L98: `def __expr() -> Detour*`
+  - L103: `def __exit() -> void`
+  - L127: `def install(ulong target, ulong hook) -> bool`
+  - L185: `def uninstall() -> bool`
+  - L215: `def call_original(ulong arg) -> ulong`
+
+## `src/stdlib/directx.idk` (1450 lines) `[EVOLVING]`
+- Header: IDEKA DirectX 11 Library Provides Direct3D 11 context setup and rendering helpers via DXGI / D3D11
+- Types (23): struct DXGI_RATIONAL (L429), struct DXGI_SAMPLE_DESC (L436), struct DXGI_MODE_DESC (L443), struct DXGI_SWAP_CHAIN_DESC (L454), struct D3D11_VIEWPORT (L468), struct D3D11_RECT (L479), struct D3D11_BUFFER_DESC (L485), struct D3D11_TEXTURE2D_DESC (L496), struct D3D11_SUBRESOURCE_DATA (L511), struct D3D11_MAPPED_SUBRESOURCE (L519), struct D3D11_INPUT_ELEMENT_DESC (L527), struct D3D11_RENDER_TARGET_VIEW_DESC (L539), struct D3D11_DEPTH_STENCIL_VIEW_DESC (L547), struct D3D11_SHADER_RESOURCE_VIEW_DESC (L556), struct D3D11_RENDER_TARGET_BLEND_DESC (L565), struct D3D11_BLEND_DESC (L578), struct D3D11_DEPTH_STENCILOP_DESC (L593), struct D3D11_DEPTH_STENCIL_DESC (L602), struct D3D11_RASTERIZER_DESC (L616), struct D3D11_SAMPLER_DESC (L631), struct D3D11_QUERY_DESC (L649), struct D3D11_BOX (L656), object DXContext (L1310)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (50):
+  - L678: `def dx_vtcall(ulong obj, int idx) -> ulong`
+  - L860: `def dx_release(ulong obj) -> uint`
+  - L869: `def dx_addref(ulong obj) -> uint`
+  - L878: `def dx_present(IDXGISwapChain swap_chain, uint sync_interval, uint flags) -> HRESULT`
+  - L886: `def dx_swapchain_getbuffer(IDXGISwapChain swap_chain, uint buffer_idx`
+  - L895: `def dx_swapchain_resize(IDXGISwapChain swap_chain`
+  - L905: `def dx_create_rtv(ID3D11Device device`
+  - L916: `def dx_create_texture2d(ID3D11Device device`
+  - L927: `def dx_create_dsv(ID3D11Device device`
+  - L938: `def dx_create_buffer(ID3D11Device device`
+  - L949: `def dx_create_srv(ID3D11Device device`
+  - L960: `def dx_create_sampler(ID3D11Device device`
+  - L970: `def dx_create_rasterizer(ID3D11Device device`
+  - L980: `def dx_create_blendstate(ID3D11Device device`
+  - L990: `def dx_create_depthstencilstate(ID3D11Device device`
+  - L1000: `def dx_create_inputlayout(ID3D11Device device`
+  - L1011: `def dx_create_vs(ID3D11Device device`
+  - L1021: `def dx_create_ps(ID3D11Device device`
+  - L1031: `def dx_map(ID3D11DeviceContext ctx`
+  - L1042: `def dx_unmap(ID3D11DeviceContext ctx`
+  - L1052: `def dx_update_subresource(ID3D11DeviceContext ctx`
+  - L1065: `def dx_clear_rtv(ID3D11DeviceContext ctx`
+  - L1078: `def dx_clear_dsv(ID3D11DeviceContext ctx`
+  - L1089: `def dx_om_set_rendertargets(ID3D11DeviceContext ctx`
+  - L1101: `def dx_rs_set_viewports(ID3D11DeviceContext ctx`
+  - L1112: `def dx_rs_set_scissorrects(ID3D11DeviceContext ctx`
+  - L1123: `def dx_ia_set_topology(ID3D11DeviceContext ctx`
+  - L1133: `def dx_ia_set_vertexbuffers(ID3D11DeviceContext ctx`
+  - L1145: `def dx_ia_set_indexbuffer(ID3D11DeviceContext ctx`
+  - L1156: `def dx_ia_set_inputlayout(ID3D11DeviceContext ctx`
+  - L1166: `def dx_vs_set_shader(ID3D11DeviceContext ctx`
+  - L1176: `def dx_ps_set_shader(ID3D11DeviceContext ctx`
+  - L1186: `def dx_vs_set_cbuffers(ID3D11DeviceContext ctx`
+  - L1197: `def dx_ps_set_shaderresources(ID3D11DeviceContext ctx`
+  - L1208: `def dx_ps_set_samplers(ID3D11DeviceContext ctx`
+  - L1219: `def dx_draw(ID3D11DeviceContext ctx`
+  - L1229: `def dx_draw_indexed(ID3D11DeviceContext ctx`
+  - L1240: `def dx_om_set_blendstate(ID3D11DeviceContext ctx`
+  - L1252: `def dx_om_set_depthstencilstate(ID3D11DeviceContext ctx`
+  - L1263: `def dx_rs_set_state(ID3D11DeviceContext ctx`
+  - L1273: `def dx_flush(ID3D11DeviceContext ctx) -> void`
+  - L1282: `def dx_clearstate(ID3D11DeviceContext ctx) -> void`
+  - L1294: `def dx_blob_ptr(ID3DBlob blob) -> void*`
+  - L1302: `def dx_blob_size(ID3DBlob blob) -> size_t`
+  - L1323: `def __init(HWND hwnd, int w, int h) -> this`
+  - L1400: `def __exit() -> void`
+  - L1412: `def __expr() -> DXContext*`
+  - L1418: `def bind_backbuffer() -> void`
+  - L1433: `def clear(float r, float g, float b, float a) -> void`
+  - L1442: `def present(uint sync_interval) -> HRESULT`
+
+## `src/stdlib/disasm.idk` (121 lines) `[STABLE-cov]`
+- Header: disasm.idk Architecture-agnostic disassembler facade. Imports the correct architecture-specific backend based on the build target and re-exports a unified surfa
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (3):
+  - L67: `def insn_len(byte* p) -> int`
+  - L83: `def copy_insns(byte* src, int min_bytes, byte* dst) -> int`
+  - L104: `def insn_len_n(byte* src, int n, int* lengths) -> void`
+
+## `src/stdlib/disasm_x86-64.idk` (685 lines) `[STABLE-cov]`
+- Header: disasm_x86-64.idk x86-64 instruction length disassembler. This module decodes enough of the x86-64 encoding to determine the byte length of each instruction.  I
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (5):
+  - L65: `def modrm_extra(byte* p, int modrm_off, int addr32) -> int`
+  - L162: `def imm_size_1byte(byte op, int rex_w, int oper66) -> int`
+  - L269: `def x86_insn_len(byte* p) -> int`
+  - L637: `def x86_copy_insns(byte* src, int min_bytes, byte* dst) -> int`
+  - L666: `def x86_insn_len_n(byte* src, int n, int* lengths) -> void`
+
+## `src/stdlib/discord.idk` (449 lines) `[STABLE-cov]`
+- Header: discord.idk - Discord bot library: REST and Gateway (API v10) over native TLS 1.3. Built on webclient.idk, tls.idk, cryptography.idk and json.idk. discord_init(
+- Types (2): struct DISCORD_EVENT (L63), struct DISCORD_BOT (L72)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (16):
+  - L92: `def d_len(byte* s) -> int`
+  - L99: `def d_copy_str(byte* dst, int cap, byte* src) -> void`
+  - L106: `def d_now_ms() -> i64`
+  - L111: `def d_unix_now() -> i64`
+  - L118: `def d_get_str(JSONNode* n, byte* out, int cap) -> int`
+  - L132: `def discord_init(DISCORD_BOT* bot, byte* token, int intents, X509_CERT* roots, int nroots) -> void`
+  - L152: `def d_send_json(DISCORD_BOT* bot, JSONNode* root) -> bool`
+  - L160: `def d_send_heartbeat(DISCORD_BOT* bot) -> bool`
+  - L176: `def d_send_identify(DISCORD_BOT* bot) -> bool`
+  - L210: `def d_release(JSONNode* root, Arena* arena) -> void`
+  - L218: `def d_parse(byte* buf, int len, JSONNode* root, Arena* arena) -> bool`
+  - L229: `def d_fill_event(JSONNode* dn, DISCORD_EVENT* ev) -> void`
+  - L252: `def discord_close(DISCORD_BOT* bot) -> void`
+  - L262: `def discord_connect(DISCORD_BOT* bot) -> int`
+  - L309: `def discord_poll(DISCORD_BOT* bot, DISCORD_EVENT* ev, int timeout_ms) -> int`
+  - L397: `def discord_send_message(DISCORD_BOT* bot, byte* channel_id, byte* text) -> int`
+
+## `src/stdlib/dostypes.idk` (27 lines) `[EVOLVING]`
+- Header: Reduced Specification Standard Library `dostypes.idk` DOS LIBRARY
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (0):
+  - none extracted (data/prototype-chained file — open the source)
+
+## `src/stdlib/dotenv.idk` (438 lines) `[EVOLVING]`
+- Header: /
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (31):
+  - L10: `loadenv(file, overwrite, verbose) -> int`
+  - L16: `get(name) -> byte*`
+  - L20: `setenv(name, value, overwrite) -> int`
+  - L38: `def !!getenv(byte* name) -> byte*`
+  - L79: `fgets(byte* str, int n, byte* stream) -> byte*`
+  - L80: `strtok(byte* str, byte* delim) -> byte*`
+  - L81: `fopen(byte* filename, byte* mode) -> byte*`
+  - L82: `fclose(byte* stream) -> int`
+  - L96: `GetEnvironmentVariableA(byte* name, byte* buf, u32 size) -> u32`
+  - L98: `getenv_s(u64* pReturnValue, byte* buf, u64 numOfElements, byte* name) -> int`
+  - L99: `_putenv_s(byte* name, byte* value) -> int`
+  - L100: `strtok_s(byte* str, byte* delim, byte** saveptr) -> byte*`
+  - L101: `_strdup(byte* str) -> byte*`
+  - L106: `def _setenv(byte* name, byte* value, bool overwrite) -> int`
+  - L125: `def _getline(byte** lineptr, u64* n, byte* stream) -> int`
+  - L174: `setenv(byte* name, byte* value, bool overwrite) -> int`
+  - L175: `getline(byte** lineptr, u64* n, byte* stream) -> i64`
+  - L176: `strtok_r(byte* str, byte* delim, byte** saveptr) -> byte*`
+  - L177: `strdup(byte* str) -> byte*`
+  - L223: `def remove_space(byte* value) -> byte*`
+  - L228: `def safe_concat(byte* buffer, byte* string) -> byte*`
+  - L242: `def is_nested(byte* value) -> bool`
+  - L251: `def prepare_value(byte* value) -> byte*`
+  - L258: `def lookup(byte* name) -> byte*`
+  - L280: `def parse_value(byte* value) -> byte*`
+  - L314: `def is_commented(byte* line) -> bool`
+  - L325: `def set_variable(byte* name, byte* original, bool overwrite) -> void`
+  - L346: `def parse(byte* file, bool overwrite) -> int`
+  - L402: `def loadenv(byte* path, bool overwrite, bool verbose) -> int`
+  - L426: `def setenv(byte* name, byte* value, bool overwrite) -> int`
+  - L433: `def get(byte* name) -> byte*`
+
+## `src/stdlib/encodings.idk` (708 lines) `[STABLE-cov]`
+- Header: encodings.idk - Binary-to-text encoding and URL percent-encoding for IDEKA. Provides: Hex encoding / decoding hex_encode(byte* src, int src_len, byte* dst, int 
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (27):
+  - L63: `def _is_hex(byte c) -> bool`
+  - L72: `def _hex_val(byte c) -> int`
+  - L86: `def hex_encode_len(int src_len) -> int`
+  - L92: `def hex_encode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L109: `def hex_encode_upper(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L127: `def hex_decode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L151: `def base32_encode_len(int src_len, bool pad) -> int`
+  - L177: `def base32_decode_len(int src_len) -> int`
+  - L184: `def base32_encode(byte* src, int src_len, byte* dst, int dst_cap, bool pad) -> int`
+  - L253: `def base32_decode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L297: `def base58_encode_len(int src_len) -> int`
+  - L305: `def base58_encode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L369: `def base58_decode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L443: `def base64_encode_len(int src_len, bool pad) -> int`
+  - L458: `def base64_decode_len(int src_len) -> int`
+  - L464: `def _base64_encode_with(byte* src, int src_len, byte* dst, int dst_cap`
+  - L516: `def _base64_decode_with(byte* src, int src_len, byte* dst, int dst_cap`
+  - L546: `def _base64_build_inv(byte* inv) -> void`
+  - L562: `def _base64url_build_inv(byte* inv) -> void`
+  - L579: `def base64_encode(byte* src, int src_len, byte* dst, int dst_cap, bool pad) -> int`
+  - L591: `def base64_decode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L600: `def base64url_encode(byte* src, int src_len, byte* dst, int dst_cap, bool pad) -> int`
+  - L612: `def base64url_decode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L628: `def _url_unreserved(byte c) -> bool`
+  - L638: `def url_encode_len(byte* src, int src_len) -> int`
+  - L644: `def url_encode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L676: `def url_decode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+
+## `src/stdlib/eventloop.idk` (329 lines) `[STABLE-cov]`
+- Header: eventloop.idk - Single threaded I/O event loop (poll on Linux, WSAPoll on Windows) with timers. evloop_init(EVLOOP*) -> void evloop_add(EVLOOP*, fd, events, han
+- Types (1): struct EVLOOP (L60)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (17):
+  - L41: `WSAPoll(void*, u32, int) -> int`
+  - L79: `def ev_now_ms() -> i64`
+  - L84: `def evloop_init(EVLOOP* l) -> void`
+  - L92: `def ev_find(EVLOOP* l, int fd) -> int`
+  - L99: `def evloop_add(EVLOOP* l, int fd, int events, void* handler, void* ctx) -> int`
+  - L112: `def evloop_modify(EVLOOP* l, int fd, int events) -> int`
+  - L120: `def evloop_remove(EVLOOP* l, int fd) -> void`
+  - L129: `def evloop_timer(EVLOOP* l, int delay_ms, int repeat_ms, void* handler, void* ctx) -> int`
+  - L146: `def evloop_cancel_timer(EVLOOP* l, int id) -> void`
+  - L152: `def ev_compact(EVLOOP* l) -> void`
+  - L175: `def ev_pset(byte* p, int slot, int fd, int pev) -> void`
+  - L194: `def ev_prev(byte* p, int slot) -> int`
+  - L207: `def ev_to_poll(int want) -> int`
+  - L220: `def ev_from_poll(int rev) -> int`
+  - L235: `def evloop_poll(EVLOOP* l, int max_wait_ms) -> int`
+  - L315: `def evloop_run(EVLOOP* l) -> void`
+  - L321: `def evloop_stop(EVLOOP* l) -> void`
+
+## `src/stdlib/fhf/fhf.idk` (46 lines) `[EVOLVING]`
+- Header: fhf.idk IDEKA Hotpatch Framework (FHF) - Umbrella Header Import this single file to get the complete framework: #import "fhf.idk"; Module dependency order (each
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (0):
+  - none extracted (data/prototype-chained file — open the source)
+
+## `src/stdlib/fhf/fhf_bundle.idk` (296 lines) `[EVOLVING]`
+- Header: fhf_bundle.idk IDEKA Hotpatch Framework (FHF) - Bundle Builder Programmatic API for constructing FHF patch bundles in memory. The builder accumulates entries in
+- Types (1): struct FHFBundleBuilder (L38)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (12):
+  - L52: `def _fhf_builder_grow(FHFBundleBuilder* b, int needed) -> bool`
+  - L68: `def _fhf_builder_append(FHFBundleBuilder* b, byte* src, int count) -> bool`
+  - L81: `def _fhf_builder_append_zeros(FHFBundleBuilder* b, int count) -> bool`
+  - L93: `def _fhf_write_u32_at(byte* p, u32 v) -> void`
+  - L101: `def _fhf_write_u64_at(byte* p, u64 v) -> void`
+  - L114: `def _fhf_copy_name(byte* dst, byte* src, int field_size) -> void`
+  - L135: `def fhf_builder_init(FHFBundleBuilder* b) -> int`
+  - L163: `def fhf_builder_add_entry(FHFBundleBuilder* b`
+  - L226: `def fhf_builder_finalize(FHFBundleBuilder* b, FHFManager* mgr) -> int`
+  - L269: `def fhf_builder_data(FHFBundleBuilder* b) -> byte*`
+  - L276: `def fhf_builder_size(FHFBundleBuilder* b) -> int`
+  - L283: `def fhf_builder_free(FHFBundleBuilder* b) -> void`
+
+## `src/stdlib/fhf/fhf_cli.idk` (494 lines) `[EVOLVING]`
+- Header: fhf_cli.idk IDEKA Hotpatch Framework (FHF) - CLI Tooling Implements the `IDEKApatch` command-line interface: IDEKApatch apply   <bundle.fhfb> [--key <hex32>] Ap
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (19):
+  - L63: `def _cli_str_eq(byte* a, byte* b) -> bool`
+  - L74: `def _cli_str_len(byte* s) -> int`
+  - L82: `def _cli_hex_nibble(byte c) -> int`
+  - L92: `def _cli_parse_hex_key(byte* hex, byte* out32) -> bool`
+  - L106: `def _cli_parse_int(byte* s) -> int`
+  - L127: `CreateFileA(byte*, u32, u32, void*, u32, u32, void*) -> ulong`
+  - L128: `ReadFile(ulong, void*, u32, u32*, void*)              -> int`
+  - L129: `GetFileSize(ulong, u32*)                              -> u32`
+  - L130: `CloseHandle(ulong)                                    -> int`
+  - L137: `def _cli_read_file(byte* path, int* out_size) -> byte*`
+  - L171: `def _cli_ensure_ready(byte* key_hex) -> int`
+  - L202: `def cmd_apply(byte* bundle_path, byte* key_hex) -> int`
+  - L247: `def cmd_rollback(byte* idx_str) -> int`
+  - L279: `def cmd_rollback_all() -> int`
+  - L292: `def cmd_inspect() -> int`
+  - L304: `def cmd_serve(byte* bundle_path, int port, byte* key_hex) -> int`
+  - L348: `def cmd_receive(byte* host, int port, byte* key_hex) -> int`
+  - L377: `def cmd_help() -> void`
+  - L394: `def main(int argc, byte** argv) -> int`
+
+## `src/stdlib/fhf/fhf_crypto.idk` (222 lines) `[EVOLVING]`
+- Header: fhf_crypto.idk IDEKA Hotpatch Framework (FHF) - Cryptographic Signing Layer Provides HMAC-SHA256 signing and verification for both individual patch entries and 
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (6):
+  - L37: `def fhf_hmac(byte* key, int key_len`
+  - L74: `def fhf_sig_equal(byte* a, byte* b) -> bool`
+  - L91: `def fhf_sign_entry(FHFManager* mgr`
+  - L104: `def fhf_verify_entry(FHFManager* mgr`
+  - L131: `def fhf_sign_bundle(FHFManager*      mgr`
+  - L180: `def fhf_verify_bundle(FHFManager*      mgr`
+
+## `src/stdlib/fhf/fhf_engine.idk` (295 lines) `[EVOLVING]`
+- Header: fhf_engine.idk IDEKA Hotpatch Framework (FHF) - Patch Engine Applies and rolls back patches atomically under thread suspension. Apply sequence for one entry: 1.
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (5):
+  - L56: `def _fhf_write_byte(ulong addr, byte val) -> void`
+  - L63: `def _fhf_write_detour(ulong target_addr, ulong tramp_addr) -> void`
+  - L83: `def _fhf_nop_fill(ulong target_addr, int saved_len) -> void`
+  - L100: `def fhf_engine_apply(FHFManager*     mgr`
+  - L229: `def fhf_engine_rollback(FHFManager* mgr, int rec_idx) -> int`
+
+## `src/stdlib/fhf/fhf_remote.idk` (273 lines) `[EVOLVING]`
+- Header: fhf_remote.idk IDEKA Hotpatch Framework (FHF) - Remote Patching Layer Extends the runtime to send patch bundles over TCP so a patch server can push signed bundl
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (5):
+  - L57: `def _fhf_send_exact(int sock, byte* buf, int n) -> bool`
+  - L69: `def _fhf_recv_exact(int sock, byte* buf, int n) -> bool`
+  - L81: `def _fhf_write_u32_le(byte* p, u32 v) -> void`
+  - L95: `def fhf_remote_serve(FHFManager* mgr`
+  - L171: `def fhf_remote_receive(FHFManager* mgr, byte* host, u16 port) -> int`
+
+## `src/stdlib/fhf/fhf_runtime.idk` (390 lines) `[EVOLVING]`
+- Header: fhf_runtime.idk IDEKA Hotpatch Framework (FHF) - Patch Manager Runtime The top-level API surface.  Ties together crypto, sym, tramp, threads, and engine into a 
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (12):
+  - L34: `def fhf_rollback_all(FHFManager* mgr) -> void`
+  - L42: `def fhf_init(FHFManager* mgr, byte* hmac_key) -> int`
+  - L88: `def fhf_shutdown(FHFManager* mgr) -> void`
+  - L103: `def _fhf_read_u32(byte* p) -> u32`
+  - L112: `def _fhf_read_u64(byte* p) -> u64`
+  - L123: `def _fhf_alloc_record(FHFManager* mgr) -> int`
+  - L140: `def fhf_apply_entry(FHFManager*     mgr`
+  - L205: `def fhf_verify_bundle_header(FHFManager* mgr`
+  - L232: `def fhf_apply_bundle(FHFManager* mgr, byte* buf, int data_size) -> int`
+  - L298: `def fhf_rollback(FHFManager* mgr, int rec_idx) -> int`
+  - L330: `def _fhf_print_hex64(ulong v) -> void`
+  - L349: `def fhf_inspect(FHFManager* mgr) -> void`
+
+## `src/stdlib/fhf/fhf_sym.idk` (292 lines) `[EVOLVING]`
+- Header: fhf_sym.idk IDEKA Hotpatch Framework (FHF) - Symbol Resolver Resolves a patch target address from an FHFEntryHeader using one of four modes: FHF_SYM_BY_RVA     
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (7):
+  - L39: `def !! GetModuleHandleA(byte*) -> void*`
+  - L44: `def fhf_get_module_base(byte* mod_name) -> ulong`
+  - L59: `def fhf_resolve_by_name(byte* mod_name, byte* sym_name) -> ulong`
+  - L75: `def fhf_pattern_scan(byte* haystack, int hay_len`
+  - L133: `def fhf_get_text_section(ulong image_base`
+  - L194: `def fhf_resolve_by_pattern(byte* mod_name`
+  - L222: `def fhf_resolve(FHFEntryHeader* entry_hdr, ulong* out_addr) -> int`
+
+## `src/stdlib/fhf/fhf_threads.idk` (232 lines) `[EVOLVING]`
+- Header: fhf_threads.idk IDEKA Hotpatch Framework (FHF) - Thread Suspension Layer Before any bytes at a patch site are modified, every thread other than the patching thr
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (13):
+  - L30: `def _fhf_get_pid() -> u32`
+  - L31: `fhf_resume_all() -> void`
+  - L44: `CreateToolhelp32Snapshot(u32, u32)  -> ulong,  // returns HANDLE`
+  - L45: `Thread32First(ulong, void*)          -> int`
+  - L46: `Thread32Next(ulong, void*)           -> int`
+  - L47: `OpenThread(u32, int, u32)            -> ulong`
+  - L48: `SuspendThread(ulong)                 -> u32`
+  - L49: `ResumeThread(ulong)                  -> u32`
+  - L50: `GetCurrentThreadId()                 -> u32`
+  - L51: `CloseHandle(ulong)                   -> int`
+  - L75: `def _fhf_ensure_handle_buf() -> bool`
+  - L84: `def fhf_suspend_all() -> int`
+  - L171: `def fhf_resume_all() -> void`
+
+## `src/stdlib/fhf/fhf_tramp.idk` (191 lines) `[EVOLVING]`
+- Header: fhf_tramp.idk IDEKA Hotpatch Framework (FHF) - Trampoline Manager Manages a single RWX page divided into FHF_TRAMP_POOL_MAX 14-byte slots. Each slot holds one a
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (6):
+  - L47: `def fhf_tramp_pool_init(FHFTrampolinePool* pool) -> int`
+  - L81: `def fhf_tramp_pool_destroy(FHFTrampolinePool* pool) -> void`
+  - L102: `def fhf_tramp_alloc(FHFTrampolinePool* pool, ulong target_addr) -> int`
+  - L131: `def fhf_tramp_free(FHFTrampolinePool* pool, int idx) -> void`
+  - L155: `def fhf_tramp_write(FHFTrampolinePool* pool, int idx, ulong dest_addr) -> void`
+  - L184: `def fhf_tramp_addr(FHFTrampolinePool* pool, int idx) -> ulong`
+
+## `src/stdlib/fhf/fhf_types.idk` (186 lines) `[STABLE-cov]`
+- Header: fhf_types.idk IDEKA Hotpatch Framework (FHF) - Core Types, Error Codes, and Constants Every other FHF module imports this file.  Nothing here has any dependency
+- Types (6): struct FHFBundleHeader (L118), struct FHFEntryHeader (L130), struct FHFPatchRecord (L145), struct FHFTrampolineSlot (L157), struct FHFTrampolinePool (L166), struct FHFManager (L175)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (0):
+  - none extracted (data/prototype-chained file — open the source)
+
+## `src/stdlib/filesystem.idk` (981 lines) `[STABLE-cov]`
+- Header: filesystem.idk - Paths, files, directories and child processes for IDEKA. Paths       pure string functions, no allocation, work on both '/' and '\' separators 
+- Types (2): object trait (L649), object DirIter (L655)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (96):
+  - L45: `stat(byte*, void*)              -> int`
+  - L46: `mkdir(byte*, u32)               -> int`
+  - L47: `rmdir(byte*)                    -> int`
+  - L48: `unlink(byte*)                   -> int`
+  - L49: `rename(byte*, byte*)            -> int`
+  - L50: `getcwd(byte*, size_t)           -> byte*`
+  - L51: `chdir(byte*)                    -> int`
+  - L52: `opendir(byte*)                  -> void*`
+  - L53: `readdir(void*)                  -> void*`
+  - L54: `closedir(void*)                 -> int`
+  - L55: `getenv(byte*)                   -> byte*`
+  - L56: `setenv(byte*, byte*, int)       -> int`
+  - L57: `unsetenv(byte*)                 -> int`
+  - L58: `fork()                          -> int`
+  - L59: `execvp(byte*, byte**)           -> int`
+  - L60: `waitpid(int, int*, int)         -> int`
+  - L61: `pipe(int*)                      -> int`
+  - L62: `dup2(int, int)                  -> int`
+  - L63: `read(int, void*, size_t)        -> i64`
+  - L64: `close(int)                      -> int`
+  - L65: `_exit(int)                      -> void`
+  - L66: `fopen(byte*, byte*)             -> void*`
+  - L67: `fclose(void*)                   -> int`
+  - L68: `fread(void*, ulong, ulong, void*) -> ulong`
+  - L69: `fwrite(void*, ulong, ulong, void*) -> ulong`
+  - L70: `fseek(void*, long, int)         -> int`
+  - L71: `ftell(void*)                    -> long`
+  - L102: `GetFileAttributesA(byte*)                   -> u32`
+  - L103: `CreateDirectoryA(byte*, void*)              -> i32`
+  - L104: `RemoveDirectoryA(byte*)                     -> i32`
+  - L105: `DeleteFileA(byte*)                          -> i32`
+  - L106: `MoveFileExA(byte*, byte*, u32)              -> i32`
+  - L107: `GetCurrentDirectoryA(u32, byte*)            -> u32`
+  - L108: `SetCurrentDirectoryA(byte*)                 -> i32`
+  - L109: `GetTempPathA(u32, byte*)                    -> u32`
+  - L110: `FindFirstFileA(byte*, void*)                -> FSH`
+  - L111: `FindNextFileA(FSH, void*)                   -> i32`
+  - L112: `FindClose(FSH)                              -> i32`
+  - L113: `GetEnvironmentVariableA(byte*, byte*, u32)  -> u32`
+  - L114: `SetEnvironmentVariableA(byte*, byte*)       -> i32`
+  - L115: `CreateProcessA(byte*, byte*, void*, void*, i32, u32, void*, byte*, void*, void*) -> i32`
+  - L116: `GetExitCodeProcess(FSH, u32*)               -> i32`
+  - L117: `TerminateProcess(FSH, u32)                  -> i32`
+  - L118: `CreatePipe(FSH*, FSH*, void*, u32)          -> i32`
+  - L119: `SetHandleInformation(FSH, u32, u32)         -> i32`
+  - L120: `ReadFile(FSH, void*, u32, u32*, void*)      -> i32`
+  - L121: `GetStdHandle(u32)                           -> FSH`
+  - L123: `fopen(byte*, byte*)                         -> void*`
+  - L124: `fclose(void*)                               -> int`
+  - L125: `fread(void*, ulong, ulong, void*)           -> ulong`
+  - L126: `fwrite(void*, ulong, ulong, void*)          -> ulong`
+  - L127: `fseek(void*, long, int)                     -> int`
+  - L128: `ftell(void*)                                -> long`
+  - L140: `path_is_sep(byte c) -> bool`
+  - L145: `_cstrlen(byte* s) -> int`
+  - L153: `path_is_absolute(byte* p) -> bool`
+  - L162: `path_join(byte* a, byte* b, byte* out, int cap) -> int`
+  - L193: `_last_component(byte* p, int len) -> int`
+  - L203: `path_basename(byte* p, byte* out, int cap) -> int`
+  - L219: `path_dirname(byte* p, byte* out, int cap) -> int`
+  - L241: `path_ext(byte* p) -> byte*`
+  - L256: `path_normalize(byte* p, byte* out, int cap) -> int`
+  - L338: `_stat(byte* p, byte* buf) -> bool`
+  - L343: `_mode(byte* buf) -> u32`
+  - L348: `fs_exists(byte* p) -> bool`
+  - L354: `fs_is_dir(byte* p) -> bool`
+  - L361: `fs_is_file(byte* p) -> bool`
+  - L369: `fs_size(byte* p) -> i64`
+  - L376: `fs_mkdir(byte* p) -> bool`
+  - L381: `fs_rmdir(byte* p) -> bool`
+  - L386: `fs_remove(byte* p) -> bool`
+  - L391: `fs_rename(byte* src, byte* dst) -> bool`
+  - L396: `fs_getcwd(byte* out, int cap) -> int`
+  - L402: `fs_chdir(byte* p) -> bool`
+  - L407: `fs_temp_dir(byte* out, int cap) -> int`
+  - L419: `env_get(byte* name) -> byte*`
+  - L431: `env_set(byte* name, byte* value) -> bool`
+  - L436: `env_unset(byte* name) -> bool`
+  - L542: `fs_mkdir_all(byte* p) -> bool`
+  - L573: `fs_read_all(byte* p, i64* out_len) -> byte*`
+  - L592: `fs_read_from(byte* p, i64 offset, i64* out_len) -> byte*`
+  - L612: `fs_write_all(byte* p, byte* buf_in, i64 len) -> bool`
+  - L621: `fs_append(byte* p, byte* buf_in, i64 len) -> bool`
+  - L630: `fs_copy(byte* src, byte* dst) -> bool`
+  - L651: `valid() -> bool`
+  - L661: `__init(byte* path) -> this`
+  - L685: `__exit() -> void`
+  - L700: `__expr() -> DirIter*`
+  - L711: `next(byte* out, int cap, bool* is_dir) -> bool`
+  - L747: `fs_remove_all(byte* p) -> bool`
+  - L771: `proc_spawn(byte** argv) -> i64`
+  - L784: `proc_wait(i64 pid) -> int`
+  - L794: `proc_run(byte** argv) -> int`
+  - L804: `proc_capture(byte** argv, i64* out_len, int* exit_code) -> byte*`
+  - L851: `_build_cmdline(byte** argv, byte* out, int cap) -> int`
+  - L903: `proc_wait(i64 handle) -> int`
+
+## `src/stdlib/format.idk` (356 lines) `[STABLE-cov]`
+- Header: standard::strings::format Format a value according to a Python-style format specifier using -> separator. Specifier grammar (same as Python's format_spec mini-l
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (6):
+  - L41: `def _parse_int(byte* spec, int* pos) -> int`
+  - L54: `def _pad(byte* buf, int write_pos, byte fill, int count) -> int`
+  - L66: `def _align_into(byte* buf, byte* tmp, int len, byte fill, byte align, int width) -> int`
+  - L97: `def _uint_base(byte* tmp, u64 value, int base, int uppercase) -> int`
+  - L125: `def _dbl_fixed(byte* tmp, double value, int precision) -> int`
+  - L173: `def _parse_spec(`
+
+## `src/stdlib/fourier.idk` (333 lines) `[EVOLVING]`
+- Header: fourier.idk - Discrete and Fast Fourier Transform
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (16):
+  - L31: `def complex_add(Complex* result, Complex* a, Complex* b) -> void`
+  - L39: `def complex_sub(Complex* result, Complex* a, Complex* b) -> void`
+  - L47: `def complex_mul(Complex* result, Complex* a, Complex* b) -> void`
+  - L57: `def complex_mag(Complex* c) -> double`
+  - L63: `def complex_phase(Complex* c) -> double`
+  - L69: `def complex_from_polar(Complex* result, double mag, double phase) -> void`
+  - L82: `def dft(Complex* out, Complex* xin, i32 n) -> void`
+  - L117: `def idft(Complex* out, Complex* xin, i32 n) -> void`
+  - L155: `def fft_butterfly(Complex* buf, i32 n, bool inverse) -> void`
+  - L237: `def fft(Complex* buf, i32 n) -> void`
+  - L248: `def ifft(Complex* buf, i32 n) -> void`
+  - L268: `def is_power_of_two(i32 n) -> bool`
+  - L278: `def next_power_of_two(i32 n) -> i32`
+  - L294: `def fft_alloc(i32 n) -> Complex*`
+  - L306: `def fft_load_real(Complex* buf, double* samples, i32 n) -> void`
+  - L322: `def fft_magnitude(double* mag, Complex* buf, i32 n) -> void`
+
+## `src/stdlib/fpm/fpm.idk` (1316 lines) `[STABLE-cov]`
+- Header: fpm.idk - IDEKA Package Manager Usage: fpm install <package> fpm install --stdlib fpm install --all fpm remove <package> fpm update [package] fpm update --all f
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (61):
+  - L44: `def get_home(byte* out, int out_size) -> void`
+  - L63: `def path_join(byte* out, int out_size, byte* a, byte* b) -> void`
+  - L83: `def file_exists_path(byte* path) -> bool`
+  - L94: `def read_file_alloc(byte* path, byte** out_buf) -> int`
+  - L119: `def write_file_path(byte* path, byte* buf, int len) -> int`
+  - L135: `getenv(byte*) -> byte*`
+  - L136: `_mkdir(byte*) -> int`
+  - L137: `mkdir(byte*, int) -> int`
+  - L138: `strncpy(byte*, byte*, size_t) -> byte*`
+  - L139: `strncmp(byte*, byte*, size_t) -> int`
+  - L140: `strcat(byte*, byte*) -> byte*`
+  - L141: `sprintf(byte*, byte*, ...) -> int`
+  - L142: `snprintf(byte*, size_t, byte*, ...) -> int`
+  - L143: `atoi(byte*) -> int`
+  - L144: `rewind(void*) -> void`
+  - L145: `fseek(void*, int, int) -> int`
+  - L146: `ftell(void*) -> int`
+  - L147: `fread(void*, int, int, void*) -> int`
+  - L148: `fwrite(void*, int, int, void*) -> int`
+  - L149: `fopen(byte*, byte*) -> void*`
+  - L150: `fclose(void*) -> int`
+  - L166: `InternetOpenA(byte*, u32, byte*, byte*, u32) -> void*`
+  - L167: `InternetConnectA(void*, byte*, u16, byte*, byte*, u32, u32, u64) -> void*`
+  - L168: `HttpOpenRequestA(void*, byte*, byte*, byte*, byte*, byte**, u32, u64) -> void*`
+  - L169: `HttpSendRequestA(void*, byte*, u32, void*, u32) -> bool`
+  - L170: `HttpQueryInfoA(void*, u32, void*, u32*, u32*) -> bool`
+  - L171: `InternetReadFile(void*, void*, u32, u32*) -> bool`
+  - L172: `InternetCloseHandle(void*) -> bool`
+  - L177: `def make_dir(byte* path) -> void`
+  - L183: `def ensure_dirs() -> void`
+  - L199: `def parse_version(byte* v, int* major, int* minor, int* patch) -> void`
+  - L228: `def cmp_version(byte* a, byte* b) -> int`
+  - L240: `def check_constraint(byte* installed_v, byte* constraint) -> bool`
+  - L277: `def http_get(byte* host, byte* path, byte** out_buf) -> int`
+  - L378: `def download_file(byte* sub_path, byte* entry, byte* dest) -> bool`
+  - L410: `def parse_json_file(byte* path, Arena* arena) -> JSONNode*`
+  - L432: `def fetch_json_url(byte* host, byte* url_path, Arena* arena) -> JSONNode*`
+  - L456: `def json_get_str(JSONNode* obj, byte* key, byte* out, int out_size) -> bool`
+  - L468: `def installed_has(JSONNode* installed_root, byte* name) -> bool`
+  - L477: `def installed_get_version(JSONNode* installed_root, byte* name, byte* out, int out_size) -> bool`
+  - L488: `def get_fpm_dir(byte* out) -> void`
+  - L496: `def get_packages_dir(byte* out) -> void`
+  - L504: `def get_stdlib_dir(byte* out) -> void`
+  - L523: `def get_installed_path(byte* out) -> void`
+  - L531: `def get_sources_path(byte* out) -> void`
+  - L539: `def get_stdlib_json_path(byte* out) -> void`
+  - L550: `def get_package_node(JSONNode* packages, byte* name) -> JSONNode*`
+  - L557: `def is_stdlib_package(JSONNode* stdlib_packages, byte* name) -> bool`
+  - L564: `def print_padded(byte* s, int width) -> void`
+  - L576: `def cmd_install(byte** argv, int argc, int arg_start`
+  - L667: `print(" -> \0"); print(@dest[0]); print("\n\0")`
+  - L761: `def cmd_remove(byte** argv, int argc, int arg_start`
+  - L797: `def cmd_update(byte** argv, int argc, int arg_start`
+  - L883: `print(" -> v\0"); print(@remote_ver[0]); print("\n\0")`
+  - L923: `def cmd_list(bool show_available, JSONNode* all_pkgs, JSONNode* installed_root`
+  - L1000: `def cmd_info(byte** argv, int argc, int arg_start`
+  - L1076: `def cmd_addsource(byte* url, byte* sources_path, JSONNode* sources_root, Arena* arena) -> void`
+  - L1146: `def cmd_removesource(byte* url, byte* sources_path) -> void`
+  - L1154: `def cmd_sources(JSONNode* sources_root) -> void`
+  - L1190: `def print_usage() -> void`
+  - L1210: `def main(int argc, byte** argv) -> int`
+
+## `src/stdlib/graphing.idk` (1595 lines) `[EVOLVING]`
+- Header: redgraphing.idk - IDEKA Graphing Library Provides 2D line graphs, bar charts, scatter plots, and axes/grid rendering, plus a full 3D graphing system with parame
+- Types (2): struct Graph (L72), struct Graph3D (L698)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (50):
+  - L92: `def data_to_screen_x(Graph* g, float data_x) -> int`
+  - L102: `def data_to_screen_y(Graph* g, float data_y) -> int`
+  - L116: `def draw_axes(Canvas* c, Graph* g, DWORD axis_color, int line_width) -> void`
+  - L137: `def draw_grid(Canvas* c, Graph* g, int x_divs, int y_divs, DWORD grid_color) -> void`
+  - L170: `def draw_border(Canvas* c, Graph* g, DWORD border_color, int line_width) -> void`
+  - L193: `def plot_line(Canvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int line_width) -> void`
+  - L222: `def plot_scatter(Canvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int radius) -> void`
+  - L244: `def plot_scatter_circles(Canvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int radius) -> void`
+  - L267: `def plot_bars(Canvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int bar_width_px) -> void`
+  - L313: `def plot_horizontal_bars(Canvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int bar_height_px) -> void`
+  - L356: `def plot_area(Canvas* c, Graph* g, float* xs, float* ys, int count, DWORD color) -> void`
+  - L410: `def plot_step(Canvas* c, Graph* g, float* xs, float* ys, int count, DWORD color, int line_width) -> void`
+  - L441: `def draw_crosshair(Canvas* c, Graph* g, float data_x, float data_y, DWORD color) -> void`
+  - L464: `def draw_tick_marks(Canvas* c, Graph* g, int x_ticks, int y_ticks, int tick_len, DWORD color) -> void`
+  - L500: `def draw_data_point_label(Canvas* c, Graph* g, float data_x, float data_y, byte* xlabel, int label_len, DWORD text_color) -> void`
+  - L523: `def draw_title(Canvas* c, Graph* g, byte* title, DWORD color) -> void`
+  - L542: `def draw_x_label(Canvas* c, Graph* g, byte* xlabel, DWORD color) -> void`
+  - L560: `def draw_y_label(Canvas* c, Graph* g, byte* xlabel, DWORD color) -> void`
+  - L580: `def auto_range_x(Graph* g, float* vals, int count, float margin) -> void`
+  - L603: `def auto_range_y(Graph* g, float* vals, int count, float margin) -> void`
+  - L732: `def norm(float val, float lo, float hi, float sc) -> float`
+  - L741: `def data3_to_screen(Graph3D* g, float dx, float dy, float dz) -> POINT`
+  - L769: `def draw_axes3d(Canvas* c, Graph3D* g, DWORD axis_color, int line_width) -> void`
+  - L797: `def draw_grid3d(Canvas* c, Graph3D* g, int x_divs, int z_divs, DWORD grid_color) -> void`
+  - L831: `def draw_box3d(Canvas* c, Graph3D* g, DWORD color, int line_width) -> void`
+  - L874: `def plot_scatter3d(Canvas* c, Graph3D* g, float* xs, float* ys, float* zs, int count, DWORD color, int radius) -> void`
+  - L896: `def plot_scatter3d_circles(Canvas* c, Graph3D* g, float* xs, float* ys, float* zs, int count, DWORD color, int radius) -> void`
+  - L918: `def plot_line3d(Canvas* c, Graph3D* g, float* xs, float* ys, float* zs, int count, DWORD color, int line_width) -> void`
+  - L948: `def plot_surface(Canvas* c, Graph3D* g, float* xs, float* ys, float* zs, int x_count, int y_count, DWORD color, int line_width) -> void`
+  - L1000: `def plot_bars3d(Canvas* c, Graph3D* g, float* xs, float* ys, float* zs, int count, DWORD color, int bar_size_px) -> void`
+  - L1030: `def draw_axes3d_labels(Canvas* c, Graph3D* g, byte* x_label, byte* y_label, byte* z_label, DWORD color) -> void`
+  - L1054: `def draw_title3d(Canvas* c, Graph3D* g, byte* title, DWORD color) -> void`
+  - L1074: `def auto_range_z(Graph3D* g, float* vals, int count, float margin) -> void`
+  - L1105: `def auto_range3d(Graph3D* g, float* xs, float* ys, float* zs, int count, float margin) -> void`
+  - L1160: `def gen_ripple(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1189: `def gen_saddle(float* xs, float* ys, float* zs, int n) -> void`
+  - L1217: `def gen_peaks(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1265: `def gen_torus_surf(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1298: `def gen_interference(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1326: `def gen_helix(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1348: `def gen_double_helix(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1378: `def gen_spiral_coil(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1402: `def gen_knot_23(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1424: `def gen_fig8(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1448: `def gen_lissajous(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1469: `def gen_sphere(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1493: `def gen_cone(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1516: `def gen_viviani(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1537: `def gen_cluster(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1570: `def gen_bars(float* xs, float* ys, float* zs, int n, int bar_cols, float phase) -> void`
+
+## `src/stdlib/gzip/gzip.idk` (564 lines) `[EVOLVING]`
+- Header: gzip.idk - GZIP (RFC 1952) compression and decompression, DEFLATE (RFC 1951) inside gzip::gzip_compress(src, src_len, @dst, @dst_len)     LZ77 with hash chains,
+- Types (4): enum GzipError (L16), struct BitWriter (L72), struct BitReader (L280), struct Huffman (L308)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (16):
+  - L38: `def tables_init() -> void`
+  - L83: `def bw_bits(BitWriter* bw, u32 val, int n) -> void`
+  - L98: `def bw_code(BitWriter* bw, u32 code, int n) -> void`
+  - L111: `def bw_fixed_lit(BitWriter* bw, int sym) -> void`
+  - L119: `def len_code(int len) -> int`
+  - L130: `def dist_code(int dist) -> int`
+  - L140: `def hash3(byte* src, size_t pos) -> int`
+  - L147: `def gzip_compress(byte* src, size_t src_len, byte** dst, size_t* dst_len) -> GzipError`
+  - L291: `def br_bits(BitReader* br, int n) -> u32`
+  - L314: `def huff_build(Huffman* h, byte* lengths, int n) -> int`
+  - L344: `def huff_decode(BitReader* br, Huffman* h) -> int`
+  - L363: `def inflate_codes(BitReader* br, byte* dst, size_t cap, size_t* pos, Huffman* lit, Huffman* dist) -> GzipError`
+  - L399: `def inflate_stored(BitReader* br, byte* dst, size_t cap, size_t* pos) -> GzipError`
+  - L425: `def inflate_fixed(BitReader* br, byte* dst, size_t cap, size_t* pos) -> GzipError`
+  - L445: `def inflate_dynamic(BitReader* br, byte* dst, size_t cap, size_t* pos) -> GzipError`
+  - L502: `def gzip_decompress(byte* src, size_t src_len, byte** dst, size_t* dst_len) -> GzipError`
+
+## `src/stdlib/idkgui.idk` (2859 lines) `[STABLE-cov]`
+- Header: IDEKA GUI One window API that delegates to the GUI platform code of the target: Windows -> standard::system::windows (Win32 window, DIB blit to the window) Linu
+- Types (8): enum IdkGuiButton (L86), enum IdkGuiKey (L94), struct GuiGlyph (L390), object StrBuf (L579), struct GuiSnap (L673), object Doc (L684), object DocFinder (L1780), object GuiWindow (L2227)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (155):
+  - L61: `SetDIBitsToDevice(void*, int, int, u32, u32, int, int, u32, u32, void*, void*, u32) -> int`
+  - L62: `GetForegroundWindow() -> void*`
+  - L63: `SetWindowLongA(void*, int, i32) -> i32`
+  - L126: `def backend_name() -> byte*`
+  - L135: `def gui_clear(u32* px, int w, int h, u32 color) -> void`
+  - L147: `def gui_pixel(u32* px, int w, int h, int x, int y, u32 color) -> void`
+  - L157: `def gui_blend(u32* px, int w, int h, int x, int y, u32 color, int a) -> void`
+  - L178: `def gui_add(u32* px, int w, int h, int x, int y, u32 color, int a) -> void`
+  - L194: `def gui_fill_rect(u32* px, int w, int h, int x1, int y1, int x2, int y2, u32 color) -> void`
+  - L214: `def gui_line(u32* px, int w, int h, int x1, int y1, int x2, int y2, u32 color) -> void`
+  - L235: `def gui_rect(u32* px, int w, int h, int x1, int y1, int x2, int y2, u32 color) -> void`
+  - L245: `def gui_circle(u32* px, int w, int h, int cx, int cy, int r, u32 color) -> void`
+  - L274: `def gui_fill_circle(u32* px, int w, int h, int cx, int cy, int r, u32 color) -> void`
+  - L299: `def gui_u8_dec(byte* s, int i, int n, int* len) -> int`
+  - L320: `def gui_u8_enc(byte* out, int cp) -> int`
+  - L344: `def gui_u8_prev(byte* s, int i, int n) -> int`
+  - L355: `def gui_u8_cells(byte* s, int a, int b, int n) -> int`
+  - L369: `def gui_u8_byte_of(byte* s, int n, int col) -> int`
+  - L396: `def gui_blend_at(u32* px, int i, u32 col, int a) -> void`
+  - L409: `def gui_glyph_prep(GuiGlyph* g, int c, int w, int h) -> bool`
+  - L437: `def gui_glyph_a(GuiGlyph* g, int dx, int dy) -> int`
+  - L460: `def gui_draw_glyph(u32* px, int pw, int ph, int x, int y, int c, u32 col, int w, int h) -> void`
+  - L481: `def gui_draw_text_n(u32* px, int pw, int ph, int x, int y, byte* s, int n, u32 col, int w, int h, int adv) -> void`
+  - L494: `def gui_text_width(byte* s, int adv) -> int`
+  - L507: `def gui_in_rect(int px, int py, int x, int y, int w, int h) -> bool`
+  - L517: `def gui_shifted_digit(int k) -> int`
+  - L537: `def gui_char_for(int k, bool shift) -> int`
+  - L568: `def gui_alloc(int n) -> byte*`
+  - L581: `def __expr() -> StrBuf*`
+  - L590: `def __init() -> this`
+  - L598: `def __exit() -> void`
+  - L604: `def reserve(int extra) -> void`
+  - L618: `def clear() -> void`
+  - L624: `def put_byte(byte c) -> void`
+  - L633: `def pop_cp() -> void`
+  - L641: `def put_cp(int cp) -> void`
+  - L647: `def put_n(byte* s, int n) -> void`
+  - L656: `def put(byte* s) -> void`
+  - L661: `def put_int(int v) -> void`
+  - L686: `def __expr() -> Doc*`
+  - L792: `def cp_prev(int y, int x) -> int`
+  - L798: `def cp_next(int y, int x) -> int`
+  - L807: `def col_of(int y, int x) -> int`
+  - L813: `def byte_of(int y, int col) -> int`
+  - L818: `def drop_snaps(GuiSnap* s, int n) -> void`
+  - L832: `def add_line_at(int y) -> void`
+  - L874: `def remove_line_at(int y) -> void`
+  - L889: `def line_reserve(int y, int extra) -> void`
+  - L904: `def line_insert(int y, int x, byte* s, int n) -> void`
+  - L922: `def line_cut(int y, int x1, int x2) -> void`
+  - L936: `def hl_reserve(int n) -> void`
+  - L949: `def clamp() -> void`
+  - L966: `def set_text(byte* s, int n) -> void`
+  - L993: `def get_text(StrBuf* out) -> void`
+  - L1008: `def snap_now(GuiSnap* dst) -> void`
+  - L1023: `def begin_edit(int kind) -> void`
+  - L1044: `def restore(GuiSnap* s) -> void`
+  - L1056: `def undo_step() -> bool`
+  - L1067: `def redo_step() -> bool`
+  - L1083: `def sel_range(int* y1, int* x1, int* y2, int* x2) -> void`
+  - L1095: `def has_selection() -> bool`
+  - L1102: `def start_sel() -> void`
+  - L1112: `def select_all() -> void`
+  - L1121: `def selected_text(StrBuf* out) -> void`
+  - L1144: `def kill_selection() -> void`
+  - L1177: `def insert_byte(byte c) -> void`
+  - L1187: `def newline() -> void`
+  - L1212: `def type_char(byte c) -> void`
+  - L1258: `def type_cp(int cp) -> void`
+  - L1272: `def insert_text(byte* s, int n) -> void`
+  - L1299: `def backspace() -> void`
+  - L1330: `def backspace_word() -> void`
+  - L1360: `def delete_fwd() -> void`
+  - L1388: `def mc_one(int op) -> void`
+  - L1398: `def mc_type(byte c) -> void`
+  - L1404: `def mc_type_cp(int cp) -> void`
+  - L1414: `def mc_insert(byte* s, int n) -> void`
+  - L1422: `def mc_fit(int* y, int* x) -> void`
+  - L1432: `def mc_step(int i, int tot, int op, int* ys, int* xs, int seq0) -> void`
+  - L1463: `def mc_run(int op) -> void`
+  - L1519: `def mc_move_one(int kind) -> void`
+  - L1530: `def mc_move(int kind) -> void`
+  - L1563: `def mc_find(int y, int x, int* idx) -> bool`
+  - L1572: `def mc_add(int y, int x) -> void`
+  - L1605: `def mc_add_vert(int d) -> void`
+  - L1631: `def pre_move(bool extend) -> void`
+  - L1638: `def move_left(bool extend) -> void`
+  - L1656: `def move_right(bool extend) -> void`
+  - L1674: `def move_vert(int d, bool extend) -> void`
+  - L1683: `def move_home(bool extend) -> void`
+  - L1692: `def move_end(bool extend) -> void`
+  - L1699: `def move_doc_start(bool extend) -> void`
+  - L1707: `def move_doc_end(bool extend) -> void`
+  - L1715: `def is_word(byte c) -> bool`
+  - L1724: `def move_word_left(bool extend) -> void`
+  - L1738: `def move_word_right(bool extend) -> void`
+  - L1753: `def set_cursor(int y, int x, bool extend) -> void`
+  - L1763: `def set_cursor_col(int y, int col, bool extend) -> void`
+  - L1782: `def __expr() -> DocFinder*`
+  - L1800: `def __init(StrBuf* q, StrBuf* r, StrBuf* w) -> this`
+  - L1821: `def ceq(byte a, byte b) -> bool`
+  - L1828: `def at(Doc* d, int y, int x, byte* q, int qn) -> bool`
+  - L1840: `def wild_index(byte* s, int n) -> int`
+  - L1859: `def adv_on() -> bool`
+  - L1865: `def prepare() -> void`
+  - L1925: `def pat_try(byte* ln, int len, int x, int pi) -> int`
+  - L1976: `def match_at(Doc* d, int y, int x) -> int`
+  - L1994: `def locate(Doc* d, int y, int x, bool fwd, int* ry, int* rx, int* rm) -> bool`
+  - L2028: `def expand(StrBuf* out) -> void`
+  - L2054: `def replace_selected(Doc* d, int* ry, int* rx) -> bool`
+  - L2080: `def replace_all(Doc* d, int* ry, int* rx) -> int`
+  - L2121: `def gui_hsv(int h, int s, int v) -> int`
+  - L2136: `def gui_rgb_to_hsv(int rgb, int* ph, int* ps, int* pv) -> void`
+  - L2160: `def gui_hexch(int n) -> int`
+  - L2166: `def gui_unhex(int c) -> int`
+  - L2175: `def gui_scroll_thumb(int total, int rows, int top, int track, int* thy, int* thh) -> void`
+  - L2191: `def gui_checkbox(GuiWindow* W, int x, int y, byte* lbl, bool on, u32 dim, u32 accent, u32 fg) -> void`
+  - L2199: `def gui_text_field(GuiWindow* W, int x, int y, int w, StrBuf* B, bool focus, bool caret, byte* name, byte* hint`
+  - L2215: `def gui_button(GuiWindow* W, int x, int y, int w, int h, byte* lbl, u32 fill, u32 border, bool framed, u32 fg) -> void`
+  - L2263: `def __init(byte* title, int w, int h) -> this`
+  - L2342: `def __expr() -> bool`
+  - L2348: `def alloc_pixels(int w, int h) -> void`
+  - L2365: `def sync() -> void`
+  - L2399: `def process_messages() -> bool`
+  - L2499: `def clipboard_set(byte* text, int n) -> bool`
+  - L2513: `def clipboard_get(int* outlen) -> byte*`
+  - L2544: `def set_title(byte* title) -> void`
+  - L2565: `def set_frameless() -> void`
+  - L2591: `def drag_begin() -> void`
+  - L2610: `def drag_update() -> void`
+  - L2626: `def minimize() -> void`
+  - L2643: `def key_held(int code) -> bool`
+  - L2649: `def key_pressed(int code) -> bool`
+  - L2659: `def text_next() -> int`
+  - L2669: `def key_arm(int code, i64 until) -> void`
+  - L2678: `def key_repeat(int code, i64 now, i64 delay, i64 rate) -> bool`
+  - L2689: `def button_held(u32 mask) -> bool`
+  - L2694: `def button_pressed(u32 mask) -> bool`
+  - L2699: `def button_released(u32 mask) -> bool`
+  - L2708: `def clear(u32 color) -> void`
+  - L2714: `def pixel(int x, int y, u32 color) -> void`
+  - L2721: `def blend(int x, int y, u32 color, int a) -> void`
+  - L2728: `def add(int x, int y, u32 color, int a) -> void`
+  - L2734: `def line(int x1, int y1, int x2, int y2, u32 color) -> void`
+  - L2740: `def rect(int x1, int y1, int x2, int y2, u32 color) -> void`
+  - L2746: `def fill_rect(int x1, int y1, int x2, int y2, u32 color) -> void`
+  - L2752: `def circle(int cx, int cy, int r, u32 color) -> void`
+  - L2758: `def fill_circle(int cx, int cy, int r, u32 color) -> void`
+  - L2765: `def fillr(int x, int y, int w, int h, u32 color) -> void`
+  - L2772: `def frame_rect(int x, int y, int w, int h, u32 color) -> void`
+  - L2782: `def glyph(int x, int y, int c, u32 color, int w, int h) -> void`
+  - L2789: `def text_n(int x, int y, byte* s, int n, u32 color, int w, int h, int adv) -> void`
+  - L2796: `def text(int x, int y, byte* s, u32 color, int w, int h, int adv) -> void`
+  - L2810: `def init_gl() -> bool`
+  - L2823: `def present() -> void`
+
+## `src/stdlib/idkgui_font.idk` (22618 lines) `[STABLE-cov]`
+- Header: idkgui_font.idk - antialiased glyph atlas for idkgui (ASCII 32 to 126, then U+00A0 to U+017F in GUI_AX). Rendered from DejaVu Sans Mono (Bitstream Vera license,
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (0):
+  - none extracted (data/prototype-chained file — open the source)
+
+## `src/stdlib/io.idk` (1129 lines) `[EVOLVING]`
+- Header: Input/Output Operations
+- Types (0): none declared at line start
+- Effect labels annotated in-file: IO.Console, IO.Console.Input, IO.Console.Output
+- Signatures (128):
+  - L25: `GetStdHandle(int nStdHandle) -> i32`
+  - L26: `WriteFile(i32 hFile, void* lpBuffer, u32 nBytes, u32* lpWritten, void* lpOverlapped) -> i32`
+  - L27: `ReadFile(i32 hFile, void* lpBuffer, u32 nBytes, u32* lpRead, void* lpOverlapped) -> i32`
+  - L28: `GetConsoleMode(i32 hConsole, u32* lpMode) -> i32`
+  - L29: `SetConsoleMode(i32 hConsole, u32 mode) -> i32`
+  - L37: `WriteFile(i64 hFile, void* lpBuffer, u32 nBytes, u32* lpWritten, void* lpOverlapped) -> i32`
+  - L43: `fgets(byte* str, int n, byte* stream) -> byte*`
+  - L44: `fopen(byte* filename, byte* mode) -> byte*`
+  - L45: `fclose(byte* stream) -> int`
+  - L59: `def win_input(byte[] buffer, int max_len) -> int # effect {~IO.Console.Input}`
+  - L62: `def nix_input(byte[] buffer, int max_len) -> int # effect {~IO.Console.Input}`
+  - L65: `def mac_input(byte[] buffer, int max_len) -> int # effect {~IO.Console.Input}`
+  - L68: `def input(byte[] buffer, int max_len) -> int # effect {~IO.Console.Input}`
+  - L74: `def flush() -> void # effect {~IO.Console.Output}`
+  - L75: `def out_write(byte* msg, int x) -> void # effect {~IO.Console.Output}`
+  - L77: `def win_print(byte* msg, int x) -> void # effect {~IO.Console.Output}`
+  - L80: `def nix_print(byte* msg, int x) -> void # effect {~IO.Console.Output}`
+  - L83: `def mac_print(byte* msg, int x) -> void # effect {~IO.Console.Output}`
+  - L86: `def print() -> void , // no param = newline # effect {~IO.Console}`
+  - L87: `print(noopstr, int) -> void # effect {~IO.Console.Output}`
+  - L88: `print(noopstr) -> void # effect {~IO.Console.Output}`
+  - L90: `print(bool) -> void # effect {~IO.Console.Output}`
+  - L91: `printchar(noopstr) -> void # effect {~IO.Console.Output}`
+  - L92: `print(char) -> void # effect {~IO.Console.Output}`
+  - L93: `print(byte) -> void # effect {~IO.Console.Output}`
+  - L94: `print(i8) -> void # effect {~IO.Console.Output}`
+  - L95: `print(i16) -> void # effect {~IO.Console.Output}`
+  - L96: `print(u16) -> void # effect {~IO.Console.Output}`
+  - L97: `print(int) -> void # effect {~IO.Console.Output}`
+  - L98: `print(i32) -> void , // Holy shit ditto would be nice here # effect {~IO.Console.Output}`
+  - L99: `print(uint) -> void # effect {~IO.Console.Output}`
+  - L100: `print(u32) -> void # effect {~IO.Console.Output}`
+  - L101: `print_hex_byte(byte) -> void # effect {~IO.Console.Output}`
+  - L102: `print_hex_u32(u32) -> void # effect {~IO.Console.Output}`
+  - L103: `print(i64) -> void # effect {~IO.Console.Output}`
+  - L104: `print(u64) -> void # effect {~IO.Console.Output}`
+  - L105: `print(long) -> void # effect {~IO.Console.Output}`
+  - L106: `print(ulong) -> void # effect {~IO.Console.Output}`
+  - L107: `print(float) -> void # effect {~IO.Console.Output}`
+  - L108: `print(float,int) -> void # effect {~IO.Console.Output}`
+  - L109: `print(double) -> void # effect {~IO.Console.Output}`
+  - L110: `print(double,int) -> void # effect {~IO.Console.Output}`
+  - L111: `println(noopstr, int) -> void # effect {~IO.Console.Output}`
+  - L112: `println(noopstr) -> void ,   // newline print overloads # effect {~IO.Console.Output}`
+  - L113: `println(byte) -> void # effect {~IO.Console.Output}`
+  - L114: `println(char) -> void # effect {~IO.Console.Output}`
+  - L115: `println(bool) -> void # effect {~IO.Console.Output}`
+  - L116: `println(i8) -> void # effect {~IO.Console.Output}`
+  - L117: `println(i16) -> void # effect {~IO.Console.Output}`
+  - L118: `println(u16) -> void # effect {~IO.Console.Output}`
+  - L119: `println(int) -> void # effect {~IO.Console.Output}`
+  - L120: `println(uint) -> void # effect {~IO.Console.Output}`
+  - L121: `printhbline(byte) -> void # effect {~IO.Console.Output}`
+  - L122: `println(long) -> void # effect {~IO.Console.Output}`
+  - L123: `println(ulong) -> void # effect {~IO.Console.Output}`
+  - L124: `println(float) -> void # effect {~IO.Console.Output}`
+  - L125: `println(float,int) -> void # effect {~IO.Console.Output}`
+  - L126: `println(double) -> void # effect {~IO.Console.Output}`
+  - L127: `println(double,int) -> void # effect {~IO.Console}`
+  - L131: `def win_input(byte[] buf, int max_len) -> int`
+  - L210: `def nix_input(byte[] buffer, int max_len) -> int`
+  - L290: `def mac_input(byte[] buffer, int max_len) -> int`
+  - L360: `def input(byte[] buffer, int max_len) -> int`
+  - L378: `def win_print(byte* msg, int x) -> void`
+  - L414: `def reset_from_input() -> void`
+  - L425: `def nix_print(byte* msg, int x) -> void`
+  - L480: `def mac_print(byte* msg, int x) -> void`
+  - L527: `def out_raw(byte* msg, int x) -> void`
+  - L541: `def flush() -> void`
+  - L550: `def out_write(byte* msg, int x) -> void`
+  - L572: `def print(noopstr s, int len) -> void`
+  - L578: `def print(noopstr s) -> void`
+  - L585: `def print(data`
+  - L589: `def print(bool b) -> void`
+  - L593: `def print(i8 s) -> void`
+  - L597: `def print(byte s) -> void`
+  - L603: `def print(char s) -> void`
+  - L609: `def print(int x) -> void`
+  - L616: `def print(i16 x) -> void`
+  - L623: `def print(u16 x) -> void`
+  - L630: `def print(i32 x) -> void`
+  - L637: `def print(u32 x) -> void`
+  - L644: `def print(uint x) -> void`
+  - L651: `def print(i64 x) -> void`
+  - L658: `def print(u64 x) -> void`
+  - L665: `def print(long x) -> void`
+  - L670: `def print(ulong x) -> void`
+  - L675: `def print(float x) -> void`
+  - L682: `def print(float x, int y) -> void`
+  - L690: `def print(double x) -> void`
+  - L697: `def print(double x, int y) -> void`
+  - L706: `def println(noopstr s, int len) -> void`
+  - L711: `def println(noopstr s) -> void`
+  - L716: `def println(byte s) -> void`
+  - L721: `def println(char s) -> void`
+  - L726: `def println(data`
+  - L731: `def println(bool x) -> void`
+  - L736: `def println(i8 x) -> void`
+  - L741: `def println(i16 x) -> void`
+  - L746: `def println(u16 x) -> void`
+  - L751: `def println(int x) -> void`
+  - L756: `def println(i32 x) -> void`
+  - L761: `def println(uint x) -> void`
+  - L766: `def println(u32 x) -> void`
+  - L771: `def printhbline(byte s) -> void`
+  - L776: `def println(long x) -> void`
+  - L781: `def println(ulong x) -> void`
+  - L786: `def println(float x) -> void`
+  - L791: `def println(float x, int y) -> void`
+  - L796: `def println(double x) -> void`
+  - L801: `def println(double x, int y) -> void`
+  - L807: `def print_hex_byte(byte b) -> void`
+  - L830: `def print_hex(u32 value) -> void`
+  - L845: `def print_hex(byte* buf, int len) -> void`
+  - L859: `def print() -> void`
+  - L906: `def win_open(byte* path, u32 access, u32 share, u32 disposition, u32 attributes) -> i64`
+  - L907: `def win_read(i64 handle, byte* buffer, u32 bytes_to_read) -> i32`
+  - L908: `def win_write(i64 handle, byte* buffer, u32 bytes_to_write) -> i32`
+  - L909: `def win_close(i64 handle) -> i32`
+  - L1089: `def open_read(byte* path) -> i64`
+  - L1095: `def open_write(byte* path) -> i64`
+  - L1101: `def open_append(byte* path) -> i64`
+  - L1107: `def open_read_write(byte* path) -> i64`
+  - L1118: `fseek(void* stream, long offset, int whence) -> int`
+  - L1119: `ftell(void* stream) -> long`
+  - L1120: `rewind(void* stream) -> void`
+  - L1121: `fread(void* ptr, ulong size, ulong count, void* stream) -> ulong`
+  - L1122: `fclose(void* stream) -> int`
+
+## `src/stdlib/json.idk` (2357 lines) `[STABLE-cov]`
+- Header: json.idk - JSON parse, build, and serialize library. JSONNode      - tagged value node (null/bool/int/float/string/array/object) JSONArray     - growable array 
+- Types (5): object JSONArray (L44), object JSONObject (L180), object JSONNode (L614), object JSONParser (L1152), struct SerializeBuf (L2024)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (78):
+  - L49: `def __init() -> this`
+  - L57: `def __exit() -> void`
+  - L71: `def __expr() -> u64`
+  - L76: `def _grow() -> bool`
+  - L95: `def _init_arena(standard::memory::allocators::stdarena::Arena* a) -> void`
+  - L104: `def _grow_arena(standard::memory::allocators::stdarena::Arena* a) -> bool`
+  - L121: `def push_arena(void* node, standard::memory::allocators::stdarena::Arena* a) -> bool`
+  - L142: `def push(void* node) -> bool`
+  - L163: `def get(size_t i) -> void*`
+  - L246: `def __expr() -> this`
+  - L334: `def arena_set(byte* key, void* val, standard::memory::allocators::stdarena::Arena* a) -> bool`
+  - L425: `def set(byte* key, void* val) -> bool`
+  - L516: `def get(byte* key) -> void*`
+  - L572: `def haskey(byte* key) -> bool`
+  - L582: `def key_at(size_t i) -> byte*`
+  - L594: `def val_at(size_t i) -> void*`
+  - L608: `def node_free(void* p) -> void`
+  - L709: `def is_null()   -> bool`
+  - L718: `def is_bool()   -> bool`
+  - L727: `def is_int()    -> bool`
+  - L736: `def is_float()  -> bool`
+  - L745: `def is_string() -> bool`
+  - L754: `def is_array()  -> bool`
+  - L763: `def is_object() -> bool`
+  - L773: `def set_null() -> void`
+  - L779: `def set_bool(bool v) -> void`
+  - L786: `def set_int(i64 v) -> void`
+  - L793: `def set_float(double v) -> void`
+  - L800: `def set_string(byte* src) -> bool`
+  - L832: `def set_string_arena(byte* src, standard::memory::allocators::stdarena::Arena* a) -> bool`
+  - L860: `def set_array() -> void`
+  - L867: `def set_object() -> void`
+  - L874: `def set_array_arena(standard::memory::allocators::stdarena::Arena* a) -> void`
+  - L881: `def set_object_arena(standard::memory::allocators::stdarena::Arena* a) -> void`
+  - L888: `def as_bool() -> bool`
+  - L899: `def as_int() -> i64`
+  - L918: `def as_float() -> double`
+  - L929: `def as_string() -> byte*`
+  - L941: `def as_string_view(byte** out, int* out_len) -> bool`
+  - L953: `def array_push_new() -> void*`
+  - L981: `def array_push_new_arena(standard::memory::allocators::stdarena::Arena* a) -> void*`
+  - L1006: `def array_len() -> size_t`
+  - L1016: `def array_get(size_t i) -> void*`
+  - L1026: `def object_set_new(byte* key) -> void*`
+  - L1054: `def object_set_new_arena(byte* key, standard::memory::allocators::stdarena::Arena* a) -> void*`
+  - L1079: `def object_get(byte* key) -> void*`
+  - L1089: `def object_haskey(byte* key) -> bool`
+  - L1099: `def object_len() -> size_t`
+  - L1109: `def object_key_at(size_t i) -> byte*`
+  - L1119: `def object_val_at(size_t i) -> void*`
+  - L1162: `def __init(byte* text, int text_len, standard::memory::allocators::stdarena::Arena* a) -> this`
+  - L1180: `def ok() -> bool`
+  - L1190: `def _skip_ws() -> void`
+  - L1216: `def _peek() -> char`
+  - L1226: `def _adv() -> char`
+  - L1240: `def _hexv(char c) -> int`
+  - L1249: `def _hex4(int at) -> int`
+  - L1265: `def _u_escape(byte* s, int j) -> int`
+  - L1325: `def _parse_string(JSONNode* node) -> bool`
+  - L1434: `def _parse_number(JSONNode* node) -> bool`
+  - L1506: `def _parse_value(JSONNode* node) -> bool`
+  - L1508: `def _alloc_child() -> JSONNode*`
+  - L1549: `def _parse_array(JSONNode* node) -> bool`
+  - L1603: `def _parse_object(JSONNode* node) -> bool`
+  - L1812: `def parse(JSONNode* node) -> bool`
+  - L1822: `def _wc(byte* buf, int pos, int cap, char c) -> int`
+  - L1833: `def _ws(byte* buf, int pos, int cap, byte* src) -> int`
+  - L1853: `def _we(byte* buf, int pos, int cap, byte* src) -> int`
+  - L1918: `def serialize(JSONNode* node, byte* buf, int pos, int cap) -> int`
+  - L2031: `def _sb_init(SerializeBuf* sb, standard::memory::allocators::stdarena::Arena* a, int init_cap) -> bool`
+  - L2044: `def _sb_grow(SerializeBuf* sb) -> bool`
+  - L2068: `def _sb_wc(SerializeBuf* sb, char c) -> bool`
+  - L2087: `def _sb_ws(SerializeBuf* sb, byte* src) -> bool`
+  - L2109: `def _sb_we(SerializeBuf* sb, byte* src) -> bool`
+  - L2170: `def _serialize_arena_node(JSONNode* node, SerializeBuf* sb) -> bool`
+  - L2280: `def serialize_arena(JSONNode* node, standard::memory::allocators::stdarena::Arena* a, int init_cap) -> byte*`
+  - L2304: `def parse_file(byte* path, JSONNode* root, standard::memory::allocators::stdarena::Arena* a) -> bool`
+  - L2337: `def serialize_file(JSONNode* node, byte* path, standard::memory::allocators::stdarena::Arena* a, int init_cap) -> bool`
+
+## `src/stdlib/libc32.idk` (2043 lines) `[EVOLVING]`
+- Header: libc32.idk - the C library functions the toolchain itself calls, for 32 bit Linux (i386) The i386 ELF linker (ilink_elf32.idk) makes a static executable: there 
+- Types (3): struct LCFile (L46), struct LCDir (L1129), struct LCThread (L1457)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (141):
+  - L61: `def lc_sys(int n, int a, int b, int c) -> int`
+  - L83: `def lc_sys_wait4(int pid, int status, int options) -> int`
+  - L105: `def lc_addr(void* p) -> int`
+  - L112: `def lc_strlen(byte* s) -> int`
+  - L119: `def lc_isspace(int c) -> bool`
+  - L124: `def lc_isdigit(int c) -> bool`
+  - L129: `def lc_lower(int c) -> int`
+  - L136: `def lc_env_match(byte* e, byte* name, int n) -> bool`
+  - L149: `def lc_init_environ(int argc, byte** argv) -> void`
+  - L155: `def !!getenv(byte* name) -> byte*`
+  - L169: `def !!setenv(byte* name, byte* value, int overwrite) -> int`
+  - L231: `def lc_fill(LCFile* f) -> int`
+  - L245: `def lc_unread(LCFile* f) -> void`
+  - L253: `def lc_getc(LCFile* f) -> int`
+  - L265: `def !!fopen(byte* path, byte* mode) -> void*`
+  - L328: `def !!fclose(void* stream) -> int`
+  - L340: `def !!fflush(void* stream) -> int`
+  - L346: `def !!feof(void* stream) -> int`
+  - L352: `def !!ferror(void* stream) -> int`
+  - L358: `def !!fread(void* ptr, ulong size, ulong count, void* stream) -> ulong`
+  - L403: `def !!fwrite(void* ptr, ulong size, ulong count, void* stream) -> ulong`
+  - L424: `def !!fgets(byte* s, int n, void* stream) -> byte*`
+  - L444: `def !!getline(byte** lineptr, u64* n, void* stream) -> i64`
+  - L487: `def !!fseek(void* stream, long offset, int whence) -> int`
+  - L501: `def !!ftell(void* stream) -> long`
+  - L509: `def !!rewind(void* stream) -> void`
+  - L518: `def !!access(byte* path, int mode) -> int`
+  - L524: `def !!chmod(byte* path, int mode) -> int`
+  - L530: `def !!unlink(byte* path) -> int`
+  - L536: `def !!remove(byte* path) -> int`
+  - L545: `def !!rename(byte* oldp, byte* newp) -> int`
+  - L551: `def !!getcwd(byte* buf, u64 size) -> byte*`
+  - L558: `def !!isatty(int fd) -> int`
+  - L567: `def !!read(int fd, void* buf, u32 n) -> i64`
+  - L573: `def !!ioctl(int fd, u64 req, void* arg) -> int`
+  - L579: `def !!nanosleep(void* req, void* rem) -> int`
+  - L603: `def !!clock_gettime(int clk, void* ts) -> int`
+  - L623: `def !!system(byte* cmd) -> int`
+  - L659: `def lc_realpath(byte* path, byte* out) -> bool`
+  - L794: `def !!realpath(byte* path, byte* resolved) -> byte*`
+  - L815: `def !!strtok_r(byte* str, byte* delim, byte** saveptr) -> byte*`
+  - L865: `def !!strtok(byte* str, byte* delim) -> byte*`
+  - L873: `def lc_p10(int n) -> double`
+  - L887: `def lc_prefix_ci(byte* s, byte* word) -> bool`
+  - L898: `def !!strtod(byte* s, byte** endp) -> double`
+  - L1012: `def !!open(byte* path, int flags, u32 mode) -> int`
+  - L1019: `def !!close(int fd) -> int`
+  - L1025: `def !!write(int fd, void* buf, u32 n) -> i64`
+  - L1030: `def !!mkdir(byte* path, u32 mode) -> int`
+  - L1036: `def !!chdir(byte* path) -> int`
+  - L1042: `def !!readlink(byte* path, byte* buf, u64 n) -> i64`
+  - L1047: `def !!fcntl(int fd, int cmd, int arg) -> int`
+  - L1054: `def !!poll(void* fds, u32 n, int timeout) -> int`
+  - L1062: `def !!stat(byte* path, void* buf) -> int`
+  - L1068: `def !!_exit(int code) -> void`
+  - L1073: `def !!kill(int pid, int sig) -> int`
+  - L1079: `def !!fork() -> int`
+  - L1086: `def !!waitpid(int pid, int* status, int options) -> int`
+  - L1094: `def !!execvp(byte* file, byte** argv) -> int`
+  - L1135: `def !!opendir(byte* path) -> void*`
+  - L1153: `def !!readdir(void* dir) -> void*`
+  - L1171: `def !!closedir(void* dir) -> int`
+  - L1182: `def lc_sock(int call, int a, int b, int c, int d, int e, int f) -> int`
+  - L1193: `def !!socket(int domain, int type, int proto) -> int`
+  - L1198: `def !!bind(int fd, void* addr, u32 len) -> int`
+  - L1203: `def !!connect(int fd, void* addr, u32 len) -> int`
+  - L1208: `def !!listen(int fd, int backlog) -> int`
+  - L1213: `def !!accept(int fd, void* addr, u32* len) -> int`
+  - L1218: `def !!send(int fd, void* buf, u32 n, int flags) -> i64`
+  - L1223: `def !!recv(int fd, void* buf, u32 n, int flags) -> i64`
+  - L1228: `def !!sendto(int fd, void* buf, u32 n, int flags, void* addr, u32 alen) -> i64`
+  - L1233: `def !!recvfrom(int fd, void* buf, u32 n, int flags, void* addr, u32* alen) -> i64`
+  - L1238: `def !!shutdown(int fd, int how) -> int`
+  - L1243: `def !!setsockopt(int fd, int level, int name, void* val, u32 len) -> int`
+  - L1248: `def !!getsockopt(int fd, int level, int name, void* val, u32* len) -> int`
+  - L1253: `def !!htons(u16 x) -> u16`
+  - L1258: `def !!ntohs(u16 x) -> u16`
+  - L1263: `def !!htonl(u32 x) -> u32`
+  - L1269: `def !!ntohl(u32 x) -> u32`
+  - L1275: `def !!inet_addr(byte* s) -> u32`
+  - L1308: `def lc_put_part(byte* out, int at, int v) -> int`
+  - L1316: `def !!inet_ntoa(u32 addr) -> byte*`
+  - L1334: `def lc_futex(int uaddr, int op, int val) -> int`
+  - L1357: `def lc_futex_t(int uaddr, int op, int val, int tmo) -> int`
+  - L1378: `def lc_cas(int* p, int old, int nw) -> int`
+  - L1406: `def lc_xadd(int* p, int v) -> int`
+  - L1432: `def lc_xchg(int* p, int v) -> int`
+  - L1479: `def !!lc_thread_main(LCThread* t) -> void`
+  - L1489: `def lc_clone(int stk, int ctid) -> int`
+  - L1535: `def !!pthread_create(void* thread, void* attr, void* fn, void* arg) -> int`
+  - L1585: `def !!pthread_join(void* thread, void** ret) -> int`
+  - L1609: `def !!pthread_mutex_init(void* m, void* attr) -> int`
+  - L1615: `def !!pthread_mutex_lock(void* m) -> int`
+  - L1629: `def !!pthread_mutex_unlock(void* m) -> int`
+  - L1637: `def !!sem_init(void* s, int shared, u32 value) -> int`
+  - L1643: `def !!sem_wait(void* s) -> int`
+  - L1659: `def !!sem_post(void* s) -> int`
+  - L1668: `def lc_self() -> LCThread*`
+  - L1685: `def !!pthread_self() -> u64`
+  - L1690: `def !!sched_yield() -> int`
+  - L1696: `def !!pthread_yield() -> int`
+  - L1703: `def !!pthread_exit(void* ret) -> void`
+  - L1710: `def !!pthread_mutex_destroy(void* m) -> int`
+  - L1715: `def !!pthread_mutex_trylock(void* m) -> int`
+  - L1723: `def !!pthread_cond_init(void* c, void* attr) -> int`
+  - L1729: `def !!pthread_cond_destroy(void* c) -> int`
+  - L1734: `def !!pthread_cond_wait(void* c, void* m) -> int`
+  - L1745: `def !!pthread_cond_timedwait(void* c, void* m, void* abs) -> int`
+  - L1768: `def !!pthread_cond_signal(void* c) -> int`
+  - L1776: `def !!pthread_cond_broadcast(void* c) -> int`
+  - L1785: `def !!pthread_rwlock_init(void* l, void* attr) -> int`
+  - L1791: `def !!pthread_rwlock_destroy(void* l) -> int`
+  - L1796: `def !!pthread_rwlock_tryrdlock(void* l) -> int`
+  - L1807: `def !!pthread_rwlock_trywrlock(void* l) -> int`
+  - L1814: `def !!pthread_rwlock_rdlock(void* l) -> int`
+  - L1830: `def !!pthread_rwlock_wrlock(void* l) -> int`
+  - L1843: `def !!pthread_rwlock_unlock(void* l) -> int`
+  - L1855: `def !!sem_destroy(void* s) -> int`
+  - L1860: `def !!sem_trywait(void* s) -> int`
+  - L1871: `def !!sem_getvalue(void* s, int* out) -> int`
+  - L1878: `def !!pthread_key_create(void* key, void* dtor) -> int`
+  - L1893: `def !!pthread_key_delete(u64 key) -> int`
+  - L1900: `def !!pthread_getspecific(u64 key) -> void*`
+  - L1908: `def !!pthread_setspecific(u64 key, void* val) -> int`
+  - L1917: `def !!pthread_attr_init(void* a) -> int`
+  - L1923: `def !!pthread_attr_destroy(void* a) -> int`
+  - L1928: `def !!pthread_attr_setstacksize(void* a, size_t n) -> int`
+  - L1935: `def !!strcmp(byte* a, byte* b) -> int`
+  - L1942: `def !!strncmp(byte* a, byte* b, size_t n) -> int`
+  - L1953: `def !!strcpy(byte* d, byte* s) -> byte*`
+  - L1961: `def !!strncpy(byte* d, byte* s, size_t n) -> byte*`
+  - L1969: `def !!strcat(byte* d, byte* s) -> byte*`
+  - L1978: `def !!strdup(byte* s) -> byte*`
+  - L1988: `def !!malloc(size_t n) -> void*`
+  - L1993: `def !!free(void* p) -> void`
+  - L1998: `def !!calloc(size_t n, size_t sz) -> void*`
+  - L2008: `def !!realloc(void* p, size_t n) -> void*`
+  - L2017: `def !!tcgetattr(int fd, void* t) -> int`
+  - L2023: `def !!tcsetattr(int fd, int act, void* t) -> int`
+  - L2031: `def !!dlopen(byte* name, int flags) -> void*`
+  - L2036: `def !!dlsym(void* handle, byte* name) -> void*`
+
+## `src/stdlib/linux.idk` (373 lines) `[EVOLVING]`
+- Header: redlinux.idk - IDEKA Linux System Primitives Linux-specific syscall wrappers, file I/O, signals, epoll, process control. No X11. GUI is in redwayland.idk.
+- Types (19): enum OpenFlags (L117), enum SeekWhence (L131), enum MmapProt (L139), enum MmapFlags (L148), enum SockDomain (L157), enum SockType (L165), enum EpollOp (L174), enum EpollEvents (L182), enum Signal (L192), enum ClockId (L210), enum FcntlCmd (L219), struct timespec (L234), struct timeval (L240), struct epoll_event (L246), struct sockaddr_un (L252), struct msghdr (L260), struct iovec (L271), struct cmsghdr (L277), struct stat_t (L284)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (67):
+  - L23: `getpid()                                    -> int`
+  - L24: `getppid()                                   -> int`
+  - L25: `getuid()                                    -> u32`
+  - L26: `getgid()                                    -> u32`
+  - L27: `fork()                                      -> int`
+  - L28: `execve(byte*, byte**, byte**)               -> int`
+  - L29: `waitpid(int, int*, int)                     -> int`
+  - L30: `exit(int)                                   -> void`
+  - L31: `abort()                                     -> void`
+  - L34: `open(byte*, int, u32)                       -> int`
+  - L35: `close(int)                                  -> int`
+  - L36: `read(int, void*, size_t)                    -> i64`
+  - L37: `write(int, void*, size_t)                   -> i64`
+  - L38: `lseek(int, i64, int)                        -> i64`
+  - L39: `ftruncate(int, i64)                         -> int`
+  - L40: `memfd_create(byte*, u32)                    -> int`
+  - L41: `unlink(byte*)                               -> int`
+  - L42: `rename(byte*, byte*)                        -> int`
+  - L43: `stat(byte*, void*)                          -> int`
+  - L44: `fstat(int, void*)                           -> int`
+  - L45: `dup(int)                                    -> int`
+  - L46: `dup2(int, int)                              -> int`
+  - L47: `pipe(int*)                                  -> int`
+  - L48: `fcntl(int, int, int)                        -> int`
+  - L49: `ioctl(int, u64, void*)                      -> int`
+  - L52: `mmap(u64, size_t, int, int, int, i64)       -> u64`
+  - L53: `munmap(u64, size_t)                         -> int`
+  - L54: `mprotect(u64, size_t, int)                  -> int`
+  - L55: `madvise(u64, size_t, int)                   -> int`
+  - L56: `msync(u64, size_t, int)                     -> int`
+  - L57: `brk(u64)                                    -> u64`
+  - L60: `socket(int, int, int)                       -> int`
+  - L61: `bind(int, void*, u32)                       -> int`
+  - L62: `connect(int, void*, u32)                    -> int`
+  - L63: `listen(int, int)                            -> int`
+  - L64: `accept(int, void*, u32*)                    -> int`
+  - L65: `send(int, void*, size_t, int)               -> i64`
+  - L66: `recv(int, void*, size_t, int)               -> i64`
+  - L67: `sendmsg(int, void*, int)                    -> i64`
+  - L68: `recvmsg(int, void*, int)                    -> i64`
+  - L69: `setsockopt(int, int, int, void*, u32)       -> int`
+  - L70: `getsockopt(int, int, int, void*, u32*)      -> int`
+  - L71: `shutdown(int, int)                          -> int`
+  - L74: `epoll_create1(int)                          -> int`
+  - L75: `epoll_ctl(int, int, int, void*)             -> int`
+  - L76: `epoll_wait(int, void*, int, int)            -> int`
+  - L79: `kill(int, int)                              -> int`
+  - L80: `signal(int, void*)                          -> void*`
+  - L81: `sigaction(int, void*, void*)                -> int`
+  - L82: `raise(int)                                  -> int`
+  - L85: `nanosleep(void*, void*)                     -> int`
+  - L86: `clock_gettime(int, void*)                   -> int`
+  - L87: `gettimeofday(void*, void*)                  -> int`
+  - L90: `getenv(byte*)                               -> byte*`
+  - L91: `setenv(byte*, byte*, int)                   -> int`
+  - L92: `unsetenv(byte*)                             -> int`
+  - L95: `strerror(int)                               -> byte*`
+  - L96: `poll(void*, u32, int)                       -> int`
+  - L99: `mkdir(byte*, u32)                           -> int`
+  - L100: `rmdir(byte*)                                -> int`
+  - L101: `getcwd(byte*, size_t)                       -> byte*`
+  - L102: `chdir(byte*)                                -> int`
+  - L303: `def sleep_ms(int ms) -> void`
+  - L313: `def sleep_us(int us) -> void`
+  - L323: `def time_ms() -> i64`
+  - L331: `def time_us() -> i64`
+  - L339: `def send_fd(int sock, int fd_to_send) -> bool`
+
+## `src/stdlib/math.idk` (1969 lines) `[STABLE-cov]`
+- Header: Updated: 2026-05-25
+- Types (5): union SfDouble (L22), struct Face (L61), struct Edge (L62), cstruct POINT (L63), struct Complex (L64)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (291):
+  - L67: `def abs(i8 x) -> i8`
+  - L68: `def abs(i16 x) -> i16`
+  - L69: `def abs(i32 x) -> i32`
+  - L70: `def abs(i64 x) -> i64`
+  - L71: `def abs(float x) -> float`
+  - L72: `def abs(double x) -> double`
+  - L75: `def min(i8 a, i8 b) -> i8`
+  - L76: `def min(i16 a, i16 b) -> i16`
+  - L77: `def min(i32 a, i32 b) -> i32`
+  - L78: `def min(i64 a, i64 b) -> i64`
+  - L79: `def min(float a, float b) -> float`
+  - L80: `def min(double a, double b) -> double`
+  - L82: `def max(i8 a, i8 b) -> i8`
+  - L83: `def max(i16 a, i16 b) -> i16`
+  - L84: `def max(i32 a, i32 b) -> i32`
+  - L85: `def max(i64 a, i64 b) -> i64`
+  - L86: `def max(float a, float b) -> float`
+  - L87: `def max(double a, double b) -> double`
+  - L90: `def clamp(i8 v, i8 l, i8 h) -> i8`
+  - L96: `def clamp(i16 v, i16 l, i16 h) -> i16`
+  - L102: `def clamp(i32 v, i32 l, i32 h) -> i32`
+  - L108: `def clamp(i64 v, i64 l, i64 h) -> i64`
+  - L114: `def clamp(float v, float l, float h) -> float`
+  - L120: `def clamp(double v, double l, double h) -> double`
+  - L128: `def sqrt(i8 x) -> i8`
+  - L143: `def sqrt(i16 x) -> i16`
+  - L158: `def sqrt(i32 x) -> i32`
+  - L172: `def sqrt(i64 x) -> i64`
+  - L187: `def sqrt(byte x) -> byte`
+  - L201: `def sqrt(u16 x) -> u16`
+  - L215: `def sqrt(u32 x) -> u32`
+  - L229: `def sqrt(u64 x) -> u64`
+  - L243: `def sqrt(float x) -> float`
+  - L272: `def sqrt(double x) -> double`
+  - L312: `def fisr(float x) -> float`
+  - L326: `def factorial(i8 n) -> i8`
+  - L337: `def factorial(i16 n) -> i16`
+  - L348: `def factorial(i32 n) -> i32`
+  - L359: `def factorial(i64 n) -> i64`
+  - L372: `def gcd(i8 a, i8 b) -> i8`
+  - L383: `def gcd(i16 a, i16 b) -> i16`
+  - L394: `def gcd(i32 a, i32 b) -> i32`
+  - L405: `def gcd(i64 a, i64 b) -> i64`
+  - L418: `def lcm(i8 a, i8 b) -> i8`
+  - L424: `def lcm(i16 a, i16 b) -> i16`
+  - L430: `def lcm(i32 a, i32 b) -> i32`
+  - L436: `def lcm(i64 a, i64 b) -> i64`
+  - L444: `def floor(float x) -> float`
+  - L450: `def ceil(float x) -> float`
+  - L456: `def round(float x) -> float`
+  - L461: `def floor(double x) -> double`
+  - L467: `def ceil(double x) -> double`
+  - L473: `def round(double x) -> double`
+  - L478: `def floor(i8 x) -> i8`
+  - L479: `def floor(i16 x) -> i16`
+  - L480: `def floor(i32 x) -> i32`
+  - L481: `def floor(i64 x) -> i64`
+  - L482: `def ceil(i8 x) -> i8`
+  - L483: `def ceil(i16 x) -> i16`
+  - L484: `def ceil(i32 x) -> i32`
+  - L485: `def ceil(i64 x) -> i64`
+  - L486: `def round(i8 x) -> i8`
+  - L487: `def round(i16 x) -> i16`
+  - L488: `def round(i32 x) -> i32`
+  - L489: `def round(i64 x) -> i64`
+  - L512: `def _sin_kernel(double r) -> double`
+  - L526: `def _cos_kernel(double r) -> double`
+  - L540: `def _trig_reduce(double x, i32* q) -> double`
+  - L556: `def sin(double x) -> double`
+  - L581: `def cos(double x) -> double`
+  - L601: `def sin(float x) -> float`
+  - L602: `def cos(float x) -> float`
+  - L604: `def tan(float x) -> float`
+  - L610: `def tan(double x) -> double`
+  - L616: `def atan(double x) -> double`
+  - L643: `def atan(float x) -> float`
+  - L644: `def asin(float x) -> float`
+  - L650: `def asin(double x) -> double`
+  - L656: `def acos(float x) -> float`
+  - L657: `def acos(double x) -> double`
+  - L658: `def atan2(float y, float x) -> float`
+  - L670: `def atan2(double y, double x) -> double`
+  - L684: `def exp(float) -> float`
+  - L685: `exp(double) -> double`
+  - L686: `log(float) -> float`
+  - L687: `log(double) -> double`
+  - L688: `def sinh(float x) -> float`
+  - L693: `def sinh(double x) -> double`
+  - L698: `def cosh(float x) -> float`
+  - L703: `def cosh(double x) -> double`
+  - L708: `def tanh(float x) -> float`
+  - L713: `def tanh(double x) -> double`
+  - L718: `def asinh(float x) -> float`
+  - L719: `def asinh(double x) -> double`
+  - L720: `def acosh(float x) -> float`
+  - L725: `def acosh(double x) -> double`
+  - L730: `def atanh(float x) -> float`
+  - L735: `def atanh(double x) -> double`
+  - L742: `def exp(double x) -> double`
+  - L781: `def exp(float x) -> float`
+  - L782: `def log(double x) -> double`
+  - L820: `def log(float x) -> float`
+  - L821: `def log10(float x) -> float`
+  - L822: `def log10(double x) -> double`
+  - L823: `def log2(float x) -> float`
+  - L824: `def log2(double x) -> double`
+  - L827: `def pow(i8 base, i8 exp) -> i8`
+  - L840: `def pow(i16 base, i16 exp) -> i16`
+  - L853: `def pow(i32 base, i32 exp) -> i32`
+  - L866: `def pow(i64 base, i64 exp) -> i64`
+  - L879: `def pow(float base, float exp) -> float`
+  - L885: `def pow(double base, double exp) -> double`
+  - L891: `def cbrt(float x) -> float`
+  - L896: `def cbrt(double x) -> double`
+  - L901: `def hypot(float x, float y) -> float`
+  - L902: `def hypot(double x, double y) -> double`
+  - L905: `def erf(float x) -> float`
+  - L915: `def erf(double x) -> double`
+  - L925: `def erfc(float x) -> float`
+  - L926: `def erfc(double x) -> double`
+  - L927: `def tgamma(float x) -> float`
+  - L937: `def tgamma(double x) -> double`
+  - L947: `def lgamma(float x) -> float`
+  - L948: `def lgamma(double x) -> double`
+  - L951: `def isnan(float x) -> bool`
+  - L958: `def isnan(double x) -> bool`
+  - L965: `def isinf(float x) -> bool`
+  - L972: `def isinf(double x) -> bool`
+  - L979: `def isfinite(float x) -> bool`
+  - L980: `def isfinite(double x) -> bool`
+  - L981: `def isnormal(float x) -> bool`
+  - L987: `def isnormal(double x) -> bool`
+  - L993: `def fpclassify(float x) -> i32`
+  - L1001: `def fpclassify(double x) -> i32`
+  - L1011: `def nextafter(float f, float to) -> float`
+  - L1026: `def nextafter(double f, double to) -> double`
+  - L1041: `def copysign(float x, float y) -> float`
+  - L1047: `def copysign(double x, double y) -> double`
+  - L1053: `def fdim(float x, float y) -> float`
+  - L1057: `def fdim(double x, double y) -> double`
+  - L1061: `def fma(float x, float y, float z) -> float`
+  - L1065: `def fma(double x, double y, double z) -> double`
+  - L1069: `def fmod(float x, float y) -> float`
+  - L1074: `def fmod(double x, double y) -> double`
+  - L1081: `def popcount(i8 x) -> i8`
+  - L1092: `def popcount(i16 x) -> i16`
+  - L1103: `def popcount(i32 x) -> i32`
+  - L1114: `def popcount(i64 x) -> i64`
+  - L1125: `def popcount(byte x) -> byte`
+  - L1136: `def popcount(u16 x) -> u16`
+  - L1147: `def popcount(u32 x) -> u32`
+  - L1158: `def popcount(u64 x) -> u64`
+  - L1169: `def reverse_bits(byte x) -> byte`
+  - L1179: `def reverse_bits(i8 x) -> i8`
+  - L1189: `def reverse_bits(i16 x) -> i16`
+  - L1199: `def reverse_bits(i32 x) -> i32`
+  - L1209: `def reverse_bits(i64 x) -> i64`
+  - L1219: `def rotl(i8 x, i8 n) -> i8`
+  - L1224: `def rotl(i16 x, i16 n) -> i16`
+  - L1229: `def rotl(i32 x, i32 n) -> i32`
+  - L1234: `def rotl(i64 x, i64 n) -> i64`
+  - L1239: `def rotr(i8 x, i8 n) -> i8`
+  - L1244: `def rotr(i16 x, i16 n) -> i16`
+  - L1249: `def rotr(i32 x, i32 n) -> i32`
+  - L1254: `def rotr(i64 x, i64 n) -> i64`
+  - L1259: `def clz(i8 x) -> i8`
+  - L1270: `def clz(i16 x) -> i16`
+  - L1281: `def clz(i32 x) -> i32`
+  - L1292: `def clz(i64 x) -> i64`
+  - L1303: `def ctz(i8 x) -> i8`
+  - L1314: `def ctz(i16 x) -> i16`
+  - L1325: `def ctz(i32 x) -> i32`
+  - L1336: `def ctz(i64 x) -> i64`
+  - L1347: `def bit_length(i8 x) -> i8`
+  - L1358: `def bit_length(i16 x) -> i16`
+  - L1369: `def bit_length(i32 x) -> i32`
+  - L1380: `def bit_length(i64 x) -> i64`
+  - L1391: `def parity(i8 x) -> i8`
+  - L1396: `def parity(i16 x) -> i16`
+  - L1401: `def parity(i32 x) -> i32`
+  - L1406: `def parity(i64 x) -> i64`
+  - L1411: `def byte_swap(i16 x) -> i16`
+  - L1415: `def byte_swap(i32 x) -> i32`
+  - L1419: `def byte_swap(i64 x) -> i64`
+  - L1431: `def byte_swap(u16 x) -> u16`
+  - L1432: `def byte_swap(u32 x) -> u32`
+  - L1433: `def byte_swap(u64 x) -> u64`
+  - L1436: `def radians(float deg) -> float`
+  - L1437: `def radians(double deg) -> double`
+  - L1438: `def degrees(float rad) -> float`
+  - L1439: `def degrees(double rad) -> double`
+  - L1440: `def saturate(float x) -> float`
+  - L1446: `def saturate(double x) -> double`
+  - L1452: `def smoothstep(float edge0, float edge1, float x) -> float`
+  - L1457: `def smoothstep(double edge0, double edge1, double x) -> double`
+  - L1462: `def step(float edge, float x) -> float`
+  - L1466: `def step(double edge, double x) -> double`
+  - L1472: `def sign(i8 x) -> i8`
+  - L1478: `def sign(i16 x) -> i16`
+  - L1484: `def sign(i32 x) -> i32`
+  - L1490: `def sign(i64 x) -> i64`
+  - L1496: `def sign(float x) -> float`
+  - L1502: `def sign(double x) -> double`
+  - L1508: `def lerp(i8 a, i8 b, float t) -> i8`
+  - L1512: `def lerp(i16 a, i16 b, float t) -> i16`
+  - L1516: `def lerp(i32 a, i32 b, float t) -> i32`
+  - L1520: `def lerp(i64 a, i64 b, float t) -> i64`
+  - L1524: `def lerp(float a, float b, float t) -> float`
+  - L1528: `def lerp(double a, double b, double t) -> double`
+  - L1534: `def frexp(float x, int* exp) -> float`
+  - L1544: `def frexp(double x, int* exp) -> double`
+  - L1555: `def ldexp(float x, int exp) -> float`
+  - L1561: `def ldexp(double x, int exp) -> double`
+  - L1568: `def modf(float x, float* intpart) -> float`
+  - L1573: `def modf(double x, double* intpart) -> double`
+  - L1579: `def ilogb(float x) -> int`
+  - L1587: `def ilogb(double x) -> int`
+  - L1596: `def logb(float x) -> float`
+  - L1597: `def logb(double x) -> double`
+  - L1599: `def scalbn(float x, int n) -> float`
+  - L1600: `def scalbn(double x, int n) -> double`
+  - L1601: `def scalbln(float x, long n) -> float`
+  - L1602: `def scalbln(double x, long n) -> double`
+  - L1605: `def trunc(float x) -> float`
+  - L1606: `def trunc(double x) -> double`
+  - L1608: `def nearbyint(float x) -> float`
+  - L1609: `def nearbyint(double x) -> double`
+  - L1611: `def roundeven(float x) -> float`
+  - L1620: `def roundeven(double x) -> double`
+  - L1630: `def lrint(float x) -> long`
+  - L1631: `def lrint(double x) -> long`
+  - L1632: `def llrint(float x) -> i64`
+  - L1633: `def llrint(double x) -> i64`
+  - L1634: `def lround(float x) -> long`
+  - L1635: `def lround(double x) -> long`
+  - L1636: `def llround(float x) -> i64`
+  - L1637: `def llround(double x) -> i64`
+  - L1640: `def expm1(float x) -> float`
+  - L1641: `def expm1(double x) -> double`
+  - L1642: `def log1p(float x) -> float`
+  - L1643: `def log1p(double x) -> double`
+  - L1646: `def exp2(float x) -> float`
+  - L1647: `def exp2(double x) -> double`
+  - L1648: `def exp10(float x) -> float`
+  - L1649: `def exp10(double x) -> double`
+  - L1652: `def sinpi(float x) -> float`
+  - L1659: `def sinpi(double x) -> double`
+  - L1666: `def cospi(float x) -> float`
+  - L1673: `def cospi(double x) -> double`
+  - L1680: `def tanpi(float x) -> float`
+  - L1686: `def tanpi(double x) -> double`
+  - L1694: `def erfinv(float x) -> float`
+  - L1700: `def erfinv(double x) -> double`
+  - L1706: `def erfcinv(float x) -> float`
+  - L1707: `def erfcinv(double x) -> double`
+  - L1710: `def remainder(float x, float y) -> float`
+  - L1716: `def remainder(double x, double y) -> double`
+  - L1722: `def remquo(float x, float y, int* quo) -> float`
+  - L1729: `def remquo(double x, double y, int* quo) -> double`
+  - L1738: `def beta(float a, float b) -> float`
+  - L1739: `def beta(double a, double b) -> double`
+  - L1740: `def lbeta(float a, float b) -> float`
+  - L1741: `def lbeta(double a, double b) -> double`
+  - L1744: `def lgamma_r(float x, int* signp) -> float`
+  - L1750: `def lgamma_r(double x, int* signp) -> double`
+  - L1758: `def besselj0(float x) -> float`
+  - L1768: `def besselj0(double x) -> double`
+  - L1777: `def besselj1(float x) -> float`
+  - L1787: `def besselj1(double x) -> double`
+  - L1797: `def besseljn(int n, float x) -> float`
+  - L1810: `def besseljn(int n, double x) -> double`
+  - L1825: `def bessely0(float x) -> float`
+  - L1831: `def bessely0(double x) -> double`
+  - L1837: `def bessely1(float x) -> float`
+  - L1843: `def bessely1(double x) -> double`
+  - L1849: `def besselyn(int n, float x) -> float`
+  - L1862: `def besselyn(int n, double x) -> double`
+  - L1877: `def add_overflow(i64 a, i64 b, i64* result) -> bool`
+  - L1882: `def mul_overflow(i64 a, i64 b, i64* result) -> bool`
+  - L1888: `def is_power_of_two(i64 x) -> bool`
+  - L1892: `def next_power_of_two(i64 x) -> i64`
+  - L1906: `def complex_add(Complex a, Complex b) -> Complex`
+  - L1913: `def complex_sub(Complex a, Complex b) -> Complex`
+  - L1920: `def complex_mul(Complex a, Complex b) -> Complex`
+  - L1927: `def complex_div(Complex a, Complex b) -> Complex`
+  - L1935: `def complex_abs(Complex z) -> double`
+  - L1936: `def complex_phase(Complex z) -> double`
+  - L1937: `def complex_conj(Complex z) -> Complex`
+  - L1944: `def complex_exp(Complex z) -> Complex`
+  - L1952: `def complex_log(Complex z) -> Complex`
+  - L1959: `def complex_pow(Complex z, double p) -> Complex`
+
+## `src/stdlib/matrices.idk` (933 lines) `[EVOLVING]`
+- Header: matrices.idk - 3x3 matrix math for 3D graphics, physics, and linear algebra. Provides: Mat3 struct (row-major) Construction: zero, identity, from rows, from col
+- Types (3): struct Mat3 (L33), struct Mat4 (L40), struct Mat5 (L48)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (71):
+  - L62: `def mat3_zero() -> Mat3`
+  - L72: `def mat3_identity() -> Mat3`
+  - L82: `def mat3_from_rows(Vec3 r0, Vec3 r1, Vec3 r2) -> Mat3`
+  - L92: `def mat3_from_columns(Vec3 c0, Vec3 c1, Vec3 c2) -> Mat3`
+  - L102: `def mat3_diagonal(Vec3 d) -> Mat3`
+  - L116: `def mat3_add(Mat3 a, Mat3 b) -> Mat3`
+  - L126: `def mat3_sub(Mat3 a, Mat3 b) -> Mat3`
+  - L136: `def mat3_mul(Mat3 a, Mat3 b) -> Mat3`
+  - L154: `def mat3_mul_scalar(Mat3 m, float s) -> Mat3`
+  - L164: `def mat3_mul_vec3(Mat3 m, Vec3 v) -> Vec3`
+  - L178: `def mat3_trace(Mat3 m) -> float`
+  - L184: `def mat3_determinant(Mat3 m) -> float`
+  - L192: `def mat3_transpose(Mat3 m) -> Mat3`
+  - L202: `def mat3_cofactor(Mat3 m) -> Mat3`
+  - L218: `def mat3_adjugate(Mat3 m) -> Mat3`
+  - L224: `def mat3_inverse(Mat3 m) -> Mat3`
+  - L232: `def mat3_is_invertible(Mat3 m) -> bool`
+  - L238: `def mat3_frobenius_norm(Mat3 m) -> float`
+  - L251: `def mat3_scale_uniform(float s) -> Mat3`
+  - L261: `def mat3_scale(Vec3 s) -> Mat3`
+  - L271: `def mat3_rotation_x(float angle) -> Mat3`
+  - L282: `def mat3_rotation_y(float angle) -> Mat3`
+  - L293: `def mat3_rotation_z(float angle) -> Mat3`
+  - L305: `def mat3_rotation_axis_angle(Vec3 axis, float angle) -> Mat3`
+  - L328: `def mat4_zero() -> Mat4`
+  - L338: `def mat4_identity() -> Mat4`
+  - L348: `def mat4_from_rows(Vec4 r0, Vec4 r1, Vec4 r2, Vec4 r3) -> Mat4`
+  - L358: `def mat4_from_columns(Vec4 c0, Vec4 c1, Vec4 c2, Vec4 c3) -> Mat4`
+  - L368: `def mat4_diagonal(Vec4 d) -> Mat4`
+  - L375: `def mat4_add(Mat4 a, Mat4 b) -> Mat4`
+  - L385: `def mat4_sub(Mat4 a, Mat4 b) -> Mat4`
+  - L395: `def mat4_mul(Mat4 a, Mat4 b) -> Mat4`
+  - L422: `def mat4_mul_into(Mat4* a, Mat4* b, Mat4* out) -> void`
+  - L451: `def mat4_mul_scalar(Mat4 m, float s) -> Mat4`
+  - L461: `def mat4_mul_vec4(Mat4 m, Vec4 v) -> Vec4`
+  - L471: `def mat4_trace(Mat4 m) -> float`
+  - L477: `def mat4_submatrix(Mat4 m, i32 i, i32 j) -> Mat3`
+  - L499: `def mat4_determinant(Mat4 m) -> float`
+  - L516: `def mat4_transpose(Mat4 m) -> Mat4`
+  - L527: `def mat4_adjugate(Mat4 m) -> Mat4`
+  - L566: `def mat4_cofactor(Mat4 m) -> Mat4`
+  - L571: `def mat4_inverse(Mat4 m) -> Mat4`
+  - L578: `def mat4_is_invertible(Mat4 m) -> bool`
+  - L583: `def mat4_frobenius_norm(Mat4 m) -> float`
+  - L593: `def mat4_scale_uniform(float s) -> Mat4`
+  - L600: `def mat4_scale(Vec4 s) -> Mat4`
+  - L608: `def mat4_rotation_plane(i32 axis1, i32 axis2, float angle) -> Mat4`
+  - L628: `def mat4_perspective(float fovy_rad, float aspect, float near_z, float far_z, Mat4* out) -> void`
+  - L641: `def mat4_lookat(Vec3* eye, Vec3* target, Vec3* up, Mat4* out) -> void`
+  - L662: `def mat5_zero() -> Mat5`
+  - L673: `def mat5_identity() -> Mat5`
+  - L680: `def mat5_from_rows(Vec5 r0, Vec5 r1, Vec5 r2, Vec5 r3, Vec5 r4) -> Mat5`
+  - L691: `def mat5_from_columns(Vec5 c0, Vec5 c1, Vec5 c2, Vec5 c3, Vec5 c4) -> Mat5`
+  - L702: `def mat5_diagonal(Vec5 d) -> Mat5`
+  - L709: `def mat5_add(Mat5 a, Mat5 b) -> Mat5`
+  - L720: `def mat5_sub(Mat5 a, Mat5 b) -> Mat5`
+  - L731: `def mat5_mul(Mat5 a, Mat5 b) -> Mat5`
+  - L767: `def mat5_mul_scalar(Mat5 m, float s) -> Mat5`
+  - L778: `def mat5_mul_vec5(Mat5 m, Vec5 v) -> Vec5`
+  - L789: `def mat5_trace(Mat5 m) -> float`
+  - L795: `def mat5_submatrix(Mat5 m, i32 i, i32 j) -> Mat4`
+  - L815: `def mat5_determinant(Mat5 m) -> float`
+  - L829: `def mat5_transpose(Mat5 m) -> Mat5`
+  - L840: `def mat5_cofactor(Mat5 m) -> Mat5`
+  - L863: `def mat5_adjugate(Mat5 m) -> Mat5`
+  - L868: `def mat5_inverse(Mat5 m) -> Mat5`
+  - L875: `def mat5_is_invertible(Mat5 m) -> bool`
+  - L880: `def mat5_frobenius_norm(Mat5 m) -> float`
+  - L897: `def mat5_scale_uniform(float s) -> Mat5`
+  - L904: `def mat5_scale(Vec5 s) -> Mat5`
+  - L911: `def mat5_rotation_plane(i32 axis1, i32 axis2, float angle) -> Mat5`
+
+## `src/stdlib/net_linux.idk` (436 lines) `[EVOLVING]`
+- Header: Networking Library - Linux sockets Platform half of the socket library: implements the primitives that the neutral builtins/socket_object_raw.idk is written aga
+- Types (2): struct addrinfo (L63), struct fd_set_t (L76)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (47):
+  - L36: `htons(u16)      -> u16`
+  - L37: `htonl(u32)      -> u32`
+  - L38: `ntohs(u16)      -> u16`
+  - L39: `ntohl(u32)      -> u32`
+  - L40: `inet_addr(byte*) -> u32`
+  - L41: `inet_ntoa(u32)  -> byte*`
+  - L42: `getaddrinfo(byte*, byte*, void*, void**) -> int`
+  - L43: `freeaddrinfo(void*)                      -> void`
+  - L44: `getnameinfo(void*, u32, byte*, u32, byte*, u32, int) -> int`
+  - L45: `gethostname(byte*, size_t)               -> int`
+  - L46: `select(int, void*, void*, void*, void*)  -> int`
+  - L47: `sendto(int, void*, size_t, int, void*, u32)  -> i64`
+  - L48: `recvfrom(int, void*, size_t, int, void*, u32*) -> i64`
+  - L49: `dlsym(void*, byte*)                      -> void*`
+  - L132: `def init() -> int`
+  - L137: `def cleanup() -> int`
+  - L143: `def get_last_error() -> int`
+  - L154: `def tcp_socket() -> int`
+  - L159: `def udp_socket() -> int`
+  - L164: `def sock_close(int fd) -> int`
+  - L169: `def sock_shutdown(int fd) -> int`
+  - L174: `def sock_bind(int fd, sockaddr_in* addr) -> int`
+  - L179: `def sock_listen(int fd, int backlog) -> int`
+  - L184: `def sock_accept(int fd, sockaddr_in* addr) -> int`
+  - L190: `def sock_connect(int fd, sockaddr_in* addr) -> int`
+  - L195: `def sock_send(int fd, byte* buf, int len) -> int`
+  - L200: `def sock_recv(int fd, byte* buf, int len) -> int`
+  - L205: `def sock_sendto(int fd, byte* buf, int len, sockaddr_in* addr) -> int`
+  - L210: `def sock_recvfrom(int fd, byte* buf, int len, sockaddr_in* addr) -> int`
+  - L217: `def set_nonblocking(int fd) -> int`
+  - L228: `def set_blocking(int fd) -> int`
+  - L239: `def set_reuseaddr(int fd, bool enable) -> int`
+  - L247: `def set_recv_timeout(int fd, int milliseconds) -> int`
+  - L256: `def set_send_timeout(int fd, int milliseconds) -> int`
+  - L265: `def port_hton(u16 p) -> u16`
+  - L266: `def port_ntoh(u16 p) -> u16`
+  - L268: `def ip_from_string(byte* ip_str) -> u32`
+  - L273: `def ip_to_string(u32 ip) -> byte*`
+  - L280: `def sock_wait_readable(int fd, int ms) -> int`
+  - L303: `def host_resolve_ipv4(byte* host, u32* ip) -> bool`
+  - L340: `def unix_connect(byte* path) -> int`
+  - L362: `def unix_server_create(byte* path, int backlog) -> int`
+  - L396: `def send_fd(int sock, int fd_to_send) -> bool`
+  - L405: `def epoll_create() -> int`
+  - L410: `def epoll_add(int epfd, int fd, u32 events) -> int`
+  - L418: `def epoll_del(int epfd, int fd) -> int`
+  - L427: `def epoll_wait_events(int epfd, standard::system::linux::epoll_event* events, int max_events, int timeout_ms) -> int`
+
+## `src/stdlib/net_windows.idk` (322 lines) `[EVOLVING]`
+- Header: Networking Library - Windows Sockets API (Winsock2) Platform half of the socket library: implements the primitives that the neutral builtins/socket_object_raw.i
+- Types (2): struct timeval (L66), struct WSAData (L73)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (53):
+  - L26: `socket(int, int, int) -> int`
+  - L27: `bind(int, void*, int) -> int`
+  - L28: `listen(int, int) -> int`
+  - L29: `accept(int, void*, int*) -> int`
+  - L30: `connect(int, void*, int) -> int`
+  - L31: `send(int, void*, int, int) -> int`
+  - L32: `recv(int, void*, int, int) -> int`
+  - L33: `sendto(int, void*, int, int, void*, int) -> int`
+  - L34: `recvfrom(int, void*, int, int, void*, int*) -> int`
+  - L35: `closesocket(int) -> int`
+  - L36: `shutdown(int, int) -> int`
+  - L39: `setsockopt(int, int, int, void*, int) -> int`
+  - L40: `getsockopt(int, int, int, void*, int*) -> int`
+  - L43: `inet_addr(byte*) -> u32`
+  - L44: `inet_ntoa(u32) -> byte*`
+  - L45: `htons(u16) -> u16`
+  - L46: `htonl(u32) -> u32`
+  - L47: `ntohs(u16) -> u16`
+  - L48: `ntohl(u32) -> u32`
+  - L51: `gethostbyname(byte*) -> void*`
+  - L52: `getaddrinfo(byte*, byte*, void*, void**) -> int`
+  - L53: `freeaddrinfo(void* res) -> void`
+  - L56: `ioctlsocket(int, u32, u32*) -> int`
+  - L57: `select(int, void*, void*, void*, void*) -> int`
+  - L60: `WSAStartup(u16, void*) -> int`
+  - L61: `WSACleanup() -> int`
+  - L62: `WSAGetLastError() -> int`
+  - L133: `def init() -> int`
+  - L140: `def cleanup() -> int`
+  - L146: `def get_last_error() -> int`
+  - L153: `def tcp_socket() -> int`
+  - L158: `def udp_socket() -> int`
+  - L163: `def sock_close(int sockfd) -> int`
+  - L168: `def sock_shutdown(int sockfd) -> int`
+  - L173: `def sock_bind(int sockfd, sockaddr_in* addr) -> int`
+  - L178: `def sock_listen(int sockfd, int backlog) -> int`
+  - L183: `def sock_accept(int sockfd, sockaddr_in* addr) -> int`
+  - L189: `def sock_connect(int sockfd, sockaddr_in* addr) -> int`
+  - L194: `def sock_send(int sockfd, byte* buf, int length) -> int`
+  - L199: `def sock_recv(int sockfd, byte* buf, int length) -> int`
+  - L204: `def sock_sendto(int sockfd, byte* buf, int length, sockaddr_in* addr) -> int`
+  - L209: `def sock_recvfrom(int sockfd, byte* buf, int length, sockaddr_in* addr) -> int`
+  - L216: `def set_nonblocking(int sockfd) -> int`
+  - L223: `def set_blocking(int sockfd) -> int`
+  - L230: `def set_reuseaddr(int sockfd, bool enable) -> int`
+  - L237: `def set_recv_timeout(int sockfd, int milliseconds) -> int`
+  - L243: `def set_send_timeout(int sockfd, int milliseconds) -> int`
+  - L249: `def port_hton(u16 host_port) -> u16`
+  - L255: `def port_ntoh(u16 net_port) -> u16`
+  - L260: `def ip_from_string(byte* ip_str) -> u32`
+  - L265: `def ip_to_string(u32 ip) -> byte*`
+  - L272: `def sock_wait_readable(int fd, int ms) -> int`
+  - L296: `def host_resolve_ipv4(byte* host, u32* ip) -> bool`
+
+## `src/stdlib/neuralnet.idk` (953 lines) `[EVOLVING]`
+- Header: neuralnet.idk - Core neural network layers and optimizers for IDEKA. Built on top of autograd.idk.  Captures the essential pieces needed to define, train, and e
+- Types (4): struct Linear (L176), struct Sequential (L445), struct SGD (L650), struct Adam (L779)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (35):
+  - L103: `def nn_init_he(float* buf, size_t n, size_t fan_in`
+  - L125: `def nn_init_xavier(float* buf, size_t n`
+  - L140: `def nn_init_zeros(float* buf, size_t n) -> void`
+  - L147: `def nn_init_ones(float* buf, size_t n) -> void`
+  - L210: `def nn_linear_init(Linear* l, size_t in_feat, size_t out_feat, int act`
+  - L251: `def nn_linear_free(Linear* l) -> void`
+  - L268: `def nn_linear_free_intermediates(Linear* l) -> void`
+  - L305: `def nn_linear_zero_grad(Linear* l) -> void`
+  - L322: `def nn_linear_sync_bias_grad(Linear* l) -> void`
+  - L356: `def nn_linear_forward(Linear* l, standard::autograd::Tape* tape`
+  - L452: `def nn_seq_init(Sequential* net) -> void`
+  - L460: `def nn_seq_train(Sequential* net) -> void`
+  - L467: `def nn_seq_eval(Sequential* net) -> void`
+  - L475: `def nn_seq_add_linear(Sequential* net, size_t in_feat, size_t out_feat`
+  - L488: `def nn_seq_forward(Sequential* net, standard::autograd::Tape* tape`
+  - L503: `def nn_seq_zero_grad(Sequential* net) -> void`
+  - L516: `def nn_seq_sync_bias_grads(Sequential* net) -> void`
+  - L528: `def nn_seq_free_intermediates(Sequential* net) -> void`
+  - L540: `def nn_seq_free(Sequential* net) -> void`
+  - L556: `def nn_relu(standard::autograd::Tape* tape`
+  - L562: `def nn_sigmoid(standard::autograd::Tape* tape`
+  - L568: `def nn_tanh(standard::autograd::Tape* tape`
+  - L582: `def nn_loss_mse(standard::autograd::Tape* tape`
+  - L613: `def nn_loss_bce(standard::autograd::Tape* tape`
+  - L661: `def sgd_init(SGD* opt, float lr, float momentum) -> void`
+  - L670: `def sgd_register(SGD* opt, size_t n) -> void`
+  - L682: `def sgd_register_seq(SGD* opt, Sequential* net) -> void`
+  - L697: `def sgd_step(SGD* opt, Sequential* net) -> void`
+  - L755: `def sgd_free(SGD* opt) -> void`
+  - L796: `def adam_init(Adam* opt, float lr, float beta1, float beta2, float eps) -> void`
+  - L807: `def adam_init_default(Adam* opt, float lr) -> void`
+  - L813: `def adam_register(Adam* opt, size_t n) -> void`
+  - L826: `def adam_register_seq(Adam* opt, Sequential* net) -> void`
+  - L839: `def adam_step(Adam* opt, Sequential* net) -> void`
+  - L930: `def adam_free(Adam* opt) -> void`
+
+## `src/stdlib/neuralnet_vis.idk` (729 lines) `[STABLE-cov]`
+- Header: nn_vis.idk - Live 3D network-state visualizer for the neural network tests. Opens a second OpenGL window alongside the autograd_vis computation graph. Each test
+- Types (3): struct NNVisBar (L217), struct NNVisCurve (L376), struct NNVisSurface (L496)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (22):
+  - L71: `def _nnvis_open_window(int w, int h, byte* title, byte* class_name`
+  - L147: `def _nnvis_close_window(HWND hwnd, HDC hdc, HGLRC hglrc) -> void`
+  - L156: `def _nnvis_poll_window(HWND hwnd, bool* running) -> bool`
+  - L171: `def _nnvis_set_camera(float cam_z, float rot_y) -> void`
+  - L184: `def _nnvis_draw_grid(float half_size, int divs) -> void`
+  - L232: `def nnvis_bar_init(NNVisBar* v, int w, int h, byte* title`
+  - L248: `def nnvis_bar_update(NNVisBar* v, float* pred, float* target) -> void`
+  - L256: `def nnvis_bar_render(NNVisBar* v) -> void`
+  - L390: `def nnvis_curve_init(NNVisCurve* v, int w, int h, byte* title, int n) -> bool`
+  - L405: `def nnvis_curve_set_xs(NNVisCurve* v, float* xs) -> void`
+  - L412: `def nnvis_curve_update(NNVisCurve* v, float* pred, float* true_vals) -> void`
+  - L424: `def nnvis_curve_render(NNVisCurve* v) -> void`
+  - L516: `def nnvis_surface_init(NNVisSurface* v, int w, int h, byte* title`
+  - L532: `def nnvis_surface_set_training(NNVisSurface* v, float* train_x`
+  - L543: `def nnvis_surface_update(NNVisSurface* v, float* preds) -> void`
+  - L553: `def _nnvis_surf_color(float val, float* r, float* g, float* b) -> void`
+  - L572: `def nnvis_surface_render(NNVisSurface* v) -> void`
+  - L691: `def nnvis_poll_window(HWND hwnd, bool* running) -> bool`
+  - L696: `def nnvis_shutdown_window(HWND hwnd, HDC hdc, HGLRC hglrc) -> void`
+  - L702: `def nnvis_bar_shutdown(NNVisBar* v) -> void`
+  - L710: `def nnvis_curve_shutdown(NNVisCurve* v) -> void`
+  - L719: `def nnvis_surface_shutdown(NNVisSurface* v) -> void`
+
+## `src/stdlib/oglgraphing.idk` (1129 lines) `[EVOLVING]`
+- Header: oglgraphing.idk - OpenGL Graphing Library Provides 2D line graphs, bar charts, scatter plots, axes, and grid rendering, plus a 3D graphing system with the same 
+- Types (2): struct OGLGraph (L78), struct OGLGraph3D (L604)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (39):
+  - L97: `def data_to_ndc_x(OGLGraph* g, float data_x) -> float`
+  - L106: `def data_to_ndc_y(OGLGraph* g, float data_y) -> float`
+  - L118: `def ogl_begin_frame(OGLGraph* g) -> void`
+  - L132: `def ogl_end_frame() -> void`
+  - L143: `def draw_axes(OGLGraph* g, float r, float gv, float b, float lw) -> void`
+  - L164: `def draw_grid(OGLGraph* g, int x_divs, int y_divs`
+  - L205: `def draw_border(OGLGraph* g, float r, float gv, float b, float lw) -> void`
+  - L229: `def plot_line(OGLGraph* g, float* xs, float* ys, int count`
+  - L256: `def plot_scatter(OGLGraph* g, float* xs, float* ys, int count`
+  - L289: `def plot_scatter_circles(OGLGraph* g, float* xs, float* ys, int count`
+  - L327: `def plot_bars(OGLGraph* g, float* xs, float* ys, int count`
+  - L367: `def plot_horizontal_bars(OGLGraph* g, float* xs, float* ys, int count`
+  - L407: `def plot_area(OGLGraph* g, float* xs, float* ys, int count`
+  - L440: `def draw_crosshair(OGLGraph* g, float data_x, float data_y`
+  - L465: `def draw_tick_marks(OGLGraph* g, int x_ticks, int y_ticks, int tick_len`
+  - L508: `def draw_data_point_marker(OGLGraph* g, float data_x, float data_y`
+  - L529: `def auto_range_x(OGLGraph* g, float* vals, int count, float margin) -> void`
+  - L547: `def auto_range_y(OGLGraph* g, float* vals, int count, float margin) -> void`
+  - L626: `def norm3(float val, float lo, float hi, float sc) -> float`
+  - L634: `def data3_to_ndc(OGLGraph3D* g`
+  - L674: `def ogl_begin_frame3d(OGLGraph3D* g) -> void`
+  - L692: `def draw_axes3d(OGLGraph3D* g, float r, float gv, float b, float lw) -> void`
+  - L721: `def draw_grid3d(OGLGraph3D* g, int x_divs, int z_divs`
+  - L760: `def draw_box3d(OGLGraph3D* g, float r, float gv, float b, float lw) -> void`
+  - L799: `def plot_scatter3d(OGLGraph3D* g, float* xs, float* ys, float* zs`
+  - L829: `def plot_scatter3d_circles(OGLGraph3D* g, float* xs, float* ys, float* zs`
+  - L864: `def plot_line3d(OGLGraph3D* g, float* xs, float* ys, float* zs`
+  - L892: `def plot_bars3d(OGLGraph3D* g, float* xs, float* ys, float* zs`
+  - L925: `def auto_range_z(OGLGraph3D* g, float* vals, int count, float margin) -> void`
+  - L943: `def auto_range3d(OGLGraph3D* g`
+  - L978: `def gen_helix(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L992: `def gen_knot_23(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1007: `def gen_fig8(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1024: `def gen_lissajous(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1038: `def gen_sphere(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1055: `def gen_cone(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1071: `def gen_viviani(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1085: `def gen_cluster(float* xs, float* ys, float* zs, int n, float phase) -> void`
+  - L1105: `def gen_bars(float* xs, float* ys, float* zs`
+
+## `src/stdlib/opengl.idk` (800 lines) `[EVOLVING]`
+- Header: IDEKA OpenGL Library Provides OpenGL context setup and rendering helpers via Win32 WGL
+- Types (3): struct PIXELFORMATDESCRIPTOR (L39), struct GLVec3 (L636), object GLContext (L731)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (111):
+  - L21: `glShaderSource_fp(int,int,byte**,int*) -> void`
+  - L22: `glCompileShader_fp(int)                -> void`
+  - L23: `glCreateProgram_fp()                   -> int`
+  - L24: `glAttachShader_fp(int,int)             -> void`
+  - L25: `glLinkProgram_fp(int)                  -> void`
+  - L26: `glUseProgram_fp(int)                   -> void`
+  - L27: `glGetUniformLocation_fp(int,byte*)     -> int`
+  - L28: `glUniform1i_fp(int,int)                -> void`
+  - L29: `glUniform2f_fp(int,float,float)        -> void`
+  - L30: `glActiveTexture_fp(int)                -> void`
+  - L31: `glDeleteShader_fp(int)                 -> void`
+  - L32: `glDeleteProgram_fp(int)                -> void`
+  - L315: `ChoosePixelFormat(HDC, PIXELFORMATDESCRIPTOR*) -> int`
+  - L316: `SetPixelFormat(HDC, int, PIXELFORMATDESCRIPTOR*) -> bool`
+  - L317: `wglCreateContext(HDC) -> HGLRC`
+  - L318: `wglMakeCurrent(HDC, HGLRC) -> bool`
+  - L319: `wglDeleteContext(HGLRC) -> bool`
+  - L320: `wglGetProcAddress(LPCSTR) -> void*`
+  - L321: `SwapBuffers(HDC) -> bool`
+  - L329: `def setup_opengl(HDC device_context) -> HGLRC`
+  - L351: `def swap_buffers(HDC device_context) -> void`
+  - L357: `def compile_shader(int shader_type, byte* src) -> int`
+  - L367: `def link_program(int vert, int frag) -> int`
+  - L385: `glEnable(int) -> void`
+  - L386: `glDisable(int) -> void`
+  - L387: `glIsEnabled(int) -> GLboolean`
+  - L388: `glGetError() -> int`
+  - L389: `glGetIntegerv(int, int*) -> void`
+  - L390: `glGetFloatv(int, float*) -> void`
+  - L391: `glGetString(int) -> byte*`
+  - L392: `glFinish() -> void`
+  - L393: `glFlush() -> void`
+  - L396: `glClear(int) -> void`
+  - L397: `glClearColor(float, float, float, float) -> void`
+  - L398: `glClearDepth(float) -> void`
+  - L399: `glClearStencil(int) -> void`
+  - L402: `glViewport(int, int, int, int) -> void`
+  - L403: `glScissor(int, int, int, int) -> void`
+  - L406: `glDepthFunc(int) -> void`
+  - L407: `glDepthMask(GLboolean) -> void`
+  - L408: `glDepthRange(float, float) -> void`
+  - L411: `glBlendFunc(int, int) -> void`
+  - L412: `glBlendEquation(int) -> void`
+  - L415: `glCullFace(int) -> void`
+  - L416: `glFrontFace(int) -> void`
+  - L419: `glPolygonMode(int, int) -> void`
+  - L420: `glPolygonOffset(float, float) -> void`
+  - L421: `glLineWidth(float) -> void`
+  - L422: `glPointSize(float) -> void`
+  - L425: `glColor4f(float, float, float, float) -> void`
+  - L426: `glColor3f(float, float, float) -> void`
+  - L427: `glColor4ub(byte, byte, byte, byte) -> void`
+  - L428: `glShadeModel(int) -> void`
+  - L431: `glMatrixMode(int) -> void`
+  - L432: `glLoadIdentity() -> void`
+  - L433: `glLoadMatrixf(float*) -> void`
+  - L434: `glMultMatrixf(float*) -> void`
+  - L435: `glPushMatrix() -> void`
+  - L436: `glPopMatrix() -> void`
+  - L437: `glTranslatef(float, float, float) -> void`
+  - L438: `glRotatef(float, float, float, float) -> void`
+  - L439: `glScalef(float, float, float) -> void`
+  - L440: `glOrtho(double, double, double, double, double, double) -> void`
+  - L441: `glFrustum(float, float, float, float, float, float) -> void`
+  - L444: `glBegin(int) -> void`
+  - L445: `glEnd() -> void`
+  - L446: `glVertex2f(float, float) -> void`
+  - L447: `glVertex3f(float, float, float) -> void`
+  - L448: `glVertex4f(float, float, float, float) -> void`
+  - L449: `glVertex2i(int, int) -> void`
+  - L450: `glVertex3i(int, int, int) -> void`
+  - L451: `glNormal3f(float, float, float) -> void`
+  - L452: `glTexCoord2f(float, float) -> void`
+  - L455: `glGenTextures(int, int*) -> void`
+  - L456: `glDeleteTextures(int, int*) -> void`
+  - L457: `glBindTexture(int, int) -> void`
+  - L458: `glTexImage2D(int, int, int, int, int, int, int, int, void*) -> void`
+  - L459: `glTexSubImage2D(int, int, int, int, int, int, int, int, void*) -> void`
+  - L460: `glTexParameteri(int, int, int) -> void`
+  - L461: `glTexParameterf(int, int, float) -> void`
+  - L464: `glNewList(int, int) -> void`
+  - L465: `glEndList() -> void`
+  - L466: `glCallList(int) -> void`
+  - L467: `glGenLists(int) -> int`
+  - L468: `glDeleteLists(int, int) -> void`
+  - L471: `glStencilFunc(int, int, int) -> void`
+  - L472: `glStencilOp(int, int, int) -> void`
+  - L473: `glStencilMask(int) -> void`
+  - L476: `glColorMask(GLboolean, GLboolean, GLboolean, GLboolean) -> void`
+  - L479: `glReadPixels(int, int, int, int, int, int, void*) -> void`
+  - L482: `glLightfv(int, int, float*) -> void`
+  - L483: `glLightf(int, int, float) -> void`
+  - L484: `glMaterialfv(int, int, float*) -> void`
+  - L485: `glMaterialf(int, int, float) -> void`
+  - L563: `def gl_load_extensions() -> void`
+  - L642: `def glvec3_dot(GLVec3* a, GLVec3* b) -> float`
+  - L648: `def glvec3_cross(GLVec3* a, GLVec3* b, GLVec3* out) -> void`
+  - L657: `def glvec3_length(GLVec3* v) -> float`
+  - L663: `def glvec3_normalize(GLVec3* v) -> void`
+  - L674: `def glvec3_sub(GLVec3* a, GLVec3* b, GLVec3* out) -> void`
+  - L683: `def glvec3_add(GLVec3* a, GLVec3* b, GLVec3* out) -> void`
+  - L692: `def glvec3_scale(GLVec3* v, float s, GLVec3* out) -> void`
+  - L703: `def glmat4_lookat(GLVec3* eye, GLVec3* target, GLVec3* up, Mat4* out) -> void`
+  - L738: `def __init(HDC device_context) -> this`
+  - L747: `def __exit() -> void`
+  - L757: `def __expr() -> HDC`
+  - L763: `def load_extensions() -> void`
+  - L771: `def present() -> void`
+  - L778: `def set_clear_color(float r, float g, float b, float a) -> void`
+  - L785: `def clear() -> void`
+  - L792: `def set_viewport(int x, int y, int w, int h) -> void`
+
+## `src/stdlib/physics.idk` (2197 lines) `[STABLE-cov]`
+- Header: physics.idk - IDEKA Physics Engine Combined rigid body and soft body physics for IDEKA. RIGID BODY: - 3D rigid body dynamics (position, velocity, forces, torque
+- Types (12): struct SphereCollider (L82), struct AABBCollider (L88), struct PlaneCollider (L94), struct Collider (L101), struct RigidBody (L110), struct Contact (L140), struct PhysWorld (L151), struct Quat (L171), struct SoftParticle (L1487), struct SoftSpring (L1497), struct SoftBody (L1507), struct SoftWorld (L1520)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (58):
+  - L176: `def quat_identity() -> Quat`
+  - L186: `def quat_mul(Quat a, Quat b) -> Quat`
+  - L197: `def quat_integrate(Quat* q, Vec3 omega, float dt) -> void`
+  - L224: `def quat_rotate(Quat q, Vec3 v) -> Vec3`
+  - L239: `def quat_to_mat3(Quat q) -> Mat3`
+  - L268: `def inertia_world(Mat3 rot, Mat3 inv_local) -> Mat3`
+  - L275: `def inertia_world_into(Mat3* out, Quat q, Mat3* l) -> void`
+  - L325: `def sphere_inertia_inv(float mass, float radius) -> Mat3`
+  - L345: `def box_inertia_inv(float mass, Vec3 half) -> Mat3`
+  - L371: `def body_init_sphere(RigidBody* b, Vec3 pos, float radius, float mass) -> void`
+  - L399: `def body_init_aabb(RigidBody* b, Vec3 pos, Vec3 half_extents, float mass) -> void`
+  - L427: `def body_init_plane(RigidBody* b, Vec3 normal, float dist) -> void`
+  - L453: `def body_aabb_min(RigidBody* b) -> Vec3`
+  - L479: `def body_aabb_max(RigidBody* b) -> Vec3`
+  - L504: `def aabb_overlap(Vec3 min_a, Vec3 max_a, Vec3 min_b, Vec3 max_b) -> bool`
+  - L517: `def collide_sphere_sphere(RigidBody* a, RigidBody* b, Contact* c) -> bool`
+  - L559: `def collide_sphere_plane(RigidBody* sphere_body, RigidBody* plane_body, Contact* c) -> bool`
+  - L584: `def collide_aabb_aabb(RigidBody* a, RigidBody* b, Contact* c) -> bool`
+  - L665: `def collide_sphere_aabb(RigidBody* sphere_body, RigidBody* aabb_body, Contact* c) -> bool`
+  - L711: `def collide_bodies(RigidBody* a, RigidBody* b, Contact* c) -> bool`
+  - L814: `def resolve_contact_inertia(RigidBody* a, RigidBody* b, Contact* c, Mat3* pia, Mat3* pib) -> void`
+  - L988: `def resolve_contact(RigidBody* a, RigidBody* b, Contact* c) -> void`
+  - L1002: `def positional_correction(RigidBody* a, RigidBody* b, Contact* c) -> void`
+  - L1026: `def integrate_body(RigidBody* b, Vec3 gravity, float dt) -> void`
+  - L1068: `def world_init(PhysWorld* w, i32 body_cap, i32 contact_cap) -> void`
+  - L1087: `def world_destroy(PhysWorld* w) -> void`
+  - L1102: `def world_set_gravity(PhysWorld* w, Vec3 g) -> void`
+  - L1108: `def world_add_sphere(PhysWorld* w, Vec3 pos, float radius, float mass) -> i32`
+  - L1121: `def world_add_aabb(PhysWorld* w, Vec3 pos, Vec3 half_extents, float mass) -> i32`
+  - L1134: `def world_add_plane(PhysWorld* w, Vec3 normal, float dist) -> i32`
+  - L1147: `def world_get_body(PhysWorld* w, i32 idx) -> RigidBody*`
+  - L1154: `def world_apply_force(PhysWorld* w, i32 idx, Vec3 force) -> void`
+  - L1163: `def world_apply_torque(PhysWorld* w, i32 idx, Vec3 torque) -> void`
+  - L1172: `def world_apply_impulse_at(PhysWorld* w, i32 idx, Vec3 impulse, Vec3 point) -> void`
+  - L1191: `def world_set_material(PhysWorld* w, i32 idx, float restitution, float friction) -> void`
+  - L1202: `def world_step(PhysWorld* w, float dt, i32 iteration_count) -> void`
+  - L1536: `def softbody_alloc(SoftBody* sb, i32 pcap, i32 scap) -> void`
+  - L1549: `def softbody_free(SoftBody* sb) -> void`
+  - L1560: `def sb_add_particle(SoftBody* sb, Vec3 pos, float mass, float damping) -> i32`
+  - L1584: `def sb_add_spring(SoftBody* sb, i32 a, i32 b, float stiffness, float damping, i32 kind) -> i32`
+  - L1607: `def sb_apply_springs(SoftBody* sb) -> void`
+  - L1669: `def sb_integrate(SoftBody* sb, Vec3 gravity, float dt) -> void`
+  - L1699: `def sb_resolve_ground(SoftBody* sb, Vec3 normal, float dist, float restitution, float friction) -> void`
+  - L1747: `def sb_resolve_sphere(SoftBody* sb, Vec3 sphere_pos, float radius, float restitution) -> void`
+  - L1783: `def softworld_init(SoftWorld* sw, i32 body_cap) -> void`
+  - L1799: `def softworld_destroy(SoftWorld* sw) -> void`
+  - L1811: `def softworld_set_gravity(SoftWorld* sw, Vec3 g) -> void`
+  - L1817: `def softworld_set_ground(SoftWorld* sw, Vec3 normal, float dist) -> void`
+  - L1824: `def softworld_get_body(SoftWorld* sw, i32 id) -> SoftBody*`
+  - L1831: `def softworld_pin(SoftWorld* sw, i32 body_id, i32 particle_idx) -> void`
+  - L1842: `def softworld_unpin(SoftWorld* sw, i32 body_id, i32 particle_idx, float mass) -> void`
+  - L1853: `def softworld_apply_force(SoftWorld* sw, i32 body_id, i32 particle_idx, Vec3 force) -> void`
+  - L1864: `def softworld_apply_impulse(SoftWorld* sw, i32 body_id, i32 particle_idx, Vec3 impulse) -> void`
+  - L1877: `def softworld_collide_rigid(SoftWorld* sw, PhysWorld* pw) -> void`
+  - L1903: `def softworld_step(SoftWorld* sw, float dt) -> void`
+  - L1934: `def softworld_add_rope(SoftWorld* sw`
+  - L1979: `def softworld_add_cloth(SoftWorld* sw`
+  - L2093: `def softworld_add_blob(SoftWorld* sw`
+
+## `src/stdlib/platform/wayland.idk` (754 lines) `[EVOLVING]`
+- Header: redwayland.idk - IDEKA Wayland Client Library Pure Wayland window creation using only fmalloc/ffree. No X11, no malloc, no CRT init collisions.
+- Types (18): struct WlMsgHeader (L38), enum WlDisplayObj (L45), enum WlDisplayOp (L51), enum WlRegistryEv (L58), enum WlRegistryOp (L65), enum WlCompositorOp (L71), enum WlSurfaceOp (L77), enum WlShmOp (L84), enum WlShmPoolOp (L90), enum WlBufferOp (L97), enum XdgWmBaseOp (L103), enum XdgSurfaceOp (L109), enum XdgToplevelOp (L116), enum XdgSurfaceEv (L122), enum XdgWmBaseEv (L128), enum XdgWmBasePong (L134), enum WlShmFormat (L140), object Window (L157)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (26):
+  - L186: `def __init(byte* title, int w, int h) -> this`
+  - L267: `def __exit() -> void`
+  - L288: `def clear(u32 color) -> void`
+  - L305: `def present() -> void`
+  - L316: `def process_messages() -> bool`
+  - L325: `def alloc_id() -> u32`
+  - L332: `def read_events_until_sync() -> void`
+  - L406: `def wait_for_configure() -> void`
+  - L452: `def wl_connect() -> int`
+  - L462: `def wl_send(int fd, u32 obj_id, u32 opcode, byte* payload, u32 payload_len) -> void`
+  - L485: `def wl_display_get_registry(int fd, u32 registry_id) -> void`
+  - L494: `def wl_sync_roundtrip(int fd, u32 callback_id) -> void`
+  - L503: `def wl_registry_bind_compositor(int fd, u32 registry_id, u32 new_id, u32 name) -> void`
+  - L523: `def wl_registry_bind_shm(int fd, u32 registry_id, u32 new_id, u32 name) -> void`
+  - L542: `def wl_registry_bind_xdg_wm_base(int fd, u32 registry_id, u32 new_id, u32 name) -> void`
+  - L561: `def wl_compositor_create_surface(int fd, u32 compositor_id, u32 surface_id) -> void`
+  - L570: `def xdg_wm_base_get_xdg_surface(int fd, u32 xdg_wm_base_id, u32 xdg_surface_id, u32 surface_id) -> void`
+  - L580: `def xdg_surface_get_toplevel(int fd, u32 xdg_surface_id, u32 toplevel_id) -> void`
+  - L589: `def xdg_toplevel_set_title(int fd, u32 toplevel_id, byte* title) -> void`
+  - L604: `def xdg_surface_ack_configure(int fd, u32 xdg_surface_id, u32 serial) -> void`
+  - L613: `def wl_surface_attach(int fd, u32 surface_id, u32 buffer_id) -> void`
+  - L624: `def wl_surface_commit(int fd, u32 surface_id) -> void`
+  - L630: `def wl_shm_open(size_t size) -> int`
+  - L643: `def wl_shm_create_pool(int fd, u32 shm_id, u32 pool_id, int shm_fd, i64 size) -> void`
+  - L685: `def wl_shm_pool_create_buffer(int fd, u32 pool_id, u32 buffer_id, int offset, int w, int h, int stride, u32 format) -> void`
+  - L703: `def wl_pump_events(int fd, u32 xdg_wm_base_id, u32 xdg_surface_id, u32 callback_id) -> bool`
+
+## `src/stdlib/random.idk` (453 lines) `[STABLE-cov]`
+- Header: redrandom.idk - Random Number Generation Library Provides multiple RNG algorithms and utilities
+- Types (4): struct PCG32 (L17), struct XorShift64 (L69), struct XorShift128 (L106), struct LCG (L188)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (32):
+  - L32: `def get_rdtsc() -> u64`
+  - L56: `def get_entropy() -> u64`
+  - L75: `def xorshift64_seed(XorShift64* rng, u64 seed) -> void`
+  - L86: `def xorshift64_init(XorShift64* rng) -> void`
+  - L93: `def xorshift64_next(XorShift64* rng) -> u64`
+  - L111: `def xorshift128_seed(XorShift128* rng, u64 seed1, u64 seed2) -> void`
+  - L127: `def xorshift128_init(XorShift128* rng) -> void`
+  - L134: `def xorshift128_next(XorShift128* rng) -> u64`
+  - L152: `def pcg32_seed(PCG32* rng, u64 seed, u64 seq) -> void`
+  - L164: `def pcg32_init(PCG32* rng) -> void`
+  - L171: `def pcg32_next(PCG32* rng) -> u32`
+  - L193: `def lcg_seed(LCG* rng, u64 seed) -> void`
+  - L198: `def lcg_init(LCG* rng) -> void`
+  - L204: `def lcg_next(LCG* rng) -> u32`
+  - L214: `def random_range_u64(XorShift128* rng, u64 max) -> u64`
+  - L226: `def random_range_u32(PCG32* rng, u32 max) -> u32`
+  - L238: `def random_range_int(PCG32* rng, int min, int max) -> int`
+  - L251: `def random_float(PCG32* rng) -> float`
+  - L260: `def random_range_float(PCG32* rng, float min, float max) -> float`
+  - L267: `def random_bool(PCG32* rng) -> bool`
+  - L275: `def random_bytes(PCG32* rng, byte* buffer, u64 length) -> void`
+  - L305: `def shuffle_u32_array(PCG32* rng, u32* array, u32 length) -> void`
+  - L327: `def roll_dice(PCG32* rng, int sides) -> int`
+  - L338: `def roll_dice_sum(PCG32* rng, int count, int sides) -> int`
+  - L351: `def flip_coin(PCG32* rng) -> bool`
+  - L367: `def random_string(PCG32* rng, byte* buffer, u32 length, byte* charset) -> void`
+  - L394: `def random_alphanum(PCG32* rng, byte* buffer, u32 length) -> void`
+  - L400: `def random_hex(PCG32* rng, byte* buffer, u32 length) -> void`
+  - L409: `def init_random() -> void`
+  - L419: `def random() -> u32`
+  - L430: `def random_int(int min, int max) -> int`
+  - L441: `def random_f() -> float`
+
+## `src/stdlib/raycasting.idk` (5323 lines) `[EVOLVING]`
+- Header: raycasting.idk - IDEKA 3D Raycasting & Rasterization Engine A full 3D raycasting engine with retained 2.5D capability. ARCHITECTURE: Two rendering modes share a
+- Types (30): struct DVec2 (L222), struct DVec3 (L223), struct DVec4 (L224), struct DMat4 (L227), struct RCTile (L239), struct RCMap (L248), struct RCTexture (L261), struct RCTexturePalette (L271), struct RCPlayer (L277), struct RCCamera (L285), struct RCWallHit (L296), struct RCSprite (L306), struct RCSky (L315), struct RCScene (L321), struct R3DVertex (L338), struct R3DTriangle (L346), struct R3DMesh (L352), struct R3DMeshInst (L364), struct R3DLight (L375), struct R3DPlayer (L390), struct R3DCamera (L401), struct R3DSprite (L425), struct R3DVolScatterFrame (L440), struct R3DFogBlendFrame (L476), struct R3DScene (L491), struct R3DCullEntry (L569), struct R3DMeshWorkSlice (L577), struct R3DGBufPixel (L595), struct R3DClipVert (L603), struct R3DXVert (L613)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (97):
+  - L129: `def !! GetTickCount() -> u32`
+  - L627: `def color64_pack(double r, double g, double b) -> u64`
+  - L636: `def color64_unpack(u64 argb, double* r, double* g, double* b) -> void`
+  - L643: `def color64_scale(u64 argb, double factor) -> u64`
+  - L666: `def color64_tint(u64 base, u64 tint) -> u64`
+  - L678: `def color64_mul(u64 a, u64 b) -> u64`
+  - L701: `def color64_light_bake(u64 base, double lr, double lg, double lb) -> u64`
+  - L715: `def color64_luma(u64 c) -> u64`
+  - L722: `def fog_factor(double dist, double view_dist) -> double`
+  - L735: `def dvec3_dot(DVec3 a, DVec3 b) -> double`
+  - L740: `def dvec3_cross(DVec3 a, DVec3 b) -> DVec3`
+  - L749: `def dvec3_length(DVec3 v) -> double`
+  - L754: `def dvec3_normalize(DVec3 v) -> DVec3`
+  - L766: `def dvec3_sub(DVec3 a, DVec3 b) -> DVec3`
+  - L775: `def dvec3_add(DVec3 a, DVec3 b) -> DVec3`
+  - L784: `def dvec3_scale(DVec3 v, double s) -> DVec3`
+  - L794: `def dmat4_identity() -> DMat4`
+  - L804: `def dmat4_mul(DMat4 a, DMat4 b) -> DMat4`
+  - L829: `def dmat4_mul_vec4(DMat4 m, DVec4 v) -> DVec4`
+  - L840: `def dmat4_lookat(DVec3 eye, DVec3 center, DVec3 up) -> DMat4`
+  - L871: `def dmat4_perspective(double fov_y_rad, double aspect`
+  - L888: `def _sincos(double x, double* s, double* c) -> void`
+  - L925: `def dmat4_trs(double tx, double ty, double tz`
+  - L971: `def dmat4_normal_mat(DMat4 m, DMat4* out) -> void`
+  - L1012: `def rc_tex_sample64(RCTexture* tex, double u, double v) -> u64`
+  - L1054: `def rc_tex_build_mips(RCTexture* tex) -> void`
+  - L1115: `def rc_tex_free_mips(RCTexture* tex) -> void`
+  - L1133: `def rc_tex_bilinear_level(u64* px, i32 w, i32 h`
+  - L1183: `def rc_tex_select_lod(RCTexture* tex, double duv`
+  - L1209: `def rc_tex_sample_lod(RCTexture* tex, double fu, double fv`
+  - L1233: `def rc_tex_sample_mip(RCTexture* tex, double u, double v, double duv) -> u64`
+  - L1266: `def rc_tex_sample_bilinear(RCTexture* tex, double u, double v) -> u64`
+  - L1280: `def rc_map_init(RCMap* m, i32 width, i32 height) -> void`
+  - L1306: `def rc_map_free(RCMap* m) -> void`
+  - L1314: `def rc_map_get(RCMap* m, i32 x, i32 y) -> RCTile`
+  - L1326: `def rc_map_set(RCMap* m, i32 x, i32 y, RCTile tile) -> void`
+  - L1332: `def rc_map_set_solid(RCMap* m, i32 x, i32 y, i32 tex, u64 tint) -> void`
+  - L1347: `def rc_player_init(RCPlayer* p, double x, double y, double angle) -> void`
+  - L1356: `def rc_camera_init(RCCamera* cam, double fov_deg`
+  - L1375: `def rc_camera_sync(RCCamera* cam, RCPlayer* p) -> void`
+  - L1386: `def rc_player_move(RCPlayer* p, RCMap* m, double forward, double strafe) -> void`
+  - L1407: `def rc_player_turn(RCPlayer* p, double delta_rad) -> void`
+  - L1418: `def rc_palette_init(RCTexturePalette* pal, i32 initial_cap) -> void`
+  - L1427: `def rc_palette_free(RCTexturePalette* pal) -> void`
+  - L1445: `def rc_palette_add(RCTexturePalette* pal, u64* pixels, i32 w, i32 h) -> i32`
+  - L1476: `def rc_cast_walls(RCMap*     m`
+  - L1635: `def rc_cast_floor(RCMap*            m`
+  - L1761: `def rc_draw_sky(RCSky* sky, RCCamera* cam, u64* buf) -> void`
+  - L1786: `def rc_draw_walls(RCCamera*         cam`
+  - L1862: `def rc_sprite_distances(RCSprite* sprites, i32 count, RCPlayer* p) -> void`
+  - L1875: `def rc_sprite_sort(RCSprite* sprites, i32 count) -> i32*`
+  - L1902: `def rc_draw_sprites(RCCamera*         cam`
+  - L2023: `def rc_render(RCScene* scene, u64* buf, double* zbuf) -> void`
+  - L2062: `def rc_scene_init(RCScene*          scene`
+  - L2079: `def rc_scene_set_sprites(RCScene* scene, RCSprite* sprites, i32 count) -> void`
+  - L2089: `def r3d_player_init(R3DPlayer* p`
+  - L2102: `def r3d_player_move(R3DPlayer* p, double forward, double strafe, double up) -> void`
+  - L2112: `def r3d_player_turn(R3DPlayer* p, double dyaw, double dpitch) -> void`
+  - L2125: `def r3d_camera_init(R3DCamera* cam`
+  - L2155: `def r3d_camera_sync(R3DCamera* cam, R3DPlayer* p) -> void`
+  - L2220: `def r3d_mesh_init(R3DMesh* mesh`
+  - L2233: `def r3d_mesh_free(R3DMesh* mesh) -> void`
+  - L2245: `def r3d_mesh_compute_normals(R3DMesh* mesh) -> void`
+  - L2336: `def r3d_inst_init(R3DMeshInst* inst, R3DMesh* mesh) -> void`
+  - L2362: `def r3d_light_directional(R3DLight* l`
+  - L2384: `def r3d_light_point(R3DLight* l`
+  - L2439: `def r3d_eval_lighting(R3DLight*  lights`
+  - L2543: `def r3d_clip_lerp(R3DClipVert* a, R3DClipVert* b, double t`
+  - L2564: `def r3d_clip_frustum(R3DClipVert* in_verts, i32 in_count`
+  - L2701: `def r3d_draw_triangle(i32 sw, i32 sh`
+  - L3187: `def r3d_inst_cull(R3DMeshInst* inst, R3DCamera* cam) -> bool`
+  - L3256: `def r3d_draw_mesh_inst(R3DMeshInst*       inst`
+  - L3521: `def r3d_sprite_sort(R3DSprite* sprites, i32 count, R3DCamera* cam) -> i32*`
+  - L3560: `def r3d_draw_sprites(R3DCamera*         cam`
+  - L3692: `def r3d_draw_sky(RCSky* sky, R3DCamera* cam, R3DPlayer* p, u64* buf) -> void`
+  - L3732: `def r3d_fxaa(u64*, i32, i32) -> void`
+  - L3735: `def r3d_draw_mesh_inst(R3DMeshInst*, DMat4*, R3DCamera*`
+  - L3739: `def r3d_vol_scatter_rows(R3DScene*, i32, i32) -> void`
+  - L3742: `def r3d_fog_blend_rows(R3DScene*, i32, i32) -> void`
+  - L3745: `def r3d_vol_upsample_rows(R3DScene*, i32, i32) -> void`
+  - L3748: `def r3d_lighting_rows(R3DScene*, i32, i32) -> void`
+  - L3764: `def r3d_mesh_worker(void* arg) -> void*`
+  - L3869: `def r3d_vol_scatter_rows(R3DScene* scene, i32 thread_id, i32 num_threads) -> void`
+  - L4016: `def r3d_fog_blend_rows(R3DScene* scene, i32 thread_id, i32 num_threads) -> void`
+  - L4163: `def r3d_vol_upsample_rows(R3DScene* scene, i32 thread_id, i32 num_threads) -> void`
+  - L4278: `def r3d_render(R3DScene* scene`
+  - L4738: `def r3d_lighting_rows(R3DScene* scene, i32 thread_id, i32 num_threads) -> void`
+  - L4888: `def r3d_fxaa(u64* buf, i32 sw, i32 sh) -> void`
+  - L5077: `def r3d_scene_init(R3DScene*         scene`
+  - L5170: `def r3d_scene_set_insts(R3DScene* scene`
+  - L5177: `def r3d_scene_set_sprites(R3DScene* scene`
+  - L5184: `def r3d_scene_set_lights(R3DScene* scene`
+  - L5191: `def r3d_scene_set_ambient(R3DScene* scene`
+  - L5199: `def r3d_scene_set_fog(R3DScene* scene`
+  - L5214: `def r3d_scene_set_vol_fog(R3DScene* scene`
+  - L5228: `def r3d_scene_destroy(R3DScene* scene) -> void`
+  - L5277: `def rc_render_composite(RCScene*  rc_scene`
+
+## `src/stdlib/raytracing.idk` (1347 lines) `[EVOLVING]`
+- Header: raytracing.idk - IDEKA Path Tracing Library A physically-based path tracer built on IDEKA stdlib primitives. PRIMITIVES: Sphere, Triangle, AABB (axis-aligned bo
+- Types (10): struct RTMaterial (L98), struct RTRay (L108), struct RTHit (L115), struct RTSphere (L125), struct RTTriangle (L133), struct RTPlane (L141), struct RTPrimitive (L149), struct RTBVHNode (L159), struct RTScene (L170), struct RTCamera (L197)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (41):
+  - L214: `def mat_lambertian(Vec3 albedo) -> RTMaterial`
+  - L225: `def mat_metal(Vec3 albedo, float fuzz) -> RTMaterial`
+  - L236: `def mat_dielectric(float ior) -> RTMaterial`
+  - L247: `def mat_emissive(Vec3 colour, float strength) -> RTMaterial`
+  - L262: `def rt_scene_init(RTScene* s, i32 initial_cap) -> void`
+  - L297: `def rt_scene_free(RTScene* s) -> void`
+  - L314: `def rt_scene_add_material(RTScene* s, RTMaterial mat) -> i32`
+  - L336: `def rt_scene_push_prim(RTScene* s, i32 kind, i32 type_idx, Vec3 bb_min, Vec3 bb_max) -> void`
+  - L359: `def rt_scene_add_sphere(RTScene* s, Vec3 center, float radius, RTMaterial mat) -> i32`
+  - L390: `def rt_scene_add_triangle(RTScene* s, Vec3 a, Vec3 b, Vec3 c, RTMaterial mat) -> i32`
+  - L432: `def rt_scene_add_plane(RTScene* s, Vec3 normal, float d, RTMaterial mat) -> i32`
+  - L468: `def rt_aabb_hit(Vec3 bb_min, Vec3 bb_max, RTRay* ray, float t_min, float t_max) -> bool`
+  - L506: `def rt_sphere_hit(RTSphere* sp, RTRay* ray, float t_min, float t_max, RTHit* hit) -> bool`
+  - L543: `def rt_triangle_hit(RTTriangle* tri, RTRay* ray, float t_min, float t_max, RTHit* hit) -> bool`
+  - L580: `def rt_plane_hit(RTPlane* pl, RTRay* ray, float t_min, float t_max, RTHit* hit) -> bool`
+  - L606: `def prim_centroid(RTPrimitive* p, i32 axis) -> float`
+  - L614: `def range_aabb(i32* order, RTPrimitive* prims, i32 start, i32 end, Vec3* out_min, Vec3* out_max) -> void`
+  - L637: `def partition_by_axis(i32* order, RTPrimitive* prims, i32 start, i32 end, i32 axis) -> i32`
+  - L664: `def bvh_build_recursive(RTScene* s, i32* order, i32 start, i32 end) -> i32`
+  - L724: `def bvh_build(RTScene* s) -> void`
+  - L764: `def rt_prim_hit(RTScene* s, i32 prim_idx, RTRay* ray, float t_min, float t_max, RTHit* hit) -> bool`
+  - L792: `def rt_bvh_hit(RTScene* s, RTRay* ray, float t_min, float t_max, RTHit* hit) -> bool`
+  - L852: `def rt_scene_hit_linear(RTScene* s, RTRay* ray, float t_min, float t_max, RTHit* hit) -> bool`
+  - L873: `def rt_scene_hit(RTScene* s, RTRay* ray, float t_min, float t_max, RTHit* hit) -> bool`
+  - L887: `def rt_randf(PCG32* rng) -> float`
+  - L893: `def rt_rand_vec3(PCG32* rng) -> Vec3`
+  - L903: `def rt_rand_in_unit_sphere(PCG32* rng) -> Vec3`
+  - L918: `def rt_rand_unit_vec3(PCG32* rng) -> Vec3`
+  - L924: `def rt_rand_in_unit_disk(PCG32* rng) -> Vec3`
+  - L949: `def rt_camera_init(RTCamera* cam`
+  - L985: `def rt_camera_get_ray(RTCamera* cam, float s, float t, PCG32* rng) -> RTRay`
+  - L1010: `def vec3_refract(Vec3 v, Vec3 n, float etai_over_etat) -> Vec3`
+  - L1038: `def schlick(float cosine, float ref_idx) -> float`
+  - L1055: `def rt_scatter(RTMaterial* mat, RTRay* ray_in, RTHit* hit`
+  - L1134: `def rt_trace(RTScene* s, RTRay ray, i32 depth, PCG32* rng) -> Vec3`
+  - L1191: `def rt_reinhard(Vec3 hdr) -> Vec3`
+  - L1201: `def rt_gamma(Vec3 linear) -> Vec3`
+  - L1211: `def rt_pack_argb(Vec3 colour) -> u32`
+  - L1230: `def rt_render_tile(RTScene*   s`
+  - L1284: `def rt_render(RTScene*  s`
+  - L1325: `def rt_write_ppm(u32* buf, i32 width, i32 height, byte* path) -> bool`
+
+## `src/stdlib/regex.idk` (1038 lines) `[STABLE-cov]`
+- Header: regex.idk - NFA-based regular expression engine for IDEKA. Uses Thompson NFA simulation: O(n*m) time, O(m) space where n = input length, m = pattern length. No 
+- Types (4): struct RegexInstr (L122), struct RegexClass (L130), struct RegexProgram (L139), struct RegexCompiler (L155)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (18):
+  - L164: `def _emit(RegexProgram* prog, int op, int out0, int out1, int arg, int class_id) -> int`
+  - L179: `def _class_set(RegexClass* cls, int ch) -> void`
+  - L186: `def _class_test(RegexClass* cls, int ch) -> bool`
+  - L193: `def _new_class(RegexProgram* prog) -> int`
+  - L203: `def _compile_alternation(RegexCompiler* c, int* start_out, int* end_out) -> bool`
+  - L204: `def _compile_concat(RegexCompiler* c, int* start_out, int* end_out) -> bool`
+  - L205: `def _compile_atom(RegexCompiler* c, int* start_out, int* end_out) -> bool`
+  - L206: `def _add_state(RegexProgram* prog, int* states, int* n_states`
+  - L211: `def _patch(RegexProgram* prog, int idx, int target) -> void`
+  - L237: `def _parse_class(RegexCompiler* c, int class_idx) -> bool`
+  - L486: `def _compile_quantified(RegexCompiler* c, int* start_out, int* end_out) -> bool`
+  - L630: `def regex_compile(byte* pattern, RegexProgram* prog) -> bool`
+  - L768: `def _step(RegexProgram* prog`
+  - L858: `def _search_from(RegexProgram* prog, byte* text, int text_len`
+  - L960: `def regex_match(RegexProgram* prog, byte* text) -> bool`
+  - L969: `def regex_search(RegexProgram* prog, byte* text`
+  - L977: `def regex_find(RegexProgram* prog, byte* text, int start`
+  - L987: `def regex_replace(RegexProgram* prog, byte* src, byte* repl`
+
+## `src/stdlib/rle.idk` (292 lines) `[STABLE-cov]`
+- Header: rle.idk - Run-Length Encoding for IDEKA. Provides byte-level and generic RLE encode/decode. Byte RLE  (PackBits-style, variable output size): rle_encode(byte* s
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (6):
+  - L69: `def rle_encode_size(byte* src, int src_len) -> int`
+  - L75: `def rle_decode_size(byte* src, int src_len) -> int`
+  - L107: `def rle_encode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L174: `def rle_decode(byte* src, int src_len, byte* dst, int dst_cap) -> int`
+  - L228: `def rle_encode_generic(void* src, int n, int elem_size`
+  - L264: `def rle_decode_generic(void* src_vals, int* src_counts, int n_runs`
+
+## `src/stdlib/runtime/allocators.idk` (1905 lines) `[EVOLVING]`
+- Header: allocators.idk - IDEKA Custom Memory Allocators Default Standard Heap Allocator: Segregated free lists by size class for O(1) small alloc/free. Bump pointer fas
+- Types (10): struct BlockEntry (L186), struct Slab (L196), struct FreeNode (L205), struct RingAllocResult (L215), object StackAllocator (L1277), object PoolAllocator (L1372), struct ArenaChunk (L1528), struct ArenaMark (L1539), struct Arena (L1547), object RingAllocator (L1801)
+- Effect labels annotated in-file: Mem.Heap.Allocator, Mem.Heap.Deallocator, Mem.Pool, Mem.Stack, Mem.Virtual.Allocator, Mem.Virtual.Deallocator, Pure, Unsafe.ASM
+- Signatures (90):
+  - L38: `VirtualAlloc(ulong, size_t, u32, u32) -> ulong`
+  - L39: `VirtualFree(ulong, size_t, u32)       -> bool`
+  - L42: `VirtualAlloc(u64, size_t, u32, u32) -> u64`
+  - L43: `VirtualFree(u64, size_t, u32)       -> bool`
+  - L49: `!!heap_mmap(size_t bytes) -> u64`
+  - L115: `!!heap_munmap(u64 ptr, size_t bytes) -> void`
+  - L160: `mmap(u64, size_t, int, int, int, i64) -> u64`
+  - L161: `munmap(u64, size_t)                   -> int`
+  - L259: `def heap_os_alloc(size_t bytes) -> u64`
+  - L280: `def heap_os_free(u64 ptr, size_t bytes) -> void`
+  - L392: `def table_raw_insert(BlockEntry* tbl, size_t cap`
+  - L411: `def table_grow() -> bool`
+  - L561: `def table_init() -> bool`
+  - L599: `def table_insert(u64 key, size_t size, u64 kind, u64 slab) -> bool`
+  - L634: `def table_remove(u64 key) -> void`
+  - L743: `def heap_new_slab(size_t min_capacity) -> Slab*`
+  - L802: `def fmalloc_large(size_t size) -> u64`
+  - L822: `def fmalloc(size_t size) -> u64`
+  - L882: `def fmalloc(ulong size) -> u64`
+  - L887: `def ffree(u64 ptr) -> void`
+  - L920: `def ffree(byte* ptr) -> void`
+  - L925: `def frealloc(u64 ptr, size_t new_size) -> u64`
+  - L1057: `def coalesce_heap() -> void`
+  - L1154: `def check_fragmentation() -> float`
+  - L1233: `def tfmalloc(size_t size) -> u64`
+  - L1238: `def tfmalloc(ulong size) -> u64`
+  - L1243: `def tffree(u64 ptr) -> void`
+  - L1248: `def tffree(byte* ptr) -> void`
+  - L1253: `def tfrealloc(u64 ptr, size_t new_size) -> u64`
+  - L1258: `def tfcalloc(size_t count, size_t size) -> u64`
+  - L1282: `def __init(size_t size) -> this # effect {*Mem.Stack & *Mem.Heap.Allocator}`
+  - L1283: `def __init(size_t size) -> this`
+  - L1295: `def __exit() -> void # effect {*Mem.Stack & *Mem.Heap.Deallocator}`
+  - L1296: `def __exit() -> void`
+  - L1308: `def __expr() -> u64 # effect {Pure}`
+  - L1309: `def __expr() -> u64`
+  - L1314: `def allocate(size_t size) -> void_ptr # effect {*Mem.Stack & *Mem.Heap.Allocator}`
+  - L1315: `def allocate(size_t size) -> void_ptr`
+  - L1334: `def reset() -> void # effect {Pure}`
+  - L1335: `def reset() -> void`
+  - L1340: `def get_used() -> size_t # effect {Pure}`
+  - L1341: `def get_used() -> size_t`
+  - L1346: `def get_available() -> size_t # effect {Pure}`
+  - L1347: `def get_available() -> size_t`
+  - L1352: `def get_capacity() -> size_t # effect {Pure}`
+  - L1353: `def get_capacity() -> size_t`
+  - L1378: `def __init(size_t bsize, size_t bcount) -> this # effect {*Mem.Pool & *Mem.Heap.Allocator}`
+  - L1379: `def __init(size_t bsize, size_t bcount) -> this`
+  - L1419: `def __exit() -> void # effect {*Mem.Pool & *Mem.Heap.Deallocator}`
+  - L1440: `def allocate() -> void_ptr # effect {*Mem.Pool & *Mem.Heap.Allocator}`
+  - L1441: `def allocate() -> void_ptr`
+  - L1457: `def deallocate(void_ptr ptr) -> void # effect {*Mem.Pool & *Mem.Heap.Deallocator}`
+  - L1458: `def deallocate(void_ptr ptr) -> void`
+  - L1471: `def get_block_size() -> size_t # effect {Pure}`
+  - L1472: `def get_block_size() -> size_t`
+  - L1477: `def get_block_count() -> size_t # effect {Pure}`
+  - L1478: `def get_block_count() -> size_t`
+  - L1484: `def get_free_count() -> size_t # effect {Pure}`
+  - L1485: `def get_free_count() -> size_t`
+  - L1559: `def _new_chunk(Arena* a, size_t min_bytes) -> bool # effect {*Mem.Pool & *Mem.Heap.Allocator}`
+  - L1560: `def _new_chunk(Arena* a, size_t min_bytes) -> bool`
+  - L1585: `def arena_init(Arena* a) -> void # effect {Pure}`
+  - L1586: `def arena_init(Arena* a) -> void`
+  - L1597: `def arena_init_sized(Arena* a, size_t first_chunk) -> void # effect {Pure}`
+  - L1598: `def arena_init_sized(Arena* a, size_t first_chunk) -> void`
+  - L1608: `def alloc(Arena* a, size_t sz) -> void* # effect {*Mem.Pool & *Mem.Heap.Allocator}`
+  - L1609: `def alloc(Arena* a, size_t sz) -> void*`
+  - L1642: `def alloc_zero(Arena* a, size_t sz) -> void* # effect {*Mem.Pool & *Mem.Heap.Allocator}`
+  - L1643: `def alloc_zero(Arena* a, size_t sz) -> void*`
+  - L1656: `def alloc_copy(Arena* a, void* src, size_t sz) -> void* # effect {*Mem.Pool & *Mem.Heap.Allocator}`
+  - L1657: `def alloc_copy(Arena* a, void* src, size_t sz) -> void*`
+  - L1671: `def alloc_str(Arena* a, byte* src) -> byte* # effect {*Mem.Pool & *Mem.Heap.Allocator}`
+  - L1672: `def alloc_str(Arena* a, byte* src) -> byte*`
+  - L1687: `def arena_mark(Arena* a) -> ArenaMark # effect {Pure}`
+  - L1688: `def arena_mark(Arena* a) -> ArenaMark`
+  - L1703: `def arena_rewind(Arena* a, ArenaMark* m) -> void # effect {*Mem.Pool & *Mem.Heap.Deallocator}`
+  - L1704: `def arena_rewind(Arena* a, ArenaMark* m) -> void`
+  - L1720: `def arena_reset(Arena* a) -> void # effect {Pure}`
+  - L1721: `def arena_reset(Arena* a) -> void`
+  - L1733: `def arena_destroy(Arena* a) -> void # effect {*Mem.Pool & *Mem.Heap.Deallocator}`
+  - L1734: `def arena_destroy(Arena* a) -> void`
+  - L1749: `def arena_used(Arena* a) -> size_t # effect {Pure}`
+  - L1750: `def arena_used(Arena* a) -> size_t`
+  - L1764: `def arena_committed(Arena* a) -> size_t # effect {Pure}`
+  - L1765: `def arena_committed(Arena* a) -> size_t`
+  - L1807: `def __init(size_t size) -> this # effect {*Mem.Heap.Allocator}`
+  - L1820: `def __exit() -> void # effect {*Mem.Heap.Deallocator}`
+  - L1852: `def allocate(size_t size) -> RingAllocResult* # effect {*Mem.Heap.Allocator}`
+  - L1853: `def allocate(size_t size) -> RingAllocResult*`
+  - L1890: `def get_write_pos() -> size_t`
+
+## `src/stdlib/runtime/atomics.idk` (1114 lines) `[STABLE-cov]`
+- Header: redatomics.idk - Atomic Operations Library Provides lock-free atomic primitives for safe multi-threaded access. Uses inline assembly for x86, x64, ARM32 and ARM
+- Types (0): none declared at line start
+- Effect labels annotated in-file: Sync.Atomic, Sync.Lock, Sync.Wait, Unsafe.ASM
+- Signatures (46):
+  - L46: `def fence() -> void`
+  - L75: `def compiler_barrier() -> void`
+  - L83: `def load_fence() -> void`
+  - L111: `def store_fence() -> void`
+  - L145: `def _load32(i32* ptr, i32* out) -> void`
+  - L180: `def _load64(i64* ptr, i64* out) -> void`
+  - L224: `def load32(i32* ptr) -> i32`
+  - L232: `def load64(i64* ptr) -> i64`
+  - L244: `def store32(i32* ptr, i32 value) -> void`
+  - L276: `def store64(i64* ptr, i64 value) -> void`
+  - L329: `def _exchange32(i32* ptr, i32 value, i32* out) -> void`
+  - L374: `def _exchange64(i64* ptr, i64 value, i64* out) -> void`
+  - L435: `def exchange32(i32* ptr, i32 value) -> i32`
+  - L442: `def exchange64(i64* ptr, i64 value) -> i64`
+  - L453: `def _cas32(i32* ptr, i32 expected, i32 desired, bool* out) -> void`
+  - L516: `def _cas64(i64* ptr, i64 expected, i64 desired, bool* out) -> void`
+  - L602: `def cas32(i32* ptr, i32 expected, i32 desired) -> bool`
+  - L609: `def cas64(i64* ptr, i64 expected, i64 desired) -> bool`
+  - L620: `def _fetch_add32(i32* ptr, i32 delta, i32* out) -> void`
+  - L667: `def _fetch_add64(i64* ptr, i64 delta, i64* out) -> void`
+  - L733: `def fetch_add32(i32* ptr, i32 delta) -> i32`
+  - L740: `def fetch_add64(i64* ptr, i64 delta) -> i64`
+  - L748: `def fetch_sub32(i32* ptr, i32 delta) -> i32`
+  - L753: `def fetch_sub64(i64* ptr, i64 delta) -> i64`
+  - L759: `def fetch_and32(i32* ptr, i32 mask) -> i32`
+  - L771: `def fetch_and64(i64* ptr, i64 mask) -> i64`
+  - L784: `def fetch_or32(i32* ptr, i32 mask) -> i32`
+  - L797: `def fetch_or64(i64* ptr, i64 mask) -> i64`
+  - L810: `def fetch_xor32(i32* ptr, i32 mask) -> i32`
+  - L822: `def fetch_xor64(i64* ptr, i64 mask) -> i64`
+  - L839: `def inc32(i32* ptr) -> i32`
+  - L844: `def inc64(i64* ptr) -> i64`
+  - L850: `def dec32(i32* ptr) -> i32`
+  - L855: `def dec64(i64* ptr) -> i64`
+  - L871: `def spin_lock(i32* lock) -> void`
+  - L904: `def spin_unlock(i32* lock) -> void`
+  - L911: `def spin_trylock(i32* lock) -> bool`
+  - L930: `def once_begin(i32* flag) -> bool`
+  - L941: `def once_end(i32* flag) -> void`
+  - L954: `def ref_inc(i32* counter) -> void`
+  - L959: `def ref_dec_and_test(i32* counter) -> bool`
+  - L964: `def ref_get(i32* counter) -> i32`
+  - L979: `def flag_set(i32* flag) -> void`
+  - L984: `def flag_clear(i32* flag) -> void`
+  - L989: `def flag_test(i32* flag) -> bool`
+  - L995: `def flag_test_and_set(i32* flag) -> bool`
+
+## `src/stdlib/runtime/doslib.idk` (47 lines) `[EVOLVING]`
+- Header: WE'RE IN DOS MODE!
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (2):
+  - L12: `def strlen(byte* s) -> i16`
+  - L28: `def print(byte* c) -> void`
+
+## `src/stdlib/runtime/exceptions.idk` (433 lines) `[EVOLVING]`
+- Header: IDEKA Hardware Exception System Hardware fault detection/delivery, sharing catch syntax with software throw. Windows/x86-64 only for now. POSIX and stack-underf
+- Types (6): struct ExceptionState (L16), struct Exception (L71), struct WinExceptionRecord (L93), struct WinContext (L103), struct WinExceptionPointers (L116), struct IDEKAJmpBuf (L141)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (15):
+  - L125: `AddVectoredExceptionHandler(u32 First, void* Handler) -> void*`
+  - L126: `SetThreadStackGuarantee(u32* StackSizeInBytes) -> i32`
+  - L127: `VirtualAlloc(void*, u64, u32, u32) -> void*`
+  - L128: `VirtualFree(void*, u64, u32)       -> i32`
+  - L164: `def fexc_init() -> bool`
+  - L192: `def fexc_push(bool* exc_flag_ptr, u64* exc_value_ptr, bool* exc_origin_ptr, i32* exc_type_tag_ptr) -> IDEKAJmpBuf*`
+  - L211: `def fexc_pop() -> void`
+  - L220: `def fexc_top() -> IDEKAJmpBuf*`
+  - L234: `def IDEKA_setjmp(IDEKAJmpBuf* buf) -> i32`
+  - L257: `def IDEKA_longjmp(IDEKAJmpBuf* buf, i32 value) -> void`
+  - L287: `def fexc_classify(WinExceptionRecord* record) -> i32`
+  - L345: `def fexc_message(i32 ec) -> byte*`
+  - L360: `def fexc_populate_state(WinContext* ctx, ExceptionState* out) -> void`
+  - L382: `def IDEKAVectoredHandler(void* exception_info) -> i32`
+  - L413: `def fexc_register() -> bool`
+
+## `src/stdlib/runtime/ffifio.idk` (156 lines) `[EVOLVING]`
+- Header: File I/O Library using C FFI Simple wrapper around C's stdio.h functions
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (16):
+  - L30: `fopen(byte*, byte*) -> void*`
+  - L31: `fclose(void*) -> int`
+  - L32: `fread(void*, int, int, void*) -> int`
+  - L33: `fwrite(void*, int, int, void*) -> int`
+  - L34: `fgets(byte*, int, void*) -> void*`
+  - L35: `sscanf(byte*, byte*, void*, void*, void*) -> int`
+  - L36: `fseek(void*, int, int) -> int`
+  - L37: `ftell(void*) -> int`
+  - L38: `rewind(void*) -> void`
+  - L39: `feof(void*) -> int`
+  - L40: `ferror(void*) -> int`
+  - L64: `def read_file(byte* filename, byte[] buffer, int buffer_size) -> int`
+  - L92: `def write_file(byte* filename, byte[] xd, int data_size) -> int`
+  - L108: `def append_file(byte* filename, byte[] xd, int data_size) -> int`
+  - L124: `def get_file_size(byte* filename) -> int`
+  - L141: `def file_exists(byte* filename) -> bool`
+
+## `src/stdlib/runtime/libc32.idk` (953 lines) `[EVOLVING]`
+- Header: libc32.idk - the C library functions the toolchain itself calls, for 32 bit Linux (i386) The i386 ELF linker (ilink_elf32.idk) makes a static executable: there 
+- Types (1): struct LCFile (L30)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (44):
+  - L45: `def lc_sys(int n, int a, int b, int c) -> int`
+  - L57: `def lc_sys_wait4(int pid, int status, int options) -> int`
+  - L69: `def lc_addr(void* p) -> int`
+  - L76: `def lc_strlen(byte* s) -> int`
+  - L83: `def lc_isspace(int c) -> bool`
+  - L88: `def lc_isdigit(int c) -> bool`
+  - L93: `def lc_lower(int c) -> int`
+  - L100: `def lc_env_match(byte* e, byte* name, int n) -> bool`
+  - L113: `def lc_init_environ(int argc, byte** argv) -> void`
+  - L119: `def !!getenv(byte* name) -> byte*`
+  - L133: `def !!setenv(byte* name, byte* value, int overwrite) -> int`
+  - L195: `def lc_fill(LCFile* f) -> int`
+  - L209: `def lc_unread(LCFile* f) -> void`
+  - L217: `def lc_getc(LCFile* f) -> int`
+  - L229: `def !!fopen(byte* path, byte* mode) -> void*`
+  - L292: `def !!fclose(void* stream) -> int`
+  - L304: `def !!fflush(void* stream) -> int`
+  - L310: `def !!feof(void* stream) -> int`
+  - L316: `def !!ferror(void* stream) -> int`
+  - L322: `def !!fread(void* ptr, ulong size, ulong count, void* stream) -> ulong`
+  - L367: `def !!fwrite(void* ptr, ulong size, ulong count, void* stream) -> ulong`
+  - L388: `def !!fgets(byte* s, int n, void* stream) -> byte*`
+  - L408: `def !!getline(byte** lineptr, u64* n, void* stream) -> i64`
+  - L451: `def !!fseek(void* stream, long offset, int whence) -> int`
+  - L465: `def !!ftell(void* stream) -> long`
+  - L473: `def !!rewind(void* stream) -> void`
+  - L482: `def !!access(byte* path, int mode) -> int`
+  - L488: `def !!chmod(byte* path, int mode) -> int`
+  - L494: `def !!unlink(byte* path) -> int`
+  - L500: `def !!remove(byte* path) -> int`
+  - L509: `def !!rename(byte* oldp, byte* newp) -> int`
+  - L515: `def !!getcwd(byte* buf, u64 size) -> byte*`
+  - L522: `def !!isatty(int fd) -> int`
+  - L531: `def !!clock_gettime(int clk, void* ts) -> int`
+  - L551: `def !!system(byte* cmd) -> int`
+  - L587: `def lc_realpath(byte* path, byte* out) -> bool`
+  - L722: `def !!realpath(byte* path, byte* resolved) -> byte*`
+  - L743: `def !!strtok_r(byte* str, byte* delim, byte** saveptr) -> byte*`
+  - L793: `def !!strtok(byte* str, byte* delim) -> byte*`
+  - L801: `def lc_p10(int n) -> double`
+  - L815: `def lc_prefix_ci(byte* s, byte* word) -> bool`
+  - L826: `def !!strtod(byte* s, byte** endp) -> double`
+  - L941: `def !!dlopen(byte* name, int flags) -> void*`
+  - L946: `def !!dlsym(void* handle, byte* name) -> void*`
+
+## `src/stdlib/runtime/memory.idk` (922 lines) `[EVOLVING]`
+- Header: redmemory.idk - Memory Management Library
+- Types (1): struct RefCountHeader (L811)
+- Effect labels annotated in-file: Mem.Heap.Allocator, Mem.Heap.Deallocator, Mem.Heap.Reallocator, Mem.Read, Mem.Virtual, Mem.Virtual.Allocator, Mem.Virtual.Deallocator, Mem.Write, Mem.Write.Exec, Pure
+- Signatures (45):
+  - L23: `malloc(size_t) -> void* # effect {*Mem.Heap.Allocator}`
+  - L24: `free(void*) -> void # effect {*Mem.Heap.Deallocator}`
+  - L25: `calloc(size_t, size_t) -> void* # effect {*Mem.Heap.Allocator}`
+  - L26: `realloc(void*, size_t) -> void* # effect {*Mem.Heap.Reallocator}`
+  - L33: `VirtualAlloc(ulong, size_t, u32, u32)  -> ulong # effect {*Mem.Virtual.Allocator}`
+  - L34: `VirtualFree(ulong, size_t, u32)        -> bool # effect {*Mem.Virtual.Deallocator}`
+  - L35: `VirtualProtect(ulong, size_t, u32, u32*) -> bool # effect {*Mem.Virtual}`
+  - L39: `def !!memset(void* dst, int c, size_t n) -> void*`
+  - L54: `def !!__idk_clear_cache(void* p, ulong n) -> void`
+  - L90: `def !!__idk_wipe_code(void* p, ulong n) -> void`
+  - L129: `def fmemcpy(void* dest, void* src, ulong count) -> void*`
+  - L433: `def !!memcpy(void* dst, void* src, size_t n) -> void*`
+  - L446: `def !!memmove(void* dst, void* src, size_t n) -> void*`
+  - L471: `def !!memcmp(void* a, void* b, size_t n) -> int`
+  - L485: `def mem_fill(void* ptr, byte value, size_t size) -> void`
+  - L542: `malloc(size_t size) -> void* # effect {*Mem.Heap.Allocator}`
+  - L543: `free(void* ptr) -> void # effect {*Mem.Heap.Deallocator}`
+  - L544: `calloc(size_t count, size_t size) -> void* # effect {*Mem.Heap.Allocator}`
+  - L545: `realloc(void* ptr, size_t new_size) -> void* # effect {*Mem.Heap.Allocator & *Mem.Heap.Deallocator}`
+  - L546: `mmap(u64, size_t, int, int, int, i64) -> u64 # effect {*Mem.Virtual.Allocator}`
+  - L547: `munmap(u64, size_t)                   -> int # effect {*Mem.Virtual.Deallocator}`
+  - L550: `def !!malloc(size_t size) -> void*`
+  - L575: `def !!free(void* ptr) -> void`
+  - L592: `def !!calloc(size_t count, size_t size) -> void*`
+  - L602: `def !!realloc(void* ptr, size_t new_size) -> void*`
+  - L715: `VirtualAlloc(ulong, size_t, u32, u32)   -> ulong # effect {*Mem.Virtual.Allocator}`
+  - L716: `VirtualFree(ulong, size_t, u32)          -> bool # effect {*Mem.Virtual.Deallocator}`
+  - L718: `FlushInstructionCache(ulong, ulong, size_t) -> bool`
+  - L731: `def mem_zero(void* ptr, size_t size) -> void`
+  - L741: `def mem_copy(void* dest, void* src, size_t size) -> void`
+  - L746: `def mem_move(void* dest, void* src, size_t size) -> void`
+  - L751: `def mem_compare(void* a, void* b, size_t size) -> int`
+  - L756: `def mem_equals(void* a, void* b, size_t size) -> bool`
+  - L763: `def align_forward(size_t addr, size_t alignment) -> size_t`
+  - L773: `def is_aligned(size_t addr, size_t alignment) -> bool`
+  - L778: `def malloc_aligned(size_t size, size_t alignment) -> void*`
+  - L797: `def free_aligned(void* ptr) -> void`
+  - L816: `def ref_alloc(size_t size) -> void*`
+  - L832: `def ref_retain(void* ptr) -> void*`
+  - L845: `def ref_release(void* ptr) -> void`
+  - L865: `def ref_count(void* ptr) -> size_t`
+  - L878: `def swap_bytes(byte* a, byte* b) -> void`
+  - L885: `def reverse_bytes(byte* buffer, size_t size) -> void`
+  - L898: `def copy_bytes(byte* dest, byte* src, size_t count) -> void`
+  - L906: `def zero_bytes(byte* buffer, size_t count) -> void`
+
+## `src/stdlib/runtime/operators.idk` (57 lines) `[EVOLVING]`
+- Header: /
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (4):
+  - L20: `operator (int* a, int* b)[<>] -> void`
+  - L27: `operator (int a, int b)[<>] -> void`
+  - L39: `operator (int* a, int* b)[<?>] -> void`
+  - L47: `operator (int a, int b)[<?>] -> void`
+
+## `src/stdlib/runtime/runtime.idk` (885 lines) `[EVOLVING]`
+- Header: /
+- Types (12): struct IDKC_TYPESYS (L33), struct IDKC_PARAM (L56), struct IDKC_FUNCINFO (L62), struct PtrVec (L78), struct NameMap (L86), struct IDKC_SYMENTRY (L94), struct IDKC_STACKENTRY (L111), struct IDKC_FRAME (L119), struct IDKC_STACK (L127), struct IDKC_HEAPBLOCK (L135), struct IDKC_HEAP (L143), struct IDKC_SYMTABLE (L150)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (17):
+  - L265: `GetCommandLineW() -> wchar*`
+  - L266: `LocalFree(void* x) -> void*`
+  - L267: `RtlExitUserProcess(u32 code) -> void`
+  - L270: `GetStdHandle(int nStdHandle) -> i64`
+  - L280: `_NSGetArgc() -> int*`
+  - L281: `_NSGetArgv() -> byte***`
+  - L286: `extern cdecl dlsym(void*, byte*) -> void*`
+  - L290: `def !!exit(int code) -> void`
+  - L331: `def !!abort() -> void`
+  - L368: `def !!atexit(void* fn) -> int`
+  - L441: `def main() -> int`
+  - L442: `def main(int, byte**) -> int`
+  - L448: `def !!FRTStartup() -> int; // GO AWAY, SHOO`
+  - L456: `def !!_start() -> void`
+  - L543: `def !!__chkstk() -> void`
+  - L597: `def !!FRTStartup() -> int`
+  - L880: `def !!_start() -> int`
+
+## `src/stdlib/runtime/shadowstack.idk` (671 lines) `[EVOLVING]`
+- Header: IDEKA Shadow Stack Protects return addresses against stack-smashing and return-address overwrite. Activated by defining IDEKA_SHADOW_STACK before importing stan
+- Types (2): struct FSSFrame (L48), struct FSSHeader (L54)
+- Effect labels annotated in-file: Crypto.Random, Hook.Exception, IO.Console, Mem.Virtual, Mem.Virtual.Allocator, Mem.Virtual.Deallocator, Process.Kill
+- Signatures (24):
+  - L84: `QueryPerformanceCounter(u64*) -> i32`
+  - L85: `AddVectoredExceptionHandler(u32, void*) -> void*`
+  - L88: `ExitProcess(u32 uExitCode) -> void`
+  - L100: `def !! abort() -> void`
+  - L101: `sigaction(int, void*, void*) -> int`
+  - L115: `def fss_get() -> u64`
+  - L132: `def fss_set(u64 value) -> void`
+  - L151: `def fss_rdtsc() -> u64`
+  - L175: `def fss_map(u64 length) -> void*`
+  - L180: `def fss_prot(void* addr, u64 length, int mode) -> void`
+  - L190: `def fss_unmap(void* addr, u64 length) -> void`
+  - L196: `def fss_random() -> u64`
+  - L203: `def fss_die() -> void`
+  - L218: `def fss_fault(void* ep) -> i32`
+  - L239: `def fss_install_handler() -> void`
+  - L381: `def fss_fault(int sig, void* info, void* ctx) -> void`
+  - L426: `def fss_abort() -> void`
+  - L437: `def fss_active() -> bool`
+  - L448: `def fss_header() -> FSSHeader*`
+  - L462: `def fss_init() -> bool`
+  - L499: `def fss_push(u64 ra, u64 ra_slot) -> u64`
+  - L526: `def fss_verify(u64 slot, u64 ra, u64 ra_slot) -> bool`
+  - L550: `def fss_pop_to(u64 slot) -> void`
+  - L575: `def fss_teardown() -> void`
+
+## `src/stdlib/runtime/sharedmemory.idk` (466 lines) `[EVOLVING]`
+- Header: redsharedmem.idk - Shared Memory Library Provides named shared memory regions visible across processes. Windows : CreateFileMappingA / OpenFileMappingA / MapVie
+- Types (1): struct SharedMem (L154)
+- Effect labels annotated in-file: Mem.Shared, Mem.Write.Mapped
+- Signatures (20):
+  - L53: `CreateFileMappingA(void*, void*, u32, u32, u32, byte*) -> void*`
+  - L54: `OpenFileMappingA(u32, int, byte*)                      -> void*`
+  - L55: `MapViewOfFile(void*, u32, u32, u32, size_t)            -> void*`
+  - L56: `UnmapViewOfFile(void*)                                 -> int`
+  - L57: `FlushViewOfFile(void*, size_t)                         -> int`
+  - L58: `CloseHandle(void*)                                     -> int`
+  - L66: `shm_open(byte*, int, u32)               -> int`
+  - L67: `shm_unlink(byte*)                       -> int`
+  - L68: `ftruncate(int, i64)                     -> int`
+  - L69: `mmap(u64, size_t, int, int, int, i64)   -> u64`
+  - L70: `munmap(u64, size_t)                     -> int`
+  - L71: `msync(void*, size_t, int)               -> int`
+  - L72: `close(int)                              -> int`
+  - L175: `def shm_create(SharedMem* out, byte* name, size_t size) -> int`
+  - L237: `def shm_open_existing(SharedMem* out, byte* name, size_t size) -> int`
+  - L283: `def shm_map(SharedMem* shm, u32 access) -> void*`
+  - L351: `def shm_flush(SharedMem* shm) -> int`
+  - L378: `def shm_unmap(SharedMem* shm) -> int`
+  - L410: `def shm_close(SharedMem* shm) -> int`
+  - L445: `def shm_destroy(SharedMem* shm, byte* name) -> int`
+
+## `src/stdlib/runtime/softfloat.idk` (485 lines) `[EVOLVING]`
+- Header: softfloat.idk - IEEE 754 binary64 and binary32 arithmetic on integers For targets with no double precision unit (Thumb-2 on Cortex-M with the single precision F
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (30):
+  - L17: `def sf_lead(u64 x) -> int`
+  - L30: `def sf_mul128(u64 a, u64 b, u64* hi) -> u64`
+  - L47: `def sf_unpack(u64 x, int* ep) -> u64`
+  - L65: `def sf_pack(u64 sign, int e, u64 m) -> u64`
+  - L92: `def sf_packf(u64 sign, int e, u64 m) -> u32`
+  - L119: `def sf_add(u64 a, u64 b) -> u64`
+  - L171: `def !!__aeabi_dadd(u64 a, u64 b) -> u64`
+  - L176: `def !!__aeabi_dsub(u64 a, u64 b) -> u64`
+  - L181: `def !!__aeabi_dmul(u64 a, u64 b) -> u64`
+  - L207: `def !!__aeabi_ddiv(u64 a, u64 b) -> u64`
+  - L247: `def !!__idk_dsqrt(u64 a) -> u64`
+  - L287: `def sf_cmp(u64 a, u64 b) -> int`
+  - L310: `def !!__aeabi_dcmpeq(u64 a, u64 b) -> int`
+  - L316: `def !!__aeabi_dcmplt(u64 a, u64 b) -> int`
+  - L322: `def !!__aeabi_dcmple(u64 a, u64 b) -> int`
+  - L329: `def !!__aeabi_dcmpge(u64 a, u64 b) -> int`
+  - L336: `def !!__aeabi_dcmpgt(u64 a, u64 b) -> int`
+  - L342: `def !!__aeabi_dcmpun(u64 a, u64 b) -> int`
+  - L349: `def !!__aeabi_f2d(u32 f) -> u64`
+  - L371: `def !!__aeabi_d2f(u64 d) -> u32`
+  - L385: `def sf_from_u64(u64 s, u64 u) -> u64`
+  - L396: `def !!__aeabi_i2d(int v) -> u64`
+  - L408: `def !!__aeabi_ui2d(u32 v) -> u64`
+  - L413: `def !!__aeabi_l2d(i64 v) -> u64`
+  - L419: `def !!__aeabi_ul2d(u64 v) -> u64`
+  - L425: `def sf_trunc(u64 d, int bits) -> u64`
+  - L440: `def !!__aeabi_d2iz(u64 d) -> int`
+  - L455: `def !!__aeabi_d2uiz(u64 d) -> u32`
+  - L464: `def !!__aeabi_d2lz(u64 d) -> i64`
+  - L479: `def !!__aeabi_d2ulz(u64 d) -> u64`
+
+## `src/stdlib/runtime/threading.idk` (1300 lines) `[EVOLVING]`
+- Header: threading.idk - Threading Library Provides platform-level thread creation, synchronization primitives, and thread-local utilities built on top of redatomics.idk
+- Types (8): struct Thread (L255), struct Mutex (L262), struct RWLock (L268), struct CondVar (L274), struct Semaphore (L280), struct Barrier (L288), struct TLSKey (L297), struct FSSThreadBundle (L338)
+- Effect labels annotated in-file: Process.Spawn, Sync.Atomic, Sync.Lock, Sync.Signal, Sync.Wait, Time.Sleep
+- Signatures (113):
+  - L53: `CreateThread(void*, size_t, void*, void*, u32, u32*) -> void*`
+  - L54: `WaitForSingleObject(void*, u32) -> u32`
+  - L55: `CloseHandle(void*) -> int`
+  - L56: `GetCurrentThreadId() -> u32`
+  - L57: `SwitchToThread() -> int`
+  - L58: `Sleep(u32) -> void`
+  - L59: `ExitThread(u32) -> void`
+  - L62: `InitializeCriticalSection(void*) -> void`
+  - L63: `DeleteCriticalSection(void*) -> void`
+  - L64: `EnterCriticalSection(void*) -> void`
+  - L65: `LeaveCriticalSection(void*) -> void`
+  - L66: `TryEnterCriticalSection(void*) -> int`
+  - L69: `InitializeSRWLock(void*) -> void`
+  - L70: `AcquireSRWLockExclusive(void*) -> void`
+  - L71: `ReleaseSRWLockExclusive(void*) -> void`
+  - L72: `AcquireSRWLockShared(void*) -> void`
+  - L73: `ReleaseSRWLockShared(void*) -> void`
+  - L74: `TryAcquireSRWLockExclusive(void*) -> int`
+  - L75: `TryAcquireSRWLockShared(void*) -> int`
+  - L78: `InitializeConditionVariable(void*) -> void`
+  - L79: `SleepConditionVariableCS(void*, void*, u32) -> int`
+  - L80: `WakeConditionVariable(void*) -> void`
+  - L81: `WakeAllConditionVariable(void*) -> void`
+  - L84: `CreateSemaphoreA(void*, i32, i32, void*) -> void*`
+  - L85: `ReleaseSemaphore(void*, i32, i32*) -> int`
+  - L88: `TlsAlloc() -> u32`
+  - L89: `TlsFree(u32) -> int`
+  - L90: `TlsGetValue(u32) -> void*`
+  - L91: `TlsSetValue(u32, void*) -> int`
+  - L106: `pthread_create(void*, void*, void*, void*) -> int`
+  - L107: `pthread_join(void*, void**) -> int`
+  - L108: `pthread_self() -> u64`
+  - L109: `pthread_yield() -> int`
+  - L110: `pthread_exit(void*) -> void`
+  - L111: `sched_yield() -> int`
+  - L114: `pthread_mutex_init(void*, void*) -> int`
+  - L115: `pthread_mutex_destroy(void*) -> int`
+  - L116: `pthread_mutex_lock(void*) -> int`
+  - L117: `pthread_mutex_unlock(void*) -> int`
+  - L118: `pthread_mutex_trylock(void*) -> int`
+  - L121: `pthread_rwlock_init(void*, void*) -> int`
+  - L122: `pthread_rwlock_destroy(void*) -> int`
+  - L123: `pthread_rwlock_rdlock(void*) -> int`
+  - L124: `pthread_rwlock_wrlock(void*) -> int`
+  - L125: `pthread_rwlock_unlock(void*) -> int`
+  - L126: `pthread_rwlock_tryrdlock(void*) -> int`
+  - L127: `pthread_rwlock_trywrlock(void*) -> int`
+  - L130: `pthread_cond_init(void*, void*) -> int`
+  - L131: `pthread_cond_destroy(void*) -> int`
+  - L132: `pthread_cond_wait(void*, void*) -> int`
+  - L133: `pthread_cond_timedwait(void*, void*, void*) -> int`
+  - L134: `pthread_cond_signal(void*) -> int`
+  - L135: `pthread_cond_broadcast(void*) -> int`
+  - L138: `sem_init(void*, int, u32) -> int`
+  - L139: `sem_destroy(void*) -> int`
+  - L140: `sem_wait(void*) -> int`
+  - L141: `sem_post(void*) -> int`
+  - L142: `sem_trywait(void*) -> int`
+  - L143: `sem_getvalue(void*, int*) -> int`
+  - L146: `pthread_key_create(void*, void*) -> int`
+  - L147: `pthread_key_delete(u64) -> int`
+  - L148: `pthread_getspecific(u64) -> void*`
+  - L149: `pthread_setspecific(u64, void*) -> int`
+  - L152: `nanosleep(void*, void*) -> int`
+  - L155: `pthread_attr_init(void*) -> int`
+  - L156: `pthread_attr_destroy(void*) -> int`
+  - L157: `pthread_attr_setstacksize(void*, size_t) -> int`
+  - L171: `pthread_yield_np() -> void`
+  - L319: `def _ptr_from_bytes(byte* storage) -> void*`
+  - L325: `def _store_ptr(byte* storage, void* ptr) -> void`
+  - L344: `def _fss_thread_entry(void* p) -> void*`
+  - L357: `def _fss_thread_fn() -> void*`
+  - L362: `def _fss_thread_bundle(void* fn, void* arg) -> void*`
+  - L376: `def thread_create(void* fn, void* arg, Thread* out) -> int`
+  - L434: `def thread_create_stack(void* fn, void* arg, Thread* out, size_t stack_size) -> int`
+  - L498: `def thread_join(Thread* t) -> int`
+  - L531: `def thread_id() -> u64`
+  - L547: `def thread_yield() -> void`
+  - L563: `def thread_sleep_ms(u32 ms) -> void`
+  - L601: `def mutex_init(Mutex* m) -> int`
+  - L620: `def mutex_destroy(Mutex* m) -> void`
+  - L636: `def mutex_lock(Mutex* m) -> void`
+  - L652: `def mutex_unlock(Mutex* m) -> void`
+  - L668: `def mutex_trylock(Mutex* m) -> bool`
+  - L687: `def rwlock_init(RWLock* rw) -> int`
+  - L705: `def rwlock_destroy(RWLock* rw) -> void`
+  - L721: `def rwlock_read_lock(RWLock* rw) -> void`
+  - L737: `def rwlock_read_unlock(RWLock* rw) -> void`
+  - L753: `def rwlock_write_lock(RWLock* rw) -> void`
+  - L769: `def rwlock_write_unlock(RWLock* rw) -> void`
+  - L785: `def rwlock_try_read_lock(RWLock* rw) -> bool`
+  - L801: `def rwlock_try_write_lock(RWLock* rw) -> bool`
+  - L820: `def condvar_init(CondVar* cv) -> int`
+  - L838: `def condvar_destroy(CondVar* cv) -> void`
+  - L856: `def condvar_wait(CondVar* cv, Mutex* m) -> void`
+  - L883: `def condvar_wait_ms(CondVar* cv, Mutex* m, u32 ms) -> int`
+  - L995: `def condvar_signal(CondVar* cv) -> void`
+  - L1011: `def condvar_broadcast(CondVar* cv) -> void`
+  - L1031: `def semaphore_init(Semaphore* s, i32 initial_value) -> int`
+  - L1060: `def semaphore_destroy(Semaphore* s) -> void`
+  - L1077: `def semaphore_wait(Semaphore* s) -> void`
+  - L1094: `def semaphore_trywait(Semaphore* s) -> bool`
+  - L1111: `def semaphore_post(Semaphore* s) -> void`
+  - L1128: `def semaphore_value(Semaphore* s) -> int`
+  - L1153: `def barrier_init(Barrier* b, i32 n) -> void`
+  - L1163: `def barrier_wait(Barrier* b) -> bool`
+  - L1199: `def tls_key_create(TLSKey* k) -> int`
+  - L1219: `def tls_key_destroy(TLSKey* k) -> void`
+  - L1238: `def tls_set(TLSKey* k, void* value) -> int`
+  - L1259: `def tls_get(TLSKey* k) -> void*`
+  - L1283: `def spinlock_lock(i32* lock) -> void`
+  - L1288: `def spinlock_unlock(i32* lock) -> void`
+  - L1293: `def spinlock_trylock(i32* lock) -> bool`
+
+## `src/stdlib/runtime/timing.idk` (341 lines) `[EVOLVING]`
+- Header: redtime.idk - Timing & Benchmarking Library Provides high-resolution timestamps, timers, and benchmarking utilities. Basic usage: t1 = time_now(); ... t2 = time
+- Types (2): struct timespec (L59), struct Timer (L300)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (34):
+  - L32: `QueryPerformanceCounter(i64*) -> bool`
+  - L33: `QueryPerformanceFrequency(i64*) -> bool`
+  - L34: `GetTickCount() -> u32`
+  - L35: `Sleep(u32) -> void`
+  - L43: `clock_gettime(int, void*) -> int`
+  - L44: `nanosleep(void*, void*) -> int`
+  - L79: `def win_time_now() -> i64`
+  - L80: `win_sleep_ms(u32) -> void`
+  - L81: `win_sleep_us(u32) -> void`
+  - L85: `def nix_time_now() -> i64`
+  - L86: `nix_sleep_ms(u32) -> void`
+  - L87: `nix_sleep_us(u32) -> void`
+  - L91: `def mac_time_now() -> i64`
+  - L92: `mac_sleep_ms(u32) -> void`
+  - L93: `mac_sleep_us(u32) -> void`
+  - L112: `def win_sleep_ms(u32 ms) -> void`
+  - L117: `def win_sleep_us(u32 us) -> void`
+  - L137: `def nix_sleep_ms(u32 ms) -> void`
+  - L145: `def nix_sleep_us(u32 us) -> void`
+  - L164: `def mac_sleep_ms(u32 ms) -> void`
+  - L173: `def mac_sleep_us(u32 us) -> void`
+  - L187: `def time_now() -> i64`
+  - L214: `def sleep_ms(u32 ms) -> void`
+  - L240: `def sleep_us(u32 us) -> void`
+  - L268: `def ns_to_us(i64 ns) -> i64`
+  - L273: `def ns_to_ms(i64 ns) -> i64`
+  - L278: `def ns_to_sec(i64 ns) -> i64`
+  - L283: `def us_to_ns(i64 us) -> i64`
+  - L288: `def ms_to_ns(i64 ms) -> i64`
+  - L293: `def sec_to_ns(i64 s) -> i64`
+  - L306: `def timer_start(Timer* t) -> void`
+  - L314: `def timer_stop(Timer* t) -> i64`
+  - L322: `def timer_read(Timer* t) -> i64`
+  - L331: `def timer_reset(Timer* t) -> void`
+
+## `src/stdlib/search.idk` (288 lines) `[STABLE-cov]`
+- Header: search.idk - Generic search algorithms for IDEKA. Provides: search_linear<T>(T* arr, int n, T key) -> int Linear scan. Returns index of first match, or -1. sear
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (0):
+  - none extracted (data/prototype-chained file — open the source)
+
+## `src/stdlib/sorting.idk` (640 lines) `[STABLE-cov]`
+- Header: sorting.idk - Generic sorting algorithms for IDEKA. Provides: sort_insertion<T>(T* arr, int n)                           - insertion sort, stable, O(n^2) sort_i
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (2):
+  - L542: `def sort_radix_u32(u32* arr, int n, u32* scratch) -> void`
+  - L576: `def sort_radix_u64(u64* arr, int n, u64* scratch) -> void`
+
+## `src/stdlib/sqlite.idk` (2784 lines) `[EVOLVING]`
+- Header: sqlite.idk - Native reader for SQLite 3 database files (phase 1). sq_open(SQLITE_DB*, byte* path) -> int            0 on success sq_close(SQLITE_DB*) -> void sq
+- Types (3): struct SQ_SCHEMA_ENT (L58), struct SQLITE_DB (L67), struct SQ_CURSOR (L119)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (132):
+  - L145: `def sq_u8_next(byte* s, int n, int* pos) -> int`
+  - L168: `def sq_u16_next(byte* s, int n, int* pos) -> int`
+  - L194: `def sq_put_u16(byte* out, int c) -> void`
+  - L201: `def sq_u8_to_u16(byte* s, int n, byte* out) -> int`
+  - L224: `def sq_u16_to_u8(byte* s, int n, byte* out) -> int`
+  - L263: `def sq_be16(byte* p) -> int`
+  - L269: `def sq_memcpy(byte* d, byte* s, int n) -> void`
+  - L275: `def sq_be32(byte* p) -> int`
+  - L281: `def sq_varint(byte* p, u64* v) -> int`
+  - L302: `def sq_close(SQLITE_DB* db) -> void`
+  - L303: `def sq_page(SQLITE_DB* db, int pgno) -> byte*`
+  - L305: `def sq_wal_open(SQLITE_DB* db) -> int`
+  - L306: `def sq_dirty_alloc(SQLITE_DB* db) -> int`
+  - L307: `def sq_wal_close(SQLITE_DB* db) -> void`
+  - L308: `def sq_wal_read(SQLITE_DB* db, int pgno, byte* buf) -> int`
+  - L309: `def sq_wal_checkpoint(SQLITE_DB* db, int del) -> int`
+  - L310: `def sq_wal_abort(SQLITE_DB* db) -> int`
+  - L312: `def sq_unbuf(void* fp) -> void`
+  - L314: `def sq_open_mode(SQLITE_DB* db, byte* path, int rw) -> int`
+  - L420: `def sq_open(SQLITE_DB* db, byte* path) -> int`
+  - L433: `fflush(void*) -> int`
+  - L434: `setvbuf(void*, byte*, int, u64) -> int`
+  - L435: `remove(byte*) -> int`
+  - L442: `_fileno(void*) -> int`
+  - L443: `_commit(int) -> int`
+  - L449: `fileno(void*) -> int`
+  - L450: `fsync(int) -> int`
+  - L458: `fcntl(int, int, void*) -> int`
+  - L459: `usleep(int) -> int`
+  - L466: `_get_osfhandle(int) -> i64`
+  - L472: `LockFileEx(void*, int, int, int, int, void*) -> int`
+  - L473: `UnlockFileEx(void*, int, int, int, void*) -> int`
+  - L474: `Sleep(int) -> void`
+  - L489: `def sq_sync_file(void* fp) -> void`
+  - L499: `def sq_put16(byte* p, int v) -> void`
+  - L505: `def sq_put32(byte* p, int v) -> void`
+  - L513: `def sq_bit_get(byte* b, int i) -> int`
+  - L518: `def sq_bit_set(byte* b, int i) -> void`
+  - L523: `def sq_cache_clear(SQLITE_DB* db) -> void`
+  - L537: `def sq_put32le(byte* p, int v) -> void`
+  - L547: `def sq_lk_range(SQLITE_DB* db, int start, int len, int kind) -> int`
+  - L586: `def sq_sleep_ms(int ms) -> void`
+  - L597: `def sq_lk_shared_once(SQLITE_DB* db) -> int`
+  - L609: `def sq_lk_reserved_once(SQLITE_DB* db) -> int`
+  - L619: `def sq_lk_exclusive_once(SQLITE_DB* db) -> int`
+  - L640: `def sq_lk_drop(SQLITE_DB* db, int to) -> void`
+  - L664: `def sq_lk_wait(SQLITE_DB* db, int what) -> int`
+  - L680: `def sq_journal_exists(SQLITE_DB* db) -> int`
+  - L695: `def sq_recover_db(SQLITE_DB* db) -> int`
+  - L696: `def sq_reload_header(SQLITE_DB* db) -> void`
+  - L697: `def sq_wal_refresh(SQLITE_DB* db) -> int`
+  - L698: `def sq_schema_load(SQLITE_DB* db) -> int`
+  - L701: `def sq_hot_recover(SQLITE_DB* db) -> int`
+  - L730: `def sq_lk_acquire(SQLITE_DB* db) -> int`
+  - L767: `def sq_need_write(SQLITE_DB* db) -> int`
+  - L788: `def sq_read_begin(SQLITE_DB* db) -> int`
+  - L796: `def sq_read_end(SQLITE_DB* db) -> void`
+  - L812: `def sq_wal_word(byte* p, int be) -> u64`
+  - L818: `def sq_wal_sum(byte* d, int n, int be, u64* s1, u64* s2) -> void`
+  - L835: `def sq_wal_put(byte* p, u64 v) -> void`
+  - L843: `def sq_wal_grow(SQLITE_DB* db, int pgno) -> int`
+  - L865: `def sq_wal_hdr_write(SQLITE_DB* db) -> int`
+  - L887: `def sq_wal_next_salts(SQLITE_DB* db) -> void`
+  - L894: `def sq_wal_scan(SQLITE_DB* db) -> int`
+  - L956: `def sq_wal_path_set(SQLITE_DB* db) -> void`
+  - L1005: `def sq_dirty_free(SQLITE_DB* db) -> void`
+  - L1013: `def sq_wal_ensure(SQLITE_DB* db) -> int`
+  - L1036: `def sq_wal_dfind(SQLITE_DB* db, int pgno) -> int`
+  - L1073: `def sq_wal_append(SQLITE_DB* db, int pgno, byte* buf, int dbsize) -> int`
+  - L1097: `def sq_wal_dclear(SQLITE_DB* db) -> void`
+  - L1105: `def sq_spill(SQLITE_DB* db) -> int`
+  - L1107: `def sq_wal_dput(SQLITE_DB* db, int pgno, byte* buf) -> int`
+  - L1143: `def sq_wal_commit(SQLITE_DB* db) -> int`
+  - L1297: `def sq_flush_dirty(SQLITE_DB* db) -> int`
+  - L1324: `def sq_page_write_raw(SQLITE_DB* db, int pgno, byte* buf) -> int`
+  - L1357: `def sq_jcksum(SQLITE_DB* db, byte* pgbuf, int nonce) -> int`
+  - L1370: `def sq_journal_open(SQLITE_DB* db) -> int`
+  - L1397: `def sq_lv_path(SQLITE_DB* db, int lv, byte* out) -> void`
+  - L1410: `def sq_lv_close_file(SQLITE_DB* db, int lv) -> void`
+  - L1420: `def sq_lv_free(SQLITE_DB* db, int lv) -> void`
+  - L1427: `def sq_lv_free_all(SQLITE_DB* db) -> void`
+  - L1435: `def sq_lv_push(SQLITE_DB* db, int kind, byte* name) -> int`
+  - L1462: `def sq_lv_append(SQLITE_DB* db, int lv, int pgno, byte* img) -> int`
+  - L1483: `def sq_before_write(SQLITE_DB* db, int pgno) -> int`
+  - L1534: `def sq_page_write(SQLITE_DB* db, int pgno, byte* buf) -> int`
+  - L1540: `def sq_hc_has(SQLITE_DB* db, int pgno) -> int`
+  - L1547: `def sq_hc_add(SQLITE_DB* db, int pgno) -> void`
+  - L1571: `def sq_alloc_page_near(SQLITE_DB* db, int nearby) -> int`
+  - L1629: `def sq_alloc_page(SQLITE_DB* db) -> int`
+  - L1635: `def sq_jorig(SQLITE_DB* db, int pgno, byte* out) -> int`
+  - L1662: `def sq_page_dontwrite(SQLITE_DB* db, int pgno) -> int`
+  - L1687: `def sq_free_page(SQLITE_DB* db, int pgno) -> int`
+  - L1723: `def sq_sync_header(SQLITE_DB* db) -> int`
+  - L1743: `def sq_txn_begin(SQLITE_DB* db, int is_explicit) -> int`
+  - L1784: `def sq_txn_end(SQLITE_DB* db) -> void`
+  - L1807: `def sq_txn_commit(SQLITE_DB* db) -> int`
+  - L1834: `def sq_txn_rollback(SQLITE_DB* db) -> int`
+  - L1865: `def sq_set_journal_mode(SQLITE_DB* db, int towal) -> int`
+  - L1897: `def sq_set_encoding(SQLITE_DB* db, int enc) -> int`
+  - L1917: `def sq_stmt_begin(SQLITE_DB* db) -> int`
+  - L1926: `def sq_lv_undo(SQLITE_DB* db, int keep) -> void`
+  - L1958: `def sq_lv_merge(SQLITE_DB* db) -> int`
+  - L1988: `def sq_stmt_end(SQLITE_DB* db, int ok) -> void`
+  - L2063: `def sq_create_file(byte* path, int page_size) -> int`
+  - L2097: `def sq_open_rw(SQLITE_DB* db, byte* path, int create) -> int`
+  - L2116: `def sq_schema_free(SQLITE_DB* db) -> void`
+  - L2188: `def sq_serial_len(u64 st) -> int`
+  - L2201: `def sq_serial_kind(u64 st) -> int`
+  - L2211: `def sq_cur_utf8(SQ_CURSOR* cur) -> int`
+  - L2240: `def sq_parse_record(SQ_CURSOR* cur) -> int`
+  - L2276: `def sq_payload_reserve(SQ_CURSOR* cur, int need) -> int`
+  - L2298: `def sq_hdr_off(int pgno) -> int`
+  - L2300: `def sq_cur_open(SQ_CURSOR* cur, SQLITE_DB* db, int root) -> void`
+  - L2326: `def sq_cur_close(SQ_CURSOR* cur) -> void`
+  - L2343: `def sq_load_cell(SQ_CURSOR* cur, int pgno, int ci) -> int`
+  - L2394: `def sq_wload(SQ_CURSOR* cur, int pgno, int ci) -> int`
+  - L2446: `def sq_wsettle(SQ_CURSOR* cur) -> int`
+  - L2472: `def sq_wdescend(SQ_CURSOR* cur, int pgno) -> int`
+  - L2497: `def sq_wnext(SQ_CURSOR* cur) -> int`
+  - L2518: `def sq_descend(SQ_CURSOR* cur, int pgno) -> int`
+  - L2549: `def sq_cur_first(SQ_CURSOR* cur) -> int`
+  - L2557: `def sq_cur_next(SQ_CURSOR* cur) -> int`
+  - L2607: `def sq_col_count(SQ_CURSOR* cur) -> int`
+  - L2612: `def sq_col_type(SQ_CURSOR* cur, int i) -> int`
+  - L2618: `def sq_col_int(SQ_CURSOR* cur, int i) -> i64`
+  - L2642: `def sq_col_real(SQ_CURSOR* cur, int i) -> double`
+  - L2659: `def sq_col_bytes(SQ_CURSOR* cur, int i) -> int`
+  - L2666: `def sq_col_ptr(SQ_CURSOR* cur, int i) -> byte*`
+  - L2673: `def sq_col_text(SQ_CURSOR* cur, int i, byte* out, int cap) -> int`
+  - L2691: `def sq_streq(byte* a, byte* b) -> bool`
+  - L2743: `def sq_find_table_n(SQLITE_DB* db, byte* name, int n) -> int`
+  - L2768: `def sq_find_table(SQLITE_DB* db, byte* name) -> int`
+
+## `src/stdlib/sqlite_core.idk` (16884 lines) `[STABLE-cov]`
+- Header: sqlite_core.idk - SQL engine over sqlite.idk: lexer, parser, binder, expression evaluator and the SELECT executor. sq_prep_query(SQ_STMT*, SQLITE_DB*, byte* sql
+- Types (21): struct SQ_VAL (L53), struct SQ_ARENA (L63), struct SQ_DD (L587), struct SQ_NODE (L2546), struct SQ_TI (L2555), struct SQ_RS (L2574), struct SQ_WIN (L2589), struct SQ_SRC (L2595), struct SQ_SET (L2610), struct SQ_ACC (L2622), struct SQ_GRP (L2635), struct SQ_BLK (L2644), struct SQ_ARM (L2677), struct SQ_CTE (L2687), struct SQ_STMT (L2695), struct SQ_JB (L8440), struct SQ_JPATH (L9489), struct SQ_DT (L10324), struct SQ_SORT (L12140), struct SQ_IDX (L12235), struct SQ_ICUR (L12622)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (433):
+  - L72: `def sq_lc(byte c) -> byte`
+  - L78: `def sq_isalpha(byte c) -> bool`
+  - L86: `def sq_isdigit(byte c) -> bool`
+  - L92: `def sq_ieq(byte* p, int n, byte* lit) -> bool`
+  - L105: `def sq_itoa(i64 v, byte* buf) -> int`
+  - L130: `def sq_ishex(byte c) -> bool`
+  - L138: `def sq_hexval(byte* p, int n) -> u64`
+  - L155: `def sq_val_null(SQ_VAL* v) -> void`
+  - L160: `def sq_val_int(SQ_VAL* v, i64 x) -> void`
+  - L165: `def sq_val_real(SQ_VAL* v, double x) -> void`
+  - L170: `def sq_val_copy(SQ_VAL* d, SQ_VAL* s) -> void`
+  - L175: `def sq_ar_init(SQ_ARENA* a) -> void`
+  - L181: `def sq_ar_free(SQ_ARENA* a) -> void`
+  - L194: `def sq_ar_reset(SQ_ARENA* a) -> void`
+  - L206: `def sq_ar_alloc(SQ_ARENA* a, int n) -> byte*`
+  - L236: `def sq_ar_copy(SQ_ARENA* a, byte* p, int n) -> byte*`
+  - L247: `def sq_val_own(SQ_ARENA* a, SQ_VAL* v) -> void`
+  - L259: `def sq_mul128(u64 a, u64 b, u64* lo) -> u64`
+  - L277: `def sq_mul160(u64 a, u64 aLo, u64 b, u64* plo) -> u64`
+  - L302: `def sq_clz64(u64 m) -> int`
+  - L314: `def sq_pwr10to2(int p) -> int`
+  - L322: `def sq_pwr2to10(int p) -> int`
+  - L331: `def sq_pow10_64(int p, u64* plo) -> u64`
+  - L402: `def sq_fp2conv10(u64 m, int e, int n, u64* pD, int* pP) -> void`
+  - L423: `def sq_fp10conv2(u64 d, int p) -> double`
+  - L483: `def sq_fp_decode17(double r, byte* buf, int* pn, int* piDP) -> void`
+  - L592: `def sq_dd_fromu(u64 bb) -> double`
+  - L599: `def sq_dd_pow2(int k) -> double`
+  - L610: `def sq_dd_twosum(double a, double b, double* s, double* e) -> void`
+  - L619: `def sq_dd_qsum(double a, double b, double* s, double* e) -> void`
+  - L627: `def sq_dd_split(double a, double* hi, double* lo) -> void`
+  - L636: `def sq_dd_twoprod(double a, double b, double* p, double* e) -> void`
+  - L646: `def sq_dd_set(SQ_DD* r, double h, double l) -> void`
+  - L652: `def sq_dd_add(SQ_DD* a, SQ_DD* b, SQ_DD* r) -> void`
+  - L665: `def sq_dd_neg(SQ_DD* a, SQ_DD* r) -> void`
+  - L671: `def sq_dd_sub(SQ_DD* a, SQ_DD* b, SQ_DD* r) -> void`
+  - L678: `def sq_dd_mul(SQ_DD* a, SQ_DD* b, SQ_DD* r) -> void`
+  - L688: `def sq_dd_muld(SQ_DD* a, double b, SQ_DD* r) -> void`
+  - L698: `def sq_dd_div(SQ_DD* a, SQ_DD* b, SQ_DD* r) -> void`
+  - L716: `def sq_dd_sqrt(SQ_DD* a, SQ_DD* r) -> void`
+  - L733: `def sq_dd_exp(SQ_DD* a, SQ_DD* r) -> void`
+  - L771: `def sq_dd_log(SQ_DD* a, SQ_DD* r) -> void`
+  - L825: `def sq_dd_pow(double x, double y, int* bad) -> double`
+  - L876: `def sq_dd_sincos_k(SQ_DD* r, SQ_DD* s, SQ_DD* c) -> void`
+  - L909: `def sq_dd_getb(u64* pa, int pos) -> int`
+  - L915: `def sq_dd_bigreduce(double ax, int* q, SQ_DD* r) -> int`
+  - L993: `def sq_dd_reduce(double x, int* q, SQ_DD* r) -> int`
+  - L1023: `def sq_dd_trig(double x, int which, double* out) -> int`
+  - L1057: `def sq_dd_atan(SQ_DD* a, SQ_DD* r) -> void`
+  - L1101: `def sq_dd_atan2(double y, double x, double* out) -> void`
+  - L1132: `def sq_dd_ln(double x) -> double`
+  - L1140: `def sq_dd_log10(double x) -> double`
+  - L1150: `def sq_dd_log2(double x) -> double`
+  - L1160: `def sq_dd_expd(double x) -> double`
+  - L1168: `def sq_dd_hiw(double x) -> int`
+  - L1180: `def sq_dd_expm1(double x) -> double`
+  - L1191: `def sq_dd_hyp(double x, int which) -> double`
+  - L1257: `def sq_dd_sethi(double x, int hi) -> double`
+  - L1270: `def sq_dd_fdlog1p(double x) -> double`
+  - L1346: `def sq_dd_log1p(double u) -> double`
+  - L1358: `def sq_dd_ahyp(double x, int which) -> double`
+  - L1409: `def sq_dd_asin(double x, int which) -> double`
+  - L1447: `def sq_big_mul(u64* big, int nb, u64 m) -> int`
+  - L1469: `def sq_exact_mant(u64 m, int e2, byte* dig, int* ndo, int* Xo) -> void`
+  - L1523: `def sq_real_exact(double r, byte* dig, int* ndo, int* Xo) -> int`
+  - L1547: `def sq_cmp_dec(byte* a, int na, int Xa, byte* b, int nb, int Xb) -> int`
+  - L1566: `def sq_round_digits(byte* dig, int* nd, int X, int keep) -> int`
+  - L1595: `def sq_roundtrip(double r, byte* d, int nd, int X) -> bool`
+  - L1634: `def sq_real_text(double r, byte* out) -> int`
+  - L1705: `def sq_real_g16(double r, byte* out) -> int`
+  - L1773: `def sq_p10(int k) -> double`
+  - L1788: `def sq_dec2dbl(byte* dg, int nd, int X) -> double`
+  - L1810: `def sq_str2num(byte* p, int n, SQ_VAL* o) -> void`
+  - L1902: `def sq_tonum(SQ_VAL* v, SQ_VAL* o) -> void`
+  - L1909: `def sq_as_double(SQ_VAL* v) -> double`
+  - L1919: `def sq_truth(SQ_VAL* v) -> int`
+  - L1930: `def sq_val_text(SQ_ARENA* a, SQ_VAL* v, SQ_VAL* o) -> void`
+  - L1947: `def sq_mem_eq(byte* a, byte* b, int n) -> bool`
+  - L1954: `def sq_atoi(byte* p, int n) -> i64`
+  - L1962: `def sq_utoa(u64 u, byte* buf) -> int`
+  - L1974: `def sq_numtext(byte* p, int n, SQ_VAL* o) -> bool`
+  - L2028: `def sq_class(SQ_VAL* v) -> int`
+  - L2037: `def sq_cmp_text16(byte* a, int na, byte* b, int nb, int coll) -> int`
+  - L2070: `def sq_cmp_text(byte* a, int na, byte* b, int nb, int coll) -> int`
+  - L2099: `def sq_val_cmpc(SQ_VAL* a, SQ_VAL* b, int coll) -> int`
+  - L2124: `def sq_val_cmp(SQ_VAL* a, SQ_VAL* b) -> int`
+  - L2130: `def sq_apply_aff(SQ_ARENA* ar, int aff, SQ_VAL* v) -> void`
+  - L2169: `def sq_int_prefix(byte* p, int n, SQ_VAL* o) -> void`
+  - L2205: `def sq_cast(SQ_ARENA* ar, SQ_VAL* v, int ty, SQ_VAL* o) -> void`
+  - L2259: `def sq_bitop(int op, SQ_VAL* x, SQ_VAL* y, SQ_VAL* o) -> void`
+  - L2286: `def sq_arith(int op, SQ_VAL* x, SQ_VAL* y, SQ_VAL* o) -> void`
+  - L2356: `def sq_utf8_len(byte* p, int n) -> int`
+  - L2368: `def sq_utf8_off(byte* p, int n, int ci) -> int`
+  - L2384: `def sq_like(byte* p, int pl, byte* s, int sl, int esc) -> bool`
+  - L2447: `def sq_glob(byte* p, int pl, byte* s, int sl) -> bool`
+  - L2540: `def sq_mcpy(byte* d, byte* s, int n) -> void`
+  - L2736: `def sq_seterr(SQ_STMT* st, byte* msg) -> void`
+  - L2752: `def sq_seterr_n(SQ_STMT* st, byte* msg, int s, int l) -> void`
+  - L2771: `def sq_seterr_cols(SQ_STMT* st, int got, int want) -> void`
+  - L2794: `def sq_seterr_terms(SQ_STMT* st, int got, int want) -> void`
+  - L2817: `def sq_seterr_asg(SQ_STMT* st, int cols, int vals) -> void`
+  - L2841: `def sq_nsz() -> int`
+  - L2847: `def sq_vsz() -> int`
+  - L2853: `def sq_gsz() -> int`
+  - L2860: `def sq_next(SQ_STMT* st) -> void`
+  - L3009: `def sq_is_op(SQ_STMT* st, int code) -> bool`
+  - L3014: `def sq_is_kw(SQ_STMT* st, byte* kw) -> bool`
+  - L3021: `def sq_peek_op(SQ_STMT* st, int code) -> bool`
+  - L3031: `def sq_peek_kw(SQ_STMT* st, byte* kw) -> bool`
+  - L3041: `def sq_seg_end(byte* s, int i) -> int`
+  - L3071: `def sq_word(byte* s, int i, int end, int* ws, int* wl) -> int`
+  - L3117: `def sq_has(byte* s, int n, byte* lit) -> bool`
+  - L3137: `def sq_newnode(SQ_STMT* st, int kind) -> int`
+  - L3181: `def sq_stop_word(SQ_STMT* st) -> bool`
+  - L3187: `def sq_parse_expr(SQ_STMT* st) -> int`
+  - L3188: `def sq_parse_select(SQ_STMT* st, int parent) -> int`
+  - L3191: `def sq_type_code(byte* p, int n) -> int`
+  - L3205: `def sq_coll_id(byte* p, int n) -> int`
+  - L3213: `def sq_param_node(SQ_STMT* st) -> int`
+  - L3252: `def sq_win_init(SQ_WIN* w) -> void`
+  - L3259: `def sq_parse_fbound(SQ_STMT* st, int* kind, int* node) -> int`
+  - L3289: `def sq_parse_wspec(SQ_STMT* st, SQ_WIN* w) -> int`
+  - L3381: `def sq_parse_over(SQ_STMT* st, int n) -> int`
+  - L3423: `def sq_parse_case(SQ_STMT* st) -> int`
+  - L3465: `def sq_parse_primary(SQ_STMT* st) -> int`
+  - L3760: `def sq_parse_unary(SQ_STMT* st) -> int`
+  - L3840: `def sq_mkbin_raw(SQ_STMT* st, int op, int a, int b) -> int`
+  - L3851: `def sq_mkbin(SQ_STMT* st, int op, int a, int b) -> int`
+  - L3904: `def sq_parse_concat(SQ_STMT* st) -> int`
+  - L3938: `def sq_parse_mul(SQ_STMT* st) -> int`
+  - L3957: `def sq_parse_add(SQ_STMT* st) -> int`
+  - L3975: `def sq_parse_bit(SQ_STMT* st) -> int`
+  - L3995: `def sq_parse_cmp(SQ_STMT* st) -> int`
+  - L4015: `def sq_parse_eq(SQ_STMT* st) -> int`
+  - L4223: `def sq_parse_not(SQ_STMT* st) -> int`
+  - L4240: `def sq_parse_and(SQ_STMT* st) -> int`
+  - L4275: `def sq_tok2(byte* s, int i, int end, int* ts, int* tl, int* kind) -> int`
+  - L4370: `def sq_tname_eq(byte* a, int as_, int al, byte* b, int bs, int bl) -> bool`
+  - L4381: `def sq_is_cons_word(byte* p, int n) -> bool`
+  - L4387: `def sq_ti_find(SQ_TI* ti, byte* p, int s, int l) -> int`
+  - L4398: `def sq_ti_collist(SQ_TI* ti, int gs, int gl, int* out, int maxn) -> int`
+  - L4424: `def sq_aff_of_type(byte* s, int a, int b) -> int`
+  - L4430: `def sq_ti_add_ix(SQ_TI* ti, int* cols, int n, bool ispk) -> void`
+  - L4459: `def sq_ti_is_wor(byte* s) -> bool`
+  - L4477: `def sq_ti_pkitems(SQ_TI* ti, int gs, int gl, int n) -> void`
+  - L4513: `def sq_ti_load(SQ_TI* ti, byte* s) -> int`
+  - L4789: `def sq_newblk(SQ_STMT* st, int parent) -> int`
+  - L4817: `def sq_lex_save(SQ_STMT* st, int* sv) -> void`
+  - L4822: `def sq_lex_restore(SQ_STMT* st, int* sv) -> void`
+  - L4827: `def sq_cstrlen(byte* p) -> int`
+  - L4838: `def sq_find_obj(SQLITE_DB* db, byte* p, int s, int l, int kind) -> int`
+  - L4849: `def sq_att_temp(SQLITE_DB* db) -> SQLITE_DB*`
+  - L4851: `def sq_att_find(SQLITE_DB* db, byte* nm, int nl) -> int`
+  - L4869: `def sq_ti_alloc(SQ_STMT* st) -> SQ_TI*`
+  - L4877: `def sq_sql_copy(byte* p) -> byte*`
+  - L4888: `def sq_parse_ident_pos(SQ_STMT* st) -> bool`
+  - L4894: `def sq_expand_view(SQ_STMT* st, SQLITE_DB* vdb, int sidx, int parent) -> int`
+  - L4949: `def sq_ptvf_def(byte* p, int n) -> int`
+  - L4996: `def sq_ptvf_create(int d) -> byte*`
+  - L5029: `def sq_ptvf_hid(int d) -> int`
+  - L5037: `def sq_add_src(SQ_STMT* st, SQ_BLK* b) -> SQ_SRC*`
+  - L5054: `def sq_parse_source(SQ_STMT* st, int bi) -> int`
+  - L5286: `def sq_parse_from(SQ_STMT* st, int bi) -> int`
+  - L5364: `def sq_find_win(SQ_STMT* st, int ni) -> int`
+  - L5381: `def sq_seterr_win(SQ_STMT* st, byte* pre, int ni, byte* post) -> void`
+  - L5393: `def sq_win_misuse(SQ_STMT* st, int e) -> int`
+  - L5401: `def sq_parse_core(SQ_STMT* st, int bi) -> int`
+  - L5537: `def sq_parse_values(SQ_STMT* st, int head, int parent) -> int`
+  - L5576: `def sq_parse_cte_list(SQ_STMT* st, int parent) -> int`
+  - L5765: `def sq_json_fid(byte* p, int n) -> int`
+  - L5799: `def sq_json_arity_ok(int fid, int argc) -> bool`
+  - L5809: `def sq_func_id(byte* p, int n, int argc) -> int`
+  - L5921: `def sq_wfunc_id(byte* p, int n) -> int`
+  - L5937: `def sq_warity_ok(int id, int argc) -> bool`
+  - L5946: `def sq_col_name(SQ_STMT* st, SQ_BLK* b, SQ_NODE* nd, int* s, int* l) -> byte*`
+  - L5949: `def sq_res_name(SQ_STMT* st, SQ_BLK* b, int i, int* s, int* l) -> byte*`
+  - L5991: `def sq_seterr_amb(SQ_STMT* st, byte* base, int s, int l) -> void`
+  - L6003: `def sq_seterr_ref(SQ_STMT* st, byte* base, int s, int l) -> void`
+  - L6017: `def sq_bind_block_a(SQ_STMT* st, int bi) -> int`
+  - L6018: `def sq_set_alts(SQ_STMT* st, SQ_BLK* b, int ni) -> void`
+  - L6021: `def sq_derive_ti(SQ_STMT* st, SQ_SRC* sr) -> int`
+  - L6090: `def sq_src_find_col(SQ_STMT* st, SQ_SRC* sr, byte* p, int s, int l, int allow_hid) -> int`
+  - L6103: `def sq_is_rowid_name(byte* p, int l) -> bool`
+  - L6306: `def sq_src_is(SQ_STMT* st, SQ_SRC* sr, int qs, int ql) -> bool`
+  - L6340: `def sq_bind_col(SQ_STMT* st, int ni) -> int`
+  - L6441: `def sq_arity_ok(int id, int argc) -> bool`
+  - L6471: `def sq_agg_arity_ok(int id, int argc, int star) -> bool`
+  - L6480: `def sq_fix_terms(SQ_STMT* st, int bi) -> int`
+  - L6573: `def sq_win_err(SQ_STMT* st, byte* pre, int s, int l) -> void`
+  - L6584: `def sq_win_apply(SQ_STMT* st, SQ_WIN* w, SQ_WIN* d, int pure) -> int`
+  - L6618: `def sq_win_find(SQ_STMT* st, int s, int l, int upto) -> int`
+  - L6628: `def sq_win_resolve(SQ_STMT* st) -> int`
+  - L6657: `def sq_find_aggfn(SQ_STMT* st, int ni) -> int`
+  - L6682: `def sq_count_refs(SQ_STMT* st, int ni, int* loc, int* outer) -> void`
+  - L6702: `def sq_check_agg_use(SQ_STMT* st) -> int`
+  - L6783: `def sq_bind_all(SQ_STMT* st) -> int`
+  - L6899: `def sq_eval(SQ_STMT* st, SQ_BLK* b, int ni, SQ_VAL* out) -> void`
+  - L6900: `def sq_run_block(SQ_STMT* st, int bi, int maxrows) -> SQ_RS*`
+  - L6901: `def sq_rs_free(SQ_RS* rs) -> void`
+  - L6902: `def sq_rs_done(SQ_STMT* st, int bi, SQ_RS* rs) -> void`
+  - L6904: `def sq_scr(SQ_BLK* b, int n) -> byte*`
+  - L6909: `def sq_val_tri(SQ_VAL* o, int t) -> void`
+  - L6914: `def sq_val_bool(SQ_VAL* o, bool t) -> void`
+  - L6920: `def sq_eaff(SQ_STMT* st, int ni) -> int`
+  - L6929: `def sq_ecoll(SQ_STMT* st, int ni) -> int`
+  - L6938: `def sq_cmp_coll(SQ_STMT* st, int a, int b) -> int`
+  - L6946: `def sq_cmp_aff(SQ_STMT* st, SQ_BLK* blk, int na, int nb, SQ_VAL* x, SQ_VAL* y) -> void`
+  - L6957: `def sq_as_text(SQ_BLK* b, SQ_VAL* v, SQ_VAL* o) -> void`
+  - L6962: `def sq_unquote(SQ_BLK* b, byte* p, int n, SQ_VAL* out) -> void`
+  - L6984: `def sq_hexv(byte c) -> int`
+  - L6993: `def sq_colv(SQ_STMT* st, SQ_BLK* b, SQ_NODE* nd, SQ_VAL* out) -> void`
+  - L7014: `def sq_colv_alts(SQ_STMT* st, SQ_BLK* b, SQ_NODE* nd, SQ_VAL* out) -> void`
+  - L7045: `def sq_subq_first(SQ_STMT* st, SQ_BLK* b, int bi, SQ_VAL* out, int* found, int ci) -> void`
+  - L7060: `def sq_eval_cmp(SQ_STMT* st, SQ_BLK* b, SQ_NODE* nd, SQ_VAL* out) -> void`
+  - L7100: `def sq_eq_nodes(SQ_STMT* st, SQ_BLK* b, int na, int nb, SQ_VAL* x0, SQ_VAL* y0) -> int`
+  - L7111: `def sq_call_func(SQ_STMT* st, SQ_BLK* b, SQ_NODE* nd, SQ_VAL* out) -> void`
+  - L7112: `def sq_call_datetime(SQ_STMT* st, SQ_BLK* blk, int id, SQ_VAL* a, int argc, SQ_VAL* out) -> void`
+  - L7114: `def sq_eval_rowin(SQ_STMT* st, SQ_BLK* b, SQ_NODE* nd, SQ_VAL* out) -> void`
+  - L7418: `def sq_lit(SQ_BLK* b, byte* lit, SQ_VAL* out) -> void`
+  - L7428: `def sq_mk_text(SQ_BLK* b, int n, SQ_VAL* out) -> byte*`
+  - L7441: `def sq_fmt_double(byte* out, double v, int conv, int prec, int alt) -> int`
+  - L7539: `def sq_utf8_put(byte* out, int cp) -> int`
+  - L7557: `def sq_utf8_get(byte* p, int n, int* len) -> int`
+  - L7571: `def sq_printf(SQ_BLK* b, SQ_VAL* args, int argc, SQ_VAL* out) -> void`
+  - L7814: `def sq_fpdecode(double r, int iRound, int mxRound, byte* z, int* pn, int* pdp) -> void`
+  - L7898: `def sq_fmt_fp(byte* out, double dv, int xtype, int upper, int precision, int flagprefix, int alt, int alt2, int zeropad, int thousand, int* psign) -> int`
+  - L8015: `def sq_printf2(SQ_BLK* b, SQ_VAL* args, int argc, SQ_VAL* out) -> void`
+  - L8449: `def sq_jb_init(SQ_JB* j, SQ_BLK* b, int cap) -> void`
+  - L8460: `def sq_jb_need(SQ_JB* j, int extra) -> bool`
+  - L8476: `def sq_jb_put(SQ_JB* j, int c) -> void`
+  - L8483: `def sq_jb_putn(SQ_JB* j, byte* s, int n) -> void`
+  - L8491: `def sq_jb_puts(SQ_JB* j, byte* s) -> void`
+  - L8497: `def sq_jb_extra(int sz) -> int`
+  - L8506: `def sq_jb_wrhdr(byte* dst, int t, int sz) -> int`
+  - L8518: `def sq_jb_open(SQ_JB* j, int t) -> int`
+  - L8526: `def sq_mcpy_back(byte* d, byte* s, int n) -> void`
+  - L8533: `def sq_jb_close(SQ_JB* j, int i) -> void`
+  - L8550: `def sq_jb_leaf(SQ_JB* j, int t, byte* s, int n) -> void`
+  - L8559: `def sq_jb_node(byte* p, int n, int i, int* typ, int* hsz, int* psz) -> bool`
+  - L8594: `def sq_jp_isalpha(int c) -> bool`
+  - L8599: `def sq_jp_isdig(int c) -> bool`
+  - L8605: `def sq_jp_ws(SQ_JB* j, byte* z, int n, int* pi) -> int`
+  - L8657: `def sq_jp_fail(SQ_JB* j, int i) -> int`
+  - L8664: `def sq_jp_word(byte* z, int n, int i, byte* w) -> bool`
+  - L8678: `def sq_jp_hex4(byte* z, int n, int i) -> bool`
+  - L8691: `def sq_jp_string(SQ_JB* j, byte* z, int n, int* pi, int iskey) -> int`
+  - L8776: `def sq_jp_isidstart(int c) -> bool`
+  - L8781: `def sq_jp_isidch(int c) -> bool`
+  - L8787: `def sq_jp_ident(SQ_JB* j, byte* z, int n, int* pi) -> int`
+  - L8817: `def sq_jp_number(SQ_JB* j, byte* z, int n, int* pi) -> int`
+  - L8899: `def sq_jp_value(SQ_JB* j, byte* z, int n, int* pi, int depth) -> int`
+  - L9024: `def sq_json_parse(SQ_JB* j, byte* z, int n) -> int`
+  - L9036: `def sq_jr_hex(SQ_JB* j, int v) -> void`
+  - L9043: `def sq_jr_esc(SQ_JB* j, int c) -> void`
+  - L9062: `def sq_jr_quote(SQ_JB* j, byte* s, int n) -> void`
+  - L9071: `def sq_jr_text5(SQ_JB* j, byte* s, int n) -> void`
+  - L9107: `def sq_jr_int5(SQ_JB* j, byte* s, int n) -> void`
+  - L9138: `def sq_jr_float5(SQ_JB* j, byte* s, int n) -> void`
+  - L9161: `def sq_jr_node(SQ_JB* j, byte* p, int n, int i, byte* ind, int il, int lvl) -> int`
+  - L9214: `def sq_jb_check(byte* p, int n, int i, int strict) -> int`
+  - L9255: `def sq_jk_hexv(int c) -> int`
+  - L9264: `def sq_jk_decode(byte* s, int n, byte* out) -> int`
+  - L9328: `def sq_jk_text(SQ_BLK* b, byte* p, int n, int i, int* len) -> byte*`
+  - L9341: `def sq_jk_eq(SQ_BLK* b, byte* p, int n, int ko, byte* lab, int ll) -> bool`
+  - L9361: `def sq_jv_tosql(SQ_BLK* b, byte* p, int n, int i, SQ_VAL* out) -> int`
+  - L9421: `def sq_jv_append(SQ_STMT* st, SQ_JB* j, SQ_VAL* v, int mode) -> int`
+  - L9496: `def sq_jpath_parse(byte* z, int n, SQ_JPATH* pp) -> int`
+  - L9574: `def sq_jb_count(byte* p, int n, int i) -> int`
+  - L9592: `def sq_jpath_find(SQ_BLK* b, byte* p, int n, int i, SQ_JPATH* pp, byte* pz) -> int`
+  - L9656: `def sq_je_create(SQ_JB* o, SQ_JPATH* pp, byte* pz, int s, byte* nv, int nl) -> int`
+  - L9686: `def sq_je_apply(SQ_JB* o, byte* p, int n, int i, SQ_JPATH* pp, byte* pz, int s, int mode, byte* nv, int nl) -> int`
+  - L9795: `def sq_jm_keyeq(SQ_BLK* b, byte* p1, int n1, int k1, byte* p2, int n2, int k2) -> bool`
+  - L9807: `def sq_jm_patch(SQ_JB* o, byte* tp, int tn, int ti, byte* pp, int pn, int pi) -> int`
+  - L9886: `def sq_jf_blobout(SQ_BLK* b, byte* p, int n, SQ_VAL* out) -> void`
+  - L9895: `def sq_jf_text(SQ_STMT* st, SQ_BLK* b, byte* p, int n, int i, byte* ind, int il, SQ_VAL* out) -> int`
+  - L9910: `def sq_jf_load(SQ_STMT* st, SQ_BLK* b, SQ_VAL* a, byte** pp, int* pn) -> int`
+  - L9930: `def sq_jf_path(SQ_STMT* st, SQ_BLK* b, SQ_VAL* a, SQ_JPATH* pp, byte** pz) -> int`
+  - L9951: `def sq_jf_patherr(SQ_STMT* st, byte* z, int zl) -> void`
+  - L9964: `def sq_jf_elem(SQ_STMT* st, SQ_BLK* b, byte* p, int n, int i, int jb, SQ_VAL* out) -> int`
+  - L9978: `def sq_jf_name(int op, int jb, byte* out) -> void`
+  - L9988: `def sq_json_call(SQ_STMT* st, SQ_BLK* b, int fid, SQ_VAL* a, int argc, SQ_VAL* out) -> void`
+  - L10275: `def sq_jagg_step(SQ_STMT* st, SQ_BLK* b, SQ_ACC* ac, int id, SQ_VAL* x, SQ_VAL* y) -> int`
+  - L10311: `def sq_jagg_final(SQ_STMT* st, SQ_BLK* b, SQ_ACC* ac, int id, SQ_VAL* out) -> void`
+  - L10331: `def sq_dt_compute_jd(SQ_DT* d) -> void`
+  - L10349: `def sq_dt_compute_ymd(SQ_DT* d) -> void`
+  - L10368: `def sq_dt_compute_hms(SQ_DT* d) -> void`
+  - L10384: `def sq_dt_clear(SQ_DT* d) -> void`
+  - L10390: `def sq_dt_num(byte* p, int n, int pos, int digits, int* val) -> bool`
+  - L10405: `def sq_dt_parse_time(SQ_DT* d, byte* p, int n, int pos) -> bool`
+  - L10472: `def sq_dt_now(SQ_DT* d) -> void`
+  - L10483: `def sq_dt_parse_val(SQ_DT* d, SQ_VAL* v) -> bool`
+  - L10536: `def sq_dt_valid(SQ_DT* d) -> bool`
+  - L10545: `def sq_dt_modifier(SQ_BLK* blk, SQ_DT* d, SQ_VAL* m) -> bool`
+  - L10688: `def sq_dt_put2(byte* o, int v) -> void`
+  - L10694: `def sq_dt_year(byte* o, int y) -> int`
+  - L10706: `def sq_dt_rejd(SQ_DT* d) -> void`
+  - L10712: `def sq_call_timediff(SQ_BLK* blk, SQ_VAL* a, SQ_VAL* out) -> void`
+  - L10967: `def sq_rand64() -> u64`
+  - L10977: `def sq_trim_match(byte* set, int sn, byte* p, int pn, int fwd) -> int`
+  - L11001: `def sq_do_trim(SQ_BLK* b, SQ_VAL* x, byte* set, int sn, int mode, SQ_VAL* out) -> void`
+  - L11029: `def sq_round_real(double x, int n) -> double`
+  - L11057: `def sq_numtype(SQ_VAL* v, SQ_VAL* o) -> int`
+  - L11074: `def sq_ci_eq(byte* a, byte* b, int n) -> bool`
+  - L11087: `def sq_hexdig(int c) -> int`
+  - L11096: `def sq_call_func2(SQ_STMT* st, SQ_BLK* b, int id, SQ_VAL* a, int argc, SQ_VAL* out) -> bool`
+  - L11829: `def sq_rs_new(int nc, int vis) -> SQ_RS*`
+  - L11850: `def sq_rs_row(SQ_RS* rs) -> SQ_VAL*`
+  - L11873: `def sq_rs_flush(SQ_RS* rs) -> bool`
+  - L11916: `def sq_rs_seal(SQ_RS* rs) -> bool`
+  - L11931: `def sq_rs_load(SQ_RS* rs) -> bool`
+  - L11968: `def sq_rs_at(SQ_RS* rs, int i) -> SQ_VAL*`
+  - L11984: `def sq_rs_add(SQ_RS* rs, SQ_VAL* vals) -> bool`
+  - L12002: `def sq_set_init(SQ_SET* s, int nk) -> void`
+  - L12012: `def sq_set_free(SQ_SET* s) -> void`
+  - L12023: `def sq_val_hash(SQ_VAL* v, int coll) -> int`
+  - L12052: `def sq_set_hash(SQ_SET* s, SQ_VAL* vals) -> int`
+  - L12060: `def sq_set_eq(SQ_SET* s, int idx, SQ_VAL* vals) -> bool`
+  - L12071: `def sq_set_find(SQ_SET* s, SQ_VAL* vals) -> int`
+  - L12086: `def sq_set_add(SQ_SET* s, SQ_VAL* vals) -> int`
+  - L12147: `def sq_sort_cmp(SQ_SORT* so, int ia, int ib) -> int`
+  - L12182: `def sq_sort_rs(SQ_SORT* so) -> int`
+  - L12246: `def sq_ilocal(SQLITE_DB* db, int total) -> int`
+  - L12259: `def sq_rec_decode_sc(byte* pay, int plen, SQ_VAL* out, int maxv, byte* sc) -> int`
+  - L12337: `def sq_rec_decode(byte* pay, int plen, SQ_VAL* out, int maxv) -> int`
+  - L12346: `def sq_dscr(int which, int need) -> byte*`
+  - L12361: `def sq_rec_decode_w(byte* pay, int plen, SQ_VAL* out, int maxv, int which) -> int`
+  - L12367: `def sq_ieq2(byte* a, int la, byte* b, int lb) -> bool`
+  - L12377: `def sq_idx_parse(SQ_TI* ti, byte* s, SQ_IDX* ix) -> int`
+  - L12525: `def sq_idx_tail(SQ_TI* ti, SQ_IDX* ix) -> void`
+  - L12555: `def sq_idx_list(SQLITE_DB* db, int tblpos, SQ_TI* ti, SQ_IDX* out, int maxn) -> int`
+  - L12635: `def sq_icur_settle(SQ_ICUR* c) -> int`
+  - L12637: `def sq_icur_open(SQ_ICUR* c, SQLITE_DB* db, SQ_IDX* ix) -> void`
+  - L12643: `def sq_icur_close(SQ_ICUR* c) -> void`
+  - L12652: `def sq_icur_load(SQ_ICUR* c, int pgno, int ci) -> int`
+  - L12715: `def sq_icmp(SQ_IDX* ix, SQ_VAL* ev, int nev, SQ_VAL* probe, int n) -> int`
+  - L12733: `def sq_icur_seek(SQ_ICUR* c, SQ_VAL* probe, int n, int after) -> int`
+  - L12806: `def sq_icur_descend_left(SQ_ICUR* c, int pgno) -> int`
+  - L12831: `def sq_icur_first(SQ_ICUR* c) -> int`
+  - L12838: `def sq_icur_next(SQ_ICUR* c) -> int`
+  - L12864: `def sq_icur_rowid(SQ_ICUR* c) -> i64`
+  - L12873: `def sq_cur_seek(SQ_CURSOR* cur, i64 rowid) -> int`
+  - L12933: `def sq_cur_seek_ge(SQ_CURSOR* cur, i64 rowid) -> int`
+  - L12961: `def sq_jt_txt(SQ_RS* rs, SQ_VAL* o, byte* s, int n) -> void`
+  - L12968: `def sq_jt_simple(byte* s, int n) -> bool`
+  - L12981: `def sq_jt_child(SQ_RS* rs, byte* fk, int fkl, int idx, byte* lab, int ll, int* outl) -> byte*`
+  - L13009: `def sq_jt_row(SQ_STMT* st, SQ_BLK* b, SQ_RS* rs, byte* p, int n, int i, int idv, SQ_VAL* key, byte* fk, int fkl, byte* pth, int pl, int par, SQ_VAL* jv, SQ_VAL* rv) -> in [truncated in catalog; see source line]`
+  - L13040: `def sq_jt_kids(SQ_STMT* st, SQ_BLK* b, SQ_RS* rs, byte* p, int n, int i, int cid, byte* fk, int fkl, int tree, SQ_VAL* jv, SQ_VAL* rv) -> int`
+  - L13094: `def sq_stmt_new() -> SQ_STMT*`
+  - L13095: `def sq_stmt_del(SQ_STMT* st) -> void`
+  - L13096: `def sq_prep_query(SQ_STMT* st, SQLITE_DB* db, byte* sql) -> int`
+  - L13097: `def sq_step_query(SQ_STMT* st) -> int`
+  - L13098: `def sq_column_count(SQ_STMT* st) -> int`
+  - L13099: `def sq_cell(SQ_STMT* st, int i) -> SQ_VAL*`
+  - L13101: `def sq_ptvf_fill(SQ_STMT* st, SQ_BLK* b, SQ_SRC* sr) -> int`
+  - L13195: `def sq_tvf_fill(SQ_STMT* st, SQ_BLK* b, SQ_SRC* sr) -> int`
+  - L13287: `def sq_eval_i64(SQ_STMT* st, SQ_BLK* b, int ni, i64 dflt) -> i64`
+  - L13290: `def sq_default_val(SQ_TI* ti, int c, SQ_ARENA* ar, SQ_VAL* out) -> void`
+  - L13322: `def sq_gen_row(SQ_STMT* st, SQ_TI* ti, SQ_ARENA* ar, SQ_VAL* row, int mode) -> int`
+  - L13325: `def sq_fill_row(SQ_STMT* st, SQ_SRC* sr, SQ_CURSOR* cur, SQ_RS* rs, SQ_VAL* row) -> void`
+  - L13359: `def sq_cov_ix(SQ_STMT* st, SQ_BLK* b, int j, SQ_IDX* out) -> int`
+  - L13417: `def sq_load_source(SQ_STMT* st, SQ_BLK* b, int j) -> int`
+  - L13511: `def sq_free_sources(SQ_STMT* st, SQ_BLK* b) -> void`
+  - L13524: `def sq_node_level(SQ_STMT* st, int ni, int depth) -> int`
+  - L13564: `def sq_split_where(SQ_STMT* st, SQ_BLK* b, int ni) -> void`
+  - L13586: `def sq_wrec(SQ_STMT* st, SQ_BLK* b, SQ_ARM* ar) -> int`
+  - L13588: `def sq_emit(SQ_STMT* st, SQ_BLK* b, SQ_ARM* ar) -> int`
+  - L13619: `def sq_snap(SQ_STMT* st, SQ_BLK* b, SQ_GRP* g) -> int`
+  - L13636: `def sq_group_new(SQ_STMT* st, SQ_BLK* b, SQ_SET* gs, int gi) -> int`
+  - L13671: `def sq_pct_err(SQ_STMT* st, int id, int kind) -> void`
+  - L13694: `def sq_pct_step(SQ_STMT* st, SQ_BLK* b, SQ_ACC* ac, int id, SQ_VAL* x, SQ_VAL* pv) -> int`
+  - L13741: `def sq_pct_final(SQ_ACC* ac, int id, SQ_VAL* out) -> void`
+  - L13774: `def sq_acc_feed(SQ_STMT* st, SQ_BLK* b, SQ_ACC* ac, int id, SQ_VAL* x, SQ_VAL* sep, int coll) -> int`
+  - L13778: `def sq_ord_cmp(SQ_STMT* st, int tn, int nk, SQ_VAL* r1, SQ_VAL* r2) -> int`
+  - L13803: `def sq_ord_flush(SQ_STMT* st, SQ_BLK* b, SQ_ACC* ac, int ni) -> int`
+  - L13875: `def sq_ord_add(SQ_STMT* st, SQ_BLK* b, SQ_ACC* ac, SQ_NODE* nd, SQ_VAL* x, SQ_VAL* y) -> int`
+  - L13915: `def sq_agg_update(SQ_STMT* st, SQ_BLK* b, SQ_GRP* g, SQ_SET* gs) -> int`
+  - L14107: `def sq_agg_final(SQ_STMT* st, SQ_BLK* b, SQ_ACC* ac, int id, SQ_VAL* out) -> void`
+  - L14135: `def sq_agg_final_n(SQ_STMT* st, SQ_BLK* b, SQ_ACC* ac, int ni, SQ_VAL* out) -> void`
+  - L14144: `def sq_free_groups(SQ_STMT* st, SQ_BLK* b) -> void`
+  - L14168: `def sq_join(SQ_STMT* st, SQ_BLK* b, int j, SQ_ARM* ar, SQ_SET* gs) -> int`
+  - L14170: `def sq_leaf(SQ_STMT* st, SQ_BLK* b, SQ_ARM* ar, SQ_SET* gs) -> int`
+  - L14196: `def sq_where_upto(SQ_STMT* st, SQ_BLK* b, int j) -> int`
+  - L14198: `def sq_join_after(SQ_STMT* st, SQ_BLK* b, int j, SQ_ARM* ar, SQ_SET* gs) -> int`
+  - L14233: `def sq_join_right_pass(SQ_STMT* st, SQ_BLK* b, SQ_ARM* ar, SQ_SET* gs) -> int`
+  - L14258: `def sq_join_one(SQ_STMT* st, SQ_BLK* b, int j, SQ_ARM* ar, SQ_SET* gs, int* matched) -> int`
+  - L14311: `def sq_wor_load_entry(SQ_CURSOR* cur, SQ_ICUR* ic) -> int`
+  - L14321: `def sq_scan0_planned(SQ_STMT* st, SQ_BLK* b, SQ_SRC* sr, SQ_RS* rs, SQ_ARM* ar, SQ_SET* gs) -> int`
+  - L14542: `def sq_plan_probe(SQ_STMT* st, SQ_BLK* b, SQ_SRC* sr, int colx, int kx, SQ_ARENA* pa, SQ_VAL* probe) -> int`
+  - L14562: `def sq_plan_col(SQ_STMT* st, int n) -> int`
+  - L14569: `def sq_plan_const(SQ_STMT* st, int n) -> bool`
+  - L14577: `def sq_scan0_range(SQ_STMT* st, SQ_BLK* b, SQ_SRC* sr, SQ_RS* rs, SQ_ARM* ar, SQ_SET* gs) -> int`
+  - L14938: `def sq_wctx(SQ_STMT* st, SQ_BLK* b, int i, SQ_VAL* av) -> void`
+  - L14966: `def sq_acc_init(SQ_ACC* ac) -> void`
+  - L15066: `def sq_wkeq(SQ_VAL* m, int kk, int a, int bb, int c0, int c1, int* colls) -> bool`
+  - L15083: `def sq_wkcmp(SQ_VAL* x, SQ_VAL* y, int coll) -> int`
+  - L15091: `def sq_wnum_err(SQ_STMT* st, byte* m) -> void`
+  - L15097: `def sq_win_one(SQ_STMT* st, SQ_BLK* b, int wf, SQ_VAL* av, int* ordr) -> int`
+  - L15488: `def sq_win_run(SQ_STMT* st, SQ_BLK* b, SQ_ARM* ar) -> int`
+  - L15517: `def sq_win_end(SQ_STMT* st, SQ_BLK* b) -> void`
+  - L15529: `def sq_has_bare(SQ_STMT* st, int ni) -> bool`
+  - L15557: `def sq_run_arm(SQ_STMT* st, int bi, int keys, i64 skip, i64 lim, int sorted) -> SQ_RS*`
+  - L15741: `def sq_rs_trim(SQ_RS* rs, i64 off, i64 lim) -> void`
+  - L15758: `def sq_rs_all_cols(SQ_SORT* so, SQ_RS* rs) -> void`
+  - L15768: `def sq_run_rec(SQ_STMT* st, int bi, int ci, int maxrows) -> SQ_RS*`
+  - L15909: `def sq_order_by_rowid(SQ_STMT* st, SQ_BLK* h) -> bool`
+  - L16061: `def sq_att_wis(byte* sql, int s, int e, byte* w) -> bool`
+  - L16123: `def sq_att_isid(byte c) -> bool`
+  - L16129: `def sq_att_where(SQLITE_DB* db, SQLITE_DB* own, byte* sql, int s, int e, int k1, int k2) -> SQLITE_DB*`
+  - L16162: `def sq_att_scan(SQLITE_DB* db, byte* sql, int strip) -> SQLITE_DB*`
+  - L16384: `def sq_stmt_init(SQ_STMT* st, SQLITE_DB* db, byte* sql) -> void`
+  - L16411: `def sq_clear_caches(SQ_STMT* st) -> void`
+  - L16422: `def sq_reset(SQ_STMT* st) -> void`
+  - L16432: `def sq_finalize(SQ_STMT* st) -> void`
+  - L16470: `def sq_bind_null(SQ_STMT* st, int idx) -> int`
+  - L16477: `def sq_bind_int(SQ_STMT* st, int idx, i64 v) -> int`
+  - L16484: `def sq_bind_real(SQ_STMT* st, int idx, double v) -> int`
+  - L16491: `def sq_bind_bytes(SQ_STMT* st, int idx, byte* p, int n, int ty) -> int`
+  - L16501: `def sq_bind_text(SQ_STMT* st, int idx, byte* p, int n) -> int`
+  - L16506: `def sq_bind_blob(SQ_STMT* st, int idx, byte* p, int n) -> int`
+  - L16512: `def sq_param_index(SQ_STMT* st, byte* name) -> int`
+  - L16526: `def sq_params_reset(SQ_STMT* st) -> void`
+  - L16535: `def sq_end_stmt(SQ_STMT* st) -> int`
+  - L16558: `def sq_rd_begin_all(SQLITE_DB* db) -> int`
+  - L16583: `def sq_rd_end_all(SQLITE_DB* db) -> void`
+  - L16639: `def sq_column_name(SQ_STMT* st, int i, byte* out, int cap) -> int`
+  - L16658: `def sq_column_type(SQ_STMT* st, int i) -> int`
+  - L16665: `def sq_column_int(SQ_STMT* st, int i) -> i64`
+  - L16675: `def sq_column_real(SQ_STMT* st, int i) -> double`
+  - L16682: `def sq_column_bytes(SQ_STMT* st, int i) -> int`
+  - L16693: `def sq_column_ptr(SQ_STMT* st, int i) -> byte*`
+  - L16708: `def sq_column_text(SQ_STMT* st, int i, byte* out, int cap) -> int`
+  - L16746: `def sq_eval_text(SQLITE_DB* db, byte* p, int n, SQ_ARENA* ar, SQ_VAL* out) -> int`
+  - L16776: `def sq_gen_open(SQ_STMT* st, SQ_TI* ti) -> int`
+
+## `src/stdlib/sqlite_sql.idk` (29 lines) `[EVOLVING]`
+- Header: sqlite_sql.idk - Public entry point of the native SQLite engine. Import this one file to get the reader, the query engine and the write path. sq_open(SQLITE_DB*
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (0):
+  - none extracted (data/prototype-chained file — open the source)
+
+## `src/stdlib/sqlite_write.idk` (36966 lines) `[STABLE-cov]`
+- Header: sqlite_write.idk - Write path for the SQLite engine: page allocation, table and index b-trees, constraint checking, CREATE / DROP / ALTER, INSERT / UPDATE / DEL
+- Types (17): struct SQ_PM (L26), struct SQ_PATH (L39), struct SQ_IPATH (L2015), struct SQ_SORTIX (L2316), struct SQ_SB (L2441), struct SQ_TCTX (L2544), struct SQ_CHK (L3138), struct SQ_UPS (L4258), struct SQ_PQ (L4715), struct SQ_FKR (L5539), struct SQ_FKD (L5551), struct SQ_ICP (L6395), struct SQ_TRG (L6915), struct SQ_EQT (L12061), struct SQ_EQP (L12066), struct SQ_EQC (L12072), struct SQ_NLX (L20102)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (595):
+  - L48: `def sq_put_varint(byte* p, u64 v) -> int`
+  - L76: `def sq_varint_len(u64 v) -> int`
+  - L86: `def sq_local_size(SQLITE_DB* db, int total) -> int`
+  - L99: `def sq_cell_size0(SQLITE_DB* db, int type, byte* p) -> int`
+  - L127: `def sq_cell_size(SQLITE_DB* db, int type, byte* p) -> int`
+  - L135: `def sq_hoff(int pgno) -> int`
+  - L147: `def sq_pm_init(SQLITE_DB* db, SQ_PM* pm) -> int`
+  - L171: `def sq_pm_free(SQ_PM* pm) -> void`
+  - L181: `def sq_mp_move(byte* d, byte* s, int n) -> void`
+  - L195: `def sq_mp_g2nz(byte* p) -> int`
+  - L203: `def sq_mp_cof(SQ_PM* pm) -> int`
+  - L209: `def sq_mp_cell(SQ_PM* pm, int i) -> int`
+  - L215: `def sq_mp_calc_free(SQ_PM* pm) -> int`
+  - L245: `def sq_mp_sync(SQ_PM* pm) -> int`
+  - L278: `def sq_mp_reinit(SQ_PM* pm) -> int`
+  - L294: `def sq_pm_load(SQLITE_DB* db, int pgno, SQ_PM* pm) -> int`
+  - L314: `def sq_pm_setright(SQ_PM* pm, int v) -> void`
+  - L321: `def sq_pm_setchild(SQ_PM* pm, int idx, int v) -> void`
+  - L338: `def sq_mp_freesp(SQ_PM* pm, int istart, int isize) -> int`
+  - L401: `def sq_mp_findslot(SQ_PM* pm, int nbyte) -> int`
+  - L440: `def sq_mp_defrag(SQ_PM* pm, int nmaxfrag) -> int`
+  - L533: `def sq_mp_alloc(SQ_PM* pm, int nbyte) -> int`
+  - L562: `def sq_mp_dropcell(SQ_PM* pm, int idx, int sz) -> int`
+  - L590: `def sq_mp_insertcell(SQ_PM* pm, int idx, byte* cell, int sz, int ichild) -> int`
+  - L633: `def sq_mp_zero(SQ_PM* pm, int flags) -> void`
+  - L654: `def sq_pm_new(SQLITE_DB* db) -> SQ_PM*`
+  - L662: `def sq_pm_del(SQ_PM* p) -> void`
+  - L671: `def sq_mp_newpage(SQLITE_DB* db, int pgno, int flags, SQ_PM* pm) -> int`
+  - L686: `def sq_pm_empty(SQLITE_DB* db, int pgno, int flags) -> int`
+  - L700: `def sq_pm_insert(SQ_PM* pm, int idx, byte* cell, int clen) -> void`
+  - L721: `def sq_pm_remove(SQ_PM* pm, int idx) -> void`
+  - L740: `def sq_pm_ins(SQ_PM* pm, int idx, byte* cell, int clen) -> void`
+  - L755: `def sq_pm_poke(SQ_PM* pm, int idx, int at, byte* src, int n) -> void`
+  - L767: `def sq_pm_nfree(SQLITE_DB* db, int pgno, SQ_PM* pm) -> int`
+  - L777: `def sq_pm_write(SQLITE_DB* db, int pgno, SQ_PM* pm, int a, int b, int type, int rightmost) -> int`
+  - L810: `def sq_range_fits(SQLITE_DB* db, int ho, SQ_PM* pm, int a, int b) -> bool`
+  - L820: `def sq_seek(SQLITE_DB* db, int root, i64 rowid, SQ_PATH* pa) -> int`
+  - L888: `def sq_max_rowid(SQLITE_DB* db, int root, i64* out) -> int`
+  - L921: `def sq_build_cell(SQLITE_DB* db, i64 rowid, byte* payload, int plen, byte* out) -> int`
+  - L957: `def sq_abs(int x) -> int`
+  - L965: `def sq_int_serial(i64 v, int* blen) -> int`
+  - L978: `def sq_val_serial(SQ_VAL* v, int* blen) -> int`
+  - L993: `def sq_rec_size(SQ_VAL* vals, int n) -> int`
+  - L1009: `def sq_rec_write(SQ_VAL* vals, int n, byte* out) -> int`
+  - L1058: `def sq_bl_copynode(SQ_PM* f, SQ_PM* t) -> int`
+  - L1074: `def sq_bl_freearr(SQ_PM* p, u64* ap, int* szc, int iFirst, int nCell) -> int`
+  - L1118: `def sq_bl_insarr(SQ_PM* p, u64* ap, int* szc, int pBegin, int pData, int pCellptr, int iFirst, int nCell) -> int`
+  - L1150: `def sq_bl_rebuild(SQ_PM* p, u64* ap, int* szc, int iFirst, int nCell) -> int`
+  - L1200: `def sq_bl_edit(SQ_PM* p, int iOld, int iNew, int nNew, u64* ap, int* szc) -> int`
+  - L1272: `def sq_bl_deeper(SQLITE_DB* db, SQ_PM* root, SQ_PM** pchild) -> int`
+  - L1307: `def sq_bl_quick(SQLITE_DB* db, SQ_PM* par, SQ_PM* cur) -> int`
+  - L1349: `def sq_bal_nonroot(SQLITE_DB* db, SQ_PM* par, int iParentIdx, int isRoot, int bBulk, SQ_PM* cur) -> int`
+  - L1730: `def sq_bal_run(SQLITE_DB* db, int* pgs, int* cis, int d, SQ_PM* cur, int bulk, int pendl, SQ_PM* pend, int* stop) -> int`
+  - L1794: `def sq_bal_ins(SQLITE_DB* db, int* pgs, int* cis, int d, SQ_PM* cur, int bulk) -> int`
+  - L1802: `def sq_bal_del(SQLITE_DB* db, int* pgs, int* cis, int d, SQ_PM* cur) -> int`
+  - L1812: `def sq_btree_insert_b(SQLITE_DB* db, int root, i64 rowid, byte* payload, int plen, int bulk) -> int`
+  - L1832: `def sq_btree_insert(SQLITE_DB* db, int root, i64 rowid, byte* payload, int plen) -> int`
+  - L1837: `def sq_free_chain(SQLITE_DB* db, int first) -> int`
+  - L1857: `def sq_btree_delete(SQLITE_DB* db, int root, i64 rowid) -> int`
+  - L1890: `def sq_btree_replace(SQLITE_DB* db, int root, i64 rowid, byte* payload, int plen) -> int`
+  - L1962: `def sq_ix_build_cell(SQLITE_DB* db, byte* payload, int plen, int child, byte* out) -> int`
+  - L2000: `def sq_ix_cell_ovf(SQLITE_DB* db, int type, byte* cell) -> int`
+  - L2024: `def sq_ix_descend(SQ_ICUR* c, SQ_VAL* probe, int n, SQ_IPATH* pa) -> int`
+  - L2069: `def sq_ix_payload(SQ_VAL* vals, int n, byte** outp, int* outn) -> int`
+  - L2083: `def sq_ix_insert_b(SQLITE_DB* db, SQ_IDX* ix, SQ_VAL* vals, int bulk) -> int`
+  - L2112: `def sq_ix_insert(SQLITE_DB* db, SQ_IDX* ix, SQ_VAL* vals) -> int`
+  - L2119: `def sq_ix_replace(SQLITE_DB* db, SQ_IDX* ix, SQ_VAL* vals) -> int`
+  - L2193: `def sq_ix_delete(SQLITE_DB* db, SQ_IDX* ix, SQ_VAL* vals) -> int`
+  - L2263: `def sq_tree_free(SQLITE_DB* db, int pgno, int keep, int emptytype, int depth) -> int`
+  - L2327: `def sq_sortix_cmp(SQ_SORTIX* so, int a, int b) -> int`
+  - L2338: `def sq_sortix_run(SQ_SORTIX* so, int* perm) -> int`
+  - L2375: `def sq_ix_bulk(SQLITE_DB* db, SQ_IDX* ix, SQ_SORTIX* so, int* perm) -> int`
+  - L2422: `def sq_ihas(byte* s, int n, byte* lit) -> bool`
+  - L2447: `def sq_sb_init(SQ_SB* b) -> void`
+  - L2456: `def sq_sb_free(SQ_SB* b) -> void`
+  - L2462: `def sq_sb_add(SQ_SB* b, byte* s, int n) -> void`
+  - L2483: `def sq_sb_lit(SQ_SB* b, byte* s) -> void`
+  - L2489: `def sq_sb_ident(SQ_SB* b, byte* s, int n) -> void`
+  - L2510: `def sq_sb_int(SQ_SB* b, i64 v) -> void`
+  - L2526: `def sq_err_name(SQ_STMT* st, byte* a, byte* name, int nl, byte* b) -> void`
+  - L2577: `def sq_fk_collect(SQ_TCTX* tc) -> int`
+  - L2579: `def sq_tc_free(SQ_TCTX* tc) -> void`
+  - L2602: `def sq_name_is(byte* a, int an, byte* b) -> bool`
+  - L2614: `def sq_tc_open(SQLITE_DB* db, SQ_STMT* st, byte* name, int nl, SQ_TCTX* tc) -> int`
+  - L2689: `def sq_tc_row(SQ_TCTX* tc, SQ_CURSOR* cur, SQ_ARENA* ar, SQ_VAL* out) -> void`
+  - L2726: `def sq_tc_tail(SQ_TCTX* tc, SQ_IDX* ix, SQ_VAL* vals, SQ_VAL* key) -> void`
+  - L2736: `def sq_tc_key(SQ_TCTX* tc, SQ_IDX* ix, SQ_VAL* vals, SQ_VAL* key) -> void`
+  - L2749: `def sq_tc_ixopen(SQ_TCTX* tc, SQ_IDX* ix) -> int`
+  - L2802: `def sq_tc_ixrow(SQ_TCTX* tc, SQ_IDX* ix, SQ_VAL* vals, SQ_VAL* key, SQ_ARENA* ar) -> int`
+  - L2855: `def sq_tc_record(SQ_TCTX* tc, SQ_VAL* vals, byte** outp, int* outn) -> int`
+  - L2903: `def sq_val_same(SQ_VAL* a, SQ_VAL* b) -> bool`
+  - L2917: `def sq_tc_rebuild_src(SQ_TCTX* tc, SQ_IDX* ix, SQLITE_DB* sdb, int sroot) -> int`
+  - L3016: `def sq_tc_rebuild(SQ_TCTX* tc, SQ_IDX* ix) -> int`
+  - L3024: `def sq_master_add(SQLITE_DB* db, byte* type, byte* name, byte* tbl, int rootpage, byte* sql) -> int`
+  - L3049: `def sq_master_find(SQLITE_DB* db, byte* name, int nl, byte* type) -> i64`
+  - L3074: `def sq_master_replace(SQLITE_DB* db, i64 rowid, byte* type, byte* name, byte* tbl, int rootpage, byte* sql) -> int`
+  - L3097: `def sq_find_kw_in(byte* s, int n, byte* kw) -> bool`
+  - L3145: `def sq_chk_open(SQ_TCTX* tc, SQ_CHK* chk) -> int`
+  - L3196: `def sq_chk_close(SQ_CHK* chk) -> void`
+  - L3202: `def sq_chk_run(SQ_TCTX* tc, SQ_CHK* chk, SQ_VAL* vals) -> int`
+  - L3241: `def sq_wor_vals(SQ_TCTX* tc, SQ_VAL* vals, SQ_VAL* cv) -> void`
+  - L3250: `def sq_wor_tick(SQ_TCTX* tc) -> void`
+  - L3256: `def sq_wor_reg(SQ_TCTX* tc, SQ_VAL* vals) -> i64`
+  - L3277: `def sq_wor_key(SQ_TCTX* tc, i64 rid) -> SQ_VAL*`
+  - L3283: `def sq_wor_same(SQ_TCTX* tc, i64 a, i64 b) -> bool`
+  - L3294: `def sq_wor_ix_other(SQ_TCTX* tc, SQ_IDX* ix, SQ_ICUR* cu) -> i64`
+  - L3313: `def sq_wor_find(SQ_TCTX* tc, SQ_VAL* key, SQ_ARENA* ar, SQ_VAL* vals) -> int`
+  - L3342: `def sq_wor_rebuild(SQ_TCTX* tc, SQ_VAL* skip, int dropri) -> int`
+  - L3435: `def sq_tc_fetch(SQ_TCTX* tc, i64 rowid, SQ_ARENA* ar, SQ_VAL* vals) -> int`
+  - L3453: `def sq_tc_exists(SQ_TCTX* tc, i64 rowid) -> int`
+  - L3469: `def sq_tc_clean(SQ_TCTX* tc, int i) -> int`
+  - L3480: `def sq_tc_remove(SQ_TCTX* tc, i64 rowid, SQ_VAL* vals) -> int`
+  - L3511: `def sq_fk_delete(SQ_STMT* st, SQ_TCTX* tc, SQ_VAL* old, i64 rid) -> int`
+  - L3514: `def sq_tc_remove_id(SQ_TCTX* tc, i64 rowid) -> int`
+  - L3537: `def sq_tc_remove_ix_only(SQ_TCTX* tc, i64 rowid) -> int`
+  - L3585: `def sq_tc_put(SQ_TCTX* tc, i64 rowid, SQ_VAL* vals) -> int`
+  - L3621: `def sq_tc_ix_affected(SQ_TCTX* tc, SQ_IDX* ix, int* scol, int nset, int chng) -> bool`
+  - L3639: `def sq_tc_update(SQ_TCTX* tc, i64 rowid, i64 newrid, SQ_VAL* ol, SQ_VAL* nw, int* scol, int nset) -> int`
+  - L3715: `def sq_err_unique(SQ_TCTX* tc, SQ_IDX* ix, int isrowid) -> void`
+  - L3770: `def sq_tc_check_in(SQ_TCTX* tc, SQ_CHK* chk, SQ_VAL* nw, i64 rowid, int hasown, i64 own, int onconf) -> int`
+  - L3897: `def sq_tc_check(SQ_TCTX* tc, SQ_CHK* chk, SQ_VAL* nw, i64 rowid, int hasown, i64 own, int onconf) -> int`
+  - L3907: `def sq_tc_affinity(SQ_TCTX* tc, SQ_VAL* nw) -> int`
+  - L3923: `def sq_err_gen(SQ_STMT* st, SQ_TI* ti, int c, int isins) -> void`
+  - L3938: `def sq_seq_read(SQ_TCTX* tc, i64* rowid) -> i64`
+  - L3967: `def sq_seq_write(SQ_TCTX* tc, i64 seq) -> int`
+  - L3999: `def sq_tok_start(SQ_STMT* st) -> int`
+  - L4009: `def sq_skip_expr(SQ_STMT* st, int stopkw) -> int`
+  - L4036: `def sq_rewind(SQ_STMT* st, int pos) -> void`
+  - L4047: `def sq_run_rows(SQLITE_DB* db, SQ_STMT* owner, byte* text) -> SQ_STMT*`
+  - L4077: `def sq_find_top(byte* s, int n, byte* kw) -> int`
+  - L4140: `def sq_cut_returning(SQ_STMT* st) -> int`
+  - L4159: `def sq_ret_begin(SQ_STMT* st, SQ_TCTX* tc, int as_s, int as_e) -> int`
+  - L4190: `def sq_sb_value(SQ_SB* sb, SQ_VAL* v) -> void`
+  - L4193: `def sq_wor_cond(SQ_SB* sb, SQ_TCTX* tc, i64 rid, int qual) -> int`
+  - L4212: `def sq_tc_note(SQ_TCTX* tc, i64 rid) -> int`
+  - L4268: `def sq_ups_parse(SQ_STMT* st, SQ_TCTX* tc, SQ_UPS* u, int pos, int end) -> int`
+  - L4392: `def sq_xeq(byte* a, int as_, int al, byte* b, int bs, int bl) -> bool`
+  - L4407: `def sq_ups_tmatch(SQ_TCTX* tc, SQ_UPS* u, int k, int cfix) -> int`
+  - L4465: `def sq_ups_match(SQ_TCTX* tc, SQ_UPS* u, int cfix) -> int`
+  - L4476: `def sq_ups_check(SQ_STMT* st, SQ_TCTX* tc, SQ_UPS* u) -> int`
+  - L4532: `def sq_sb_expr(SQ_SB* sb, byte* s, int n) -> void`
+  - L4588: `def sq_fk_update(SQ_STMT* st, SQ_TCTX* tc, SQ_VAL* old, SQ_VAL* nw, i64 rid) -> int`
+  - L4590: `def sq_ups_apply(SQ_STMT* st, SQ_TCTX* tc, SQ_CHK* chk, SQ_UPS* u, int k, SQ_VAL* nwp, i64 cr) -> int`
+  - L4721: `def sq_pq_begin(SQ_PQ* q, byte* names) -> void`
+  - L4744: `def sq_pq_row(SQ_PQ* q) -> void`
+  - L4750: `def sq_pq_int(SQ_PQ* q, i64 v) -> void`
+  - L4757: `def sq_pq_null(SQ_PQ* q) -> void`
+  - L4764: `def sq_pq_str(SQ_PQ* q, byte* s, int n) -> void`
+  - L4778: `def sq_pq_lit(SQ_PQ* q, byte* s) -> void`
+  - L4784: `def sq_pq_done(SQ_PQ* q, byte** pq) -> void`
+  - L4790: `def sq_pr_find(byte* p, int l) -> int`
+  - L4816: `def sq_pr_default(int i) -> i64`
+  - L4829: `def sq_pr_value(SQ_STMT* st, int* found, int* ts, int* tl, i64* num, int* isnum) -> int`
+  - L4876: `def sq_pq_type(SQ_PQ* q, SQ_TI* ti, int c) -> void`
+  - L4895: `def sq_dt_resolve(SQ_STMT* st, int ni, int depth, byte** pb, int* ps, int* pl, int* paff) -> int`
+  - L4946: `def sq_pq_dtype(SQ_PQ* q, SQ_STMT* st, int ni) -> void`
+  - L4979: `def sq_pq_coll(SQ_PQ* q, int c) -> void`
+  - L4986: `def sq_pr_table_info(SQ_STMT* st, byte* nm, int nl, int xinfo, byte** pq) -> int`
+  - L5068: `def sq_pr_index_list(SQ_STMT* st, byte* nm, int nl, byte** pq) -> int`
+  - L5130: `def sq_pr_index_info(SQ_STMT* st, byte* nm, int nl, int xinfo, byte** pq) -> int`
+  - L5254: `def sq_pr_scalar_int(SQ_STMT* st, byte* name, i64 v, byte** pq) -> void`
+  - L5263: `def sq_pr_scalar_str(SQ_STMT* st, byte* name, byte* v, byte** pq) -> void`
+  - L5273: `def sq_hdr_get(SQLITE_DB* db, int off) -> i64`
+  - L5280: `def sq_hdr_set(SQLITE_DB* db, int off, i64 v) -> int`
+  - L5293: `def sq_pragma_check(SQ_STMT* st, int quick, byte** pq) -> int`
+  - L5294: `def sq_pr_fk_list(SQ_STMT* st, byte* nm, int nl, byte** pq) -> int`
+  - L5295: `def sq_pr_fk_check(SQ_STMT* st, int found, byte* nm, int nl, byte** pq) -> int`
+  - L5298: `def sq_exec_pragma(SQ_STMT* st, byte** pq) -> int`
+  - L5490: `def sq_ptvf_hook(SQ_STMT* st, byte* name, int nl, byte* arg, int al, byte** pq) -> int`
+  - L5558: `def sq_ci_eq(byte* a, byte* b) -> bool`
+  - L5569: `def sq_fk_name_copy(byte* dst, byte* s, int ts, int tl, int kd) -> void`
+  - L5581: `def sq_fk_parse_ref(SQ_TI* ti, int j, int segend, SQ_FKR* e) -> void`
+  - L5672: `def sq_fk_parse(SQ_TI* ti, byte* tname, SQ_FKR* out, int maxn) -> int`
+  - L5760: `def sq_trg_stmt(SQ_STMT* st, byte* text) -> int`
+  - L5762: `def sq_fk_set_dflt(SQ_FKR* e, SQ_TI* ti) -> void`
+  - L5782: `def sq_fkr_copy(SQ_FKR* dst, SQ_FKR* src) -> void`
+  - L5863: `def sq_fk_mismatch(SQ_STMT* st, byte* ctab, byte* ptab) -> void`
+  - L5877: `def sq_fk_cond(SQ_SB* sb, byte* names, int n, int* idx, SQ_VAL* vals) -> void`
+  - L5890: `def sq_fk_count(SQ_STMT* st, byte* tname, byte* cond) -> i64`
+  - L5908: `def sq_fk_nullany(SQ_VAL* vals, int* idx, int n) -> bool`
+  - L5916: `def sq_fk_parent_has(SQ_STMT* st, SQ_FKR* e, SQ_VAL* vals, i64 skiprid, int useskip) -> int`
+  - L5947: `def sq_fk_bump(SQ_FKR* e, i64 d) -> void`
+  - L5953: `def sq_fk_fail(SQ_STMT* st) -> int`
+  - L5960: `def sq_fk_key_ok(SQ_STMT* st, SQ_FKR* e) -> int`
+  - L6040: `def sq_fk_child_row(SQ_STMT* st, SQ_FKR* e, SQ_VAL* vals, i64 rid, int selfref, int sign) -> int`
+  - L6056: `def sq_fk_parent_row(SQ_STMT* st, SQ_TCTX* tc, SQ_FKR* e, SQ_VAL* old, SQ_VAL* nw, i64 rid, int isupd) -> int`
+  - L6133: `def sq_fk_parent_new(SQ_STMT* st, SQ_TCTX* tc, SQ_FKR* e, SQ_VAL* nw, i64 rid) -> int`
+  - L6159: `def sq_fk_keys_same(SQ_FKR* e, SQ_VAL* a, SQ_VAL* b, int parent) -> bool`
+  - L6172: `def sq_fk_insert(SQ_STMT* st, SQ_TCTX* tc, SQ_VAL* nw, i64 rid) -> int`
+  - L6351: `def sq_fk_is_parent(SQLITE_DB* db, byte* tname) -> bool`
+  - L6378: `def sq_ic_err(SQ_PQ* q, int* nerr, byte* a, byte* b, byte* c, i64 n, int usen) -> void`
+  - L6407: `def sq_icp_begin(SQ_ICP* c, SQ_SB* sb, int pg, int cell) -> void`
+  - L6419: `def sq_icp_end(SQ_ICP* c, SQ_SB* sb) -> void`
+  - L6430: `def sq_icp_plain(SQ_ICP* c, byte* text, i64 n1) -> void`
+  - L6439: `def sq_icp_ref(SQ_ICP* c, int pg, int ctxpg, int ctxcell) -> int`
+  - L6463: `def sq_icp_use(byte* hpm, int a, int b, int ps) -> int`
+  - L6477: `def sq_icp_bad(SQ_ICP* c, int pg, int cell, byte* text) -> void`
+  - L6485: `def sq_icp_walk(SQ_ICP* c, int pg, int depth, i64 maxkey, int cpg, int ccell) -> int`
+  - L6688: `def sq_ic_pages(SQ_STMT* st, SQ_PQ* q, int* nerr) -> int`
+  - L6908: `def sq_dispatch(SQ_STMT* st) -> int`
+  - L6909: `def sq_is_query(byte* sql) -> bool`
+  - L6910: `def sq_drop_obj_rows(SQLITE_DB* db, byte* name, byte* type) -> int`
+  - L6922: `def sq_trg_parse(SQ_STMT* t, SQLITE_DB* db, byte* sql, SQ_TRG* g) -> int`
+  - L7026: `def sq_trg_subst(SQ_STMT* t, SQ_TCTX* tc, SQ_VAL* nw, SQ_VAL* ol, byte* text, int s, int e, SQ_SB* out) -> int`
+  - L7107: `def sq_trg_qdb(SQLITE_DB* db, byte* sql, SQ_TRG* g) -> SQLITE_DB*`
+  - L7121: `def sq_trg_tempdb(SQLITE_DB* db) -> SQLITE_DB*`
+  - L7133: `def sq_trig_fire(SQ_STMT* st, SQ_TCTX* tc, int timing, int event, SQ_VAL* nw, SQ_VAL* ol, int* setcols, int nset) -> int`
+  - L7268: `def sq_has_trigger(SQLITE_DB* db, byte* tname, int timing, int event) -> bool`
+  - L7295: `def sq_att_msg2(SQ_STMT* st, byte* nm, int nl) -> void`
+  - L7305: `def sq_xdb_scan(SQLITE_DB* db, byte* sql, int s, int n, int mode, int* qs, int* ql) -> int`
+  - L7369: `def sq_exec_create_trigger(SQ_STMT* st) -> int`
+  - L7524: `def sq_drop_triggers_of(SQLITE_DB* db, byte* tname) -> int`
+  - L7540: `def sq_tbl_has_trg(SQLITE_DB* db, byte* tname) -> bool`
+  - L7565: `def sq_view_instead(SQLITE_DB* db, byte* name, int nl, int event) -> bool`
+  - L7580: `def sq_exec_view_dml(SQ_STMT* st, int event, byte* name, int nl) -> int`
+  - L7859: `def sq_err_ncols(SQ_STMT* st, SQ_TCTX* tc, int hl, int got, int want) -> void`
+  - L7878: `def sq_exec_insert(SQ_STMT* st, SQ_TCTX* tc, int onconf, byte* name, int nl) -> int`
+  - L8220: `def sq_tc_finish(SQ_TCTX* tc) -> int`
+  - L8233: `def sq_tc_clear_all(SQ_TCTX* tc) -> int`
+  - L8272: `def sq_exec_delete(SQ_STMT* st, SQ_TCTX* tc, byte* name, int nl) -> int`
+  - L8380: `def sq_exec_update(SQ_STMT* st, SQ_TCTX* tc, int onconf, byte* name, int nl) -> int`
+  - L8629: `def sq_ren_tblpos(byte* s, int prevs, int prevl) -> bool`
+  - L8637: `def sq_sql_dep_tbl(byte* s, byte* old, int ol, byte* nw, int nlen, SQ_SB* out) -> int`
+  - L8686: `def sq_ren_tbl_deps(SQ_STMT* st, byte* old, int ol, byte* nw, int nlen, byte* newplain, int npl) -> int`
+  - L8726: `def sq_ren_tok_is(byte* s, int ts, int tl, int kd, byte* nm, int nl) -> bool`
+  - L8734: `def sq_sql_dep_fkcol(byte* s, byte* tname, int tl, byte* oc, int ocl, byte* nc, int ncl, SQ_SB* out) -> int`
+  - L8784: `def sq_trig_issub(byte* s, int ts, int end) -> bool`
+  - L8796: `def sq_trig_tf(byte* s, byte* tname, int tl, int* sf) -> void`
+  - L8842: `def sq_sql_dep_trigcol(byte* s, byte* tname, int tl, byte* oc, int ocl, byte* nc, int ncl, int ontable, SQ_SB* out) -> int`
+  - L8944: `def sq_ren_view_col(SQ_STMT* st, int vi, byte* tname, int tl, int tcol, byte* nc, int ncl, int* changed) -> int`
+  - L9015: `def sq_ren_col_deps(SQ_STMT* st, byte* tname, int tl, int tcol, byte* oc, int ocl, byte* nc, int ncl) -> int`
+  - L9059: `def sq_sql_trig_ref(byte* s, byte* tname, int tl, byte* oc, int ocl, int ontable, byte* msg) -> int`
+  - L9129: `def sq_span_has_id(byte* s, int a, int n, byte* nm, int nl) -> bool`
+  - L9146: `def sq_obj_exists(SQLITE_DB* db, byte* name, int nl) -> int`
+  - L9157: `def sq_new_root(SQLITE_DB* db, int type) -> int`
+  - L9169: `def sq_tail_text(SQ_STMT* st, int a, SQ_SB* sb) -> void`
+  - L9184: `def sq_is_keyword(byte* s, int n) -> bool`
+  - L9199: `def sq_sb_ident_k(SQ_SB* b, byte* s, int n) -> void`
+  - L9222: `def sq_ctas_text(SQ_STMT* st, SQ_SB* out, byte* name, int nl, byte* sel, int sn) -> int`
+  - L9296: `def sq_exec_create_table(SQ_STMT* st) -> int`
+  - L9468: `def sq_nondet_scan(byte* s, int start, int len) -> int`
+  - L9508: `def sq_exec_create_index(SQ_STMT* st, int unique) -> int`
+  - L9611: `def sq_exec_create_view(SQ_STMT* st) -> int`
+  - L9675: `def sq_sb_quoted(SQ_SB* sb, byte* s, int n) -> void`
+  - L9678: `def sq_drop_stat(SQ_STMT* st, byte* name, int col) -> int`
+  - L9696: `def sq_exec_drop(SQ_STMT* st) -> int`
+  - L9830: `def sq_sql_rename(byte* s, byte* old, int ol, byte* nw, int nlen, int skiptok, SQ_SB* out) -> int`
+  - L9867: `def sq_sql_first_rename(byte* s, byte* old, int ol, byte* nw, int nlen, int skiptok, SQ_SB* out) -> int`
+  - L9895: `def sq_sql_after_on(byte* s, byte* old, int ol, byte* nw, int nlen, SQ_SB* out) -> void`
+  - L9917: `def sq_end_check(SQ_STMT* st) -> int`
+  - L9922: `def sq_def_end(byte* s, int pos) -> int`
+  - L9940: `def sq_col_tok_start(SQ_TI* ti, int c) -> int`
+  - L9951: `def sq_drop_rewrite(SQLITE_DB* db, SQ_STMT* st, SQ_TCTX* tc, int c) -> int`
+  - L10027: `def sq_drop_err(SQ_STMT* st, byte* what, byte* name, byte* msg) -> void`
+  - L10042: `def sq_exec_drop_column(SQ_STMT* st, int tp, byte* tname, int tl) -> int`
+  - L10256: `def sq_exec_alter(SQ_STMT* st) -> int`
+  - L10484: `def sq_read_conflict(SQ_STMT* st) -> int`
+  - L10501: `def sq_read_table_name(SQ_STMT* st, byte* name, int* nl) -> int`
+  - L10519: `def sq_exec_reindex(SQ_STMT* st) -> int`
+  - L10520: `def sq_exec_analyze(SQ_STMT* st) -> int`
+  - L10521: `def sq_exec_vacuum(SQ_STMT* st) -> int`
+  - L10522: `def sq_exec_explain(SQ_STMT* st, byte** pq) -> int`
+  - L10523: `def sq_exec_attach(SQ_STMT* st) -> int`
+  - L10524: `def sq_exec_detach(SQ_STMT* st) -> int`
+  - L10612: `def sq_rewrite_params(SQ_STMT* st) -> int`
+  - L10750: `def sq_sp_find(SQLITE_DB* db, byte* nm, int nl) -> int`
+  - L10773: `def sq_sp_one(SQ_STMT* st, SQLITE_DB* db, int kind, byte* nm, int nl) -> int`
+  - L10810: `def sq_exec_savepoint(SQ_STMT* st, int kind) -> int`
+  - L10833: `def sq_skip_group(SQ_STMT* st) -> int`
+  - L10847: `def sq_with_scan(SQ_STMT* st) -> int`
+  - L10883: `def sq_exec_run0(SQ_STMT* st, int keep) -> int`
+  - L11122: `def sq_busy_err(SQ_STMT* st) -> void`
+  - L11131: `def sq_exec_run(SQ_STMT* st, int keep) -> int`
+  - L11147: `def sq_exec(SQ_STMT* st, SQLITE_DB* db, byte* sql) -> int`
+  - L11160: `def sq_prepare(SQ_STMT* st, SQLITE_DB* db, byte* sql) -> int`
+  - L11187: `def sq_step(SQ_STMT* st) -> int`
+  - L11205: `def sq_hash_order(SQLITE_DB* db, int* out, int maxn) -> int`
+  - L11308: `def sq_reindex_ix(SQ_STMT* st, SQ_TCTX* tc, int ixn) -> int`
+  - L11318: `def sq_reindex_table(SQ_STMT* st, int tp, byte* only, int coll) -> int`
+  - L11436: `def sq_an_count(SQ_STMT* st, SQ_TI* ti, byte* tn, int tl, SQ_IDX* ix, byte* isql, int npre, int usewhere, i64* out) -> int`
+  - L11481: `def sq_an_stat(SQ_STMT* st, SQ_TI* ti, byte* tn, int tl, SQ_IDX* ix, byte* isql, int ncols, SQ_SB* out, i64* nrow) -> int`
+  - L11502: `def sq_an_put(SQ_STMT* st, byte* tn, int tl, byte* idx, int il, SQ_SB* stat) -> int`
+  - L11521: `def sq_an_table(SQ_STMT* st, int tp, byte* only, int onlyl) -> int`
+  - L11656: `def sq_vac_run(SQLITE_DB* d2, SQ_STMT* st, byte* text) -> int`
+  - L11673: `def sq_vac_rows(SQ_STMT* st, SQ_STMT* st2, SQ_TCTX* ta, SQ_TCTX* tb) -> int`
+  - L11727: `def sq_vac_ixs(SQ_STMT* st, SQ_STMT* st2, SQ_TCTX* ta, SQ_TCTX* tb, int autos) -> int`
+  - L11744: `def sq_vac_copy(SQ_STMT* st, SQ_STMT* st2, byte* name, int nl) -> int`
+  - L11765: `def sq_vac_pass(SQ_STMT* st, SQ_STMT* st2, int kinds) -> int`
+  - L11794: `def sq_exec_vacuum_body(SQ_STMT* st, byte* outp) -> int`
+  - L11914: `def sq_os_truncate(byte* path, i64 len) -> int`
+  - L11949: `def sq_shrink_file(SQLITE_DB* db, int npages) -> int`
+  - L12088: `def sq_eqp_mask(SQ_STMT* st, int ni) -> int`
+  - L12113: `def sq_eqp_addt(SQ_EQC* c, int src, int col, int kind, int mask) -> void`
+  - L12120: `def sq_eqp_isc(SQ_STMT* st, int ni, int bi) -> bool`
+  - L12132: `def sq_eqp_globpfx(SQ_STMT* st, int ni, byte* buf, int* cplt) -> int`
+  - L12166: `def sq_eqp_affok(SQ_EQC* c, int xn, int yn) -> bool`
+  - L12187: `def sq_eqp_term(SQ_EQC* c, int ni) -> void`
+  - L12305: `def sq_eqp_push(SQ_EQC* c, int ni, int ob, int oj) -> void`
+  - L12370: `def sq_eqp_need(SQ_EQC* c) -> void`
+  - L12387: `def sq_eqp_cname(SQ_STMT* st, SQ_TI* ti, int col, SQ_SB* o) -> void`
+  - L12394: `def sq_eqp_plan(SQ_EQC* c, int j, int avail, SQ_EQP* out) -> void`
+  - L12558: `def sq_eqp_terms_txt(SQ_EQC* c, int j, SQ_EQP* p, SQ_SB* o) -> void`
+  - L12614: `def sq_eqp_covers(SQ_EQC* c, int j, SQ_IDX* ix) -> int`
+  - L12630: `def sq_eqp_ordcols(SQ_EQC* c, int kind, int* cols) -> int`
+  - L12664: `def sq_eqp_ordix(SQ_EQC* c, SQ_EQP* p, int kind) -> int`
+  - L12752: `def sq_eqp_covix(SQ_EQC* c, int j) -> int`
+  - L12788: `def sq_eqp_srcname(SQ_STMT* g, SQ_SRC* sr, SQ_SB* t) -> void`
+  - L12808: `def sq_eqp_row(SQ_SB* out, int parent, SQ_SB* txt) -> int`
+  - L12822: `def sq_vd_usingon(SQ_STMT* g, SQ_BLK* b, SQ_SRC* sr, int j) -> int`
+  - L12823: `def sq_vd_in1(SQ_STMT* g, int ni) -> void`
+  - L12828: `def sq_lje_cnt(SQ_STMT* g, int ni, int j, int* nc, int* ok) -> void`
+  - L12839: `def sq_lje_cols(SQ_STMT* g, SQ_BLK* b, int ni, int j, int* cols, int* ncol, int* ok) -> void`
+  - L12860: `def sq_lje(SQ_STMT* g, SQ_BLK* b) -> void`
+  - L12914: `def sq_eqp_block(SQ_STMT* g, int bi, int parent, SQ_SB* out) -> void`
+  - L12916: `def sq_eqp_litrow(SQ_SB* out, int parent, byte* s) -> int`
+  - L12928: `def sq_eqp_arm(SQ_STMT* g, int e, int parent, SQ_SB* out) -> void`
+  - L12937: `def sq_eqp_mergeto(SQ_STMT* g, int* arms, int m, int parent, SQ_SB* out) -> void`
+  - L12961: `def sq_eqp_merge(SQ_STMT* g, int bi, int parent, SQ_SB* out) -> void`
+  - L12985: `def sq_eqp_simple(SQ_STMT* g, int k) -> bool`
+  - L12995: `def sq_eqp_flat(SQ_STMT* g, int ni, int bi) -> void`
+  - L13013: `def sq_eqp_subs(SQ_STMT* g, int bi, int parent, SQ_SB* out) -> void`
+  - L13073: `def sq_eqp_orlist(SQ_STMT* g, int ni, int* arr, int n) -> int`
+  - L13088: `def sq_eqp_findor(SQ_STMT* g, int ni) -> int`
+  - L13105: `def sq_eqp_acc(SQ_EQC* c, int j, SQ_EQP* p, SQ_SB* t) -> void`
+  - L13117: `def sq_eqp_mor(SQ_EQC* c, SQ_STMT* g, SQ_BLK* b, int parent, SQ_SB* out, int ex) -> bool`
+  - L13493: `def sq_exec_explain_vdbe(SQ_STMT* st, byte** pq) -> int`
+  - L13664: `def sq_vd_reset() -> void`
+  - L13679: `def sq_vd_txt(byte* s, int n) -> int`
+  - L13691: `def sq_vd_op(byte* name, int p1, int p2, int p3) -> int`
+  - L13703: `def sq_vd_rot(int pos) -> void`
+  - L13717: `def sq_vd_fnop(int mask, int r0, int target) -> int`
+  - L13729: `def sq_vd_p4s(int a, byte* s, int n) -> void`
+  - L13734: `def sq_vd_p4i(int a, i64 v) -> void`
+  - L13746: `def sq_vd_dflp4(SQ_TI* ti, int col, byte* out) -> int`
+  - L13910: `def sq_vd_cursorcol(SQLITE_DB* db, int rt, int pos, SQ_TI** pti) -> int`
+  - L13976: `def sq_vd_dflpass() -> void`
+  - L14002: `def sq_vd_query(byte** pq) -> void`
+  - L14045: `def sq_vd_lit(SQ_STMT* g, int ni, int reg) -> int`
+  - L14109: `def sq_vd_rlit(SQ_STMT* g, int ni, int reg, int role) -> int`
+  - L14124: `def sq_vd_tka(SQ_STMT* g, SQ_TI* ti, int ni, int reg) -> void`
+  - L14138: `def sq_vd_rop(SQ_STMT* g, int ni, int role) -> int`
+  - L14154: `def sq_vd_uhalt(int a) -> void`
+  - L14167: `def sq_vd_uhaltn(int a) -> void`
+  - L14180: `def sq_vd_uigfin() -> void`
+  - L14206: `def sq_vd_trans(SQLITE_DB* db, int write) -> void`
+  - L14245: `def sq_vd_ixpos(int col) -> int`
+  - L14252: `def sq_vd_ixcol(SQ_IDX* ix, int col) -> int`
+  - L14261: `def sq_vd_setix(SQ_IDX* ix) -> void`
+  - L14269: `def sq_vd_colrd(int col, int r) -> int`
+  - L14275: `def sq_vd_getreg() -> int`
+  - L14282: `def sq_vd_putreg(int r) -> void`
+  - L14288: `def sq_vd_getrange(int n) -> int`
+  - L14304: `def sq_vd_putrange(int r, int n) -> void`
+  - L14310: `def sq_vd_isconst(SQ_STMT* g, int ni) -> bool`
+  - L14317: `def sq_vd_expr(SQ_STMT* g, SQ_TI* ti, int ni, int target) -> int`
+  - L14318: `def sq_vd_affch(int aff) -> int`
+  - L14319: `def sq_vd_setv(SQ_STMT* g, SQ_TI* ti, int ni, int reg) -> int`
+  - L14320: `def sq_vd_leads(SQ_SRC* sr, int col) -> int`
+  - L14321: `def sq_vd_ipkpin(SQ_STMT* g, int* cj, int ncj) -> int`
+  - L14322: `def sq_vd_samecol(SQ_STMT* g, int* cj, int ncj) -> int`
+  - L14323: `def sq_vd_allled(SQ_STMT* g, SQ_SRC* sr, int ni, int* ok) -> void`
+  - L14324: `def sq_vd_bothlead(SQ_STMT* g, int* cj, int ncj) -> int`
+  - L14325: `def sq_vd_trans2(SQ_STMT* g, int* cj, int ncj) -> int`
+  - L14326: `def sq_vd_ufield(int a) -> int`
+  - L14327: `def sq_vd_gon(int n) -> int`
+  - L14328: `def sq_vd_inemit(SQ_STMT* st, SQ_STMT* g, int ephno, int la) -> int`
+  - L14331: `def sq_vd_same(SQ_STMT* g, int n1, int n2) -> bool`
+  - L14349: `def sq_vd_findconst(SQ_STMT* g, int ni) -> int`
+  - L14368: `def sq_vd_operand(SQ_STMT* g, SQ_TI* ti, int ni, int* reg, int* tmp) -> int`
+  - L14400: `def sq_vd_case(SQ_STMT* g, SQ_TI* ti, int ni, int target) -> int`
+  - L14474: `def sq_vd_coalesce(SQ_STMT* g, SQ_TI* ti, int ni, int target) -> int`
+  - L14497: `def sq_vd_funcname(SQ_STMT* g, SQ_NODE* nd, int fid, int na, int dummy) -> int`
+  - L14522: `def sq_vd_func(SQ_STMT* g, SQ_TI* ti, int ni, int target) -> int`
+  - L14789: `def sq_vd_hasnn(SQ_STMT* g, int ni) -> int`
+  - L14802: `def sq_vd_hasor(SQ_STMT* g, int ni) -> int`
+  - L14815: `def sq_vd_orin(SQ_STMT* g, SQ_TI* ti, int ni) -> void`
+  - L14816: `def sq_vd_dupor(SQ_STMT* g, int ni) -> int`
+  - L14817: `def sq_vd_havwhere(SQ_STMT* g, SQ_BLK* b) -> void`
+  - L14818: `def sq_vd_orin_undo(SQ_STMT* g) -> void`
+  - L14821: `def sq_vd_orix(SQ_STMT* g, SQ_TI* ti, SQ_IDX* ixs, int nix, int ni, int inor) -> int`
+  - L14850: `def sq_vd_cntstar(SQ_STMT* g, SQ_BLK* b) -> int`
+  - L14862: `def sq_vd_orsplit(SQ_STMT* g, int ni, int* arr, int* n) -> void`
+  - L14875: `def sq_vd_pushnot(SQ_STMT* g, int ni, int neg) -> int`
+  - L14952: `def sq_vd_colr2(SQ_TI* ti, int col, int r) -> int`
+  - L14958: `def sq_vd_where(SQ_STMT* g, SQ_TI* ti, int ni) -> int`
+  - L15505: `def sq_vd_split(SQ_STMT* g, int ni, int* arr, int* n) -> void`
+  - L15518: `def sq_vd_splitx(SQ_STMT* g, int ni, int* arr, int* n) -> void`
+  - L15543: `def sq_vd_exprcol(SQ_STMT* g, int ni) -> int`
+  - L15569: `def sq_vd_tcol(SQ_STMT* g, int ni) -> int`
+  - L15579: `def sq_vd_likepin(SQ_STMT* g, int wn) -> int`
+  - L15626: `def sq_vd_plan(SQ_STMT* g, SQ_EQP* po, SQ_IDX* ixo) -> int`
+  - L15647: `def sq_vd_plankind(SQ_STMT* g) -> int`
+  - L15668: `def sq_vd_kinfo(SQ_IDX* ix, SQ_SB* t) -> int`
+  - L15687: `def sq_vd_kinfo2(SQ_IDX* ix, int ex, SQ_SB* t) -> int`
+  - L15706: `def sq_vd_cover(SQ_STMT* g, SQ_TI* ti, SQ_SRC* sr, SQ_IDX* ixo, int onlyidx) -> int`
+  - L15734: `def sq_vd_covers1(SQ_STMT* g, SQ_TI* ti, SQ_SRC* sr, SQ_IDX* ix) -> int`
+  - L15748: `def sq_vd_dummy() -> void`
+  - L15752: `def sq_vd_ordmatch(SQ_IDX* ix, int* oc, int n) -> int`
+  - L15769: `def sq_vd_worsyn(SQ_TI* ti, SQ_SRC* sr, SQ_IDX* w) -> void`
+  - L15780: `def sq_vd_ordix0(SQ_STMT* g, SQ_IDX* ixo) -> int`
+  - L15858: `def sq_vd_dupord(SQ_STMT* g, SQ_BLK* b) -> int`
+  - L15865: `def sq_vd_ordixb(SQ_STMT* g, SQ_IDX* ixo) -> int`
+  - L15867: `def sq_vd_ordix(SQ_STMT* g, SQ_IDX* ixo) -> int`
+  - L16007: `def sq_vd_onlymin(SQ_STMT* g, SQ_BLK* b) -> int`
+  - L16024: `def sq_vd_hasmm(SQ_STMT* g, SQ_BLK* b) -> int`
+  - L16039: `def sq_vd_inlead(SQ_STMT* g, int ni, SQ_IDX* oix) -> int`
+  - L16053: `def sq_vd_pread(int cov, int pp, SQ_IDX* ix, int tc, int col, int r, int ipk) -> void`
+  - L16057: `def sq_vd_dropipk(SQ_STMT* g, SQ_TI* ti, int ni) -> int`
+  - L16061: `def sq_vd_ckdup(int* ckr, int i) -> int`
+  - L16070: `def sq_vd_ckpre() -> int`
+  - L16083: `def sq_vd_ckpatch() -> int`
+  - L16090: `def sq_vd_ckfin() -> int`
+  - L16098: `def sq_vd_sortlim(SQ_STMT* st, SQ_STMT* g, SQ_BLK* b, SQ_SRC* sr, SQ_TI* ti, int nk, int nres, int nd2, int off, int lreg, int ho, int init, int rew, int body, int* kcol, [truncated in catalog; see source line]`
+  - L16164: `def sq_vd_srcpos(int cov, SQ_IDX* ix, int col) -> int`
+  - L16174: `def sq_vd_cname(SQ_SB* t, int c) -> void`
+  - L16204: `def sq_vd_wrb(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti, int* ml, int* mu) -> int`
+  - L16230: `def sq_vd_psort(SQ_STMT* st, SQ_STMT* g, SQ_BLK* b, SQ_SRC* sr, SQ_TI* ti, SQ_IDX* ix, int cov, int np, int rev, int nk, int nres, int maxc, int* kcol, int* rcol, int* kc [truncated in catalog; see source line]`
+  - L16507: `def sq_vd_deq(SQ_STMT* g, int i, int j) -> int`
+  - L16551: `def sq_vd_ksig(SQ_BLK* b, int nk, int* kco, SQ_SB* kt) -> void`
+  - L16568: `def sq_vd_sorted(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L16928: `def sq_vd_aggmm(SQ_STMT* st, SQ_STMT* g, int mm, SQ_IDX* ix, int fidv) -> int`
+  - L17037: `def sq_vd_aggmmr(SQ_STMT* st, SQ_STMT* g, int fid) -> int`
+  - L17110: `def sq_vd_aggrisk1(SQ_STMT* g, int ni, SQ_IDX* ixl, int nixl) -> int`
+  - L17111: `def sq_vd_resord(SQ_STMT* g, SQ_TI* ti, int* cj, int n, int* used) -> int`
+  - L17112: `def sq_vd_mmnull(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti) -> int`
+  - L17114: `def sq_vd_aggmmw(SQ_STMT* st, SQ_STMT* g, int fid) -> int`
+  - L17288: `def sq_vd_inidx(SQ_SRC* sr, int col) -> int`
+  - L17300: `def sq_vd_aggmmx(SQ_STMT* st, SQ_STMT* g, int fid, int acol) -> int`
+  - L17462: `def sq_vd_aggrisk(SQ_STMT* g, SQ_BLK* b, SQ_IDX* ixl, int nixl) -> int`
+  - L17472: `def sq_vd_agg(SQ_STMT* st, SQ_STMT* g, int hasl) -> int`
+  - L18155: `def sq_vd_mor(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L18422: `def sq_vd_dprefix(SQ_STMT* g, SQ_BLK* b, SQ_IDX* ix) -> int`
+  - L18448: `def sq_vd_satpre(SQ_STMT* g, SQ_BLK* b, SQ_IDX* ix) -> int`
+  - L18465: `def sq_vd_distinct(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L18771: `def sq_vd_aggname(int id, int star, SQ_SB* t) -> void`
+  - L18783: `def sq_vd_ridrange(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti, int ecur, int* out) -> int`
+  - L18785: `def sq_vd_group(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L19536: `def sq_vd_termsrc(SQ_STMT* g, int ni) -> int`
+  - L19568: `def sq_vd_has(byte* t, int n, byte* w) -> int`
+  - L19571: `def sq_vd_nidx(SQ_SRC* sr) -> int`
+  - L19579: `def sq_vd_planchk(SQ_STMT* g, int mode, int* ord, int ns) -> int`
+  - L19644: `def sq_vd_jagg_prep(SQ_STMT* st, SQ_STMT* g, SQ_BLK* b) -> int`
+  - L19714: `def sq_vd_pointat(SQ_BLK* b, int src, SQ_IDX* ixa) -> void`
+  - L19717: `def sq_vd_jagg_step(SQ_STMT* st, SQ_STMT* g, SQ_BLK* b, int aidx, int aouter) -> int`
+  - L19751: `def sq_vd_jagg_final(SQ_STMT* g, SQ_BLK* b) -> void`
+  - L19783: `def sq_vd_rdc(SQ_BLK* b, int src, int col, int r) -> void`
+  - L19786: `def sq_vd_colcmp(SQ_STMT* g, SQ_BLK* b, int ni) -> int`
+  - L19858: `def sq_vd_joinix(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L20141: `def sq_vd_cntsrc(SQ_STMT* g, int ni, int s) -> int`
+  - L20154: `def sq_vd_nl0(SQ_STMT* st, SQ_STMT* g, SQ_NLX* nlx) -> int`
+  - L21306: `def sq_vd_tclass(SQ_STMT* g, int ni, int* col, int* src) -> int`
+  - L21385: `def sq_vd_nl(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L21398: `def sq_vd_join(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L22053: `def sq_vd_joinn(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L22265: `def sq_vd_unionall(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L22266: `def sq_vd_nameeq(byte* nm, byte* t, int ns, int nl) -> bool`
+  - L22267: `def sq_vd_values(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L22268: `def sq_vd_compound(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L22270: `def sq_vd_nosub(SQ_STMT* g, int ni) -> bool`
+  - L22283: `def sq_vd_reown(SQ_STMT* g, int ni, int ob) -> void`
+  - L22298: `def sq_vd_cerefs(SQ_STMT* g, int ci) -> int`
+  - L22313: `def sq_vd_cerefs_any(SQ_STMT* g) -> int`
+  - L22327: `def sq_vd_flat1(SQ_STMT* g, int bi) -> int`
+  - L22386: `def sq_vd_flatten_blk(SQ_STMT* g, int bi) -> int`
+  - L22399: `def sq_vd_flatten(SQ_STMT* g) -> int`
+  - L22406: `def sq_vd_inix(SQ_IDX* ix, int col) -> int`
+  - L22414: `def sq_vd_aggprep(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti, int* fid, int* acc, int* first, int* pnacc, int* pshift) -> int`
+  - L22524: `def sq_vd_aggstep(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti, int* fid, int* first, int nacc, int shift, int useix, SQ_IDX* ix) -> int`
+  - L22606: `def sq_vd_aggfin(SQ_STMT* g, SQ_BLK* b, int* fid, int* acc, int* first, int nacc, int shift) -> void`
+  - L22682: `def sq_vd_dropterm(SQ_STMT* g, int ni, int rhs) -> int`
+  - L22693: `def sq_vd_dropany(SQ_STMT* g, int ni, int rhs) -> int`
+  - L22705: `def sq_vd_dupeq(SQ_STMT* g, SQ_TI* ti, int wn, int* r) -> int`
+  - L22748: `def sq_vd_eqrange(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti, int wn, int* r) -> int`
+  - L22863: `def sq_vd_insub(SQ_STMT* g, SQ_TI* ti, int innode, int col, int rowid, int ecur, int reg) -> int`
+  - L22896: `def sq_vd_inlist(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L22974: `def sq_vd_notin(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L23161: `def sq_vd_inrowid(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L23227: `def sq_vd_inix(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L23314: `def sq_vd_scrk(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L23420: `def sq_vd_scal(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L23562: `def sq_vd_exist(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L23740: `def sq_vd_recur(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L23845: `def sq_vd_insubE(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L23954: `def sq_vd_inrk(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L24074: `def sq_vd_insub(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L24166: `def sq_vd_scsel(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L24344: `def sq_vd_noagg(SQ_STMT* g, int ni) -> int`
+  - L24413: `def sq_vd_wherep(SQ_STMT* g, SQ_TI* ti, int* cj, int ncj, int* used, int* pi) -> int`
+  - L24436: `def sq_vd_colinidx(SQ_SRC* sr, SQ_TI* ti, int col) -> int`
+  - L24449: `def sq_vd_likeok(SQ_STMT* g, SQ_BLK* b, int* wj, int n, int li) -> int`
+  - L24477: `def sq_vd_ambig(SQ_STMT* g, SQ_TI* ti, SQ_SRC* sr, int wn) -> int`
+  - L24540: `def sq_vd_srtitems(SQ_BLK* b, int sof, int srl, int* itn, int* itr) -> int`
+  - L24561: `def sq_vd_srtseq(int sof, int ho) -> int`
+  - L24577: `def sq_vd_srtout(SQ_BLK* b, int srl, int ho, int ors, int sof, int pcs) -> void`
+  - L24613: `def sq_vd_inprobe(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L24769: `def sq_vd_inflat(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L24923: `def sq_vd_oneRow(SQ_STMT* g, SQ_BLK* b, int* wj, int nwj) -> int`
+  - L24965: `def sq_vd_or2in(SQ_STMT* g) -> void`
+  - L25049: `def sq_vd_ordpin(SQ_STMT* g) -> void`
+  - L25102: `def sq_vd_colsw(SQ_STMT* g) -> int`
+  - L25140: `def sq_vd_semi(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L25214: `def sq_vd_gparse(SQ_STMT* g) -> void`
+  - L25240: `def sq_vd_idxeval(SQ_STMT* g, SQ_TI* ti, int ni, int depth) -> int`
+  - L25274: `def sq_vd_orbr(SQ_STMT* g, SQ_TI* ti, SQ_IDX* ixl, int nix, int ni) -> int`
+  - L25293: `def sq_vd_orall(SQ_STMT* g, SQ_TI* ti, SQ_IDX* ixl, int nix, int ni) -> int`
+  - L25310: `def sq_vd_hasone(SQ_STMT* g, int ni, int depth) -> int`
+  - L25324: `def sq_vd_sameq(SQ_STMT* g, int* wj, int nw, int skip, int col) -> int`
+  - L25341: `def sq_vd_ipkother(SQ_STMT* g, SQ_BLK* b, int* wj, int nw, int skip, int col) -> int`
+  - L25358: `def sq_vd_plaincol(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti, int col) -> int`
+  - L25367: `def sq_vd_plaincol2(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti, int col) -> int`
+  - L25375: `def sq_vd_allplain2(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti) -> int`
+  - L25396: `def sq_vd_morok(SQ_STMT* g, SQ_BLK* b) -> int`
+  - L25406: `def sq_vd_allplain(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti) -> int`
+  - L25425: `def sq_vd_nullgate(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti, SQ_SRC* sr) -> int`
+  - L25716: `def sq_vd_select0(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L25720: `def sq_vd_distred(SQ_STMT* g) -> int`
+  - L25780: `def sq_vd_select(SQ_STMT* st, SQ_STMT* g) -> int`
+  - L25822: `def sq_vd_oblim(SQ_BLK* b, SQ_IDX* ix, int nk3, int inp, int fl) -> int`
+  - L27913: `def sq_vd_ucur(int c, int na, int j, int off) -> int`
+  - L28195: `def cn_mk(int op, int l, int r) -> int`
+  - L28205: `def cn_bal(int lo, int hi) -> int`
+  - L28220: `def cn_build(SQ_STMT* g, int hi) -> int`
+  - L28244: `def cs_op(byte* name, int p1, int p2, int p3) -> int`
+  - L28257: `def cs_kplain(int ki) -> int`
+  - L28272: `def cs_perm() -> int`
+  - L28292: `def cs_ki2(int ki) -> int`
+  - L28325: `def cs_sat(SQ_STMT* g, SQ_BLK* ab) -> int`
+  - L28377: `def cs_plain(SQ_STMT* st, SQ_STMT* g, int j) -> int`
+  - L28447: `def cs_nofrom(SQ_STMT* st, SQ_STMT* g, int j, int yreg) -> int`
+  - L28514: `def cs_arm(SQ_STMT* st, SQ_STMT* g, int j, int yreg) -> int`
+  - L28728: `def cs_kn() -> int`
+  - L28743: `def cs_sub(int outb, int flag, int prev, int ret, int ycaller, int xout) -> int`
+  - L28786: `def cs_gen(SQ_STMT* st, SQ_STMT* g, int m, int ycaller) -> int`
+  - L29068: `def sq_vd_skip(byte* t, int n, int i) -> int`
+  - L29100: `def sq_vd_endtrim(byte* t, int s, int n) -> int`
+  - L29150: `def sq_vd_word(byte* t, int n, int i, byte* kw) -> int`
+  - L29171: `def sq_vd_ident(byte* t, int n, int i, int* ps, int* pl) -> int`
+  - L29195: `def sq_vd_prep(SQ_STMT* st, byte* head, byte* nm, int nl, byte* tail, int tn, SQ_STMT** pg) -> int`
+  - L29217: `def sq_vd_prep2(SQ_STMT* st, byte* head, byte* nm, int nl, byte* tail, int tn, SQ_STMT** pg) -> int`
+  - L29241: `def sq_vd_plain(SQ_STMT* st, SQ_STMT* g, byte* nm, int nl, int* pnix) -> int`
+  - L29262: `def sq_vd_ipkput(SQ_TI* ti, byte* t, int ns, int nl, int cur, int rr, int base) -> void`
+  - L29287: `def sq_vd_ixwhere(SQ_IDX* ix, SQ_STMT** pg, int* pj) -> int`
+  - L29288: `def sq_vd_ixprep(SQ_IDX* ix, SQ_STMT** pg) -> int`
+  - L29292: `def sq_vd_ixchg(SQ_IDX* ix, SQ_TI* ti, int* map) -> int`
+  - L29310: `def sq_vd_ixkey(SQ_IDX* ix, SQ_STMT* gk, int slot, int j, int cur, int reg) -> int`
+  - L29313: `def sq_vd_ixprobe(SQ_TI* ti, SQ_IDX* xi, int regmode) -> int`
+  - L29336: `def sq_vd_insopen(SQ_TI* ti, SQ_IDX* ixl, int nx, int tcur) -> int`
+  - L29357: `def sq_vd_instail(SQ_TI* ti, SQ_IDX* ixl, int nx, byte* t, int ns, int nl, int base, int rowr, int tcur, int rec0, int orm, int p5, int* ign, int* pnign) -> int`
+  - L29518: `def sq_vd_insmulti(SQ_STMT* st, SQ_STMT* g1, SQ_TI* ti, SQ_SRC* sr, byte* t, int n, int i, int vs, int ve, int ns, int nl, int* map, int nv, byte** pq) -> int`
+  - L29668: `def sq_vd_inssel(SQ_STMT* st, SQ_STMT* g1, SQ_TI* ti, SQ_SRC* sr, byte* t, int n, int i, int ns, int nl, int* map, int nv, byte** pq) -> int`
+  - L29952: `def sq_vd_worins(SQ_STMT* st, SQ_STMT* g1, SQ_STMT* g2, SQ_TI* ti, SQ_SRC* sr, SQ_BLK* b2, int* map, int* dmap, int nv, byte* t, int ns, int nl, int orm, byte** pq) -> in [truncated in catalog; see source line]`
+  - L30098: `def sq_vd_insert(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L30543: `def sq_vd_seekplan(SQ_STMT* g, SQ_BLK* b, SQ_TI* ti, SQ_IDX* ixs, int nix, int* cj, int* pnc, int* psm, int* psp, int* plo, int* phi) -> int`
+  - L30759: `def sq_vd_ixtag(int nh0, int slot) -> void`
+  - L30807: `def sq_vd_ixload(SQ_IDX* ixs, int m, int pm, int kb, int pkb, int cur) -> void`
+  - L30826: `def sq_vd_idxdel(SQ_IDX* ixs, int nix, int once, int skip) -> int`
+  - L30890: `def sq_vd_wordel(SQ_STMT* st, SQ_STMT* g, byte* t, int ns, int nl, int ws, int upd, int* umap, byte** pq) -> int`
+  - L31407: `def sq_vd_ridfind(SQ_STMT* g, SQ_TI* ti, int wn, int* cj, int* pn) -> int`
+  - L31410: `def sq_vd_seekkey(SQ_STMT* g, SQ_TI* ti, SQ_NODE* w, int reg) -> void`
+  - L31427: `def sq_vd_findret(byte* t, int n, int i) -> int`
+  - L31447: `def sq_vd_delret(SQ_STMT* st, byte* t, int n, int i, int rpos, int ns, int nl, byte** pq) -> int`
+  - L31780: `def sq_vd_delete(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L32111: `def sq_vd_updix(SQ_STMT* st, SQ_STMT* g, SQ_STMT* g2, SQ_BLK* b, SQ_BLK* b2, SQ_SRC* sr, SQ_TI* ti, int* map, int ncol, SQ_IDX* ixs, int nix, byte* t, int ns, int nl, int [truncated in catalog; see source line]`
+  - L32761: `def sq_vd_update(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L33062: `def sq_vd_noop(SQ_STMT* st, int jm, byte** pq) -> int`
+  - L33077: `def sq_vd_ifne(byte* t, int n, int i, int* hasp) -> int`
+  - L33094: `def sq_vd_have(SQ_STMT* st, byte* t, int ns, int nl, int istrig) -> int`
+  - L33109: `def sq_vd_create_table(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L33265: `def sq_vd_ctas(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L33441: `def sq_vd_create_view(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L33556: `def sq_vd_drop_vt(SQ_STMT* st, byte* t, int n, int i, int isview, byte** pq) -> int`
+  - L33630: `def sq_vd_create_trigger(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L33705: `def sq_vd_elend(byte* t, int n, int i) -> int`
+  - L33731: `def sq_vd_elmod(byte* t, int s, int e, int* pd) -> int`
+  - L33754: `def sq_vd_create_index(SQ_STMT* st, byte* t, int n, int i, int uniq, byte** pq) -> int`
+  - L34003: `def sq_vd_dropblock(int j, int root, int* pb) -> void`
+  - L34048: `def sq_vd_drop(SQ_STMT* st, byte* t, int n, int i, int istab, byte** pq) -> int`
+  - L34197: `def sq_vd_reindex_tab(SQ_STMT* st, byte* nm, int nl, int only, int* ppass, int mode, int* pmax) -> int`
+  - L34402: `def sq_vd_hins(int e, int b, int* nxt, int* prv, int* first, int* bcnt, int* bch) -> void`
+  - L34430: `def sq_vd_tblorder(SQLITE_DB* db, int* ord) -> int`
+  - L34494: `def sq_vd_analyze_tab(SQ_STMT* st, byte* nm, int nl, int only, int tabcur, int M) -> int`
+  - L34640: `def sq_vd_analyze(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L34765: `def sq_vd_ident2(byte* t, int n, int i, int* ps, int* pl) -> int`
+  - L34781: `def sq_vd_rename_tab(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L35134: `def sq_vd_cfind(SQ_TI* ti, byte* t, int ps, int pl) -> int`
+  - L35148: `def sq_vd_ldtab(SQ_STMT* st, byte* t, int ns, int nl, SQ_TI** pti) -> int`
+  - L35171: `def sq_vd_rncol(SQ_STMT* st, byte* t, int n, int i, int ns, int nl, byte** pq) -> int`
+  - L35543: `def sq_vd_dropcol(SQ_STMT* st, byte* t, int n, int i, int ns, int nl, byte** pq) -> int`
+  - L35861: `def sq_vd_alter2(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L35881: `def sq_vd_colcheck(byte* t, int s, int e) -> int`
+  - L35940: `def sq_vd_alter(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L36139: `def sq_vd_reindex(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L36221: `def sq_vd_pragma2(SQ_STMT* st, byte* t, int n, int i, byte** pq) -> int`
+  - L36449: `def sq_vd_misc(SQ_STMT* st, byte* t, int n, byte** pq) -> int`
+  - L36833: `def sq_att_msg(SQ_STMT* st, byte* pre, byte* nm, int nl, byte* post) -> void`
+
+## `src/stdlib/standard.idk` (19 lines) `[EVOLVING]`
+- Header: IDEKA Standard Library Do not modify.
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (0):
+  - none extracted (data/prototype-chained file — open the source)
+
+## `src/stdlib/streams.idk` (477 lines) `[STABLE-cov]`
+- Header: streams.idk - Byte stream traits and generic stream algorithms for IDEKA. trait Reader   read(byte* buf, i64 n) -> i64     bytes read, 0 at end, -1 on error tra
+- Types (6): object trait (L59), object FileReader (L85), object FileWriter (L133), object MemReader (L195), object MemWriter (L231), object BufReader (L397)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (31):
+  - L41: `fflush(void*)           -> int`
+  - L42: `fdopen(int, byte*)      -> void*`
+  - L51: `_fdopen(int, byte*)     -> void*`
+  - L61: `read(byte* buf, i64 n) -> i64`
+  - L66: `write(byte* buf, i64 n) -> i64`
+  - L67: `flush() -> bool`
+  - L74: `_open_fd(int fd, byte* mode) -> void*`
+  - L91: `__init() -> this`
+  - L99: `__init(byte* path) -> this`
+  - L106: `__exit() -> void`
+  - L113: `__expr() -> FileReader*`
+  - L116: `attach(int fd) -> bool`
+  - L123: `valid() -> bool`
+  - L147: `__init(byte* path, bool append) -> this`
+  - L165: `__expr() -> FileWriter*`
+  - L201: `__init(byte* buf, i64 len) -> this`
+  - L211: `__expr() -> MemReader*`
+  - L213: `remaining() -> i64`
+  - L215: `read(byte* buf, i64 cnt) -> i64`
+  - L253: `__expr() -> MemWriter*`
+  - L256: `bytes() -> byte*`
+  - L258: `len() -> i64`
+  - L260: `reset() -> void`
+  - L267: `write(byte* src, i64 cnt) -> i64`
+  - L304: `bufalloc(i64 cap) -> byte*`
+  - L306: `bufgrow(byte* old, i64 len, i64 newcap) -> byte*`
+  - L404: `__init(R* inner) -> this`
+  - L420: `__expr() -> BufReader<R>*`
+  - L423: `read_byte(byte* out) -> bool`
+  - L437: `read(byte* dst, i64 n) -> i64`
+  - L453: `read_line(byte* out, int cap) -> int`
+
+## `src/stdlib/sys.idk` (392 lines) `[EVOLVING]`
+- Header: System Information Detection Library
+- Types (1): struct SYSTEM_INFO_PARTIAL (L36)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (9):
+  - L17: `system(byte*) -> int`
+  - L23: `LoadLibraryA(byte*) -> void*`
+  - L24: `GetProcAddress(void*, byte*) -> void*`
+  - L25: `GetSystemInfo(void*) -> void`
+  - L71: `def cpuid_query() -> void`
+  - L242: `extern def !!sysctlbyname(byte*, void*, ulong*, void*, ulong) -> int`
+  - L249: `extern def !!GetLogicalProcessorInformation(void*, u32*) -> bool`
+  - L375: `def l2_bytes() -> ulong`
+  - L381: `def ermsb() -> bool`
+
+## `src/stdlib/tar.idk` (347 lines) `[STABLE-cov]`
+- Header: tar.idk - tar archives (POSIX ustar), read and write in memory Reading: tar::reader_init(@r, buf, len) tar::reader_next(@r, @e)         TarError.OK gives the ne
+- Types (4): enum TarError (L24), struct TarEntry (L35), struct TarReader (L45), struct TarWriter (L52)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (15):
+  - L63: `def cstr_len(byte* s) -> int`
+  - L71: `def parse_octal(byte* p, int n) -> ulong`
+  - L88: `def header_sum(byte* h) -> ulong`
+  - L100: `def is_zero_block(byte* b) -> bool`
+  - L111: `def name_safe(byte* name) -> bool`
+  - L139: `def reader_init(TarReader* r, byte* buf, size_t len) -> void`
+  - L146: `def reader_next(TarReader* r, TarEntry* e) -> TarError`
+  - L206: `def writer_init(TarWriter* w) -> void`
+  - L213: `def writer_free(TarWriter* w) -> void`
+  - L221: `def writer_reserve(TarWriter* w, size_t extra) -> bool`
+  - L242: `def put_octal(byte* p, int n, ulong v) -> void`
+  - L253: `def add_entry(TarWriter* w, byte* name, byte type, byte* body, ulong size, ulong mode, ulong mtime) -> TarError`
+  - L317: `def add_file(TarWriter* w, byte* name, byte* body, ulong size, ulong mode, ulong mtime) -> TarError`
+  - L322: `def add_dir(TarWriter* w, byte* name, ulong mode, ulong mtime) -> TarError`
+  - L328: `def writer_finish(TarWriter* w, byte** out, size_t* out_len) -> TarError`
+
+## `src/stdlib/tensors.idk` (1132 lines) `[EVOLVING]`
+- Header: tensors.idk - Generic N-dimensional tensor library for IDEKA. Provides: Tensor<T> object  - heap-allocated N-dimensional array of element type T TensorView<T>  
+- Types (4): struct TensorShape (L89), object trait (L165), object Tensor (L178), object TensorView (L287)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (31):
+  - L97: `def shape_compute_strides(TensorShape* s) -> void`
+  - L110: `def shape_numel(TensorShape* s) -> size_t`
+  - L123: `def shape_flat(TensorShape* s, size_t* idx) -> size_t`
+  - L135: `def shape_equal(TensorShape* a, TensorShape* b) -> bool`
+  - L148: `def shape_copy(TensorShape* dst, TensorShape* src) -> void`
+  - L171: `numel() -> size_t`
+  - L172: `rank() -> size_t`
+  - L173: `dim(size_t axis) -> size_t`
+  - L184: `def __init(TensorShape* s, size_t esz) -> this`
+  - L194: `def __exit() -> void`
+  - L204: `def __expr() -> Tensor<T>*`
+  - L210: `def get(size_t* idx) -> T`
+  - L217: `def set(size_t* idx, T val) -> void`
+  - L224: `def at(size_t flat) -> T`
+  - L231: `def put(size_t flat, T val) -> void`
+  - L238: `def numel() -> size_t`
+  - L244: `def rank() -> size_t`
+  - L250: `def dim(size_t axis) -> size_t`
+  - L256: `def fill(T val) -> void`
+  - L293: `def __init(void* src_buf, TensorShape* s, size_t base_offset) -> this`
+  - L308: `def __expr() -> TensorView<T>*`
+  - L358: `def make_shape1(size_t d0) -> TensorShape`
+  - L368: `def make_shape2(size_t d0, size_t d1) -> TensorShape`
+  - L379: `def make_shape3(size_t d0, size_t d1, size_t d2) -> TensorShape`
+  - L391: `def make_shapeN(size_t* dims, size_t rank) -> TensorShape`
+  - L966: `def tensor_matmul_f(Tensor<float>* a, Tensor<float>* b) -> Tensor<float>`
+  - L999: `def tensor_matmul_d(Tensor<double>* a, Tensor<double>* b) -> Tensor<double>`
+  - L1032: `def tensor_dot_f(Tensor<float>* a, Tensor<float>* b) -> float`
+  - L1048: `def tensor_dot_d(Tensor<double>* a, Tensor<double>* b) -> double`
+  - L1064: `def tensor_outer_f(Tensor<float>* a, Tensor<float>* b) -> Tensor<float>`
+  - L1088: `def tensor_outer_d(Tensor<double>* a, Tensor<double>* b) -> Tensor<double>`
+
+## `src/stdlib/testing.idk` (357 lines) `[STABLE-cov]`
+- Header: testing.idk - Test runner and assertions for IDEKA programs. test_init(byte* suite) -> void            start a suite, resets every counter test_run(byte* name, 
+- Types (1): struct TestState (L58)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (13):
+  - L75: `def test_init(byte* suite) -> void`
+  - L90: `def test_run(byte* name, void* fn) -> void`
+  - L118: `def test_summary() -> int`
+  - L141: `def _check_failed() -> void`
+  - L147: `def test_fail(byte* msg) -> void`
+  - L157: `def expect(bool ok, byte* msg) -> void`
+  - L168: `def expect_true(bool v, byte* msg) -> void`
+  - L179: `def expect_false(bool v, byte* msg) -> void`
+  - L278: `def expect_str_eq(byte* actual, byte* expected, byte* msg) -> void`
+  - L293: `def expect_bytes_eq(byte* actual, byte* expected, int n, byte* msg) -> void`
+  - L314: `def expect_near(double actual, double expected, double eps, byte* msg) -> void`
+  - L333: `def expect_null(void* p, byte* msg) -> void`
+  - L344: `def expect_not_null(void* p, byte* msg) -> void`
+
+## `src/stdlib/tls.idk` (3364 lines) `[STABLE-cov]`
+- Header: tls.idk - TLS Library for Windows Wraps Windows Schannel (secur32.dll / crypt32.dll / ncrypt.dll / bcrypt.dll) Provides TLS client/server connections, X.509 cer
+- Types (26): struct TimeStamp (L55), struct SecHandle (L62), struct SecBuffer (L68), struct SecBufferDesc (L76), struct SCHANNEL_CRED (L84), struct TLS_PARAMETERS (L104), struct SCH_CREDENTIALS (L114), struct SecPkgContext_StreamSizes (L130), struct CERT_CONTEXT (L140), struct CRYPT_BLOB (L150), struct CERT_PUBLIC_KEY_INFO (L157), struct CRYPT_BIT_BLOB (L164), struct BCRYPT_KEY_BLOB (L172), struct BCRYPT_ECCKEY_BLOB (L177), struct BCRYPT_RSAKEY_BLOB (L183), struct CertContextArray (L196), struct NCryptBuffer (L202), struct NCryptBufferDesc (L209), struct CRYPT_KEY_PROV_INFO (L217), enum tls_error (L889), object EcKey (L916), object RsaKey (L1160), object Certificate (L1424), object TlsConn (L1558), struct TLS13_KEY (L2301), struct TLS13_CONN (L2310)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (87):
+  - L418: `FreeCredentialsHandle(SecHandle*) -> i32`
+  - L421: `DeleteSecurityContext(SecHandle*) -> i32`
+  - L424: `FreeContextBuffer(void*) -> i32`
+  - L476: `CertDuplicateCertificateContext(void*) -> void*`
+  - L479: `CertFreeCertificateContext(void*) -> bool`
+  - L517: `CertFreeCertificateChain(void*) -> void`
+  - L579: `BCryptDestroyKey(BCRYPT_KEY_HANDLE) -> i32`
+  - L643: `BCryptDestroyHash(BCRYPT_HASH_HANDLE) -> i32`
+  - L710: `NCryptFreeObject(u64) -> i32,     // frees provider or key handle`
+  - L923: `def __init() -> this`
+  - L929: `def __exit() -> void`
+  - L943: `def __expr() -> EcKey*`
+  - L952: `def generate(EcKey* out_key, u32 curve_bits) -> bool`
+  - L980: `def import_public(EcKey* out_key, byte* raw, u32 raw_len, u32 curve_bits) -> bool`
+  - L1030: `def import_private(EcKey* out_key, byte* priv_raw, byte* pub_raw, u32 curve_bits) -> bool`
+  - L1085: `def export_public(EcKey* key, byte* out_buf, u32* out_len) -> bool`
+  - L1112: `def sign(EcKey* key, byte* hash_buf, u32 hash_len, byte* sig_buf, u32* sig_len) -> bool`
+  - L1146: `def verify(EcKey* key, byte* hash_buf, u32 hash_len, byte* sig_buf, u32 sig_len) -> bool`
+  - L1204: `def __expr() -> RsaKey*`
+  - L1211: `def generate(RsaKey* out_key, u32 key_bits) -> bool`
+  - L1232: `def import_public_blob(RsaKey* out_key, byte* blob, u32 blob_len) -> bool`
+  - L1253: `def import_private_blob(RsaKey* out_key, byte* blob, u32 blob_len) -> bool`
+  - L1309: `def export_public_blob(RsaKey* key, byte** out_blob, u32* out_len) -> bool`
+  - L1336: `def sign_pkcs1(RsaKey* key, byte* hash_buf, u32 hash_len, byte* sig_buf, u32* sig_len) -> bool`
+  - L1361: `def verify_pkcs1(RsaKey* key, byte* hash_buf, u32 hash_len, byte* sig_buf, u32 sig_len) -> bool`
+  - L1372: `def encrypt_oaep(RsaKey* key, byte* plain, u32 plain_len, byte* cipher_buf, u32* cipher_len) -> bool`
+  - L1395: `def decrypt_oaep(RsaKey* key, byte* cipher, u32 cipher_len, byte* plain_buf, u32* plain_len) -> bool`
+  - L1450: `def __expr() -> Certificate*`
+  - L1457: `def load_der(Certificate* out_cert, byte* der_buf, u32 der_len) -> bool`
+  - L1480: `def get_der(Certificate* cert, byte* out_buf, u32* out_len) -> bool`
+  - L1494: `def verify_chain(Certificate* cert) -> bool`
+  - L1518: `def attach_ncrypt_key(Certificate* cert, NCRYPT_KEY_HANDLE* hKey) -> bool`
+  - L1577: `def __init(int fd) -> this`
+  - L1616: `def __expr() -> TlsConn*`
+  - L1625: `def _ensure_recv_cap(TlsConn* c, u32 min_cap) -> bool`
+  - L1637: `def _socket_recv_more(TlsConn* c) -> int`
+  - L1652: `def _send_token(TlsConn* c, SecBuffer* tok) -> bool`
+  - L1666: `def client_create_cred(TlsConn* c, void* cert_ctx) -> bool`
+  - L1697: `def client_handshake(TlsConn* c, void* server_name_w) -> bool`
+  - L1844: `def server_create_cred(TlsConn* c, void* cert_ctx) -> bool`
+  - L1869: `def server_handshake(TlsConn* c) -> bool`
+  - L1994: `def tls_send(TlsConn* c, byte* dat, u32 data_len) -> int`
+  - L2063: `def tls_recv(TlsConn* c, byte* buf, u32 buf_len) -> int`
+  - L2190: `def tls_shutdown(TlsConn* c) -> bool`
+  - L2241: `def get_peer_certificate(TlsConn* c) -> void*`
+  - L2339: `def t_p8(byte* b, int* p, int v) -> void`
+  - L2345: `def t_p16(byte* b, int* p, int v) -> void`
+  - L2352: `def t_p24(byte* b, int* p, int v) -> void`
+  - L2360: `def t_pbytes(byte* b, int* p, byte* src, int n) -> void`
+  - L2367: `def t_g16(byte* b, int p) -> int`
+  - L2372: `def t_g24(byte* b, int p) -> int`
+  - L2377: `def t_strlen(byte* s) -> int`
+  - L2384: `def t_sha256(byte* d, int n, byte* out) -> void`
+  - L2395: `def t_expand_label(byte* secret, byte* lbl, byte* ctx, int ctxlen`
+  - L2415: `def t_derive(byte* secret, byte* lbl, byte* thash, byte* out) -> void`
+  - L2420: `def t_set_write_keys(TLS13_CONN* c, byte* secret) -> void`
+  - L2431: `def t_set_read_keys(TLS13_CONN* c, byte* secret) -> void`
+  - L2442: `def t_nonce(byte* iv, u64 seq, byte* out) -> void`
+  - L2454: `def t_fail(TLS13_CONN* c, int code) -> int`
+  - L2460: `def t_send_record(TLS13_CONN* c, int type, byte* dat, int len) -> int`
+  - L2495: `def t_read_record(TLS13_CONN* c, int* type, int* len) -> int`
+  - L2532: `def t_tr_add(TLS13_CONN* c, byte* d, int n) -> void`
+  - L2540: `def t_tr_add_hs(TLS13_CONN* c, int n) -> void`
+  - L2547: `def t_tr_hash(TLS13_CONN* c, byte* out) -> void`
+  - L2553: `def t_send_hs(TLS13_CONN* c, byte* msg, int len) -> int`
+  - L2561: `def t_next_hs(TLS13_CONN* c, int* mlen) -> int`
+  - L2592: `def t_consume_hs(TLS13_CONN* c, int n) -> void`
+  - L2601: `def t_finished_data(byte* base_secret, byte* thash, byte* out) -> void`
+  - L2608: `def t_const_eq(byte* a, byte* b, int n) -> bool`
+  - L2619: `def t_cv_content(byte* out, int server, byte* thash) -> int`
+  - L2636: `def t_verify_cv(X509_CERT* leaf, int scheme, byte* content, int clen`
+  - L2675: `def t_hs_keys(TLS13_CONN* c, byte* shared, byte* hs_secret, byte* chs, byte* shs) -> void`
+  - L2691: `def t_app_keys(TLS13_CONN* c, byte* hs_secret, byte* cap, byte* sap) -> void`
+  - L2709: `def t_parse_certificate(TLS13_CONN* c, int mlen) -> bool`
+  - L2744: `def tls13_client_connect(TLS13_CONN* c, int fd, byte* host, int host_len`
+  - L2924: `def t_get_int(byte* d, int dlen, int* pos, byte* dst, int cap) -> int`
+  - L2940: `def t_load_rsa(TLS13_KEY* k, byte* d, int dlen, int start) -> bool`
+  - L2964: `def t_load_ec(TLS13_KEY* k, byte* d, int dlen, int start) -> bool`
+  - L2980: `def tls13_load_key_der(TLS13_KEY* k, byte* d, int dlen) -> bool`
+  - L3012: `def tls13_load_key_pem(TLS13_KEY* k, byte* pem, int pem_len, byte* scratch, int cap) -> bool`
+  - L3048: `def t_sign_cv(TLS13_KEY* k, byte* content, int clen, byte* out, int* scheme) -> int`
+  - L3095: `def tls13_server_accept(TLS13_CONN* c, int fd, X509_CERT* chain, int chain_n`
+  - L3265: `def t_key_update_write(TLS13_CONN* c) -> void`
+  - L3272: `def t_key_update_read(TLS13_CONN* c) -> void`
+  - L3280: `def tls13_send(TLS13_CONN* c, byte* dat, int len) -> int`
+  - L3295: `def tls13_recv(TLS13_CONN* c, byte* buf, int cap) -> int`
+  - L3353: `def tls13_close(TLS13_CONN* c) -> void`
+
+## `src/stdlib/toml.idk` (1180 lines) `[STABLE-cov]`
+- Header: toml.idk - TOML v1.0 parse library for IDEKA. TomlVal    - tagged value node (string/int/float/bool/datetime/array/table) TomlTable  - ordered key/value store T
+- Types (4): struct TomlVal (L58), struct TomlTable (L59), struct TomlArray (L60), struct _Parser (L94)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (62):
+  - L62: `def toml_free(TomlTable* t) -> void`
+  - L108: `def _str_copy(byte* s, int n) -> byte*`
+  - L120: `def _strlen(byte* s) -> int`
+  - L127: `def _strcmp(byte* a, byte* b) -> bool`
+  - L142: `def _arr_new() -> TomlArray*`
+  - L153: `def _arr_push(TomlArray* a, void* item) -> bool`
+  - L177: `def _tbl_new() -> TomlTable*`
+  - L190: `def _tbl_grow(TomlTable* t) -> bool`
+  - L209: `def _tbl_set(TomlTable* t, byte* key, void* val) -> bool`
+  - L232: `def _tbl_get(TomlTable* t, byte* key) -> void*`
+  - L248: `def _val_str(byte* s) -> TomlVal*`
+  - L257: `def _val_int(i64 n) -> TomlVal*`
+  - L266: `def _val_float(double f) -> TomlVal*`
+  - L275: `def _val_bool(bool b) -> TomlVal*`
+  - L284: `def _val_datetime(byte* s) -> TomlVal*`
+  - L293: `def _val_array(TomlArray* a) -> TomlVal*`
+  - L302: `def _val_table(TomlTable* t) -> TomlVal*`
+  - L315: `def _val_free(TomlVal* v) -> void`
+  - L317: `def _arr_free(TomlArray* a) -> void`
+  - L326: `def _tbl_free_contents(TomlTable* t) -> void`
+  - L377: `def _is_ws(byte c)      -> bool`
+  - L378: `def _is_newline(byte c) -> bool`
+  - L379: `def _is_digit(byte c)   -> bool`
+  - L380: `def _is_hex(byte c)     -> bool`
+  - L384: `def _is_oct(byte c)     -> bool`
+  - L385: `def _is_bin(byte c)     -> bool`
+  - L386: `def _is_bare_key(byte c) -> bool`
+  - L391: `def _hex_val(byte c) -> int`
+  - L398: `def _peek(_Parser* p)  -> byte`
+  - L399: `def _peek2(_Parser* p) -> byte`
+  - L401: `def _adv(_Parser* p) -> void`
+  - L410: `def _skip_ws(_Parser* p) -> void`
+  - L415: `def _skip_ws_newline(_Parser* p) -> void`
+  - L430: `def _skip_line(_Parser* p) -> void`
+  - L436: `def _match(_Parser* p, byte c) -> bool`
+  - L442: `def _expect(_Parser* p, byte c) -> bool`
+  - L447: `def _set_error(_Parser* p, byte* msg) -> void`
+  - L459: `def _parse_unicode_escape(_Parser* p, byte* buf, int* pos, bool long_form) -> bool`
+  - L507: `def _parse_basic_string(_Parser* p) -> byte*`
+  - L564: `def _parse_ml_basic_string(_Parser* p) -> byte*`
+  - L620: `def _parse_literal_string(_Parser* p) -> byte*`
+  - L631: `def _parse_ml_literal_string(_Parser* p) -> byte*`
+  - L666: `def _parse_integer(_Parser* p, i64* out) -> bool`
+  - L698: `def _parse_float(_Parser* p, double* out) -> bool`
+  - L763: `def _parse_key_part(_Parser* p) -> byte*`
+  - L793: `def _navigate_key(_Parser* p, TomlTable* base, byte** last_key) -> TomlTable*`
+  - L842: `def _parse_value(_Parser* p)        -> TomlVal*`
+  - L843: `def _parse_array(_Parser* p)        -> TomlVal*`
+  - L844: `def _parse_inline_table(_Parser* p) -> TomlVal*`
+  - L846: `def _parse_value(_Parser* p) -> TomlVal*`
+  - L938: `def _parse_array(_Parser* p) -> TomlVal*`
+  - L993: `def _parse_table_header(_Parser* p) -> bool`
+  - L1059: `def _parse_keyval(_Parser* p) -> bool`
+  - L1080: `def toml_parse(byte* src, int len, TomlTable* out) -> bool`
+  - L1125: `def toml_error(TomlTable* t) -> byte*`
+  - L1127: `def toml_get(TomlTable* t, byte* key) -> TomlVal*`
+  - L1130: `def toml_get_str(TomlTable* t, byte* key) -> byte*`
+  - L1138: `def toml_get_int(TomlTable* t, byte* key) -> i64`
+  - L1146: `def toml_get_float(TomlTable* t, byte* key) -> double`
+  - L1154: `def toml_get_bool(TomlTable* t, byte* key) -> bool`
+  - L1162: `def toml_get_table(TomlTable* t, byte* key) -> TomlTable*`
+  - L1170: `def toml_get_array(TomlTable* t, byte* key) -> TomlArray*`
+
+## `src/stdlib/types.idk` (152 lines) `[STABLE-cov]`
+- Header: Standard Library `types.idk`
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (11):
+  - L80: `def bswap16(u16 value) -> u16`
+  - L85: `def bswap32(u32 value) -> u32`
+  - L93: `def bswap64(u64 value) -> u64`
+  - L106: `def ntoh16(be16 net_value) -> le16`
+  - L111: `def ntoh32(be32 net_value) -> le32`
+  - L116: `def hton16(le16 host_value) -> be16`
+  - L121: `def hton32(le32 host_value) -> be32`
+  - L127: `def bit_test(u32 value, u32 bit) -> bool`
+  - L133: `def align_up(u64 value, u64 alignment) -> u64`
+  - L138: `def align_down(u64 value, u64 alignment) -> u64`
+  - L143: `def is_aligned(u64 value, u64 alignment) -> bool`
+
+## `src/stdlib/utility/datautils.idk` (62 lines) `[EVOLVING]`
+- Header: ============================================================================ Low-level byte writers ============================================================
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (5):
+  - L13: `def write_jmp_indirect(ulong dst) -> void`
+  - L24: `def write_addr64(ulong dst, ulong addr) -> void`
+  - L35: `def copy_bytes(ulong dst, ulong src, int n) -> void`
+  - L46: `def bytes_eq(byte* a, byte* b) -> bool`
+  - L54: `def fill_buf(byte* buf, int len, byte val) -> void`
+
+## `src/stdlib/utility/string_utilities.idk` (1873 lines) `[STABLE-cov]`
+- Header: Additional String Manipulation Utilities Fresh snippet - pick and choose what you want
+- Types (0): none declared at line start
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (81):
+  - L16: `printf(byte* x, byte* y) -> void`
+  - L19: `def strcmp(byte* x, byte* y) -> int`
+  - L29: `def streq(byte* x, byte* y) -> bool`
+  - L34: `def strncmp(byte* s1, byte* s2, size_t n) -> int`
+  - L48: `def strncpy(byte* dest, byte* src, size_t n) -> byte*`
+  - L64: `def strcat(byte* dest, byte* src) -> byte*`
+  - L77: `def strncat(byte* dest, byte* src, size_t n) -> byte*`
+  - L91: `def tok_is_delim(byte c, byte* delim) -> bool`
+  - L102: `def strtok_s(byte* str, byte* delim, byte** saveptr) -> byte*`
+  - L127: `def strtok(byte* str, byte* delim) -> byte*`
+  - L133: `def _strdup(byte* str) -> byte*`
+  - L148: `def strlen(byte* ps) -> int`
+  - L167: `def strstr(byte* haystack, byte* needle) -> byte*`
+  - L187: `def strchr(byte* str, int c) -> byte*`
+  - L198: `def strcpy(noopstr dest, noopstr src) -> noopstr`
+  - L210: `def u16str(u16 value, byte* buffer) -> u16`
+  - L242: `def u32str(u32 value, byte* buffer) -> u32`
+  - L276: `def u64str(u64 value, byte* buffer) -> u64`
+  - L312: `def i16str(i16 value, byte* buffer) -> i16`
+  - L323: `def i32str(i32 value, byte* buffer) -> i32`
+  - L334: `def i64str(i64 value, byte* buffer) -> i64`
+  - L345: `def str2i32(byte* str) -> int`
+  - L382: `def str2u32(byte* str) -> uint`
+  - L429: `def str2i64(byte* str) -> i64`
+  - L478: `def str2u64(byte* str) -> u64`
+  - L525: `def float2str(float value, byte* buffer, i32 precision) -> i32`
+  - L673: `def dbl2str(double value, byte* buffer, i32 precision) -> i32`
+  - L826: `def is_whitespace(char c) -> bool`
+  - L831: `def is_digit(char c) -> bool`
+  - L836: `def is_alpha(char c) -> bool`
+  - L841: `def is_upper(char c) -> bool`
+  - L846: `def is_lower(char c) -> bool`
+  - L851: `def is_alnum(char c) -> bool`
+  - L856: `def is_hex_digit(char c) -> bool`
+  - L861: `def is_identifier_start(char c) -> bool`
+  - L866: `def is_identifier_char(char c) -> bool`
+  - L871: `def is_newline(char c) -> bool`
+  - L879: `def to_lower(char c) -> char`
+  - L888: `def to_upper(char c) -> char`
+  - L897: `def char_to_digit(char c) -> int`
+  - L906: `def hex_to_int(char c) -> int`
+  - L928: `def find_char(byte* str, char ch, int start_pos) -> int`
+  - L941: `def find_char_last(byte* str, char ch) -> int`
+  - L955: `def find_any(byte* str, byte* char_set, int start_pos) -> int`
+  - L972: `def find_substring(byte* str, byte* substr, int start_pos) -> int`
+  - L1007: `def skip_whitespace(byte* str, int pos) -> int`
+  - L1017: `def trim_end(byte* str) -> void`
+  - L1034: `def compare_n(byte* s1, byte* s2, int n) -> int`
+  - L1051: `def compare_ignore_case(byte* s1, byte* s2) -> int`
+  - L1069: `def starts_with(byte* str, byte* prefix) -> bool`
+  - L1084: `def ends_with(byte* str, byte* suffix) -> bool`
+  - L1111: `def copy_string(byte* src) -> byte*`
+  - L1131: `def copy_n(byte* src, int n) -> byte*`
+  - L1149: `def substring(byte* str, int start, int length) -> byte*`
+  - L1167: `def concat(byte* s1, byte* s2) -> byte*`
+  - L1200: `def parse_int(byte* str, int start_pos, int* end_pos) -> int`
+  - L1232: `def parse_hex(byte* str, int start_pos, int* end_pos) -> int`
+  - L1258: `def count_lines(byte* str) -> int`
+  - L1279: `def get_line(byte* str, int line_num) -> byte*`
+  - L1316: `def count_words(byte* str) -> int`
+  - L1342: `def replace_first(byte* str, byte* find, byte* replace) -> byte*`
+  - L1392: `def skip_until(byte* str, int pos, char ch) -> int`
+  - L1402: `def skip_while_digit(byte* str, int pos) -> int`
+  - L1411: `def skip_while_alnum(byte* str, int pos) -> int`
+  - L1420: `def skip_while_identifier(byte* str, int pos) -> int`
+  - L1430: `def match_at(byte* str, int pos, byte* pattern) -> bool`
+  - L1449: `def fstr_append(i16 value, byte* buf, int* pos) -> int`
+  - L1458: `def fstr_append(i32 value, byte* buf, int* pos) -> int`
+  - L1467: `def fstr_append(i64 value, byte* buf, int* pos) -> int`
+  - L1476: `def fstr_append(u16 value, byte* buf, int* pos) -> int`
+  - L1485: `def fstr_append(u32 value, byte* buf, int* pos) -> int`
+  - L1494: `def fstr_append(u64 value, byte* buf, int* pos) -> int`
+  - L1503: `def fstr_append(float value, byte* buf, int* pos) -> int`
+  - L1512: `def fstr_append(double value, byte* buf, int* pos) -> int`
+  - L1521: `def fstr_append(byte* value, byte* buf, int* pos) -> int`
+  - L1549: `def fstr_build(byte** slot, int* cap, i64* parts, int n) -> byte*`
+  - L1678: `def fstr_release(byte** slot, int* cap) -> void`
+  - L1687: `def find_last_substring(byte* str, byte* substr) -> int`
+  - L1732: `def find_last_char(byte* str, char ch) -> int`
+  - L1753: `def count_substring(byte* str, byte* substr) -> int`
+  - L1799: `def !!strstr(byte* haystack, byte* needle) -> byte*`
+
+## `src/stdlib/uuid.idk` (364 lines) `[STABLE-cov]`
+- Header: reduuid.idk - UUID Generation Library Supports UUID versions 1, 4, and 7
+- Types (1): struct UUID (L21)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (15):
+  - L33: `def uuid_to_string(UUID* uuid, byte* buffer) -> void`
+  - L64: `def uuid_to_string_upper(UUID* uuid, byte* buffer) -> void`
+  - L95: `def uuid_to_hex(UUID* uuid, byte* buffer) -> void`
+  - L120: `def uuid_v4(UUID* uuid, PCG32* rng) -> void`
+  - L133: `def uuid_v4_quick(UUID* uuid) -> void`
+  - L147: `def uuid_v7(UUID* uuid, PCG32* rng) -> void`
+  - L184: `def uuid_v7_quick(UUID* uuid) -> void`
+  - L197: `def uuid_v1(UUID* uuid, PCG32* rng) -> void`
+  - L238: `def uuid_v1_quick(UUID* uuid) -> void`
+  - L251: `def uuid_nil(UUID* uuid) -> void`
+  - L262: `def uuid_equals(UUID* a, UUID* b) -> bool`
+  - L275: `def uuid_is_nil(UUID* uuid) -> bool`
+  - L288: `def uuid_version(UUID* uuid) -> int`
+  - L296: `def uuid_copy(UUID* dest, UUID* src) -> void`
+  - L305: `def uuid_generate_batch_v4(UUID* uuids, int count, PCG32* rng) -> void`
+
+## `src/stdlib/vectors.idk` (712 lines) `[EVOLVING]`
+- Header: vectors.idk - 3D and 4D Vector Mathematics Library
+- Types (3): struct Vec3 (L25), struct Vec4 (L31), struct Vec5 (L37)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (84):
+  - L43: `def vec3(float x, float y, float z) -> Vec3`
+  - L49: `def vec3_zero() -> Vec3`
+  - L55: `def vec3_one() -> Vec3`
+  - L61: `def vec3_up() -> Vec3`
+  - L67: `def vec3_down() -> Vec3`
+  - L73: `def vec3_left() -> Vec3`
+  - L79: `def vec3_right() -> Vec3`
+  - L85: `def vec3_forward() -> Vec3`
+  - L91: `def vec3_back() -> Vec3`
+  - L98: `def vec4(float x, float y, float z, float w) -> Vec4`
+  - L104: `def vec4_zero() -> Vec4`
+  - L110: `def vec4_one() -> Vec4`
+  - L116: `def vec4_from_vec3(Vec3 v, float w) -> Vec4`
+  - L123: `def vec3_add(Vec3 a, Vec3 b) -> Vec3`
+  - L129: `def vec3_sub(Vec3 a, Vec3 b) -> Vec3`
+  - L135: `def vec3_mul(Vec3 v, float scalar) -> Vec3`
+  - L141: `def vec3_div(Vec3 v, float scalar) -> Vec3`
+  - L147: `def vec3_negate(Vec3 v) -> Vec3`
+  - L153: `def vec3_scale(Vec3 a, Vec3 b) -> Vec3`
+  - L160: `def vec4_add(Vec4 a, Vec4 b) -> Vec4`
+  - L166: `def vec4_sub(Vec4 a, Vec4 b) -> Vec4`
+  - L172: `def vec4_mul(Vec4 v, float scalar) -> Vec4`
+  - L178: `def vec4_div(Vec4 v, float scalar) -> Vec4`
+  - L184: `def vec4_negate(Vec4 v) -> Vec4`
+  - L190: `def vec4_scale(Vec4 a, Vec4 b) -> Vec4`
+  - L197: `def vec3_dot(Vec3 a, Vec3 b) -> float`
+  - L203: `def vec4_dot(Vec4 a, Vec4 b) -> float`
+  - L209: `def vec3_cross(Vec3 a, Vec3 b) -> Vec3`
+  - L219: `def vec3_length_squared(Vec3 v) -> float`
+  - L224: `def vec3_length(Vec3 v) -> float`
+  - L229: `def vec3_normalize(Vec3 v) -> Vec3`
+  - L239: `def vec3_distance(Vec3 a, Vec3 b) -> float`
+  - L244: `def vec3_distance_squared(Vec3 a, Vec3 b) -> float`
+  - L250: `def vec4_length_squared(Vec4 v) -> float`
+  - L255: `def vec4_length(Vec4 v) -> float`
+  - L260: `def vec4_normalize(Vec4 v) -> Vec4`
+  - L270: `def vec4_distance(Vec4 a, Vec4 b) -> float`
+  - L275: `def vec4_distance_squared(Vec4 a, Vec4 b) -> float`
+  - L281: `def vec3_lerp(Vec3 a, Vec3 b, float t) -> Vec3`
+  - L290: `def vec3_slerp(Vec3 a, Vec3 b, float t) -> Vec3`
+  - L318: `def vec4_lerp(Vec4 a, Vec4 b, float t) -> Vec4`
+  - L329: `def vec3_equals(Vec3 a, Vec3 b) -> bool`
+  - L336: `def vec3_equals_epsilon(Vec3 a, Vec3 b, float epsilon) -> bool`
+  - L344: `def vec4_equals(Vec4 a, Vec4 b) -> bool`
+  - L352: `def vec4_equals_epsilon(Vec4 a, Vec4 b, float epsilon) -> bool`
+  - L361: `def vec3_project(Vec3 v, Vec3 onto) -> Vec3`
+  - L372: `def vec3_reject(Vec3 v, Vec3 xfrom) -> Vec3`
+  - L377: `def vec3_reflect(Vec3 v, Vec3 normal) -> Vec3`
+  - L384: `def vec4_project(Vec4 v, Vec4 onto) -> Vec4`
+  - L395: `def vec4_reject(Vec4 v, Vec4 xfrom) -> Vec4`
+  - L400: `def vec4_reflect(Vec4 v, Vec4 normal) -> Vec4`
+  - L407: `def vec3_angle(Vec3 a, Vec3 b) -> float`
+  - L433: `def vec4_angle(Vec4 a, Vec4 b) -> float`
+  - L459: `def vec3_min(Vec3 a, Vec3 b) -> Vec3`
+  - L468: `def vec3_max(Vec3 a, Vec3 b) -> Vec3`
+  - L477: `def vec3_clamp(Vec3 v, Vec3 min_v, Vec3 max_v) -> Vec3`
+  - L487: `def vec4_min(Vec4 a, Vec4 b) -> Vec4`
+  - L497: `def vec4_max(Vec4 a, Vec4 b) -> Vec4`
+  - L507: `def vec4_clamp(Vec4 v, Vec4 min_v, Vec4 max_v) -> Vec4`
+  - L518: `def vec3_get_x(Vec3 v) -> float`
+  - L523: `def vec3_get_y(Vec3 v) -> float`
+  - L528: `def vec3_get_z(Vec3 v) -> float`
+  - L533: `def vec3_set_x(Vec3* v, float x) -> void`
+  - L538: `def vec3_set_y(Vec3* v, float y) -> void`
+  - L543: `def vec3_set_z(Vec3* v, float z) -> void`
+  - L549: `def vec4_get_x(Vec4 v) -> float`
+  - L554: `def vec4_get_y(Vec4 v) -> float`
+  - L559: `def vec4_get_z(Vec4 v) -> float`
+  - L564: `def vec4_get_w(Vec4 v) -> float`
+  - L569: `def vec4_set_x(Vec4* v, float x) -> void`
+  - L574: `def vec4_set_y(Vec4* v, float y) -> void`
+  - L579: `def vec4_set_z(Vec4* v, float z) -> void`
+  - L584: `def vec4_set_w(Vec4* v, float w) -> void`
+  - L590: `def vec3_rotate_x(Vec3 v, float angle) -> Vec3`
+  - L602: `def vec3_rotate_y(Vec3 v, float angle) -> Vec3`
+  - L614: `def vec3_rotate_z(Vec3 v, float angle) -> Vec3`
+  - L627: `def vec3_barycentric(Vec3 a, Vec3 b, Vec3 c, float u, float v) -> Vec3`
+  - L638: `def vec3_triple_product(Vec3 a, Vec3 b, Vec3 c) -> float`
+  - L644: `def vec3_abs(Vec3 v) -> Vec3`
+  - L654: `def vec4_abs(Vec4 v) -> Vec4`
+  - L668: `def rotate_x(Vec3* v, float s, float c) -> Vec3`
+  - L677: `def rotate_y(Vec3* v, float s, float c) -> Vec3`
+  - L686: `def rotate_z(Vec3* v, float s, float c) -> Vec3`
+  - L695: `def project(Vec3* v, int cx, int cy, float fov, float cam_z) -> POINT`
+
+## `src/stdlib/vulkan.idk` (1575 lines) `[EVOLVING]`
+- Header: IDEKA Vulkan Library Provides Vulkan instance/device setup, swapchain, and compute pipeline helpers Windows-only: loads vulkan-1.dll at runtime via LoadLibraryA
+- Types (40): struct VkExtent2D (L243), struct VkOffset2D (L249), struct VkRect2D (L254), struct VkViewport (L260), struct VkApplicationInfo (L267), struct VkInstanceCreateInfo (L278), struct VkDeviceQueueCreateInfo (L290), struct VkDeviceCreateInfo (L300), struct VkWin32SurfaceCreateInfoKHR (L314), struct VkSurfaceCapabilitiesKHR (L323), struct VkSurfaceFormatKHR (L337), struct VkSwapchainCreateInfoKHR (L343), struct VkPresentInfoKHR (L365), struct VkImageViewCreateInfo (L377), struct VkImageCreateInfo (L398), struct VkMemoryRequirements (L419), struct VkMemoryAllocateInfo (L427), struct VkPhysicalDeviceMemoryProperties (L436), struct VkShaderModuleCreateInfo (L447), struct VkDescriptorSetLayoutBinding (L457), struct VkDescriptorSetLayoutCreateInfo (L466), struct VkPushConstantRange (L475), struct VkPipelineLayoutCreateInfo (L483), struct VkPipelineShaderStageCreateInfo (L495), struct VkComputePipelineCreateInfo (L506), struct VkDescriptorPoolSize (L519), struct VkDescriptorPoolCreateInfo (L525), struct VkDescriptorSetAllocateInfo (L536), struct VkDescriptorImageInfo (L546), struct VkWriteDescriptorSet (L554), struct VkCommandPoolCreateInfo (L568), struct VkCommandBufferAllocateInfo (L576), struct VkCommandBufferBeginInfo (L585), struct VkImageMemoryBarrier (L593), struct VkSubmitInfo (L612), struct VkFenceCreateInfo (L628), struct VkSemaphoreCreateInfo (L636), struct VkQueueFamilyProperties (L644), struct VkPhysicalDeviceProperties (L654), object VkContext (L1321)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (67):
+  - L748: `def vkCreateInstance(void* pCreateInfo, void* pAllocator, VkInstance* pInstance) -> VkResult`
+  - L754: `def vkDestroyInstance(VkInstance instance, void* pAllocator) -> void`
+  - L761: `def vkEnumeratePhysicalDevices(VkInstance instance, u32* pPhysicalDeviceCount, VkPhysicalDevice* pPhysicalDevices) -> VkResult`
+  - L767: `def vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, void* pProperties) -> void`
+  - L774: `def vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice physicalDevice, u32* pCount, void* pQueueFamilyProperties) -> void`
+  - L781: `def vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice physicalDevice, void* pMemoryProperties) -> void`
+  - L788: `def vkCreateDevice(VkPhysicalDevice physicalDevice, void* pCreateInfo, void* pAllocator, VkDevice* pDevice) -> VkResult`
+  - L794: `def vkDestroyDevice(VkDevice device, void* pAllocator) -> void`
+  - L801: `def vkGetDeviceQueue(VkDevice device, u32 queueFamilyIndex, u32 queueIndex, VkQueue* pQueue) -> void`
+  - L808: `def vkQueueSubmit(VkQueue queue, u32 submitCount, void* pSubmits, VkFence fence) -> VkResult`
+  - L814: `def vkQueueWaitIdle(VkQueue queue) -> VkResult`
+  - L820: `def vkDeviceWaitIdle(VkDevice device) -> VkResult`
+  - L826: `def vkCreateWin32SurfaceKHR(VkInstance instance, void* pCreateInfo, void* pAllocator, VkSurfaceKHR* pSurface) -> VkResult`
+  - L832: `def vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, void* pAllocator) -> void`
+  - L839: `def vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDevice, u32 queueFamilyIndex, VkSurfaceKHR surface, VkBool32* pSupported) -> VkResult`
+  - L845: `def vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, void* pSurfaceCapabilities) -> VkResult`
+  - L851: `def vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, u32* pSurfaceFormatCount, void* pSurfaceFormats) -> VkResult`
+  - L857: `def vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, u32* pPresentModeCount, void* pPresentModes) -> VkResult`
+  - L863: `def vkCreateSwapchainKHR(VkDevice device, void* pCreateInfo, void* pAllocator, VkSwapchainKHR* pSwapchain) -> VkResult`
+  - L869: `def vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, void* pAllocator) -> void`
+  - L876: `def vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, u32* pSwapchainImageCount, VkImage* pSwapchainImages) -> VkResult`
+  - L882: `def vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, u64 timeout, VkSemaphore semaphore, VkFence fence, u32* pImageIndex) -> VkResult`
+  - L888: `def vkQueuePresentKHR(VkQueue queue, void* pPresentInfo) -> VkResult`
+  - L894: `def vkCreateImageView(VkDevice device, void* pCreateInfo, void* pAllocator, VkImageView* pView) -> VkResult`
+  - L900: `def vkDestroyImageView(VkDevice device, VkImageView imageView, void* pAllocator) -> void`
+  - L907: `def vkCreateImage(VkDevice device, void* pCreateInfo, void* pAllocator, VkImage* pImage) -> VkResult`
+  - L913: `def vkDestroyImage(VkDevice device, VkImage image, void* pAllocator) -> void`
+  - L920: `def vkGetImageMemoryRequirements(VkDevice device, VkImage image, void* pMemoryRequirements) -> void`
+  - L927: `def vkAllocateMemory(VkDevice device, void* pAllocateInfo, void* pAllocator, VkDeviceMemory* pMemory) -> VkResult`
+  - L933: `def vkFreeMemory(VkDevice device, VkDeviceMemory memory, void* pAllocator) -> void`
+  - L940: `def vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, u64 memoryOffset) -> VkResult`
+  - L946: `def vkCreateShaderModule(VkDevice device, void* pCreateInfo, void* pAllocator, VkShaderModule* pShaderModule) -> VkResult`
+  - L952: `def vkDestroyShaderModule(VkDevice device, VkShaderModule shaderModule, void* pAllocator) -> void`
+  - L959: `def vkCreateDescriptorSetLayout(VkDevice device, void* pCreateInfo, void* pAllocator, VkDescriptorSetLayout* pSetLayout) -> VkResult`
+  - L965: `def vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout descriptorSetLayout, void* pAllocator) -> void`
+  - L972: `def vkCreatePipelineLayout(VkDevice device, void* pCreateInfo, void* pAllocator, VkPipelineLayout* pPipelineLayout) -> VkResult`
+  - L978: `def vkDestroyPipelineLayout(VkDevice device, VkPipelineLayout pipelineLayout, void* pAllocator) -> void`
+  - L985: `def vkCreateComputePipelines(VkDevice device, u64 pipelineCache, u32 createInfoCount, void* pCreateInfos, void* pAllocator, VkPipeline* pPipelines) -> VkResult`
+  - L991: `def vkDestroyPipeline(VkDevice device, VkPipeline pipeline, void* pAllocator) -> void`
+  - L998: `def vkCreateDescriptorPool(VkDevice device, void* pCreateInfo, void* pAllocator, VkDescriptorPool* pDescriptorPool) -> VkResult`
+  - L1004: `def vkDestroyDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool, void* pAllocator) -> void`
+  - L1011: `def vkAllocateDescriptorSets(VkDevice device, void* pAllocateInfo, VkDescriptorSet* pDescriptorSets) -> VkResult`
+  - L1017: `def vkUpdateDescriptorSets(VkDevice device, u32 descriptorWriteCount, void* pDescriptorWrites, u32 descriptorCopyCount, void* pDescriptorCopies) -> void`
+  - L1024: `def vkCreateCommandPool(VkDevice device, void* pCreateInfo, void* pAllocator, VkCommandPool* pCommandPool) -> VkResult`
+  - L1030: `def vkDestroyCommandPool(VkDevice device, VkCommandPool commandPool, void* pAllocator) -> void`
+  - L1037: `def vkAllocateCommandBuffers(VkDevice device, void* pAllocateInfo, VkCommandBuffer* pCommandBuffers) -> VkResult`
+  - L1043: `def vkFreeCommandBuffers(VkDevice device, VkCommandPool commandPool, u32 commandBufferCount, VkCommandBuffer* pCommandBuffers) -> void`
+  - L1050: `def vkBeginCommandBuffer(VkCommandBuffer commandBuffer, void* pBeginInfo) -> VkResult`
+  - L1056: `def vkEndCommandBuffer(VkCommandBuffer commandBuffer) -> VkResult`
+  - L1062: `def vkResetCommandBuffer(VkCommandBuffer commandBuffer, u32 flags) -> VkResult`
+  - L1068: `def vkCmdPipelineBarrier(VkCommandBuffer commandBuffer`
+  - L1082: `def vkCmdBindPipeline(VkCommandBuffer commandBuffer, i32 pipelineBindPoint, VkPipeline pipeline) -> void`
+  - L1089: `def vkCmdBindDescriptorSets(VkCommandBuffer commandBuffer, i32 pipelineBindPoint, VkPipelineLayout layout`
+  - L1098: `def vkCmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout, u32 stageFlags, u32 offset, u32 size, void* pValues) -> void`
+  - L1105: `def vkCmdDispatch(VkCommandBuffer commandBuffer, u32 groupCountX, u32 groupCountY, u32 groupCountZ) -> void`
+  - L1112: `def vkCmdCopyImage(VkCommandBuffer commandBuffer`
+  - L1122: `def vkCreateFence(VkDevice device, void* pCreateInfo, void* pAllocator, VkFence* pFence) -> VkResult`
+  - L1128: `def vkDestroyFence(VkDevice device, VkFence fence, void* pAllocator) -> void`
+  - L1135: `def vkResetFences(VkDevice device, u32 fenceCount, VkFence* pFences) -> VkResult`
+  - L1141: `def vkWaitForFences(VkDevice device, u32 fenceCount, VkFence* pFences, VkBool32 waitAll, u64 timeout) -> VkResult`
+  - L1147: `def vkCreateSemaphore(VkDevice device, void* pCreateInfo, void* pAllocator, VkSemaphore* pSemaphore) -> VkResult`
+  - L1153: `def vkDestroySemaphore(VkDevice device, VkSemaphore semaphore, void* pAllocator) -> void`
+  - L1178: `def vk_load() -> void*`
+  - L1258: `def vk_find_memory_type(VkPhysicalDeviceMemoryProperties* props, u32 typeFilter, u32 propertyFlags) -> u32`
+  - L1282: `def vk_transition_image_layout(VkCommandBuffer cmd, VkImage image`
+  - L1338: `def __init(HWND hwnd, HINSTANCE hinstance, u32 width, u32 height) -> this`
+  - L1552: `def __exit() -> void`
+
+## `src/stdlib/wasapi.idk` (464 lines) `[EVOLVING]`
+- Header: wasapi.idk - WASAPI loopback audio capture Captures system audio output as PCM float32 samples via COM vtable calls. No C++ headers required - vtable offsets ar
+- Types (4): struct GUID (L57), struct WAVEFORMATEX (L138), struct WAVEFORMATEXTENSIBLE (L149), struct WasapiCapture (L279)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (19):
+  - L48: `CoInitializeEx(void*, u32)    -> HRESULT`
+  - L49: `CoUninitialize()              -> void`
+  - L50: `CoCreateInstance(void*, void*, u32, void*, void**) -> HRESULT`
+  - L77: `def wasapi_init_guids() -> void`
+  - L184: `def vtable_get(void* iface, u32 slot) -> void*`
+  - L195: `def com_release(void* iface) -> u32`
+  - L202: `def imm_GetDefaultAudioEndpoint(void* enumerator, u32 dataFlow, u32 role, void** ppDevice) -> HRESULT`
+  - L209: `def imm_device_Activate(void* device, void* iid, u32 clsctx, void* params, void** ppInterface) -> HRESULT`
+  - L216: `def iaudio_GetMixFormat(void* client, void** ppFormat) -> HRESULT`
+  - L223: `def iaudio_Initialize(void* client, u32 shareMode, u32 streamFlags`
+  - L232: `def iaudio_Start(void* client) -> HRESULT`
+  - L239: `def iaudio_Stop(void* client) -> HRESULT`
+  - L246: `def iaudio_GetService(void* client, void* iid, void** ppv) -> HRESULT`
+  - L253: `def icapture_GetBuffer(void* capture, byte** ppData, u32* pFrames`
+  - L261: `def icapture_ReleaseBuffer(void* capture, u32 numFrames) -> HRESULT`
+  - L268: `def icapture_GetNextPacketSize(void* capture, u32* pFrames) -> HRESULT`
+  - L295: `def wasapi_open(WasapiCapture* ctx) -> bool`
+  - L404: `def wasapi_close(WasapiCapture* ctx) -> void`
+  - L417: `def wasapi_read_samples(WasapiCapture* ctx, float* out_buf, u32 max_frames) -> u32`
+
+## `src/stdlib/watchdog.idk` (122 lines) `[EVOLVING]`
+- Header: watchdog.idk - Execution watchdog library Stops runaway loops by watching a time limit that is checked every N ticks. Basic usage: Watchdog wd(); wd.configure(3
+- Types (1): object Watchdog (L41)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (9):
+  - L49: `__init() -> this`
+  - L59: `__expr() -> Watchdog* -> this`
+  - L61: `__exit() -> void`
+  - L68: `configure(i64 limit_sec, i64 every) -> void`
+  - L78: `arm() -> void`
+  - L87: `tick() -> bool`
+  - L102: `elapsed_ns() -> i64`
+  - L108: `elapsed_sec() -> i64`
+  - L114: `limit_sec() -> i64`
+
+## `src/stdlib/webclient.idk` (579 lines) `[EVOLVING]`
+- Header: webclient.idk - HTTP/1.1 client and WebSocket client (RFC 6455) over plain TCP or native TLS 1.3. Built on the neutral socket layer, tls.idk and cryptography.id
+- Types (1): struct WEB_STREAM (L55)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (22):
+  - L66: `def w_strlen(byte* s) -> int`
+  - L73: `def w_lower(byte c) -> byte`
+  - L81: `def web_send_all(WEB_STREAM* s, byte* buf, int len) -> bool`
+  - L88: `def w_raw_recv(WEB_STREAM* s, byte* buf, int cap) -> int`
+  - L94: `def web_recv(WEB_STREAM* s, byte* buf, int cap) -> int`
+  - L109: `def w_getc(WEB_STREAM* s) -> int`
+  - L125: `def w_readn(WEB_STREAM* s, byte* out, int n) -> bool`
+  - L138: `def w_readline(WEB_STREAM* s, byte* line, int cap) -> int`
+  - L154: `def web_wait_readable(WEB_STREAM* s, int ms) -> int`
+  - L165: `def web_connect(WEB_STREAM* s, TLS13_CONN* tls, byte* host, u16 port, int use_tls`
+  - L186: `def web_close(WEB_STREAM* s) -> void`
+  - L195: `def w_cat(byte* buf, int* p, int cap, byte* src) -> void`
+  - L208: `def w_starts(byte* line, byte* name) -> bool`
+  - L219: `def w_atoi(byte* s) -> int`
+  - L227: `def w_hexval(byte* s) -> int`
+  - L244: `def w_contains(byte* line, byte* word) -> bool`
+  - L257: `def http_request(WEB_STREAM* s, byte* method, byte* host, byte* path, byte* headers`
+  - L366: `def w_b64(byte* src, int n, byte* dst) -> int`
+  - L395: `def ws_handshake(WEB_STREAM* s, byte* host, byte* path, byte* headers) -> bool`
+  - L458: `def ws_send(WEB_STREAM* s, int opcode, byte* payload, int len) -> bool`
+  - L501: `def ws_recv(WEB_STREAM* s, byte* out, int cap, int* opcode) -> int`
+  - L568: `def ws_close(WEB_STREAM* s, int code) -> void`
+
+## `src/stdlib/windows.idk` (1079 lines) `[EVOLVING]`
+- Header: IDEKA Windows GUI Library Provides clean wrapper around Win32 API for window creation and management
+- Types (8): cstruct MSG (L96), cstruct WNDCLASSEXA (L107), cstruct MINMAXINFO (L121), cstruct RECT (L131), cstruct PAINTSTRUCT (L137), cstruct OPENFILENAMEA (L637), object Window (L703), object Canvas (L952)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (122):
+  - L284: `def RGB(byte r, byte g, byte b) -> DWORD`
+  - L298: `GetModuleHandleA(LPCSTR) -> HINSTANCE`
+  - L301: `RegisterClassExA(WNDCLASSEXA*) -> WORD`
+  - L302: `UnregisterClassA(LPCSTR, HINSTANCE) -> bool`
+  - L305: `CreateWindowExA(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void*) -> HWND`
+  - L306: `DestroyWindow(HWND) -> bool`
+  - L309: `ShowWindow(HWND, int) -> bool`
+  - L310: `UpdateWindow(HWND) -> bool`
+  - L313: `SetWindowTextA(HWND, LPCSTR) -> bool`
+  - L314: `GetWindowTextA(HWND, LPSTR, int) -> int`
+  - L315: `SetWindowPos(HWND, HWND, int, int, int, int, UINT) -> bool`
+  - L316: `SetForegroundWindow(HWND) -> bool`
+  - L317: `BringWindowToTop(HWND) -> bool`
+  - L318: `SetFocus(HWND) -> HWND`
+  - L319: `InvalidateRect(HWND, RECT*, bool) -> bool`
+  - L320: `GetClientRect(HWND, RECT*) -> bool`
+  - L321: `GetWindowRect(HWND, RECT*) -> bool`
+  - L324: `GetMessageA(MSG*, HWND, UINT, UINT) -> bool`
+  - L325: `PeekMessageA(MSG*, HWND, UINT, UINT, UINT) -> bool`
+  - L326: `PeekMessageW(MSG*, HWND, UINT, UINT, UINT) -> bool`
+  - L327: `TranslateMessage(MSG*) -> bool`
+  - L328: `DispatchMessageA(MSG*) -> LRESULT`
+  - L329: `PostQuitMessage(int) -> void`
+  - L332: `DefWindowProcA(HWND, UINT, WPARAM, LPARAM) -> LRESULT`
+  - L335: `BeginPaint(HWND, PAINTSTRUCT*) -> HDC`
+  - L336: `EndPaint(HWND, PAINTSTRUCT*) -> bool`
+  - L337: `GetDC(HWND) -> HDC`
+  - L338: `ReleaseDC(HWND, HDC) -> int`
+  - L341: `MoveToEx(HDC, int, int, POINT*) -> bool`
+  - L342: `LineTo(HDC, int, int) -> bool`
+  - L343: `Ellipse(HDC, int, int, int, int) -> bool`
+  - L344: `Rectangle(HDC, int, int, int, int) -> bool`
+  - L345: `FillRect(HDC, RECT*, HBRUSH) -> int`
+  - L346: `FrameRect(HDC, RECT*, HBRUSH) -> int`
+  - L347: `SetPixel(HDC, int, int, DWORD) -> DWORD`
+  - L348: `Arc(HDC, int, int, int, int, int, int, int, int) -> bool`
+  - L349: `Polyline(HDC, POINT*, int) -> bool`
+  - L350: `Polygon(HDC, POINT*, int) -> bool`
+  - L353: `IntersectClipRect(HDC, int, int, int, int) -> int`
+  - L354: `SelectClipRgn(HDC, HRGN) -> int`
+  - L357: `CreatePen(int, int, DWORD) -> HDC`
+  - L358: `CreateSolidBrush(DWORD) -> HBRUSH`
+  - L359: `SelectObject(HDC, HDC) -> HDC`
+  - L360: `DeleteObject(HDC) -> bool`
+  - L363: `CreateCompatibleDC(HDC) -> HDC`
+  - L364: `CreateCompatibleBitmap(HDC, int, int) -> HDC`
+  - L365: `BitBlt(HDC, int, int, int, int, HDC, int, int, DWORD) -> bool`
+  - L366: `DeleteDC(HDC) -> bool`
+  - L369: `SetBkMode(HDC, int) -> int`
+  - L370: `SetBkColor(HDC, DWORD) -> DWORD`
+  - L371: `SetTextColor(HDC, DWORD) -> DWORD`
+  - L372: `TextOutA(HDC, int, int, LPCSTR, int) -> bool`
+  - L375: `GetConsoleWindow() -> HWND`
+  - L378: `GetStockObject(int) -> HBRUSH`
+  - L381: `GetCursorPos(POINT*) -> bool`
+  - L382: `LoadCursorA(HINSTANCE, LPCSTR) -> HCURSOR`
+  - L383: `LoadIconA(HINSTANCE, LPCSTR) -> HICON`
+  - L384: `GetAsyncKeyState(int) -> WORD`
+  - L387: `ScreenToClient(void*, POINT*) -> bool`
+  - L388: `CreateMenu() -> HMENU`
+  - L389: `CreatePopupMenu() -> HMENU`
+  - L390: `AppendMenuA(HMENU, UINT, UINT_PTR, LPCSTR) -> bool`
+  - L391: `SetMenu(HWND, HMENU) -> bool`
+  - L392: `SendMessageA(HWND, UINT, WPARAM, LPARAM) -> LRESULT`
+  - L393: `GetWindowTextLengthA(HWND) -> int`
+  - L394: `MoveWindow(HWND, int, int, int, int, bool) -> bool`
+  - L395: `MessageBoxA(HWND, LPCSTR, LPCSTR, UINT) -> int`
+  - L396: `GetOpenFileNameA(void*) -> bool`
+  - L397: `GetSaveFileNameA(void*) -> bool`
+  - L398: `CreateFileA(LPCSTR, DWORD, DWORD, void*, DWORD, DWORD, HWND) -> HWND`
+  - L399: `ReadFile(HWND, void*, DWORD, DWORD*, void*) -> bool`
+  - L400: `WriteFile(HWND, void*, DWORD, DWORD*, void*) -> bool`
+  - L401: `CloseHandle(HWND) -> bool`
+  - L402: `GetFileSizeEx(HWND, i64*) -> bool`
+  - L403: `GetSystemMetrics(int) -> int`
+  - L404: `FreeConsole() -> bool`
+  - L407: `SetWindowTheme(HWND, LPCSTR, LPCSTR) -> HRESULT`
+  - L408: `DwmSetWindowAttribute(HWND, DWORD, void*, DWORD) -> HRESULT`
+  - L409: `GetTextMetricsA(HDC, void*) -> bool`
+  - L410: `SetScrollInfo(HWND, int, void*, bool) -> int`
+  - L411: `GetScrollInfo(HWND, int, void*) -> bool`
+  - L412: `SetCapture(HWND) -> HWND`
+  - L413: `ReleaseCapture() -> bool`
+  - L414: `ExtTextOutA(HDC, int, int, UINT, RECT*, LPCSTR, UINT, void*) -> bool`
+  - L415: `DrawTextA(HDC, LPCSTR, int, RECT*, UINT) -> int`
+  - L416: `OpenClipboard(HWND) -> bool`
+  - L417: `CloseClipboard() -> bool`
+  - L418: `EmptyClipboard() -> bool`
+  - L419: `SetClipboardData(UINT, HWND) -> HWND`
+  - L420: `GetClipboardData(UINT) -> HWND`
+  - L421: `GlobalAlloc(UINT, size_t) -> HWND`
+  - L422: `GlobalLock(HWND) -> void*`
+  - L423: `GlobalUnlock(HWND) -> bool`
+  - L424: `GlobalSize(HWND) -> size_t`
+  - L425: `GlobalFree(HWND) -> HWND`
+  - L426: `MultiByteToWideChar(UINT, DWORD, LPCSTR, int, void*, int) -> int`
+  - L427: `WideCharToMultiByte(UINT, DWORD, void*, int, void*, int, LPCSTR, void*) -> int`
+  - L433: `BeginPaint(HWND, void*) -> HDC`
+  - L434: `EndPaint(HWND, void*) -> bool`
+  - L443: `snprintf(byte*, size_t, byte*, int) -> int`
+  - L665: `stdcall DefaultWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT`
+  - L667: `def DefaultWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT`
+  - L720: `def __init(byte* title, int w, int h, int x, int y) -> this`
+  - L779: `def __exit() -> void`
+  - L791: `def __expr() -> HWND`
+  - L797: `def show() -> void`
+  - L805: `def hide() -> void`
+  - L813: `def set_title(byte* title) -> void`
+  - L821: `def clipboard_set(byte* text, int n) -> bool`
+  - L864: `def clipboard_get(int* outlen) -> byte*`
+  - L894: `def process_messages() -> bool`
+  - L962: `def __init(HWND hwnd, HDC hdc) -> this`
+  - L996: `def clear(DWORD color) -> void`
+  - L1009: `def set_pen(DWORD color, int width) -> void`
+  - L1022: `def line(int x1, int y1, int x2, int y2) -> void`
+  - L1030: `def circle(int cx, int cy, int r) -> void`
+  - L1037: `def ellipse(int x1, int y1, int x2, int y2) -> void`
+  - L1044: `def rect(int x1, int y1, int x2, int y2) -> void`
+  - L1051: `def pixel(int x, int y, DWORD color) -> void`
+  - L1058: `def refresh_bounds() -> void`
+  - L1065: `def width() -> int`
+  - L1070: `def height() -> int`
+
+## `src/stdlib/x11.idk` (2016 lines) `[EVOLVING]`
+- Header: IDEKA X11 Client Library Pure X11 wire protocol over a Unix domain socket, no Xlib, no libc beyond the Linux externs in linux.idk. Windows draw into a client si
+- Types (5): enum X11Op (L228), enum X11Ev (L246), enum X11Mask (L265), enum X11Atom (L277), object Window (L710)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (50):
+  - L290: `def x_put16(byte* b, int off, u32 v) -> void`
+  - L297: `def x_put32(byte* b, int off, u32 v) -> void`
+  - L306: `def x_get16(byte* b, int off) -> u32`
+  - L311: `def x_get32(byte* b, int off) -> u32`
+  - L317: `def x_get16be(byte* b, int off) -> int`
+  - L323: `def x_pad4(int n) -> int`
+  - L333: `def x_write_all(int fd, byte* buf, int len) -> bool`
+  - L350: `def x_read_exact(int fd, byte* buf, int len) -> bool`
+  - L367: `def x_alloc(int n) -> byte*`
+  - L379: `def x_display_number() -> int`
+  - L406: `def x_itoa(int n, byte* out) -> int`
+  - L433: `def x_append(byte* dst, int* pos, byte* s) -> void`
+  - L447: `def x_auth_cookie(int dnum, byte* cookie) -> bool`
+  - L545: `def x_connect(int dnum) -> int`
+  - L559: `def x_key_code(u32 ks) -> int`
+  - L627: `def x_key_pos(int kc) -> int`
+  - L650: `def x_ks_cp(int k) -> int`
+  - L675: `def x_is_upper(int c) -> bool`
+  - L687: `def x_is_lower(int c) -> bool`
+  - L700: `def x_dead_idx(int k) -> int`
+  - L771: `def __init(byte* title, int w, int h) -> this`
+  - L1024: `def __exit() -> void`
+  - L1071: `def load_keymap(int kmin, int kmax) -> void`
+  - L1138: `def load_mods() -> void`
+  - L1193: `def ks_at(int kc, int col) -> int`
+  - L1199: `def push_text(int cp) -> void`
+  - L1209: `def key_text(int kc, u32 st) -> void`
+  - L1267: `def __expr() -> int`
+  - L1272: `def close_fd() -> void`
+  - L1282: `def alloc_id() -> u32`
+  - L1289: `def alloc_pixels(int w, int h) -> void`
+  - L1304: `def intern(byte* name) -> u32`
+  - L1345: `def set_title(byte* title) -> void`
+  - L1366: `def set_frameless() -> void`
+  - L1390: `def move_to(int x, int y) -> void`
+  - L1405: `def minimize() -> void`
+  - L1429: `def clear(u32 color) -> void`
+  - L1441: `def pixel(int x, int y, u32 color) -> void`
+  - L1450: `def fill_rect(int x1, int y1, int x2, int y2, u32 color) -> void`
+  - L1469: `def rect(int x1, int y1, int x2, int y2, u32 color) -> void`
+  - L1479: `def line(int x1, int y1, int x2, int y2, u32 color) -> void`
+  - L1501: `def circle(int cx, int cy, int r, u32 color) -> void`
+  - L1530: `def fill_circle(int cx, int cy, int r, u32 color) -> void`
+  - L1551: `def present() -> void`
+  - L1608: `def on_event(byte* ev) -> void`
+  - L1730: `def take(byte* out, int n, int timeout_ms) -> bool`
+  - L1761: `def clipboard_set(byte* text, int n) -> bool`
+  - L1785: `def answer_selection(byte* ev) -> void`
+  - L1858: `def clipboard_get(int* outlen) -> byte*`
+  - L1939: `def process_messages() -> bool`
+
+## `src/stdlib/xml.idk` (1165 lines) `[STABLE-cov]`
+- Header: xml.idk - XML parse, build, and serialize library. XmlAttr       - key/value attribute pair (arena-owned strings) XmlNode       - element, text, comment, proces
+- Types (6): struct XmlAttr (L61), struct XmlAttrList (L70), struct XmlChildren (L106), struct XmlNode (L151), struct XmlParser (L294), struct XmlSerBuf (L871)
+- Effect labels annotated in-file: none (`# effect` absent — effects may still propagate from callees)
+- Signatures (47):
+  - L76: `def _attrlist_init(XmlAttrList* al, Arena* a) -> bool`
+  - L83: `def _attrlist_push(XmlAttrList* al, Arena* a, byte* name, byte* value) -> bool`
+  - L112: `def _children_init(XmlChildren* ch, Arena* a) -> bool`
+  - L119: `def _children_push(XmlChildren* ch, Arena* a, void* node) -> bool`
+  - L139: `def _children_get(XmlChildren* ch, size_t i) -> void*`
+  - L162: `def _node_alloc(Arena* a, int type) -> XmlNode*`
+  - L176: `def xml_child_count(XmlNode* n) -> size_t`
+  - L183: `def xml_child(XmlNode* n, size_t i) -> XmlNode*`
+  - L190: `def xml_attr_count(XmlNode* n) -> size_t`
+  - L197: `def xml_attr(XmlNode* n, byte* name) -> byte*`
+  - L226: `def xml_first_child_tag(XmlNode* n, byte* tag) -> XmlNode*`
+  - L259: `def xml_text_content(XmlNode* n, byte* dst, int dst_cap) -> int`
+  - L303: `def _p_err(XmlParser* p, byte* msg) -> void`
+  - L311: `def _p_peek(XmlParser* p) -> byte`
+  - L317: `def _p_peek2(XmlParser* p) -> byte`
+  - L323: `def _p_adv(XmlParser* p) -> void`
+  - L328: `def _p_eat(XmlParser* p, byte c) -> bool`
+  - L335: `def _p_is_ws(byte c) -> bool`
+  - L340: `def _p_skip_ws(XmlParser* p) -> void`
+  - L345: `def _p_is_name_start(byte c) -> bool`
+  - L350: `def _p_is_name_char(byte c) -> bool`
+  - L355: `def _p_name_char_at(XmlParser* p, int pos) -> bool`
+  - L362: `def _p_read_name(XmlParser* p) -> byte*`
+  - L383: `def _p_decode_entity(XmlParser* p, byte* buf, int buf_cap, int* out_pos) -> bool`
+  - L479: `def _p_read_attr_value(XmlParser* p) -> byte*`
+  - L509: `def _p_read_text(XmlParser* p) -> byte*`
+  - L538: `def _p_read_until2(XmlParser* p, byte end0, byte end1, byte end2) -> byte*`
+  - L560: `def _p_parse_node(XmlParser* p, XmlNode* parent, int depth) -> XmlNode*`
+  - L563: `def _p_parse_attrs(XmlParser* p, XmlNode* elem) -> bool`
+  - L740: `def xml_parse(byte* src, Arena* a, byte* errmsg) -> XmlNode*`
+  - L798: `def xml_new_element(Arena* a, byte* tag) -> XmlNode*`
+  - L810: `def xml_new_text(Arena* a, byte* text) -> XmlNode*`
+  - L820: `def xml_new_comment(Arena* a, byte* text) -> XmlNode*`
+  - L830: `def xml_set_attr(XmlNode* n, Arena* a, byte* name, byte* value) -> bool`
+  - L860: `def xml_append_child(XmlNode* parent, Arena* a, XmlNode* child) -> bool`
+  - L878: `def _sb_init(XmlSerBuf* sb, Arena* a, int init_cap) -> bool`
+  - L886: `def _sb_grow(XmlSerBuf* sb) -> bool`
+  - L900: `def _sb_wc(XmlSerBuf* sb, byte c) -> bool`
+  - L911: `def _sb_ws(XmlSerBuf* sb, byte* s) -> bool`
+  - L923: `def _sb_we(XmlSerBuf* sb, byte* s) -> bool`
+  - L944: `def _serialize_node(XmlNode* node, XmlSerBuf* sb, int indent) -> bool`
+  - L946: `def _sb_indent(XmlSerBuf* sb, int n) -> bool`
+  - L1066: `def xml_serialize(XmlNode* node, Arena* a, int init_cap) -> byte*`
+  - L1077: `def xml_serialize_fragment(XmlNode* node, Arena* a, int init_cap) -> byte*`
+  - L1094: `def xml_parse_file(byte* path, Arena* a, byte* errmsg) -> XmlNode*`
+  - L1126: `def xml_serialize_file(XmlNode* node, byte* path, Arena* a, int init_cap) -> bool`
+  - L1145: `def xml_serialize_fragment_file(XmlNode* node, byte* path, Arena* a, int init_cap) -> bool`
+
+## Explicit gaps (verified in this checkout)
+
+These are absences confirmed by walking `src/stdlib/`, `scripts/`, `tools/`, and
+the lexer keyword table — not guesses. Workarounds name the in-repo mechanism.
+
+- **No formatter binary/script found.** `scripts/` and `tools/` contain no formatter;
+  style is by-convention (`docs/style_guide.md`) plus `--pedantic` *checks* with
+  suggested rewrites (`ipedantic.idk`), which is a linter, not a formatter.
+- **No test-coverage filename match for the modules listed below** (heuristic: no
+  `tests/*.idk` basename token matches the stem). They may still be exercised via
+  other tests’ imports — absence of a same-name test is the gap, stated exactly:
+  - `src/stdlib/collections.idk`
+  - `src/stdlib/console.idk`
+  - `src/stdlib/cryptography.idk`
+  - `src/stdlib/detour.idk`
+  - `src/stdlib/directx.idk`
+  - `src/stdlib/dostypes.idk`
+  - `src/stdlib/dotenv.idk`
+  - `src/stdlib/fhf/fhf.idk`
+  - `src/stdlib/fhf/fhf_bundle.idk`
+  - `src/stdlib/fhf/fhf_cli.idk`
+  - `src/stdlib/fhf/fhf_crypto.idk`
+  - `src/stdlib/fhf/fhf_engine.idk`
+  - `src/stdlib/fhf/fhf_remote.idk`
+  - `src/stdlib/fhf/fhf_runtime.idk`
+  - `src/stdlib/fhf/fhf_sym.idk`
+  - `src/stdlib/fhf/fhf_threads.idk`
+  - `src/stdlib/fhf/fhf_tramp.idk`
+  - `src/stdlib/fourier.idk`
+  - `src/stdlib/graphing.idk`
+  - `src/stdlib/gzip/gzip.idk`
+  - `src/stdlib/io.idk`
+  - `src/stdlib/libc32.idk`
+  - `src/stdlib/linux.idk`
+  - `src/stdlib/matrices.idk`
+  - `src/stdlib/net_linux.idk`
+  - `src/stdlib/net_windows.idk`
+  - `src/stdlib/neuralnet.idk`
+  - `src/stdlib/oglgraphing.idk`
+  - `src/stdlib/opengl.idk`
+  - `src/stdlib/platform/wayland.idk`
+  - `src/stdlib/raycasting.idk`
+  - `src/stdlib/raytracing.idk`
+  - `src/stdlib/runtime/allocators.idk`
+  - `src/stdlib/runtime/doslib.idk`
+  - `src/stdlib/runtime/exceptions.idk`
+  - `src/stdlib/runtime/ffifio.idk`
+  - `src/stdlib/runtime/libc32.idk`
+  - `src/stdlib/runtime/memory.idk`
+  - `src/stdlib/runtime/operators.idk`
+  - `src/stdlib/runtime/runtime.idk`
+  - `src/stdlib/runtime/shadowstack.idk`
+  - `src/stdlib/runtime/sharedmemory.idk`
+  - `src/stdlib/runtime/softfloat.idk`
+  - `src/stdlib/runtime/threading.idk`
+  - `src/stdlib/runtime/timing.idk`
+  - `src/stdlib/sqlite.idk`
+  - `src/stdlib/sqlite_sql.idk`
+  - `src/stdlib/standard.idk`
+  - `src/stdlib/sys.idk`
+  - `src/stdlib/tensors.idk`
+  - `src/stdlib/utility/datautils.idk`
+  - `src/stdlib/vectors.idk`
+  - `src/stdlib/vulkan.idk`
+  - `src/stdlib/wasapi.idk`
+  - `src/stdlib/watchdog.idk`
+  - `src/stdlib/webclient.idk`
+  - `src/stdlib/windows.idk`
+  - `src/stdlib/x11.idk`
+- **No closures/lambdas, tuples, or `errdefer` in the language** (no lexer tokens, no
+  parser nodes: `iast.idk` NodeKind has no such kinds). Use function pointers +
+  `def{}*`, structs/multi-value idioms, and `defer` respectively — see
+  [`grammar-and-syntax.md`](grammar-and-syntax.md) and [`type-system-and-memory.md`](type-system-and-memory.md).
+- **Duplicate installed copies exist** under `.ipm/packages/{fhf,gzip,sqlite}/` (package
+  store state, `ipm_store.idk` layout). Edit `src/stdlib/` sources, never the `.ipm` copies.
+- **Prototype-chained & split-line surfaces:** comma-chained overload lists (e.g. `print`
+  overloads in `io.idk`) are captured line-by-line, but signatures split across lines and
+  `comptime`-generated declarations are not. Grep the source file for the exact symbol
+  before relying on this index.
