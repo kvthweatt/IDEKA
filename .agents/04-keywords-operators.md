@@ -4,7 +4,14 @@ Canonical: spec end-matter "Keyword list" + "Operator list" + precedence table
 (also `docs/keyword_reference.md`, `docs/operator_reference.md`). Keywords are
 **reserved — illegal as identifiers** (`int data;` is illegal).
 
-## Keyword list (verbatim from spec)
+## Keyword list (verbatim from spec; lexer additions below)
+
+> **Lexer additions not in the spec list (authoritative spelling = `ilexer.idk`
+> `keyword_type`):** `f80` (primitive type keyword), `cstruct` (→ STRUCT token
+> + `NF_CSTRUCT` flag, drift D3), `idkvm` (→ IDEKAVM token, comptime-only),
+> `vector` (→ VECTOR token, **no parser consumer found** — `[UNVERIFIED]`,
+> drift D4; don't write it). `module` is contextual top-level only, not a
+> lexer keyword. Full extracted table: [`grammar-and-syntax.md`](grammar-and-syntax.md).
 
 ```
 and, as, asm, assert, async, auto, bool, break, byte, case, catch,

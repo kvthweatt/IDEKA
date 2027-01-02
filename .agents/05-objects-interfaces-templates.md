@@ -13,7 +13,7 @@ C++/Java/Rust. Read this file before using any of them.
 | `object` | Data **plus methods**; `this`; `__init`/`__exit` lifecycle; `public`/`private`; inheritance; `defer` cleanup | A class in the C++ sense (no hidden vtable assumptions — spec is explicit; read it) |
 | `union` | Overlapping storage members; **tagged** form carries an enum tag (`myT._`) | A Rust enum (tag is explicit, switch on `._`) |
 | `enum` | Named constant set (`enum E { A, B };`, `E.A`) | Scoped-enum-only (values usable in `return`/switch directly in-tree) |
-| `trait` | Method set **attached to a union** (`union U {…}; U trait { m(U,) -> R; };`) — `src/compiler/itypetrait.idk` | A Rust trait / mixin for structs (check spec §Traits + `migrate_traits.py` history) |
+| `trait` | **Two grammars (drift D7):** (a) union type-trait `U trait { m(U,) -> R; };` — existence+use check (`itypetrait.idk`); (b) object trait `object trait N { def m() -> R; };` — required methods (bare `trait N` is a parser error) | A Rust trait / mixin for structs (check spec §Traits) |
 | `interface` | A **protocol between objects**: which interactions/data-flows are permitted, compiler-enforced | A method-list to implement (Java/Rust sense) |
 | `namespace` | Name grouping (`ns::name`, `using …;`) | A module (see below) |
 | `module` | Named group of declarations **with a build block**; per-module checks/locks (**top-level, contextual keyword**) | A file — one file can hold several modules, compiler entries are modules |

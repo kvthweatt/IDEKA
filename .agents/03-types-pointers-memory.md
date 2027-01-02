@@ -12,7 +12,8 @@ Examples: `pointers.idk`, `ownership.idk`, `heap.idk`, `endi_test.idk`,
 | `byte`, `char` | 0–255 (`'x'` char literal) |
 | `int` / `uint` | −2³¹…2³¹−1 / 0…2³²−1 |
 | `long` / `ulong` | −2⁶³… / 0…2⁶⁴−1 |
-| `float`, `double` | floating point |
+| `float`, `double` | floating point (32/64-bit) |
+| `f80` | 80-bit x87 extended — parser/codegen real (`DataType.F80`, 16-byte memory value), literal-inferred past 17 decimal places; **missing from spec primitive table (drift D2), no dedicated test found** `[EVOLVING]` |
 | `void` | 0-valued; `(void)expr;` discards/releases (see ownership below) |
 | `enum`, `union`, `struct`, `object` | aggregate kinds — [`05`](05-objects-interfaces-templates.md) |
 

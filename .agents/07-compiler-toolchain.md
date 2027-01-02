@@ -7,7 +7,7 @@ Python pipeline (`.ll`→clang) — do not use it for build decisions ([`13`](13
 ## Current pipeline (native, self-hosted)
 
 ```
-.idk ─► iloader (preprocess/#import/#segment/#def…; PP_* tokens)
+.idk ─► iloader (lexes each file directives-on, follows #import/#segment/#def… itself, PP_UNIT per import → IMPORT_FILE AST nodes — no separate preprocessor pass, drift D1)
      ─► ilexer ─► iparser ─► iast (Node/NodeKind)
      ─► idce (dead-code elimination)
      ─► icheck/ityper/itypesys (types) ─► ieffects (erased) ─► iborrow ─► iasync lowering

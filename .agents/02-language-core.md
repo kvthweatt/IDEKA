@@ -34,7 +34,17 @@ def main() -> int
   `int x, y = 10, 0;` · `uint* px, py = @x, @y;` (`examples/pointers.idk`).
   Assignment is **not permitted inside conditional contexts** (spec intro).
 
-## Preprocessor (textual, import = inclusion at that point)
+## Preprocessor directives (loader-resolved — drift D1)
+
+Implementation since commit `6e18700`: there is **no separate textual
+preprocessor pass** in the native compiler. The loader (`iloader.idk`) lexes
+each file with directives on (`PP_*` tokens), follows imports itself, and
+replaces each import with a `PP_UNIT` token that the parser turns into an
+`IMPORT_FILE` AST node (one token unit per file, unit 0 = root). User-visible
+semantics below are unchanged (include-once per path+selector, segments,
+line-by-line diagnostics via `isrcmap`); the `-E` flag still exists but its
+exact post-change output is `[UNVERIFIED]`. Full audit:
+[`grammar-and-syntax.md`](grammar-and-syntax.md) §Modules, [`status-and-drift.md`](status-and-drift.md) D1.
 
 | Directive | Meaning |
 |---|---|
